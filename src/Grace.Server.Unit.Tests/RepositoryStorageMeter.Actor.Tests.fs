@@ -258,3 +258,101 @@ type RepositoryStorageMeterTests() =
             Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 2765L)
             Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo counters.Expected)
         }
+
+    /// A failed counter write retires the activation so the next command reloads the stored snapshot and its ETag,
+    /// and no hint goes out for a change that may not have been committed.
+    [<Test>]
+    member _.``a failed counter write retires the activation and sends no hint``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let keep = counters.Add manifestA "add-a" 2765L
+            let mutable retired = false
+            let mutable hinted = false
+
+            let commit () =
+                MeterCounter.commitSnapshot
+                    NullLogger.Instance
+                    (fun _ -> Task.FromException(TimeoutException "storage acknowledgement lost"))
+                    (fun () -> retired <- true)
+                    (fun _ ->
+                        hinted <- true
+                        Task.CompletedTask)
+                    RepositoryContentCounterDto.Default
+                    keep.Counter
+
+            Assert.ThrowsAsync<TimeoutException>(fun () -> commit ())
+            |> ignore
+
+            Assert.That(retired, Is.True)
+            Assert.That(hinted, Is.False)
+        }
+
+    /// After a commit, a hint that throws is swallowed: the save that made the commit still succeeds.
+    [<Test>]
+    member _.``a commit succeeds when the meter hint throws``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let keep = counters.Add manifestA "add-a" 2765L
+            let mutable written = false
+            let mutable retired = false
+
+            do!
+                MeterCounter.commitSnapshot
+                    NullLogger.Instance
+                    (fun _ ->
+                        written <- true
+                        Task.CompletedTask)
+                    (fun () -> retired <- true)
+                    (fun _ -> Task.FromException(InvalidOperationException "meter down"))
+                    RepositoryContentCounterDto.Default
+                    keep.Counter
+
+            Assert.That(written, Is.True)
+            Assert.That(retired, Is.False)
+        }
+
+    /// A counter that stays unavailable is tried once per read, and the read reports it instead of looping.
+    [<Test>]
+    member _.``a read tries an unavailable counter once and reports it``() =
+        task {
+            let sweeps = List<Meter.CounterTarget list>()
+
+            let sweep targets =
+                task {
+                    sweeps.Add targets
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = targets; Progressed = false }: Meter.SweepResult)
+                }
+
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> [ manifestA ]) Threading.CancellationToken.None
+
+            Assert.That(outcome, Is.EqualTo(Meter.CountersUnreached 1))
+            Assert.That(sweeps.Count, Is.EqualTo 1)
+        }
+
+    /// A stale query row for a counter with nothing pending ends the drain instead of repeating it.
+    [<Test>]
+    member _.``a read ends when only already attempted counters remain``() =
+        task {
+            let mutable sweeps = 0
+
+            let sweep _ =
+                task {
+                    sweeps <- sweeps + 1
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
+                }
+
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA; manifestB ]) sweep (fun () -> []) Threading.CancellationToken.None
+            Assert.That(outcome, Is.EqualTo Meter.Drained)
+            Assert.That(sweeps, Is.EqualTo 1)
+        }
+
+    /// A read that runs out of time says so rather than answering with a partial drain.
+    [<Test>]
+    member _.``a read past its deadline reports that it ran out of time``() =
+        task {
+            use expired = new Threading.CancellationTokenSource()
+            expired.Cancel()
+            let sweep _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) expired.Token
+            Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }

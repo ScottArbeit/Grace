@@ -33,9 +33,8 @@ module RepositoryStorageMeter =
     [<Literal>]
     let SweepBatchLimit = 256
 
-    /// The most sweeps one read runs while draining pending changes.
-    [<Literal>]
-    let ReadRoundLimit = 4096
+    /// How long one read may spend draining pending changes, inside the route's 30-second deadline.
+    let ReadBudget = TimeSpan.FromSeconds 20.0
 
     /// One counter that may hold pending meter changes.
     type CounterTarget = StoragePoolId * ManifestAddress
@@ -189,6 +188,60 @@ module RepositoryStorageMeter =
                 return targets |> Seq.toList
         }
 
+    /// How a read's drain ended.
+    type ReadDrain =
+        | Drained
+        | CountersUnreached of count: int
+        | BudgetExhausted
+
+    /// Drains pending changes before a read answers. Each counter is tried at most once per read, so one that stays
+    /// unavailable fails the read promptly instead of holding the meter; the deadline bounds the whole drain.
+    let drainForRead
+        (query: CancellationToken -> Task<CounterTarget list>)
+        (sweep: CounterTarget list -> Task<SweepResult>)
+        (hinted: unit -> CounterTarget list)
+        (deadline: CancellationToken)
+        =
+        task {
+            let attempted = HashSet<CounterTarget>()
+            let unreached = HashSet<CounterTarget>()
+            let mutable outcome = None
+
+            while outcome.IsNone do
+                if deadline.IsCancellationRequested then
+                    outcome <- Some BudgetExhausted
+                else
+                    let! pending =
+                        task {
+                            try
+                                let! found = query deadline
+                                return Some found
+                            with
+                            | :? OperationCanceledException -> return None
+                        }
+
+                    match pending with
+                    | None -> outcome <- Some BudgetExhausted
+                    | Some found ->
+                        let targets =
+                            Seq.append (hinted ()) found
+                            |> Seq.distinct
+                            |> Seq.filter (attempted.Contains >> not)
+                            |> Seq.truncate SweepBatchLimit
+                            |> Seq.toList
+
+                        if targets.IsEmpty then
+                            outcome <- Some(if unreached.Count > 0 then CountersUnreached unreached.Count else Drained)
+                        else
+                            targets |> List.iter (attempted.Add >> ignore)
+                            let! result = sweep targets
+
+                            result.Unreached
+                            |> List.iter (unreached.Add >> ignore)
+
+            return outcome.Value
+        }
+
     /// Implements the Orleans grain for one repository's storage meter.
     type RepositoryStorageMeterActor
         (
@@ -254,15 +307,17 @@ module RepositoryStorageMeter =
                 Persist = fun next -> this.Persist next
             }
 
-        /// Runs one sweep over up to a batch of hinted counters and the given extra targets.
-        member private this.SweepOnce(extra: CounterTarget list) =
-            task {
-                let targets =
-                    Seq.append hints extra
-                    |> Seq.distinct
-                    |> Seq.truncate SweepBatchLimit
-                    |> Seq.toList
+        /// Runs one sweep over up to a batch of hinted counters.
+        member private this.SweepOnce() =
+            this.SweepTargets(
+                hints
+                |> Seq.truncate SweepBatchLimit
+                |> Seq.toList
+            )
 
+        /// Runs one sweep over the given counters; counters it could not read stay hinted for the timer.
+        member private this.SweepTargets(targets: CounterTarget list) =
+            task {
                 targets |> List.iter (hints.Remove >> ignore)
 
                 let! result = sweepWith this.Dependencies meter targets
@@ -289,7 +344,7 @@ module RepositoryStorageMeter =
                     sweepTimer <- null
 
                 try
-                    let! _ = this.SweepOnce []
+                    let! _ = this.SweepOnce()
                     ()
                 with
                 | ex ->
@@ -319,33 +374,22 @@ module RepositoryStorageMeter =
             member this.ReadRetainedManifestBytes correlationId =
                 task {
                     this.correlationId <- correlationId
-                    let mutable rounds = 0
-                    let mutable finished = false
-                    let unreached = HashSet<CounterTarget>()
+                    use deadline = new CancellationTokenSource(ReadBudget)
 
-                    while not finished && rounds < ReadRoundLimit do
-                        rounds <- rounds + 1
-                        let! pending = queryPendingCounters cosmosContainer this.RepositoryId CancellationToken.None
-                        let targets = pending |> List.filter (unreached.Contains >> not)
+                    let! drained =
+                        drainForRead
+                            (fun token -> queryPendingCounters cosmosContainer this.RepositoryId token)
+                            (fun targets -> this.SweepTargets targets)
+                            (fun () -> hints |> Seq.toList)
+                            deadline.Token
 
-                        if targets.IsEmpty && hints.Count = 0 then
-                            finished <- true
-                        else
-                            let! result = this.SweepOnce targets
-
-                            result.Unreached
-                            |> List.iter (unreached.Add >> ignore)
-
-                            if not result.Progressed
-                               && result.Unreached.IsEmpty
-                               && targets.Length <= SweepBatchLimit then
-                                // Only stale rows remain: every counter returned nothing new to apply.
-                                finished <- true
-
-                    if unreached.Count > 0 then
+                    match drained with
+                    | Drained -> return meter.RetainedManifestBytes
+                    | CountersUnreached count ->
                         return
                             invalidOp
-                                $"The storage meter could not read {unreached.Count} counter(s) with pending changes for repository {this.RepositoryId}. Retry the read."
-                    else
-                        return meter.RetainedManifestBytes
+                                $"The storage meter could not read {count} counter(s) with pending changes for repository {this.RepositoryId}. Retry the read."
+                    | BudgetExhausted ->
+                        return
+                            invalidOp $"The storage meter did not finish applying pending changes for repository {this.RepositoryId} in time. Retry the read."
                 }

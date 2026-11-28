@@ -35,10 +35,9 @@ StorageContentClassUsage:
       type: boolean
       description: Whether Grace counts this class yet.
     RetainedLogicalBytes:
-      type: integer
+      type: [integer, 'null']
       format: int64
       minimum: 0
-      nullable: true
       description: Logical bytes Grace keeps for this class. Null when the class is not counted yet; zero is a reading.
       example: 2765
 RepositoryStorageUsageReturnValue:

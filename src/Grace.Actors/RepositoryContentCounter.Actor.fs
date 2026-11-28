@@ -527,6 +527,30 @@ module RepositoryContentCounter =
         }
         :> Task
 
+    /// Writes one counter snapshot, then hints the storage meter when the snapshot committed a zero crossing.
+    /// A failed or ambiguous write retires the activation, so the next command reloads the stored snapshot and its
+    /// ETag instead of failing on a stale one. A hint failure never fails the commit.
+    let commitSnapshot
+        (log: ILogger)
+        (write: RepositoryContentCounterDto -> Task)
+        (retire: unit -> unit)
+        (notify: RepositoryContentCounterDto -> Task)
+        (previous: RepositoryContentCounterDto)
+        (snapshot: RepositoryContentCounterDto)
+        =
+        task {
+            try
+                do! write snapshot
+            with
+            | ex ->
+                retire ()
+                raise ex
+
+            if hasNewMeterChange previous snapshot then
+                do! notifyMeterSafely log (fun () -> notify snapshot)
+        }
+        :> Task
+
     /// Implements the Orleans grain for repository content counter actor.
     type RepositoryContentCounterActor
         (
@@ -548,29 +572,42 @@ module RepositoryContentCounter =
 
             Task.CompletedTask
 
+        /// Requests deactivation without exposing the inherited protected call to a closure.
+        member private this.RetireActivation() = this.DeactivateOnIdle()
+
         /// Overwrites the bounded RepositoryContentCounter snapshot after one completed transition, then hints the
         /// repository's storage meter when the snapshot committed a zero crossing.
         member private this.ApplySnapshot(snapshot: RepositoryContentCounterDto) : Task =
             let grainFactory = this.GrainFactory
+            let previous = counter
 
-            (task {
-                let previous = counter
-                state.State <- snapshot
-                do! state.WriteStateAsync()
-                counter <- snapshot
+            commitSnapshot
+                log
+                (fun next ->
+                    task {
+                        state.State <- next
 
-                if hasNewMeterChange previous snapshot then
-                    do!
-                        notifyMeterSafely log (fun () ->
-                            grainFactory
-                                .GetGrain<IRepositoryStorageMeterActor>(
-                                    storageMeterPrimaryKey snapshot.RepositoryId
-                                )
-                                .NotifyPendingChange
-                                snapshot.StoragePoolId
-                                snapshot.ManifestAddress)
-            }
-            :> Task)
+                        try
+                            do! state.WriteStateAsync()
+                        with
+                        | ex ->
+                            state.State <- previous
+                            raise ex
+
+                        counter <- next
+                    }
+                    :> Task)
+                (fun () -> this.RetireActivation())
+                (fun next ->
+                    grainFactory
+                        .GetGrain<IRepositoryStorageMeterActor>(
+                            storageMeterPrimaryKey next.RepositoryId
+                        )
+                        .NotifyPendingChange
+                        next.StoragePoolId
+                        next.ManifestAddress)
+                previous
+                snapshot
 
         interface IRepositoryContentCounterActor with
             /// Reports whether this RepositoryContentCounter actor has persisted state.
