@@ -842,8 +842,16 @@ module internal LibrarySynchronization =
                             if not (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) then
                                 let isDirectory = info.Attributes.HasFlag(FileAttributes.Directory)
 
-                                composed
-                                |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth, libraryRoot)))
+                                // Zero-byte files stay untouched (#1039), so an empty one keeps its name until it holds
+                                // content. Its name still counts above.
+                                let empty =
+                                    match info with
+                                    | :? FileInfo as file -> file.Length = 0L
+                                    | _ -> false
+
+                                if not empty then
+                                    composed
+                                    |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth, libraryRoot)))
 
                                 if isDirectory then directories.Push(struct (info.FullName, depth + 1))
 
@@ -881,6 +889,10 @@ module internal LibrarySynchronization =
 
                 if moved then afterRename target
 
+    /// What one capture did: whether it recorded new work, and whether it saw a folder or nonempty file whose name turned
+    /// decomposed after composing ran. That name waits for the next capture, so the copy isn't current yet (#1133).
+    type internal CaptureOutcome = { Captured: bool; NamesLeftToCompose: bool }
+
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
     /// and protected; already-captured positive sources and exact submitted requests are retained. Preserve
@@ -892,6 +904,7 @@ module internal LibrarySynchronization =
         let items = readItems configuration.GraceStatusFile configuration.RepositoryId
         let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
         let mutable captured = false
+        let mutable namesLeftToCompose = false
 
         // A directory move can reach the filesystem before its SQLite completion. Resolve observations
         // through that exact prepared placement while continuing to capture the original materialized item as the edit base.
@@ -961,6 +974,15 @@ module internal LibrarySynchronization =
                     // A name that turned decomposed after composing ran waits for the next capture to compose it, so no
                     // work is ever recorded under a spelling the server doesn't use.
                     if (composedSpelling relative).IsSome then
+                        // An empty file stays as it is (#1039), so only a folder or a file with content is left over.
+                        let file = FileInfo(path)
+
+                        if
+                            Directory.Exists(path)
+                            || (file.Exists && file.Length > 0L)
+                        then
+                            namesLeftToCompose <- true
+
                         None
                     elif pathsEqual parentRelative libraryRoot then
                         Some { Kind = "root"; LibraryPath = Some libraryRoot; ItemId = None }
@@ -1127,10 +1149,16 @@ module internal LibrarySynchronization =
                         operations <- Array.append operations [| operation |]
                         captured <- true
 
-        captured
+        { Captured = captured; NamesLeftToCompose = namesLeftToCompose }
+
+    /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
+    /// anything for the next capture.
+    let private captureSavedOutcome configuration = captureSavedAfter (composeNamesWith ignore) ignore configuration
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133).
-    let internal captureSavedWith afterInsert configuration = captureSavedAfter (composeNamesWith ignore) afterInsert configuration
+    let internal captureSavedWith afterInsert configuration =
+        (captureSavedAfter (composeNamesWith ignore) afterInsert configuration)
+            .Captured
 
     /// Captures saved changes after complete object publication, without injecting an interruption.
     let internal captureSaved configuration = captureSavedWith ignore configuration
@@ -1795,6 +1823,7 @@ module internal LibrarySynchronization =
 
                 let mutable again = true
                 let mutable caughtUp = false
+                let mutable namesLeftToCompose = false
                 let pagesLeft = ref MaximumPagesPerRun
                 let mutable catalogSwitches = 0
 
@@ -1838,7 +1867,9 @@ module internal LibrarySynchronization =
                            && (state configuration).Baseline.IsSome then
                             finishOnboarding configuration.GraceStatusFile (state configuration)
 
-                        let captured = captureSaved configuration
+                        let outcome = captureSavedOutcome configuration
+                        let captured = outcome.Captured
+                        namesLeftToCompose <- outcome.NamesLeftToCompose
 
                         let remaining =
                             readOperations configuration.GraceStatusFile configuration.RepositoryId
@@ -1869,7 +1900,17 @@ module internal LibrarySynchronization =
                     |> Array.filter (fun operation -> not operation.Terminal)
                     |> Array.length
 
-                setState configuration.GraceStatusFile current (if caughtUp && pendingCount = 0 then "current" else "catchingUp")
+                // A name the last capture left for the next one is work this run didn't record, so the copy isn't current.
+                setState
+                    configuration.GraceStatusFile
+                    current
+                    (if caughtUp
+                        && pendingCount = 0
+                        && not namesLeftToCompose then
+                         "current"
+                     else
+                         "catchingUp")
+
                 pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
                 recordSyncSuccess configuration.GraceStatusFile configuration.RepositoryId (getCurrentInstant().ToUnixTimeTicks())
                 let! current = status configuration

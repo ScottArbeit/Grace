@@ -2248,9 +2248,65 @@ module LibraryLocalStateTests =
                 LibrarySynchronization.composeNamesWith ignore configuration
                 File.WriteAllText(Path.Combine(library, decomposedCafe + ".txt"), "saved just after composing")
 
-            Assert.That(LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration, Is.False)
+            let deferred = LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration
+            Assert.That(deferred.Captured, Is.False)
+            // The run reads this to report catchingUp rather than current.
+            Assert.That(deferred.NamesLeftToCompose, Is.True)
             Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+
+            let next = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+            Assert.That(next.Captured, Is.True)
+            Assert.That(next.NamesLeftToCompose, Is.False)
+
+            let recorded =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+                |> Array.map (fun operation -> operation.SourcePath)
+
+            Assert.That(recorded, Is.EqualTo<string array>([| $"Library/{composedCafe}.txt" |]))
+        }
+
+    /// #1133 with #1039: an empty file stays untouched, so an empty decomposed file keeps its name and nothing is left for
+    /// the next capture. Its name still counts, so an empty file beside the other spelling stops sync. Once it holds
+    /// content, it's composed and captured like any other file.
+    [<Test>]
+    let ``an empty decomposed file keeps its name until it holds content`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+            let empty = Path.Combine(library, decomposedCafe + ".txt")
+            let composed = Path.Combine(library, composedCafe + ".txt")
+            File.WriteAllBytes(empty, [||])
+
+            let untouched = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+            Assert.That(untouched.Captured, Is.False)
+            Assert.That(untouched.NamesLeftToCompose, Is.False)
+            Assert.That(libraryNames configuration, Does.Contain($"Library/{decomposedCafe}.txt"))
+            Assert.That(libraryNames configuration, Does.Not.Contain($"Library/{composedCafe}.txt"))
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+
+            File.WriteAllText(composed, "the other spelling")
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(empty), Is.True)
+            Assert.That(File.ReadAllText(composed), Is.EqualTo("the other spelling"))
+
+            File.Delete(composed)
+            File.WriteAllText(empty, "now it holds content")
             Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            Assert.That(File.ReadAllText(composed), Is.EqualTo("now it holds content"))
+            Assert.That(libraryNames configuration, Does.Not.Contain($"Library/{decomposedCafe}.txt"))
 
             let recorded =
                 readOperations configuration.GraceStatusFile before.RepositoryId
