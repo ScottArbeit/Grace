@@ -295,6 +295,7 @@ type RepositoryStorageMeterTests() =
             let keep = counters.Add manifestA "add-a" 2765L
             let mutable written = false
             let mutable retired = false
+            let mutable hinted = false
 
             do!
                 MeterCounter.commitSnapshot
@@ -303,11 +304,14 @@ type RepositoryStorageMeterTests() =
                         written <- true
                         Task.CompletedTask)
                     (fun () -> retired <- true)
-                    (fun _ -> Task.FromException(InvalidOperationException "meter down"))
+                    (fun _ ->
+                        hinted <- true
+                        Task.FromException(InvalidOperationException "meter down"))
                     RepositoryContentCounterDto.Default
                     keep.Counter
 
             Assert.That(written, Is.True)
+            Assert.That(hinted, Is.True, "A commit that crosses zero must hint the meter.")
             Assert.That(retired, Is.False)
         }
 
@@ -317,7 +321,7 @@ type RepositoryStorageMeterTests() =
         task {
             let sweeps = List<Meter.CounterTarget list>()
 
-            let sweep targets =
+            let sweep _ targets =
                 task {
                     sweeps.Add targets
                     return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = targets; Progressed = false }: Meter.SweepResult)
@@ -335,7 +339,7 @@ type RepositoryStorageMeterTests() =
         task {
             let mutable sweeps = 0
 
-            let sweep _ =
+            let sweep _ _ =
                 task {
                     sweeps <- sweeps + 1
                     return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
@@ -352,7 +356,43 @@ type RepositoryStorageMeterTests() =
         task {
             use expired = new Threading.CancellationTokenSource()
             expired.Cancel()
-            let sweep _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
+            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
             let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) expired.Token
+            Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }
+
+    /// The sweep gets the read's deadline, and a deadline that passes during a sweep ends the read as out of time.
+    [<Test>]
+    member _.``a deadline that passes during a sweep ends the read as out of time``() =
+        task {
+            use deadline = new Threading.CancellationTokenSource()
+            let mutable sweepToken = Threading.CancellationToken.None
+
+            let sweep (token: Threading.CancellationToken) _ =
+                task {
+                    sweepToken <- token
+                    deadline.Cancel()
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = true }: Meter.SweepResult)
+                }
+
+            let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) deadline.Token
+            Assert.That(sweepToken, Is.EqualTo deadline.Token, "The sweep's counter calls must see the read's deadline.")
+            Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }
+
+    /// An empty query that finishes after the deadline is not evidence that nothing is pending.
+    [<Test>]
+    member _.``an empty query that finishes after the deadline does not report drained``() =
+        task {
+            use deadline = new Threading.CancellationTokenSource()
+
+            let query _ =
+                task {
+                    deadline.Cancel()
+                    return ([]: Meter.CounterTarget list)
+                }
+
+            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
+            let! outcome = Meter.drainForRead query sweep (fun () -> []) deadline.Token
             Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
         }

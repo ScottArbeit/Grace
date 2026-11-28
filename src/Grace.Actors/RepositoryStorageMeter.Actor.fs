@@ -195,10 +195,11 @@ module RepositoryStorageMeter =
         | BudgetExhausted
 
     /// Drains pending changes before a read answers. Each counter is tried at most once per read, so one that stays
-    /// unavailable fails the read promptly instead of holding the meter; the deadline bounds the whole drain.
+    /// unavailable fails the read promptly instead of holding the meter. The deadline reaches the query and the sweep's
+    /// counter calls, and a drain the deadline interrupted never reports success.
     let drainForRead
         (query: CancellationToken -> Task<CounterTarget list>)
-        (sweep: CounterTarget list -> Task<SweepResult>)
+        (sweep: CancellationToken -> CounterTarget list -> Task<SweepResult>)
         (hinted: unit -> CounterTarget list)
         (deadline: CancellationToken)
         =
@@ -222,6 +223,7 @@ module RepositoryStorageMeter =
 
                     match pending with
                     | None -> outcome <- Some BudgetExhausted
+                    | Some _ when deadline.IsCancellationRequested -> outcome <- Some BudgetExhausted
                     | Some found ->
                         let targets =
                             Seq.append (hinted ()) found
@@ -234,7 +236,7 @@ module RepositoryStorageMeter =
                             outcome <- Some(if unreached.Count > 0 then CountersUnreached unreached.Count else Drained)
                         else
                             targets |> List.iter (attempted.Add >> ignore)
-                            let! result = sweep targets
+                            let! result = sweep deadline targets
 
                             result.Unreached
                             |> List.iter (unreached.Add >> ignore)
@@ -290,8 +292,10 @@ module RepositoryStorageMeter =
                     return raise ex
             }
 
-        /// Wires the sweep to this repository's counters and this meter's state.
-        member private this.Dependencies =
+        /// Wires the sweep to this repository's counters and this meter's state. Counter calls stop waiting at the
+        /// deadline; an abandoned collect is retried later, and an abandoned release leaves its id applied, so neither
+        /// loses or repeats a change. The meter's own write is not abandoned; Cosmos's request timeout bounds it.
+        member private this.Dependencies(deadline: CancellationToken) =
             let grainFactory = this.GrainFactory
             let repositoryId = this.RepositoryId
 
@@ -301,26 +305,31 @@ module RepositoryStorageMeter =
             {
                 Collect =
                     fun target ->
-                        (counter target)
-                            .GetPendingMeterChanges this.correlationId
-                Release = fun target revisions -> (counter target).ReleaseMeterChanges revisions this.correlationId
+                        ((counter target)
+                            .GetPendingMeterChanges this.correlationId)
+                            .WaitAsync(deadline)
+                Release =
+                    fun target revisions ->
+                        ((counter target).ReleaseMeterChanges revisions this.correlationId)
+                            .WaitAsync(deadline)
                 Persist = fun next -> this.Persist next
             }
 
         /// Runs one sweep over up to a batch of hinted counters.
         member private this.SweepOnce() =
             this.SweepTargets(
+                CancellationToken.None,
                 hints
                 |> Seq.truncate SweepBatchLimit
                 |> Seq.toList
             )
 
         /// Runs one sweep over the given counters; counters it could not read stay hinted for the timer.
-        member private this.SweepTargets(targets: CounterTarget list) =
+        member private this.SweepTargets(deadline: CancellationToken, targets: CounterTarget list) =
             task {
                 targets |> List.iter (hints.Remove >> ignore)
 
-                let! result = sweepWith this.Dependencies meter targets
+                let! result = sweepWith (this.Dependencies deadline) meter targets
 
                 // Counters that could not be read get another try on the next sweep.
                 result.Unreached
@@ -379,7 +388,7 @@ module RepositoryStorageMeter =
                     let! drained =
                         drainForRead
                             (fun token -> queryPendingCounters cosmosContainer this.RepositoryId token)
-                            (fun targets -> this.SweepTargets targets)
+                            (fun token targets -> this.SweepTargets(token, targets))
                             (fun () -> hints |> Seq.toList)
                             deadline.Token
 
