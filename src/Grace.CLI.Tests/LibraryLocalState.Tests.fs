@@ -2010,6 +2010,29 @@ module LibraryLocalStateTests =
                 .Replace('\\', '/'))
         |> Array.sort
 
+    /// Creates an empty folder outside any working copy, for a junction to point at.
+    let private outsideFolder () =
+        let outside = Path.Combine(Path.GetTempPath(), $"grace-library-outside-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(outside) |> ignore
+        outside
+
+    /// Makes `link` a junction to `target`. mklink needs no special privilege for a junction.
+    let private junction (link: string) (target: string) =
+        use made = Diagnostics.Process.Start(Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"", UseShellExecute = false))
+        made.WaitForExit()
+
+        Assert.That(
+            File
+                .GetAttributes(link)
+                .HasFlag(FileAttributes.ReparsePoint),
+            Is.True
+        )
+
+    /// Removes a junction without following it, then the folder it pointed at.
+    let private removeJunction (link: string) (target: string) =
+        if Directory.Exists(link) then Directory.Delete(link)
+        if Directory.Exists(target) then Directory.Delete(target, true)
+
     /// #1133: a crash after Grace gives a decomposed name its composed spelling, but before capture records anything,
     /// leaves a name the next capture reads like any other. Nothing durable ever names the decomposed spelling.
     [<Test>]
@@ -2274,32 +2297,23 @@ module LibraryLocalStateTests =
 
             let! configuration, _, _ = renameCopy ()
             let library = Path.Combine(configuration.RootDirectory, "Library")
-            let outside = Path.Combine(Path.GetTempPath(), $"grace-library-outside-{Guid.NewGuid():N}")
-            Directory.CreateDirectory(outside) |> ignore
+            let outside = outsideFolder ()
             let stranger = Path.Combine(outside, decomposedCafe + ".txt")
             File.WriteAllText(stranger, "not Grace's")
             Directory.Delete(library, true)
 
-            use junction =
-                Diagnostics.Process.Start(Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{library}\" \"{outside}\"", UseShellExecute = false))
+            try
+                junction library outside
+                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                Assert.That(File.Exists(stranger), Is.True)
 
-            junction.WaitForExit()
-
-            Assert.That(
-                File
-                    .GetAttributes(library)
-                    .HasFlag(FileAttributes.ReparsePoint),
-                Is.True
-            )
-
-            throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
-            Assert.That(File.Exists(stranger), Is.True)
-
-            Assert.That(
-                Directory.GetFiles(outside)
-                |> Array.map Path.GetFileName,
-                Is.EqualTo<string array>([| decomposedCafe + ".txt" |])
-            )
+                Assert.That(
+                    Directory.GetFiles(outside)
+                    |> Array.map Path.GetFileName,
+                    Is.EqualTo<string array>([| decomposedCafe + ".txt" |])
+                )
+            finally
+                removeJunction library outside
         }
 
     /// #1133: two spellings in one Library stop sync before a decomposed name in another Library is renamed, so a stop
@@ -2340,32 +2354,68 @@ module LibraryLocalStateTests =
 
             let! configuration, _, _ = renameCopy ()
             let library = Path.Combine(configuration.RootDirectory, "Library")
-            let outside = Path.Combine(Path.GetTempPath(), $"grace-library-outside-{Guid.NewGuid():N}")
-            Directory.CreateDirectory(outside) |> ignore
+            let outside = outsideFolder ()
             let folder = Path.Combine(library, decomposedCafe)
             Directory.CreateDirectory(folder) |> ignore
             let child = Path.Combine(folder, decomposedCafe + ".txt")
             File.WriteAllText(child, "inside the decomposed folder")
+            let link = Path.Combine(library, composedCafe)
 
-            use junction =
-                Diagnostics.Process.Start(
-                    Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{Path.Combine(library, composedCafe)}\" \"{outside}\"", UseShellExecute = false)
+            try
+                junction link outside
+
+                let failure =
+                    Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                        Action(fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                    )
+
+                Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+                Assert.That(File.Exists(child), Is.True)
+            finally
+                removeJunction link outside
+        }
+
+    /// #1133: a Library that becomes a junction while Grace renames in another Library is refused right before its own
+    /// rename, so composing names can't rename a file outside the working copy.
+    [<Test>]
+    let ``a Library that becomes a junction during renames elsewhere is refused`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            do! adopt ignore configuration (adding before [| "Second" |])
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let second = Path.Combine(configuration.RootDirectory, "Second")
+            File.WriteAllText(Path.Combine(library, decomposedCafe + ".txt"), "in the first Library")
+            File.WriteAllText(Path.Combine(second, decomposedCafe + ".txt"), "in the second Library")
+            let outside = outsideFolder ()
+            let stranger = Path.Combine(outside, decomposedCafe + ".txt")
+            File.WriteAllText(stranger, "not Grace's")
+
+            // After the rename in the first Library, swap the second Library for a junction to a folder outside.
+            let swapSecond (renamed: string) =
+                if
+                    renamed.StartsWith(library, StringComparison.OrdinalIgnoreCase)
+                    && not (
+                        File
+                            .GetAttributes(second)
+                            .HasFlag(FileAttributes.ReparsePoint)
+                    )
+                then
+                    Directory.Delete(second, true)
+                    junction second outside
+
+            try
+                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith swapSecond configuration)
+                Assert.That(File.Exists(stranger), Is.True)
+
+                Assert.That(
+                    File
+                        .GetAttributes(second)
+                        .HasFlag(FileAttributes.ReparsePoint),
+                    Is.True
                 )
-
-            junction.WaitForExit()
-
-            Assert.That(
-                File
-                    .GetAttributes(Path.Combine(library, composedCafe))
-                    .HasFlag(FileAttributes.ReparsePoint),
-                Is.True
-            )
-
-            let failure =
-                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                    Action(fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
-                )
-
-            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
-            Assert.That(File.Exists(child), Is.True)
+            finally
+                removeJunction second outside
         }

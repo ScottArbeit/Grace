@@ -781,22 +781,36 @@ module internal LibrarySynchronization =
                 twoSpellingsNextStep
             )
 
+        /// Requires every existing folder from `folder` up through the Library root, and every folder above the root, to be
+        /// an ordinary directory, so a rename can't follow a junction out of the working copy.
+        let requireOrdinaryUpTo (libraryRoot: string) (folder: string) =
+            requireOrdinaryAncestry configuration libraryRoot
+            let root = fullPath configuration libraryRoot
+            let mutable current = folder
+
+            while current.Length >= root.Length do
+                if
+                    Directory.Exists(current)
+                    && File
+                        .GetAttributes(current)
+                        .HasFlag(FileAttributes.ReparsePoint)
+                then
+                    invalidOp "Library synchronization does not follow reparse points."
+
+                current <- Path.GetDirectoryName(current)
+
         if not (current.Paused || current.Baseline.IsSome) then
-            // Each planned rename, across every Library: the entry's path now, its composed name, and its depth below its
-            // root. Every Library is checked before any rename, so a stop in one leaves the others as they were too.
-            let renames = Collections.Generic.List<struct (string * string * bool * int)>()
+            // Each planned rename, across every Library: the entry's path now, its composed name, whether it's a folder,
+            // its depth below its root, and its Library. Every Library is checked before any rename, so a stop in one
+            // leaves the others as they were too.
+            let renames = Collections.Generic.List<struct (string * string * bool * int * string)>()
 
             for libraryRoot in current.Catalog.Libraries do
                 let root = fullPath configuration libraryRoot
-                // A rename must never land outside the working copy, so the folders above the root must be ordinary.
-                requireOrdinaryAncestry configuration libraryRoot
+                // A rename must never land outside the working copy, so the root and the folders above it must be ordinary.
+                requireOrdinaryUpTo libraryRoot root
 
                 if Directory.Exists(root) then
-                    if File
-                        .GetAttributes(root)
-                           .HasFlag(FileAttributes.ReparsePoint) then
-                        invalidOp "Library synchronization does not follow reparse points."
-
                     let directories = Collections.Generic.Stack<struct (string * int)>()
                     directories.Push(struct (root, 0))
 
@@ -829,16 +843,18 @@ module internal LibrarySynchronization =
                                 let isDirectory = info.Attributes.HasFlag(FileAttributes.Directory)
 
                                 composed
-                                |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth)))
+                                |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth, libraryRoot)))
 
                                 if isDirectory then directories.Push(struct (info.FullName, depth + 1))
 
             let ordered =
                 renames
-                |> Seq.sortByDescending (fun struct (_, _, _, depth) -> depth)
+                |> Seq.sortByDescending (fun struct (_, _, _, depth, _) -> depth)
                 |> Seq.toArray
 
-            for struct (entry, composed, directory, _) in ordered do
+            for struct (entry, composed, directory, _, libraryRoot) in ordered do
+                // Earlier renames take time, so check the folders this one goes through again, right before it.
+                requireOrdinaryUpTo libraryRoot (Path.GetDirectoryName(entry))
                 let target = Path.Combine(Path.GetDirectoryName(entry), composed)
 
                 let blocked (ex: exn) =
