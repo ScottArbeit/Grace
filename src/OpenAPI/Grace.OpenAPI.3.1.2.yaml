@@ -3617,7 +3617,7 @@ paths:
         - Usage
       operationId: GetStorageUsage
       summary: Read the logical bytes Grace keeps for one repository, by content class.
-      description: Requires OwnerAdmin on the given owner, including system-role inheritance. Supply all three IDs; names are not accepted. Permission is checked on the OwnerId before anything is read, so a caller without it gets the same 403 for a repository that exists and one that does not. The answer states its coverage; while it is partial, classes Grace does not count yet have no number and there is no total.
+      description: Requires OwnerAdmin on the given owner, including system-role inheritance. Supply all three IDs; names are not accepted. Permission is checked on the OwnerId before anything is read, so a caller without it gets the same 403 for a repository that exists and one that does not. The answer states its coverage; while it is partial, classes Grace does not count yet have no number and there is no total. A reading includes every change Grace committed before the request, with one exception. If the hint that tells the meter about a change was lost, the change appears once Cosmos returns that counter to the meter's partition query, normally within seconds.
       parameters:
         - name: OwnerId
           in: query
@@ -8909,10 +8909,11 @@ components:
           type: boolean
           description: Whether Grace counts this class yet.
         RetainedLogicalBytes:
-          type: integer
+          type:
+            - integer
+            - 'null'
           format: int64
           minimum: 0
-          nullable: true
           description: Logical bytes Grace keeps for this class. Null when the class is not counted yet; zero is a reading.
           example: 2765
     RepositoryStorageUsage:
