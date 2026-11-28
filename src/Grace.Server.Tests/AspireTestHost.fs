@@ -23,6 +23,7 @@ open System.Net.Security
 open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Text.Json
+open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
 open Grace.Types
@@ -427,49 +428,143 @@ module AspireTestHost =
             true
         | _ -> false
 
-    /// Defines cleanup docker containers behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-    let private cleanupDockerContainersAsync () =
+    /// Names what one test host owns, so its cleanup never removes another live run's containers or state.
+    module internal TestRunResources =
+
+        /// The container name prefixes the AppHost gives test emulators; each test container ends in `-{runId}`.
+        let containerPrefixes =
+            [
+                "servicebus-sql"
+                "servicebus-emulator"
+                "cosmosdb-emulator"
+                "azurite"
+                "redis"
+            ]
+
+        /// Builds a run id that leads with the owning test host's process id, so a later run can tell orphans from live runs.
+        let newRunId (processId: int) (runGuid: Guid) = $"{processId}-{runGuid:N}"
+
+        let private runIdPattern = Regex(@"^(\d+)-[0-9a-f]{32}$", RegexOptions.CultureInvariant)
+
+        /// Returns the owning process id of a run id, or None for one that doesn't name its owner.
+        let tryOwnerProcessId (runId: string) =
+            let runIdMatch = runIdPattern.Match runId
+
+            match runIdMatch.Success, Int32.TryParse runIdMatch.Groups[1].Value with
+            | true, (true, processId) -> Some processId
+            | _ -> None
+
+        /// Returns the run id at the end of a test container's name, or None for any other container.
+        let tryRunIdOfContainer (name: string) =
+            containerPrefixes
+            |> List.tryPick (fun prefix ->
+                if name.StartsWith(prefix + "-", StringComparison.Ordinal) then
+                    Some(name.Substring(prefix.Length + 1))
+                else
+                    None)
+
+        /// Returns the containers one run created, which its teardown removes.
+        let ownedBy (runId: string) (names: string seq) =
+            names
+            |> Seq.filter (fun name -> tryRunIdOfContainer name = Some runId)
+            |> Seq.toList
+
+        /// Reports whether a run's owning test host has exited. A run id that doesn't name its owner, which older test
+        /// code wrote, never counts, so a worktree that hasn't picked up this format keeps its containers.
+        let isOrphaned (isProcessAlive: int -> bool) (runId: string) =
+            tryOwnerProcessId runId
+            |> Option.exists (isProcessAlive >> not)
+
+        /// Returns the test containers whose owning test host has exited, which startup removes.
+        let orphanedContainers (isProcessAlive: int -> bool) (names: string seq) =
+            names
+            |> Seq.filter (fun name ->
+                tryRunIdOfContainer name
+                |> Option.exists (isOrphaned isProcessAlive))
+            |> Seq.toList
+
+        /// Reports whether a process is running. A process id the OS has reused counts as running, which leaves an
+        /// orphan in place rather than risk removing a live run's containers.
+        let isProcessAlive (processId: int) =
+            try
+                use proc = Process.GetProcessById processId
+                not proc.HasExited
+            with
+            | :? ArgumentException -> false
+            | _ -> true
+
+    /// Lists the name of every container Docker knows on this machine.
+    let private listDockerContainerNamesAsync () =
+        task {
+            let! listResult = runProcessAsync "docker" "ps -a --format \"{{.Names}}\"" (TimeSpan.FromSeconds(20.0))
+            FixtureLifecycle.requireProcessSuccess "Docker cleanup list" listResult
+
+            return
+                listResult.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                |> Array.toList
+        }
+
+    /// Removes the named containers and reports every one that could not be removed.
+    let private removeDockerContainersAsync (names: string list) =
+        task {
+            let failures = ResizeArray<Exception>()
+
+            for name in names do
+                let! result = runProcessAsync "docker" $"rm -f {name}" (TimeSpan.FromSeconds(20.0))
+
+                try
+                    FixtureLifecycle.requireProcessSuccess $"Docker cleanup ({name})" result
+
+                    if not (String.IsNullOrWhiteSpace result.StdOut) then
+                        Console.WriteLine($"Docker cleanup: removed {name}.")
+                with
+                | ex -> failures.Add ex
+
+            if failures.Count > 0 then
+                raise (AggregateException("One or more Grace integration containers could not be removed.", failures))
+        }
+
+    /// Deletes the disposable state of runs whose containers are gone. A folder that can't be deleted now is left for
+    /// a later run's startup to retry.
+    let private removeTestRunState (runIds: string list) =
+        for runId in runIds do
+            let runStateRoot = Program.GetTestRunStateRoot runId
+
+            try
+                if Directory.Exists runStateRoot then
+                    Directory.Delete(runStateRoot, true)
+                    Console.WriteLine($"Test run cleanup: removed {runStateRoot}.")
+            with
+            | ex -> Console.WriteLine($"Test run cleanup: could not remove {runStateRoot}: {ex.Message}")
+
+    /// At startup, removes the containers and state that test hosts which no longer run left behind. It never touches
+    /// a live run's, so hosted runs from other worktrees keep going.
+    let private cleanupOrphanedTestRunsAsync () =
         task {
             if shouldCleanupDocker () then
-                let containerPrefixes =
-                    [
-                        "servicebus-sql"
-                        "servicebus-emulator"
-                        "cosmosdb-emulator"
-                        "azurite"
-                        "redis"
-                    ]
+                let! names = listDockerContainerNamesAsync ()
+                do! removeDockerContainersAsync (TestRunResources.orphanedContainers TestRunResources.isProcessAlive names)
 
-                let! listResult = runProcessAsync "docker" "ps -a --format \"{{.Names}}\"" (TimeSpan.FromSeconds(20.0))
-                FixtureLifecycle.requireProcessSuccess "Docker cleanup list" listResult
+                let testRunsRoot = Program.TestRunsRoot
 
-                let names =
-                    listResult.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                if Directory.Exists testRunsRoot then
+                    Directory.GetDirectories testRunsRoot
+                    |> Array.map Path.GetFileName
+                    |> Array.filter (TestRunResources.isOrphaned TestRunResources.isProcessAlive)
                     |> Array.toList
+                    |> removeTestRunState
+        }
 
-                /// Matches only Aspire container names owned by the Grace integration fixture.
-                let matchesPrefix (name: string) =
-                    containerPrefixes
-                    |> List.exists (fun prefix ->
-                        name.Equals(prefix, StringComparison.OrdinalIgnoreCase)
-                        || name.StartsWith(prefix + "-", StringComparison.OrdinalIgnoreCase))
-
-                let failures = ResizeArray<Exception>()
-
-                for name in names do
-                    if matchesPrefix name then
-                        let! result = runProcessAsync "docker" $"rm -f {name}" (TimeSpan.FromSeconds(20.0))
-
-                        try
-                            FixtureLifecycle.requireProcessSuccess $"Docker cleanup ({name})" result
-
-                            if not (String.IsNullOrWhiteSpace result.StdOut) then
-                                Console.WriteLine($"Docker cleanup: removed {name}.")
-                        with
-                        | ex -> failures.Add ex
-
-                if failures.Count > 0 then
-                    raise (AggregateException("One or more Grace integration containers could not be removed.", failures))
+    /// At teardown, removes this run's own containers and state.
+    let private cleanupCurrentTestRunAsync () =
+        task {
+            if shouldCleanupDocker () then
+                match tryGetEnvironmentValue "GRACE_TEST_RUN_ID" with
+                | None -> ()
+                | Some runId ->
+                    let! names = listDockerContainerNamesAsync ()
+                    do! removeDockerContainersAsync (TestRunResources.ownedBy runId names)
+                    removeTestRunState [ runId ]
         }
 
     /// Formats log tail for diagnostics.
@@ -1210,7 +1305,7 @@ module AspireTestHost =
             if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP")) then
                 Environment.SetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP", "1")
 
-            Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", Guid.NewGuid().ToString("N"))
+            Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", TestRunResources.newRunId Environment.ProcessId (Guid.NewGuid()))
             Environment.SetEnvironmentVariable("ASPIRE_RESOURCE_MODE", "Local")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAuthority, "https://auth.grace.test")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAudience, "https://api.grace.test")
@@ -1224,7 +1319,7 @@ module AspireTestHost =
                 invalidOp FixtureDiagnostics.serviceBusSkipModeMessage
 
             logProgress "Docker cleanup starting."
-            do! cleanupDockerContainersAsync ()
+            do! cleanupOrphanedTestRunsAsync ()
             logProgress "Docker cleanup complete."
             logProgress "building Aspire AppHost."
             let! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
@@ -1512,7 +1607,7 @@ module AspireTestHost =
                     | None -> return raise startupFailure
                     | Some app ->
                         try
-                            do! FixtureLifecycle.cleanupAsync (fun () -> task { do! app.DisposeAsync().AsTask() }) cleanupDockerContainersAsync
+                            do! FixtureLifecycle.cleanupAsync (fun () -> task { do! app.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
                         with
                         | cleanupFailure ->
                             raise (
@@ -1576,7 +1671,7 @@ module AspireTestHost =
     let stopIsolatedAsync (state: TestHostState) =
         task {
             try
-                return! FixtureLifecycle.cleanupAsync (fun () -> task { do! state.App.DisposeAsync().AsTask() }) cleanupDockerContainersAsync
+                return! FixtureLifecycle.cleanupAsync (fun () -> task { do! state.App.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
             finally
                 resetDescriptionClearPreAppendTestGate ()
         }
@@ -2246,16 +2341,9 @@ module AspireTestHost =
                 env
                 |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
 
-            let defaultLocalDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire", "logs")
-
             return
-                [
-                    configuredDirectory
-                    Some defaultLocalDirectory
-                ]
-                |> List.choose id
-                |> List.distinct
-                |> List.tryPick tryGetLatestLogTail
+                configuredDirectory
+                |> Option.bind tryGetLatestLogTail
                 |> Option.defaultValue "No Grace.Server log file captured."
         }
 

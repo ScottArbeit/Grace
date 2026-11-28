@@ -1,9 +1,12 @@
 namespace Grace.Server.TestDiagnostics
 
+open Aspire.Hosting.ApplicationModel
+open Aspire.Hosting.Testing
 open Grace.Server.Tests
 open Grace.Shared
 open NUnit.Framework
 open System
+open System.Linq
 open System.Threading.Tasks
 
 /// Covers aspire test host diagnostics scenarios.
@@ -253,3 +256,132 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(startMessage, Does.Not.Contain("Grace.Server restart"))
                 Assert.That(healthyMessage, Does.Not.Contain("Grace.Server restart")))
         )
+
+/// Covers how a test run keeps its containers, host ports, and local state apart from other runs on the same machine.
+[<TestFixture>]
+[<NonParallelizable>]
+type TestRunIsolationTests() =
+
+    let liveProcessId = 100
+    let liveRunId = AspireTestHost.TestRunResources.newRunId liveProcessId (Guid.Parse "11111111111111111111111111111111")
+    let exitedRunId = AspireTestHost.TestRunResources.newRunId 200 (Guid.Parse "22222222222222222222222222222222")
+    let olderFormatRunId = "33333333333333333333333333333333"
+
+    /// Treats only the live run's test host as running.
+    let isProcessAlive processId = processId = liveProcessId
+
+    /// Names every emulator container the AppHost creates for one run.
+    let containersFor runId =
+        AspireTestHost.TestRunResources.containerPrefixes
+        |> List.map (fun prefix -> $"{prefix}-{runId}")
+
+    /// What `docker ps -a` lists while another worktree's run is live: three runs' emulators, DebugLocal's
+    /// unsuffixed containers, and containers Grace doesn't own.
+    let dockerContainers =
+        containersFor liveRunId
+        @ containersFor exitedRunId
+          @ containersFor olderFormatRunId
+            @ [
+                "redis"
+                "azurite"
+                "servicebus-sql"
+                "redis-cache"
+                "tunnel-proxy-b36a24e1"
+            ]
+
+    /// The container ports of the emulators that DebugLocal publishes on fixed host ports.
+    let emulatorTargetPorts =
+        set [ 6379
+              10000
+              10001
+              10002
+              8081
+              1234
+              5672
+              5300 ]
+
+    /// Builds the AppHost model, without starting it, under the given environment, and returns each emulator
+    /// endpoint's host port.
+    let emulatorHostPortsAsync (environment: (string * string) list) =
+        task {
+            let originals =
+                environment
+                |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+
+            try
+                environment
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+
+                use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+
+                return
+                    builder.Resources
+                    |> Seq.collect (fun resource ->
+                        resource.Annotations.OfType<EndpointAnnotation>()
+                        |> Seq.filter (fun endpoint ->
+                            endpoint.TargetPort.HasValue
+                            && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
+                        |> Seq.map (fun endpoint -> $"{resource.Name}/{endpoint.Name}", (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
+                    |> Seq.toList
+            finally
+                originals
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+        }
+
+    /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
+    [<Test>]
+    member _.TeardownRemovesOnlyTheRunsOwnContainers() =
+        Assert.That(AspireTestHost.TestRunResources.ownedBy liveRunId dockerContainers, Is.EqualTo(containersFor liveRunId))
+
+    /// Startup removes only containers whose test host has exited. A live run's containers stay, and so do containers
+    /// named in the older format, which can't say whether their run is still going.
+    [<Test>]
+    member _.StartupRemovesOnlyContainersWhoseTestHostExited() =
+        Assert.That(AspireTestHost.TestRunResources.orphanedContainers isProcessAlive dockerContainers, Is.EqualTo(containersFor exitedRunId))
+
+    /// A run id leads with its test host's process id; any other shape names no owner.
+    [<Test>]
+    member _.RunIdNamesItsOwningProcess() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.tryOwnerProcessId liveRunId, Is.EqualTo(Some liveProcessId))
+                Assert.That(AspireTestHost.TestRunResources.tryOwnerProcessId olderFormatRunId, Is.EqualTo(None: int option))
+                Assert.That(AspireTestHost.TestRunResources.tryOwnerProcessId $"cache-{olderFormatRunId}", Is.EqualTo(None: int option)))
+        )
+
+    /// The test host's own process counts as running, and a process id that isn't in use counts as exited.
+    [<Test>]
+    member _.ProcessLivenessReflectsTheOperatingSystem() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Environment.ProcessId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Int32.MaxValue, Is.False))
+        )
+
+    /// A test run lets Aspire choose every emulator's host port, so it can't collide with another run or DebugLocal.
+    [<Test>]
+    member _.TestRunEmulatorsUseAspireAssignedHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
+            Assert.That(hostPorts |> List.filter (snd >> Option.isSome), Is.Empty)
+        }
+
+    /// GRACE_TEST_FIXED_PORTS keeps DebugLocal's fixed host ports for a test run started by hand.
+    [<Test>]
+    member _.FixedTestPortsKeepTheDebugLocalHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", "1"
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
+            Assert.That(hostPorts |> List.map snd |> List.choose id |> set, Is.EqualTo(emulatorTargetPorts))
+        }
