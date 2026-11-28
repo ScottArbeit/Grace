@@ -302,7 +302,7 @@ type TestRunIsolationTests() =
               5300 ]
 
     /// Builds the AppHost model, without starting it, under the given environment, and returns each emulator
-    /// endpoint's name, container port, and host port.
+    /// endpoint's host port by name, with the run id left out of the name.
     let emulatorHostPortsAsync (environment: (string * string) list) =
         task {
             let originals =
@@ -323,17 +323,26 @@ type TestRunIsolationTests() =
                             endpoint.TargetPort.HasValue
                             && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
                         |> Seq.map (fun endpoint ->
-                            $"{resource.Name}/{endpoint.Name}", endpoint.TargetPort.Value, (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
-                    |> Seq.toList
+                            resource.Name.Replace("-" + liveRunId, String.Empty)
+                            + "/"
+                            + endpoint.Name,
+                            (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
+                    |> Map.ofSeq
             finally
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
         }
 
-    /// Every endpoint whose host port isn't its container port, which is empty when DebugLocal's ports are kept.
-    let notOnTheirContainerPort hostPorts =
-        hostPorts
-        |> List.filter (fun (_, targetPort, hostPort) -> hostPort <> Some targetPort)
+    /// The host port DebugLocal gives each emulator endpoint, which the AppHost wires into Grace.Server by name.
+    let debugLocalHostPorts =
+        Map.ofList [ "redis/tcp", Some 6379
+                     "azurite/blob", Some 10000
+                     "azurite/queue", Some 10001
+                     "azurite/table", Some 10002
+                     "cosmos/emulator", Some 8081
+                     "cosmos/data-explorer", Some 1234
+                     "servicebus-emulator/amqp", Some 5672
+                     "servicebus-emulator/management", Some 5300 ]
 
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
@@ -375,12 +384,12 @@ type TestRunIsolationTests() =
                                          "GRACE_TEST_FIXED_PORTS", null
                                          "ASPIRE_RESOURCE_MODE", "Local" ]
 
-            Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
-
             Assert.That(
-                hostPorts
-                |> List.filter (fun (_, _, hostPort) -> hostPort.IsSome),
-                Is.Empty
+                hostPorts,
+                Is.EqualTo(
+                    debugLocalHostPorts
+                    |> Map.map (fun _ _ -> (None: int option))
+                )
             )
         }
 
@@ -394,8 +403,7 @@ type TestRunIsolationTests() =
                                          "GRACE_TEST_FIXED_PORTS", "1"
                                          "ASPIRE_RESOURCE_MODE", "Local" ]
 
-            Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
-            Assert.That(notOnTheirContainerPort hostPorts, Is.Empty)
+            Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
         }
 
     /// DebugLocal, which is not a test run, keeps every emulator on its fixed host port.
@@ -408,8 +416,7 @@ type TestRunIsolationTests() =
                                          "GRACE_TEST_FIXED_PORTS", null
                                          "ASPIRE_RESOURCE_MODE", "Local" ]
 
-            Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
-            Assert.That(notOnTheirContainerPort hostPorts, Is.Empty)
+            Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
         }
 
     /// Startup keeps going when it can't remove an orphan, for example because another run's startup is removing the
