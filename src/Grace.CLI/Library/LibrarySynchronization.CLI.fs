@@ -692,8 +692,8 @@ module internal LibrarySynchronization =
 
         { OperationId = operation.OperationId; SourcePath = operation.SourcePath; TargetPath = operation.TargetPath; Outcome = outcome }
 
-    /// Quotes a name for a message with its combining characters written as code points ('cafe' + U+0301), so two
-    /// spellings that look the same read differently.
+    /// Quotes a name for a message with its combining characters, and any character composing would change, written as
+    /// code points ('cafe' + U+0301, U+212B + '.txt'), so two spellings that look the same read differently.
     let internal spellOut (name: string) =
         let spelled = stringBuilderPool.Get()
 
@@ -712,6 +712,12 @@ module internal LibrarySynchronization =
                         (rune.Value >= 0x1100 && rune.Value <= 0x11FF)
                         || (rune.Value >= 0xA960 && rune.Value <= 0xA97F)
                         || (rune.Value >= 0xD7B0 && rune.Value <= 0xD7FF)
+                        // A character that composes into another on its own, such as U+212B ANGSTROM SIGN into U+00C5.
+                        || not (
+                            rune
+                                .ToString()
+                                .IsNormalized(Text.NormalizationForm.FormC)
+                        )
 
                 if combining then
                     if inQuote then spelled.Append("'") |> ignore
@@ -753,9 +759,11 @@ module internal LibrarySynchronization =
     /// spelling, which looks the same and is what the server stores and every other copy shows. Windows treats
     /// 'cafe' + U+0301 and 'café' as different names, so without this a decomposed entry never matches its item and the
     /// files inside it never sync. Grace records only composed paths, so a rename never leaves a pending operation's path
-    /// stale, and a crash after any rename leaves names the next capture reads like any other. Stops, renaming nothing
-    /// more, when the folder already holds another spelling of the composed name, or when the entry can't be renamed.
-    /// Reparse points are left for capture to refuse. `afterRename` runs after each rename, for tests.
+    /// stale, and a crash after any rename leaves names the next capture reads like any other.
+    /// The pass checks every folder before it renames anything, and stops with every path as it was when a folder holds
+    /// two spellings of one name. It then renames the deepest entries first, so each rename's parent path still holds.
+    /// It stops, renaming nothing more, when an entry can't be renamed. It never walks through a reparse point, and it
+    /// leaves reparse points inside a Library for capture to refuse. `afterRename` runs after each rename, for tests.
     let internal composeNamesWith afterRename (configuration: GraceConfiguration) =
         let current = state configuration
 
@@ -764,93 +772,95 @@ module internal LibrarySynchronization =
                 .GetRelativePath(configuration.RootDirectory, path)
                 .Replace('\\', '/')
 
+        /// Stops because a folder holds two spellings of one name; `entry` is the one that isn't composed.
+        let twoSpellings (entry: string) (otherName: string) =
+            LibrarySyncFailureException(
+                $"'{relative (Path.GetDirectoryName(entry))}' holds two spellings of one name: {spellOut otherName} and {spellOut (Path.GetFileName(entry))}. Windows keeps them apart, but Grace treats them as one name, so it can't tell which one you mean.",
+                Some(relative entry),
+                None,
+                twoSpellingsNextStep
+            )
+
         if not (current.Paused || current.Baseline.IsSome) then
             for libraryRoot in current.Catalog.Libraries do
-                let directories = Collections.Generic.Stack<string>()
                 let root = fullPath configuration libraryRoot
+                // A rename must never land outside the working copy, so the folders above the root must be ordinary.
+                requireOrdinaryAncestry configuration libraryRoot
 
-                if Directory.Exists(root) then directories.Push(root)
+                if Directory.Exists(root) then
+                    if File
+                        .GetAttributes(root)
+                           .HasFlag(FileAttributes.ReparsePoint) then
+                        invalidOp "Library synchronization does not follow reparse points."
 
-                while directories.Count > 0 do
-                    let directory = directories.Pop()
-                    // The listing carries each entry's attributes, so the walk reads no file on its own.
-                    let entries = DirectoryInfo(directory).GetFileSystemInfos()
+                    // Each planned rename: the entry's path now, its composed name, and its depth below the root.
+                    let renames = Collections.Generic.List<struct (string * string * bool * int)>()
+                    let directories = Collections.Generic.Stack<struct (string * int)>()
+                    directories.Push(struct (root, 0))
 
-                    for info in entries do
-                        let entry = info.FullName
-                        let attributes = info.Attributes
+                    while directories.Count > 0 do
+                        let struct (directory, depth) = directories.Pop()
+                        // The listing carries each entry's attributes, so the walk reads no file on its own.
+                        let entries = DirectoryInfo(directory).GetFileSystemInfos()
+                        // Each composed name in this folder and the entry that has it, matched the way Grace matches names.
+                        let seen = Collections.Generic.Dictionary<string, FileSystemInfo>(StringComparer.OrdinalIgnoreCase)
 
-                        if not (attributes.HasFlag(FileAttributes.ReparsePoint)) then
-                            let name = info.Name
+                        for info in entries do
+                            if not (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) then
+                                let composed = composedSpelling info.Name
+                                let key = composed |> Option.defaultValue info.Name
+                                let isDirectory = info.Attributes.HasFlag(FileAttributes.Directory)
 
-                            let final =
-                                match composedSpelling name with
-                                | None -> Some entry
-                                | Some composed ->
-                                    let twoSpellings siblingName =
-                                        LibrarySyncFailureException(
-                                            $"'{relative directory}' holds two spellings of one name: {spellOut siblingName} and {spellOut name}. Windows keeps them apart, but Grace treats them as one name, so it can't tell which one you mean.",
-                                            Some(relative entry),
-                                            None,
-                                            twoSpellingsNextStep
-                                        )
+                                match seen.TryGetValue key with
+                                | true, other when composed.IsSome -> raise (twoSpellings info.FullName other.Name)
+                                | true, other when (composedSpelling other.Name).IsSome -> raise (twoSpellings other.FullName info.Name)
+                                | true, _ -> ()
+                                | false, _ -> seen[key] <- info
 
-                                    let sibling =
-                                        entries
-                                        |> Array.tryFind (fun other ->
-                                            other.Name <> name
-                                            && pathsEqual
-                                                (composedSpelling other.Name
-                                                 |> Option.defaultValue other.Name)
-                                                composed)
+                                composed
+                                |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth)))
 
-                                    match sibling with
-                                    | Some sibling -> raise (twoSpellings sibling.Name)
-                                    | None ->
-                                        let target = Path.Combine(directory, composed)
+                                if isDirectory then directories.Push(struct (info.FullName, depth + 1))
 
-                                        let blocked (ex: exn) =
-                                            LibrarySyncFailureException(
-                                                $"Grace couldn't rename {spellOut name} in '{relative directory}' to its composed spelling {spellOut composed}: {ex.Message}",
-                                                Some(relative entry),
-                                                None,
-                                                composeBlockedNextStep
-                                            )
+                    let ordered =
+                        renames
+                        |> Seq.sortByDescending (fun struct (_, _, _, depth) -> depth)
+                        |> Seq.toArray
 
-                                        let moved =
-                                            try
-                                                if attributes.HasFlag(FileAttributes.Directory) then
-                                                    Directory.Move(entry, target)
-                                                else
-                                                    File.Move(entry, target)
+                    for struct (entry, composed, directory, _) in ordered do
+                        let target = Path.Combine(Path.GetDirectoryName(entry), composed)
 
-                                                true
-                                            with
-                                            // Removed since the listing, so there's nothing left to rename.
-                                            | :? FileNotFoundException
-                                            | :? DirectoryNotFoundException -> false
-                                            // The composed name appeared since the listing.
-                                            | :? IOException when File.Exists(target) || Directory.Exists(target) -> raise (twoSpellings composed)
-                                            | :? IOException as ex -> raise (blocked ex)
-                                            | :? UnauthorizedAccessException as ex -> raise (blocked ex)
+                        let blocked (ex: exn) =
+                            LibrarySyncFailureException(
+                                $"Grace couldn't rename {spellOut (Path.GetFileName(entry))} in '{relative (Path.GetDirectoryName(entry))}' to its composed spelling {spellOut composed}: {ex.Message}",
+                                Some(relative entry),
+                                None,
+                                composeBlockedNextStep
+                            )
 
-                                        if moved then
-                                            afterRename target
-                                            Some target
-                                        else
-                                            None
+                        let moved =
+                            try
+                                if directory then Directory.Move(entry, target) else File.Move(entry, target)
 
-                            match final with
-                            | Some final when attributes.HasFlag(FileAttributes.Directory) -> directories.Push(final)
-                            | _ -> ()
+                                true
+                            with
+                            // Removed since the listing, so there's nothing left to rename.
+                            | :? FileNotFoundException
+                            | :? DirectoryNotFoundException -> false
+                            // The composed name appeared since the listing.
+                            | :? IOException when File.Exists(target) || Directory.Exists(target) -> raise (twoSpellings entry composed)
+                            | :? IOException as ex -> raise (blocked ex)
+                            | :? UnauthorizedAccessException as ex -> raise (blocked ex)
+
+                        if moved then afterRename target
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
     /// and protected; already-captured positive sources and exact submitted requests are retained. Preserve
-    /// `ItemTombstoned` rejection and saved input after deletion.
-    let internal captureSavedWith afterInsert (configuration: GraceConfiguration) =
-        // Capture reads names as the server stores them, so give every decomposed name its composed spelling first.
-        composeNamesWith ignore configuration
+    /// `ItemTombstoned` rejection and saved input after deletion. `compose` gives decomposed names their composed
+    /// spelling first (#1133); tests pass one that changes the folder after it runs.
+    let internal captureSavedAfter compose afterInsert (configuration: GraceConfiguration) =
+        compose configuration
         let current = state configuration
         let items = readItems configuration.GraceStatusFile configuration.RepositoryId
         let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
@@ -921,7 +931,11 @@ module internal LibrarySynchronization =
                         .Replace('\\', '/')
 
                 let parent =
-                    if pathsEqual parentRelative libraryRoot then
+                    // A name that turned decomposed after composing ran waits for the next capture to compose it, so no
+                    // work is ever recorded under a spelling the server doesn't use.
+                    if (composedSpelling relative).IsSome then
+                        None
+                    elif pathsEqual parentRelative libraryRoot then
                         Some { Kind = "root"; LibraryPath = Some libraryRoot; ItemId = None }
                     else
                         items
@@ -1087,6 +1101,9 @@ module internal LibrarySynchronization =
                         captured <- true
 
         captured
+
+    /// Captures saved changes after giving decomposed names their composed spelling (#1133).
+    let internal captureSavedWith afterInsert configuration = captureSavedAfter (composeNamesWith ignore) afterInsert configuration
 
     /// Captures saved changes after complete object publication, without injecting an interruption.
     let internal captureSaved configuration = captureSavedWith ignore configuration

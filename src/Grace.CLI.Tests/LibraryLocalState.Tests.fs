@@ -2115,6 +2115,7 @@ module LibraryLocalStateTests =
     let ``spellOut writes combining characters as code points`` () =
         Assert.That(LibrarySynchronization.spellOut composedCafe, Is.EqualTo("'caf" + string (char 0x00E9) + "'"))
         Assert.That(LibrarySynchronization.spellOut (decomposedCafe + ".txt"), Is.EqualTo("'cafe' + U+0301 + '.txt'"))
+        Assert.That(LibrarySynchronization.spellOut (string (char 0x212B) + ".txt"), Is.EqualTo("U+212B + '.txt'"))
         Assert.That(LibrarySynchronization.spellOut ("x" + Text.Rune(0x1D165).ToString()), Is.EqualTo("'x' + U+1D165"))
 
         Assert.That(
@@ -2197,4 +2198,106 @@ module LibraryLocalStateTests =
                     |> Array.forall (fun name -> name.IsNormalized(Text.NormalizationForm.FormC)),
                     Is.True
                 )
+        }
+
+    /// #1133: a name that turns decomposed after composing runs, but before capture reads the folder, isn't recorded under
+    /// that spelling. The next capture composes it and records it once, under the composed path.
+    [<Test>]
+    let ``a save that turns decomposed after composing waits for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+
+            let composeThenSave configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllText(Path.Combine(library, decomposedCafe + ".txt"), "saved just after composing")
+
+            Assert.That(LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration, Is.False)
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let recorded =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+                |> Array.map (fun operation -> operation.SourcePath)
+
+            Assert.That(recorded, Is.EqualTo<string array>([| $"Library/{composedCafe}.txt" |]))
+        }
+
+    /// #1133: two spellings of one name inside a decomposed folder stop sync before anything is renamed, so every path,
+    /// the folder's included, is as the person left it.
+    [<Test>]
+    let ``two spellings inside a decomposed folder stop before anything is renamed`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+
+            let resume =
+                "re"
+                + string (char 0x0301)
+                + "sume"
+                + string (char 0x0301)
+
+            let folder = Path.Combine(configuration.RootDirectory, "Library", resume)
+            Directory.CreateDirectory(folder) |> ignore
+            File.WriteAllText(Path.Combine(folder, composedCafe + ".txt"), "composed")
+            File.WriteAllText(Path.Combine(folder, decomposedCafe + ".txt"), "decomposed")
+            let names = libraryNames configuration
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(failure.Path, Is.EqualTo(Some $"Library/{resume}/{decomposedCafe}.txt"))
+            Assert.That(libraryNames configuration, Is.EqualTo<string array>(names))
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+        }
+
+    /// #1133: a Library folder that has become a junction is refused before any rename, so composing names can't rename
+    /// files outside the working copy.
+    [<Test>]
+    let ``composing names never renames through a junction`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let outside = Path.Combine(Path.GetTempPath(), $"grace-library-outside-{Guid.NewGuid():N}")
+            Directory.CreateDirectory(outside) |> ignore
+            let stranger = Path.Combine(outside, decomposedCafe + ".txt")
+            File.WriteAllText(stranger, "not Grace's")
+            Directory.Delete(library, true)
+
+            use junction =
+                Diagnostics.Process.Start(Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{library}\" \"{outside}\"", UseShellExecute = false))
+
+            junction.WaitForExit()
+
+            Assert.That(
+                File
+                    .GetAttributes(library)
+                    .HasFlag(FileAttributes.ReparsePoint),
+                Is.True
+            )
+
+            throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+            Assert.That(File.Exists(stranger), Is.True)
+
+            Assert.That(
+                Directory.GetFiles(outside)
+                |> Array.map Path.GetFileName,
+                Is.EqualTo<string array>([| decomposedCafe + ".txt" |])
+            )
         }
