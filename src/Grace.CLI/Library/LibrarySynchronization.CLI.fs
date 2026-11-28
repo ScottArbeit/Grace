@@ -782,6 +782,10 @@ module internal LibrarySynchronization =
             )
 
         if not (current.Paused || current.Baseline.IsSome) then
+            // Each planned rename, across every Library: the entry's path now, its composed name, and its depth below its
+            // root. Every Library is checked before any rename, so a stop in one leaves the others as they were too.
+            let renames = Collections.Generic.List<struct (string * string * bool * int)>()
+
             for libraryRoot in current.Catalog.Libraries do
                 let root = fullPath configuration libraryRoot
                 // A rename must never land outside the working copy, so the folders above the root must be ordinary.
@@ -793,66 +797,73 @@ module internal LibrarySynchronization =
                            .HasFlag(FileAttributes.ReparsePoint) then
                         invalidOp "Library synchronization does not follow reparse points."
 
-                    // Each planned rename: the entry's path now, its composed name, and its depth below the root.
-                    let renames = Collections.Generic.List<struct (string * string * bool * int)>()
                     let directories = Collections.Generic.Stack<struct (string * int)>()
                     directories.Push(struct (root, 0))
 
                     while directories.Count > 0 do
                         let struct (directory, depth) = directories.Pop()
-                        // The listing carries each entry's attributes, so the walk reads no file on its own.
-                        let entries = DirectoryInfo(directory).GetFileSystemInfos()
+
+                        // The listing carries each entry's attributes, so the walk reads no file on its own. A folder
+                        // removed since its parent was listed has nothing left to compose.
+                        let entries =
+                            try
+                                DirectoryInfo(directory).GetFileSystemInfos()
+                            with
+                            | :? DirectoryNotFoundException -> [||]
+
                         // Each composed name in this folder and the entry that has it, matched the way Grace matches names.
+                        // Reparse points take their names here too, though the pass never walks into or renames them.
                         let seen = Collections.Generic.Dictionary<string, FileSystemInfo>(StringComparer.OrdinalIgnoreCase)
 
                         for info in entries do
-                            if not (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) then
-                                let composed = composedSpelling info.Name
-                                let key = composed |> Option.defaultValue info.Name
-                                let isDirectory = info.Attributes.HasFlag(FileAttributes.Directory)
+                            let composed = composedSpelling info.Name
+                            let key = composed |> Option.defaultValue info.Name
 
-                                match seen.TryGetValue key with
-                                | true, other when composed.IsSome -> raise (twoSpellings info.FullName other.Name)
-                                | true, other when (composedSpelling other.Name).IsSome -> raise (twoSpellings other.FullName info.Name)
-                                | true, _ -> ()
-                                | false, _ -> seen[key] <- info
+                            match seen.TryGetValue key with
+                            | true, other when composed.IsSome -> raise (twoSpellings info.FullName other.Name)
+                            | true, other when (composedSpelling other.Name).IsSome -> raise (twoSpellings other.FullName info.Name)
+                            | true, _ -> ()
+                            | false, _ -> seen[key] <- info
+
+                            if not (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) then
+                                let isDirectory = info.Attributes.HasFlag(FileAttributes.Directory)
 
                                 composed
                                 |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth)))
 
                                 if isDirectory then directories.Push(struct (info.FullName, depth + 1))
 
-                    let ordered =
-                        renames
-                        |> Seq.sortByDescending (fun struct (_, _, _, depth) -> depth)
-                        |> Seq.toArray
+            let ordered =
+                renames
+                |> Seq.sortByDescending (fun struct (_, _, _, depth) -> depth)
+                |> Seq.toArray
 
-                    for struct (entry, composed, directory, _) in ordered do
-                        let target = Path.Combine(Path.GetDirectoryName(entry), composed)
+            for struct (entry, composed, directory, _) in ordered do
+                let target = Path.Combine(Path.GetDirectoryName(entry), composed)
 
-                        let blocked (ex: exn) =
-                            LibrarySyncFailureException(
-                                $"Grace couldn't rename {spellOut (Path.GetFileName(entry))} in '{relative (Path.GetDirectoryName(entry))}' to its composed spelling {spellOut composed}: {ex.Message}",
-                                Some(relative entry),
-                                None,
-                                composeBlockedNextStep
-                            )
+                let blocked (ex: exn) =
+                    LibrarySyncFailureException(
+                        $"Grace couldn't rename {spellOut (Path.GetFileName(entry))} in '{relative (Path.GetDirectoryName(entry))}' to its composed spelling {spellOut composed}: {ex.Message}",
+                        Some(relative entry),
+                        None,
+                        composeBlockedNextStep
+                    )
 
-                        let moved =
-                            try
-                                if directory then Directory.Move(entry, target) else File.Move(entry, target)
+                let moved =
+                    try
+                        if directory then Directory.Move(entry, target) else File.Move(entry, target)
 
-                                true
-                            with
-                            // Removed since the listing, so there's nothing left to rename.
-                            | :? FileNotFoundException
-                            | :? DirectoryNotFoundException -> false
-                            // The composed name appeared since the listing.
-                            | :? IOException when File.Exists(target) || Directory.Exists(target) -> raise (twoSpellings entry composed)
-                            | :? IOException as ex -> raise (blocked ex)
-                            | :? UnauthorizedAccessException as ex -> raise (blocked ex)
+                        true
+                    with
+                    // Removed since the listing, so there's nothing left to rename.
+                    | :? FileNotFoundException
+                    | :? DirectoryNotFoundException -> false
+                    // The composed name appeared since the listing.
+                    | :? IOException when File.Exists(target) || Directory.Exists(target) -> raise (twoSpellings entry composed)
+                    | :? IOException as ex -> raise (blocked ex)
+                    | :? UnauthorizedAccessException as ex -> raise (blocked ex)
 
-                        if moved then afterRename target
+                if moved then afterRename target
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present

@@ -2301,3 +2301,71 @@ module LibraryLocalStateTests =
                 Is.EqualTo<string array>([| decomposedCafe + ".txt" |])
             )
         }
+
+    /// #1133: two spellings in one Library stop sync before a decomposed name in another Library is renamed, so a stop
+    /// leaves every Library as the person left it.
+    [<Test>]
+    let ``two spellings in one Library stop before another Library is renamed`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            do! adopt ignore configuration (adding before [| "Second" |])
+            let first = Path.Combine(configuration.RootDirectory, "Library", decomposedCafe + ".txt")
+            File.WriteAllText(first, "in the first Library")
+            let second = Path.Combine(configuration.RootDirectory, "Second")
+            File.WriteAllText(Path.Combine(second, composedCafe + ".txt"), "composed")
+            File.WriteAllText(Path.Combine(second, decomposedCafe + ".txt"), "decomposed")
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(first), Is.True)
+            Assert.That(File.Exists(Path.Combine(configuration.RootDirectory, "Library", composedCafe + ".txt")), Is.False)
+        }
+
+    /// #1133: a junction that holds the composed name beside a decomposed folder still counts as a spelling of that name,
+    /// so sync stops before renaming anything inside the folder. Grace never walks into or renames the junction.
+    [<Test>]
+    let ``a junction with the composed name stops sync before anything is renamed`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let outside = Path.Combine(Path.GetTempPath(), $"grace-library-outside-{Guid.NewGuid():N}")
+            Directory.CreateDirectory(outside) |> ignore
+            let folder = Path.Combine(library, decomposedCafe)
+            Directory.CreateDirectory(folder) |> ignore
+            let child = Path.Combine(folder, decomposedCafe + ".txt")
+            File.WriteAllText(child, "inside the decomposed folder")
+
+            use junction =
+                Diagnostics.Process.Start(
+                    Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{Path.Combine(library, composedCafe)}\" \"{outside}\"", UseShellExecute = false)
+                )
+
+            junction.WaitForExit()
+
+            Assert.That(
+                File
+                    .GetAttributes(Path.Combine(library, composedCafe))
+                    .HasFlag(FileAttributes.ReparsePoint),
+                Is.True
+            )
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action(fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(child), Is.True)
+        }
