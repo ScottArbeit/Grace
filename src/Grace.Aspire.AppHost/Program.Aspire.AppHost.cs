@@ -53,7 +53,9 @@ public partial class Program
 
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
-    private static void Main(string[] args)
+    /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
+    /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
+    private static int Main(string[] args)
     {
         try
         {
@@ -625,19 +627,20 @@ public partial class Program
                 appHost.Run();
                 sw.Stop();
                 logger.LogInformation("Aspire host exited normally. elapsedMs={Elapsed}", sw.ElapsedMilliseconds);
+                return 0;
             }
             catch (Exception ex)
             {
                 sw.Stop();
                 logger.LogError(ex, "Aspire host terminated with error. elapsedMs={Elapsed}", sw.ElapsedMilliseconds);
-                Environment.Exit(1);
+                return 1;
             }
         }
         catch (Exception ex)
         {
             Console.WriteLine($"Error starting Aspire host: {ex.Message}");
             Console.WriteLine(ex.StackTrace);
-            Environment.Exit(1);
+            return 1;
         }
     }
 
