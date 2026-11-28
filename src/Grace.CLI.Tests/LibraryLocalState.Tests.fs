@@ -2028,10 +2028,19 @@ module LibraryLocalStateTests =
             Is.True
         )
 
-    /// Removes a junction without following it, then the folder it pointed at.
+    /// Removes a junction without following it, then the folder it pointed at. A link that never became a junction is
+    /// left alone, so a test that failed before making it reports its own failure.
     let private removeJunction (link: string) (target: string) =
-        if Directory.Exists(link) then Directory.Delete(link)
-        if Directory.Exists(target) then Directory.Delete(target, true)
+        try
+            if
+                Directory.Exists(link)
+                && File
+                    .GetAttributes(link)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                Directory.Delete(link)
+        finally
+            if Directory.Exists(target) then Directory.Delete(target, true)
 
     /// #1133: a crash after Grace gives a decomposed name its composed spelling, but before capture records anything,
     /// leaves a name the next capture reads like any other. Nothing durable ever names the decomposed spelling.
