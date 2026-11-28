@@ -493,6 +493,23 @@ module AspireTestHost =
             | :? ArgumentException -> false
             | _ -> true
 
+        /// Removes orphaned containers and returns why each removal that failed did. Another run's startup may be
+        /// removing the same orphan, and an orphan holds nothing this run uses, so a failure is reported, never raised.
+        let removeOrphanedContainersAsync (remove: string -> Task<ProcessResult>) (isProcessAlive: int -> bool) (names: string seq) =
+            task {
+                let failures = List<string>()
+
+                for name in orphanedContainers isProcessAlive names do
+                    let! result = remove name
+
+                    if result.ExitCode <> Some 0 then
+                        failures.Add(formatProcessFailure $"Docker cleanup ({name})" result)
+                    elif not (String.IsNullOrWhiteSpace result.StdOut) then
+                        Console.WriteLine($"Docker cleanup: removed {name}.")
+
+                return failures |> Seq.toList
+            }
+
     /// Lists the name of every container Docker knows on this machine.
     let private listDockerContainerNamesAsync () =
         task {
@@ -543,7 +560,15 @@ module AspireTestHost =
         task {
             if shouldCleanupDocker () then
                 let! names = listDockerContainerNamesAsync ()
-                do! removeDockerContainersAsync (TestRunResources.orphanedContainers TestRunResources.isProcessAlive names)
+
+                let! failures =
+                    TestRunResources.removeOrphanedContainersAsync
+                        (fun name -> runProcessAsync "docker" $"rm -f {name}" (TimeSpan.FromSeconds(20.0)))
+                        TestRunResources.isProcessAlive
+                        names
+
+                failures
+                |> List.iter (fun failure -> Console.WriteLine($"Docker cleanup: left an orphan for a later run. {failure}"))
 
                 let testRunsRoot = Program.TestRunsRoot
 

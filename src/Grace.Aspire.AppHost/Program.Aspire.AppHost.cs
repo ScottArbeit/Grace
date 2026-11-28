@@ -53,10 +53,6 @@ public partial class Program
 
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
-
-    /// <summary>Holds one test run's Grace.Server logs, so its failure diagnostics read its own newest log.</summary>
-    internal static string GetTestRunLogDirectory(string runId) => Path.Combine(LocalStateRoot, "logs", "test-runs", runId);
-
     private static void Main(string[] args)
     {
         try
@@ -128,7 +124,9 @@ public partial class Program
                 // Common settings for local debugging
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
                 var stateRoot = LocalStateRoot;
-                var logDirectory = runSuffix is null ? Path.Combine(stateRoot, "logs") : GetTestRunLogDirectory(runSuffix);
+                // A test run's logs get their own folder, so its failure diagnostics read its own newest log.
+                var logDirectory =
+                    runSuffix is null ? Path.Combine(stateRoot, "logs") : Path.Combine(stateRoot, "logs", "test-runs", runSuffix);
 
                 Directory.CreateDirectory(stateRoot);
                 Directory.CreateDirectory(logDirectory);

@@ -6,6 +6,7 @@ open Grace.Server.Tests
 open Grace.Shared
 open NUnit.Framework
 open System
+open System.Collections.Generic
 open System.Linq
 open System.Threading.Tasks
 
@@ -301,7 +302,7 @@ type TestRunIsolationTests() =
               5300 ]
 
     /// Builds the AppHost model, without starting it, under the given environment, and returns each emulator
-    /// endpoint's host port.
+    /// endpoint's name, container port, and host port.
     let emulatorHostPortsAsync (environment: (string * string) list) =
         task {
             let originals =
@@ -321,12 +322,18 @@ type TestRunIsolationTests() =
                         |> Seq.filter (fun endpoint ->
                             endpoint.TargetPort.HasValue
                             && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
-                        |> Seq.map (fun endpoint -> $"{resource.Name}/{endpoint.Name}", (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
+                        |> Seq.map (fun endpoint ->
+                            $"{resource.Name}/{endpoint.Name}", endpoint.TargetPort.Value, (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
                     |> Seq.toList
             finally
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
         }
+
+    /// Every endpoint whose host port isn't its container port, which is empty when DebugLocal's ports are kept.
+    let notOnTheirContainerPort hostPorts =
+        hostPorts
+        |> List.filter (fun (_, targetPort, hostPort) -> hostPort <> Some targetPort)
 
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
@@ -369,7 +376,12 @@ type TestRunIsolationTests() =
                                          "ASPIRE_RESOURCE_MODE", "Local" ]
 
             Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
-            Assert.That(hostPorts |> List.filter (snd >> Option.isSome), Is.Empty)
+
+            Assert.That(
+                hostPorts
+                |> List.filter (fun (_, _, hostPort) -> hostPort.IsSome),
+                Is.Empty
+            )
         }
 
     /// GRACE_TEST_FIXED_PORTS keeps DebugLocal's fixed host ports for a test run started by hand.
@@ -383,5 +395,54 @@ type TestRunIsolationTests() =
                                          "ASPIRE_RESOURCE_MODE", "Local" ]
 
             Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
-            Assert.That(hostPorts |> List.map snd |> List.choose id |> set, Is.EqualTo(emulatorTargetPorts))
+            Assert.That(notOnTheirContainerPort hostPorts, Is.Empty)
+        }
+
+    /// DebugLocal, which is not a test run, keeps every emulator on its fixed host port.
+    [<Test>]
+    member _.DebugLocalKeepsItsFixedHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", null
+                                         "GRACE_TEST_RUN_ID", null
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(hostPorts |> List.length, Is.EqualTo(emulatorTargetPorts.Count))
+            Assert.That(notOnTheirContainerPort hostPorts, Is.Empty)
+        }
+
+    /// Startup keeps going when it can't remove an orphan, for example because another run's startup is removing the
+    /// same one, and still tries every other orphan.
+    [<Test>]
+    member _.StartupKeepsGoingWhenAnotherRunIsRemovingTheSameOrphan() =
+        task {
+            let attempted = List<string>()
+
+            /// Fails the Redis removal the way Docker does when another client's removal of it is in progress.
+            let remove (name: string) : Task<AspireTestHost.ProcessResult> =
+                task {
+                    attempted.Add name
+
+                    if name.StartsWith("redis-", StringComparison.Ordinal) then
+                        return
+                            {
+                                ExitCode = Some 1
+                                StdOut = ""
+                                StdErr = $"Error response from daemon: removal of container {name} is already in progress"
+                                TimedOut = false
+                                Error = None
+                            }
+                    else
+                        return { ExitCode = Some 0; StdOut = name; StdErr = ""; TimedOut = false; Error = None }
+                }
+
+            let! failures = AspireTestHost.TestRunResources.removeOrphanedContainersAsync remove isProcessAlive dockerContainers
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(attempted, Is.EqualTo(containersFor exitedRunId))
+                    Assert.That(failures, Has.Length.EqualTo(1))
+                    Assert.That(failures[0], Does.Contain("already in progress")))
+            )
         }
