@@ -80,6 +80,19 @@ type internal MeterTestCounters(repositoryId: RepositoryId) =
         counters.Values
         |> Seq.sumBy (fun counter -> if counter.Count > 0L then counter.LogicalSize else 0L)
 
+/// Stores one meter document with an ETag, the way Orleans grain storage does: a write must name the current version.
+type internal MeterTestStore() =
+    member val Stored = RepositoryStorageMeterDto.Default with get, set
+    member val Version = 0 with get, set
+
+    /// Writes when `expectedVersion` is current; otherwise fails the version check, as Cosmos does on an ETag mismatch.
+    member this.Write (expectedVersion: int) (next: RepositoryStorageMeterDto) =
+        if expectedVersion <> this.Version then
+            invalidOp $"ETag mismatch: wrote against version {expectedVersion}, storage holds {this.Version}."
+
+        this.Stored <- next
+        this.Version <- this.Version + 1
+
 /// Covers the storage meter's sweep against the counter's real transitions, with failures injected at each step.
 [<Parallelizable(ParallelScope.All)>]
 type RepositoryStorageMeterTests() =
@@ -324,7 +337,7 @@ type RepositoryStorageMeterTests() =
             let sweep _ targets =
                 task {
                     sweeps.Add targets
-                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = targets; Progressed = false }: Meter.SweepResult)
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = targets }: Meter.SweepResult)
                 }
 
             let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> [ manifestA ]) Threading.CancellationToken.None
@@ -342,7 +355,7 @@ type RepositoryStorageMeterTests() =
             let sweep _ _ =
                 task {
                     sweeps <- sweeps + 1
-                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
                 }
 
             let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA; manifestB ]) sweep (fun () -> []) Threading.CancellationToken.None
@@ -356,7 +369,7 @@ type RepositoryStorageMeterTests() =
         task {
             use expired = new Threading.CancellationTokenSource()
             expired.Cancel()
-            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
+            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
             let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) expired.Token
             Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
         }
@@ -372,12 +385,142 @@ type RepositoryStorageMeterTests() =
                 task {
                     sweepToken <- token
                     deadline.Cancel()
-                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = true }: Meter.SweepResult)
+                    return ({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
                 }
 
             let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) deadline.Token
             Assert.That(sweepToken, Is.EqualTo deadline.Token, "The sweep's counter calls must see the read's deadline.")
             Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }
+
+    /// A meter write that committed but lost its acknowledgement reloads the stored state and ETag, so the next write
+    /// goes through and builds on what storage holds instead of failing the version check.
+    [<Test>]
+    member _.``a meter write whose acknowledgement is lost reloads before the next write``() =
+        task {
+            let store = MeterTestStore()
+            store.Stored <- { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId; RetainedManifestBytes = 100L }
+            store.Version <- 1
+
+            // What the activation holds: its copy of the state and the version it last saw.
+            let mutable held = store.Stored
+            let mutable heldVersion = store.Version
+            let mutable loseNextAcknowledgement = true
+            let mutable retired = false
+
+            let write (next: RepositoryStorageMeterDto) =
+                task {
+                    store.Write heldVersion next
+
+                    if loseNextAcknowledgement then
+                        loseNextAcknowledgement <- false
+                        raise (TimeoutException "storage acknowledgement lost")
+
+                    held <- next
+                    heldVersion <- store.Version
+                }
+                :> Task
+
+            let reload () =
+                held <- store.Stored
+                heldVersion <- store.Version
+                Task.CompletedTask
+
+            let persist = Meter.persistWith write reload (fun () -> retired <- true)
+
+            Assert.ThrowsAsync<TimeoutException>(fun () -> persist { held with RetainedManifestBytes = 125L })
+            |> ignore
+
+            Assert.That(held.RetainedManifestBytes, Is.EqualTo 125L, "The activation should hold what storage committed.")
+            Assert.That(retired, Is.False)
+
+            do! persist { held with RetainedManifestBytes = held.RetainedManifestBytes + 10L }
+            Assert.That(store.Stored.RetainedManifestBytes, Is.EqualTo 135L)
+            Assert.That(store.Version, Is.EqualTo 3)
+        }
+
+    /// A failed write whose reload also fails retires the activation, so the next message loads the state fresh.
+    [<Test>]
+    member _.``a meter write that fails and cannot reload retires the activation``() =
+        task {
+            let mutable retired = false
+
+            let persist () =
+                Meter.persistWith
+                    (fun _ -> Task.FromException(TimeoutException "storage acknowledgement lost"))
+                    (fun () -> Task.FromException(InvalidOperationException "storage unreachable"))
+                    (fun () -> retired <- true)
+                    RepositoryStorageMeterDto.Default
+
+            Assert.ThrowsAsync<TimeoutException>(fun () -> persist ())
+            |> ignore
+
+            Assert.That(retired, Is.True)
+        }
+
+    /// A timer sweep that fails before saving keeps its counters hinted, so the timer tries them again.
+    [<Test>]
+    member _.``a sweep that fails keeps its counters hinted``() =
+        task {
+            let hints = HashSet<Meter.CounterTarget>([ manifestA; manifestB ])
+
+            let sweep (_: Meter.CounterTarget list) : Task<Meter.SweepResult> =
+                Task.FromException<Meter.SweepResult>(InvalidOperationException "meter storage unavailable")
+
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> Meter.sweepHinted hints sweep [ manifestA ] :> Task)
+            |> ignore
+
+            Assert.That(hints, Is.EquivalentTo [ manifestA; manifestB ])
+
+            let! _ =
+                Meter.sweepHinted
+                    hints
+                    (fun _ -> Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult))
+                    [ manifestA ]
+
+            Assert.That(hints, Is.EquivalentTo [ manifestB ])
+        }
+
+    /// A query that cannot run fails the read instead of reporting that nothing is pending.
+    [<Test>]
+    member _.``a query with no container fails instead of finding nothing``() =
+        Assert.ThrowsAsync<InvalidOperationException>(fun () -> Meter.queryPendingCounters null repositoryId Threading.CancellationToken.None :> Task)
+        |> ignore
+
+    /// Every counter one query finds is swept before the next query, so a large backlog costs two queries, not one per batch.
+    [<Test>]
+    member _.``a read sweeps every counter a query finds before querying again``() =
+        task {
+            let pending =
+                HashSet<Meter.CounterTarget>(
+                    [
+                        for index in 1..4096 -> "pool-main", $"manifest:blake3:{index}"
+                    ]
+                )
+
+            let mutable queries = 0
+            let mutable rows = 0
+            let mutable sweeps = 0
+
+            // An immediately consistent query: it returns exactly the counters still pending.
+            let query _ =
+                queries <- queries + 1
+                let found = pending |> Seq.toList
+                rows <- rows + found.Length
+                Task.FromResult found
+
+            let sweep _ (targets: Meter.CounterTarget list) =
+                sweeps <- sweeps + 1
+                Assert.That(targets.Length, Is.LessThanOrEqualTo Meter.SweepBatchLimit)
+                targets |> List.iter (pending.Remove >> ignore)
+                Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
+
+            let! outcome = Meter.drainForRead query sweep (fun () -> []) Threading.CancellationToken.None
+            Assert.That(outcome, Is.EqualTo Meter.Drained)
+            Assert.That(pending, Is.Empty)
+            Assert.That(sweeps, Is.EqualTo(4096 / Meter.SweepBatchLimit))
+            Assert.That(queries, Is.EqualTo 2)
+            Assert.That(rows, Is.EqualTo 4096)
         }
 
     /// An empty query that finishes after the deadline is not evidence that nothing is pending.
@@ -392,7 +535,7 @@ type RepositoryStorageMeterTests() =
                     return ([]: Meter.CounterTarget list)
                 }
 
-            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = []; Progressed = false }: Meter.SweepResult)
+            let sweep _ _ = Task.FromResult({ Meter = RepositoryStorageMeterDto.Default; Unreached = [] }: Meter.SweepResult)
             let! outcome = Meter.drainForRead query sweep (fun () -> []) deadline.Token
             Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
         }

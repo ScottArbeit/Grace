@@ -233,6 +233,55 @@ type StorageUsageReadTests() =
             Assert.That(body, Does.Not.Contain "private")
         }
 
+    /// A lookup that outlives the route's deadline is a retryable 503, not evidence that the repository is missing.
+    [<Test>]
+    member _.``a lookup that outlives the deadline is unavailable rather than not found``() =
+        task {
+            use deadline = new CancellationTokenSource()
+            let scope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+
+            let lookup (_: CancellationToken) =
+                task {
+                    deadline.Cancel()
+                    return None
+                }
+
+            let! outcome =
+                StorageUsage.readWith
+                    (fun () -> Task.FromResult(Allowed "test"))
+                    lookup
+                    (fun _ -> Task.FromResult 0L)
+                    (fun () -> Instant.FromUnixTimeSeconds 0L)
+                    scope
+                    deadline.Token
+
+            Assert.That(outcome, Is.EqualTo StorageUsage.Unavailable)
+        }
+
+    /// A permission check that the deadline cuts short is a retryable 503, not a 403 or 404.
+    [<Test>]
+    member _.``a permission check that outlives the deadline is unavailable``() =
+        task {
+            use deadline = new CancellationTokenSource()
+            let scope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+            let never = TaskCompletionSource<PermissionCheckResult>()
+
+            let check () =
+                deadline.Cancel()
+                never.Task
+
+            let! outcome =
+                StorageUsage.readWith
+                    check
+                    (fun _ -> Task.FromResult None)
+                    (fun _ -> Task.FromResult 0L)
+                    (fun () -> Instant.FromUnixTimeSeconds 0L)
+                    scope
+                    deadline.Token
+
+            Assert.That(outcome, Is.EqualTo StorageUsage.Unavailable)
+        }
+
     /// Authentication comes first; malformed IDs and name selectors are rejected before any read.
     [<Test>]
     member _.``unauthenticated and malformed requests read nothing``() =

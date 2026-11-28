@@ -36,6 +36,12 @@ module RepositoryStorageMeter =
     /// How long one read may spend draining pending changes, inside the route's 30-second deadline.
     let ReadBudget = TimeSpan.FromSeconds 20.0
 
+    /// How long a hint waits so hints that arrive together share one sweep.
+    let SweepDebounce = TimeSpan.FromMilliseconds 500.0
+
+    /// How long the timer waits after a failed sweep before it tries again.
+    let SweepRetryDelay = TimeSpan.FromSeconds 5.0
+
     /// One counter that may hold pending meter changes.
     type CounterTarget = StoragePoolId * ManifestAddress
 
@@ -51,7 +57,43 @@ module RepositoryStorageMeter =
         }
 
     /// What one sweep did: the meter after the sweep and the counters it could not read.
-    type SweepResult = { Meter: RepositoryStorageMeterDto; Unreached: CounterTarget list; Progressed: bool }
+    type SweepResult = { Meter: RepositoryStorageMeterDto; Unreached: CounterTarget list }
+
+    /// Saves the meter's whole state in one write. A write that throws may still have committed, so the meter reloads
+    /// the stored state and its ETag before it writes again; if the reload fails too, the activation retires and the
+    /// next message loads them fresh. Either way the next write never goes out against a stale ETag.
+    let persistWith (write: RepositoryStorageMeterDto -> Task) (reload: unit -> Task) (retire: unit -> unit) (next: RepositoryStorageMeterDto) : Task =
+        task {
+            try
+                do! write next
+            with
+            | ex ->
+                try
+                    do! reload ()
+                with
+                | _ -> retire ()
+
+                return raise ex
+        }
+
+    /// Runs a sweep over hinted counters. Counters it could not read, and every target of a sweep that threw before
+    /// saving, stay hinted so the timer tries them again instead of forgetting work the counters still hold.
+    let sweepHinted (hints: HashSet<CounterTarget>) (sweep: CounterTarget list -> Task<SweepResult>) (targets: CounterTarget list) =
+        task {
+            targets |> List.iter (hints.Remove >> ignore)
+
+            try
+                let! result = sweep targets
+
+                result.Unreached
+                |> List.iter (hints.Add >> ignore)
+
+                return result
+            with
+            | ex ->
+                targets |> List.iter (hints.Add >> ignore)
+                return raise ex
+        }
 
     /// Names one change inside this repository's meter.
     let changeId ((storagePoolId, manifestAddress): CounterTarget) (change: RepositoryStorageMeterChange) =
@@ -156,15 +198,16 @@ module RepositoryStorageMeter =
                             return afterApply
                 }
 
-            return { Meter = afterRelease; Unreached = unreached; Progressed = not fresh.IsEmpty || releasedIds.Count > 0 }
+            return { Meter = afterRelease; Unreached = unreached }
         }
 
     /// Reads the counters in this repository's partition that still hold pending meter changes. Staleness only delays a
-    /// change: the sweep reads each live counter, so a stale row can never apply a change twice.
+    /// change: the sweep reads each live counter, so a stale row can never apply a change twice. A container that was
+    /// never initialized throws, because "could not query" must not read as "nothing pending".
     let queryPendingCounters (container: Container) (repositoryId: RepositoryId) (cancellationToken: CancellationToken) =
         task {
             if isNull container then
-                return []
+                return invalidOp "The storage meter cannot query pending counter changes: the Cosmos container is not initialized."
             else
                 let partitionKey = primaryKey repositoryId
 
@@ -195,8 +238,9 @@ module RepositoryStorageMeter =
         | BudgetExhausted
 
     /// Drains pending changes before a read answers. Each counter is tried at most once per read, so one that stays
-    /// unavailable fails the read promptly instead of holding the meter. The deadline reaches the query and the sweep's
-    /// counter calls, and a drain the deadline interrupted never reports success.
+    /// unavailable fails the read promptly instead of holding the meter. Every counter one query finds is swept, in
+    /// batches, before the next query looks for counters that appeared meanwhile. The deadline reaches the query and the
+    /// sweep's counter calls, and a drain the deadline interrupted never reports success.
     let drainForRead
         (query: CancellationToken -> Task<CounterTarget list>)
         (sweep: CancellationToken -> CounterTarget list -> Task<SweepResult>)
@@ -225,21 +269,28 @@ module RepositoryStorageMeter =
                     | None -> outcome <- Some BudgetExhausted
                     | Some _ when deadline.IsCancellationRequested -> outcome <- Some BudgetExhausted
                     | Some found ->
-                        let targets =
+                        let batches =
                             Seq.append (hinted ()) found
                             |> Seq.distinct
                             |> Seq.filter (attempted.Contains >> not)
-                            |> Seq.truncate SweepBatchLimit
-                            |> Seq.toList
+                            |> Seq.chunkBySize SweepBatchLimit
+                            |> Seq.toArray
 
-                        if targets.IsEmpty then
+                        if batches.Length = 0 then
                             outcome <- Some(if unreached.Count > 0 then CountersUnreached unreached.Count else Drained)
                         else
-                            targets |> List.iter (attempted.Add >> ignore)
-                            let! result = sweep deadline targets
+                            let mutable index = 0
 
-                            result.Unreached
-                            |> List.iter (unreached.Add >> ignore)
+                            while index < batches.Length
+                                  && not deadline.IsCancellationRequested do
+                                let targets = batches[index] |> Array.toList
+                                targets |> List.iter (attempted.Add >> ignore)
+                                let! result = sweep deadline targets
+
+                                result.Unreached
+                                |> List.iter (unreached.Add >> ignore)
+
+                                index <- index + 1
 
             return outcome.Value
         }
@@ -273,24 +324,42 @@ module RepositoryStorageMeter =
                     { RepositoryStorageMeterDto.Default with RepositoryId = this.RepositoryId }
 
             // Finish releasing changes a previous activation applied.
-            if not meter.AppliedChanges.IsEmpty then this.ScheduleSweep()
+            if not meter.AppliedChanges.IsEmpty then this.ScheduleSweep SweepDebounce
 
             Task.CompletedTask
 
-        /// Saves the whole meter state; the in-memory copy changes only after the write succeeds.
+        /// Saves the whole meter state; the in-memory copy changes only after the write succeeds, and a failed write
+        /// reloads what storage holds, because the write may have committed even though it threw.
         member private this.Persist(next: RepositoryStorageMeterDto) : Task =
-            task {
-                let previous = state.State
-                state.State <- next
+            let write next =
+                task {
+                    let previous = state.State
+                    state.State <- next
 
-                try
-                    do! state.WriteStateAsync()
-                    meter <- next
-                with
-                | ex ->
-                    state.State <- previous
-                    return raise ex
-            }
+                    try
+                        do! state.WriteStateAsync()
+                        meter <- next
+                    with
+                    | ex ->
+                        state.State <- previous
+                        return raise ex
+                }
+
+            let reload () =
+                task {
+                    do! state.ReadStateAsync()
+
+                    meter <-
+                        if state.RecordExists then
+                            state.State
+                        else
+                            { RepositoryStorageMeterDto.Default with RepositoryId = this.RepositoryId }
+                }
+
+            persistWith (fun next -> write next :> Task) (fun () -> reload () :> Task) (fun () -> this.RetireActivation()) next
+
+        /// Deactivates once the current call finishes, so the next message loads the stored state and ETag.
+        member private this.RetireActivation() = this.DeactivateOnIdle()
 
         /// Wires the sweep to this repository's counters and this meter's state. Counter calls stop waiting at the
         /// deadline; an abandoned collect is retried later, and an abandoned release leaves its id applied, so neither
@@ -324,26 +393,18 @@ module RepositoryStorageMeter =
                 |> Seq.toList
             )
 
-        /// Runs one sweep over the given counters; counters it could not read stay hinted for the timer.
+        /// Runs one sweep over the given counters; counters it could not read, or a whole sweep that failed, stay hinted
+        /// for the timer.
         member private this.SweepTargets(deadline: CancellationToken, targets: CounterTarget list) =
-            task {
-                targets |> List.iter (hints.Remove >> ignore)
+            sweepHinted hints (fun targets -> sweepWith (this.Dependencies deadline) meter targets) targets
 
-                let! result = sweepWith (this.Dependencies deadline) meter targets
-
-                // Counters that could not be read get another try on the next sweep.
-                result.Unreached
-                |> List.iter (hints.Add >> ignore)
-
-                return result
-            }
-
-        /// Starts a short one-shot timer so hints that arrive together share one sweep and one meter write.
-        member private this.ScheduleSweep() =
+        /// Starts a one-shot timer, unless one is already set. A hint waits briefly so hints that arrive together share
+        /// one sweep and one meter write; a retry after a failed sweep waits longer.
+        member private this.ScheduleSweep(delay: TimeSpan) =
             if isNull sweepTimer then
                 sweepTimer <-
                     (this :> IGrainBase)
-                        .RegisterGrainTimer((fun (_: CancellationToken) -> this.OnSweepTimer()), TimeSpan.FromMilliseconds 500.0, Timeout.InfiniteTimeSpan)
+                        .RegisterGrainTimer((fun (_: CancellationToken) -> this.OnSweepTimer()), delay, Timeout.InfiniteTimeSpan)
 
         /// Sweeps the hinted counters, then schedules another sweep while work remains.
         member private this.OnSweepTimer() : Task =
@@ -352,22 +413,27 @@ module RepositoryStorageMeter =
                     sweepTimer.Dispose()
                     sweepTimer <- null
 
-                try
-                    let! _ = this.SweepOnce()
-                    ()
-                with
-                | ex ->
-                    log.LogWarning(
-                        "{CurrentInstant}: Node: {HostName}; RepositoryId: {RepositoryId}; Storage meter sweep failed and will retry. Error: {Error}",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        this.RepositoryId,
-                        ex.Message
-                    )
+                let! failed =
+                    task {
+                        try
+                            let! _ = this.SweepOnce()
+                            return false
+                        with
+                        | ex ->
+                            log.LogWarning(
+                                "{CurrentInstant}: Node: {HostName}; RepositoryId: {RepositoryId}; Storage meter sweep failed and will retry. Error: {Error}",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                this.RepositoryId,
+                                ex.Message
+                            )
+
+                            return true
+                    }
 
                 if hints.Count > 0
                    || not meter.AppliedChanges.IsEmpty then
-                    this.ScheduleSweep()
+                    this.ScheduleSweep(if failed then SweepRetryDelay else SweepDebounce)
             }
 
         interface IRepositoryStorageMeterActor with
@@ -376,7 +442,7 @@ module RepositoryStorageMeter =
                 hints.Add((storagePoolId, manifestAddress))
                 |> ignore
 
-                this.ScheduleSweep()
+                this.ScheduleSweep SweepDebounce
                 Task.CompletedTask
 
             /// Drains every pending change the partition query finds, then answers from the total.

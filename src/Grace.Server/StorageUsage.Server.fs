@@ -66,11 +66,11 @@ module StorageUsage =
         (token: CancellationToken)
         =
         task {
-            /// Treats an evaluator failure as a denial.
+            /// Treats an evaluator failure as a denial; the caller checks the deadline before trusting the answer.
             let allowed () =
                 task {
                     try
-                        match! check () with
+                        match! (check ()).WaitAsync(token) with
                         | Allowed _ -> return true
                         | Denied _ -> return false
                     with
@@ -104,6 +104,8 @@ module StorageUsage =
                         return Forbidden
                 | _ ->
                     let! stillAllowed = allowed ()
+                    // A lookup or check the deadline cut short says nothing about whether the repository exists.
+                    token.ThrowIfCancellationRequested()
                     return if stillAllowed then NotFound else Forbidden
             with
             | _ -> return Unavailable
@@ -151,15 +153,15 @@ module StorageUsage =
                 }
 
     /// Reads the repository's recorded owner and organization; a deleted repository still answers until it is reclaimed.
-    let private lookupRepository (context: HttpContext) (scope: UsageScope) (_: CancellationToken) =
+    let private lookupRepository (context: HttpContext) (scope: UsageScope) (token: CancellationToken) =
         task {
             let correlationId = Grace.Server.Services.getCorrelationId context
             let actor = Repository.CreateActorProxy scope.OrganizationId scope.RepositoryId correlationId
 
-            match! actor.Exists correlationId with
+            match! (actor.Exists correlationId).WaitAsync(token) with
             | false -> return None
             | true ->
-                let! repository = actor.Get correlationId
+                let! repository = (actor.Get correlationId).WaitAsync(token)
                 return Some(repository.OwnerId, repository.OrganizationId)
         }
 
