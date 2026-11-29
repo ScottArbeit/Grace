@@ -223,11 +223,22 @@ module Application =
                 )
                 .InformationalVersion
 
-        /// Implements repository resource from context for the server request pipeline.
+        /// Authorizes a repository route against the owner and organization Grace recorded for the repository, not the ones
+        /// the request sent. ValidateIds has already answered a repository recorded elsewhere as missing; a repository
+        /// with no record has no recorded scope, so the request's IDs are all there is to check.
         let repositoryResourceFromContext (context: HttpContext) =
             task {
                 let graceIds = Services.getGraceIds context
-                return Resource.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId)
+
+                let! recordedScope =
+                    if graceIds.RepositoryId = Guid.Empty then
+                        Task.FromResult None
+                    else
+                        Grace.Actors.Services.getRecordedRepositoryScope graceIds.RepositoryId (Services.getCorrelationId context)
+
+                match recordedScope with
+                | Some (ownerId, organizationId) -> return Resource.Repository(ownerId, organizationId, graceIds.RepositoryId)
+                | None -> return Resource.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId)
             }
 
         /// Implements artifact repository permission from query for the server request pipeline.

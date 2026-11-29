@@ -1162,12 +1162,24 @@ module Services =
                         | MongoDB -> return None
         }
 
+    /// Reads the owner and organization Grace recorded for a repository, from the repository's own record. None means no
+    /// repository has this ID. A read that fails throws instead, so callers can tell it apart from "not found".
+    let getRecordedRepositoryScope (repositoryId: RepositoryId) correlationId =
+        task {
+            let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
+            let! repository = repositoryActorProxy.Get correlationId
+
+            match repository.UpdatedAt with
+            | Some _ -> return Some(repository.OwnerId, repository.OrganizationId)
+            | None -> return None
+        }
+
     /// Checks whether a repository has been deleted by querying the actor, and updates the MemoryCache with the result.
-    let repositoryIsDeleted organizationId (repositoryId: string) correlationId =
+    let repositoryIsDeleted (repositoryId: string) correlationId =
         task {
             // Call the Repository actor to check if the repository is deleted.
             let repositoryGuid = Guid.Parse(repositoryId)
-            let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryGuid correlationId
+            let repositoryActorProxy = Repository.CreateActorProxy repositoryGuid correlationId
 
             let! isDeleted = repositoryActorProxy.IsDeleted correlationId
 
@@ -1179,21 +1191,20 @@ module Services =
                 return None
         }
 
-    /// Checks whether a repository exists by querying the actor, and updates the MemoryCache with the result.
-    let repositoryExists organizationId (repositoryId: string) correlationId =
+    /// Checks whether a repository exists under this owner and organization, by comparing them with the ones Grace
+    /// recorded for it, and caches a match. A repository recorded elsewhere answers the same as one that doesn't exist.
+    let repositoryExists (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: string) correlationId =
         task {
-            // Call the Repository actor to check if the repository exists.
             let repositoryGuid = Guid.Parse(repositoryId)
-            let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryGuid correlationId
 
-            let! exists = repositoryActorProxy.Exists correlationId
-
-            if exists then
-                // Add this RepositoryId to the MemoryCache.
-                memoryCache.CreateRepositoryIdEntry repositoryGuid MemoryCache.Exists
+            match! getRecordedRepositoryScope repositoryGuid correlationId with
+            | Some (recordedOwnerId, recordedOrganizationId) when
+                recordedOwnerId = ownerId
+                && recordedOrganizationId = organizationId
+                ->
+                memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
                 return Some repositoryGuid
-            else
-                return None
+            | _ -> return None
         }
 
     /// Gets the RepositoryId by returning RepositoryId if provided, or searching by RepositoryName within the provided owner and organization.
@@ -1205,25 +1216,25 @@ module Services =
                 not <| String.IsNullOrEmpty(repositoryId)
                 && Guid.TryParse(repositoryId, &repositoryGuid)
             then
-                match memoryCache.GetRepositoryIdEntry repositoryGuid with
+                match memoryCache.GetRepositoryIdEntry ownerId organizationId repositoryGuid with
                 | Some value ->
                     match value with
                     | MemoryCache.Exists -> return Some repositoryGuid
                     | MemoryCache.DoesNotExist -> return None
-                    | _ -> return! repositoryExists organizationId repositoryId correlationId
-                | None -> return! repositoryExists organizationId repositoryId correlationId
+                    | _ -> return! repositoryExists ownerId organizationId repositoryId correlationId
+                | None -> return! repositoryExists ownerId organizationId repositoryId correlationId
             elif String.IsNullOrEmpty(repositoryName) then
                 // We don't have a RepositoryId or RepositoryName, so we can't resolve the RepositoryId.
                 return None
             else
-                match memoryCache.GetRepositoryNameEntry repositoryName with
+                match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
                 | Some repositoryGuid ->
                     if repositoryGuid.Equals(Constants.MemoryCache.EntityDoesNotExist) then
                         // We have already checked and the repository does not exist.
                         return None
                     else
                         // We have already checked and the repository exists.
-                        memoryCache.CreateRepositoryIdEntry repositoryGuid MemoryCache.Exists
+                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
                         return Some repositoryGuid
                 | None ->
                     // Check if we have an active RepositoryName actor with a cached result.
@@ -1231,8 +1242,8 @@ module Services =
 
                     match! repositoryNameActorProxy.GetRepositoryId correlationId with
                     | Some repositoryId ->
-                        memoryCache.CreateRepositoryNameEntry repositoryName repositoryId
-                        memoryCache.CreateRepositoryIdEntry repositoryId MemoryCache.Exists
+                        memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
+                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
                         return Some repositoryId
                     | None ->
                         // We have to call into Actor storage to get the RepositoryId.
@@ -1248,14 +1259,12 @@ module Services =
                                         AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                         AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                         AND c.GrainType = @grainType
-                                        AND c.PartitionKey = @partitionKey
                                    """
                                 )
                                     .WithParameter("@repositoryName", repositoryName)
                                     .WithParameter("@organizationId", organizationId)
                                     .WithParameter("@ownerId", ownerId)
                                     .WithParameter("@grainType", StateName.Repository)
-                                    .WithParameter("@partitionKey", organizationId)
 
                             let iterator = cosmosContainer.GetItemQueryIterator<RepositoryIdRecord>(queryDefinition)
 
@@ -1271,13 +1280,13 @@ module Services =
 
                                 if String.IsNullOrEmpty(repositoryIdString) then
                                     // We didn't find the RepositoryId, so add this RepositoryName to the MemoryCache and indicate that we have already checked.
-                                    memoryCache.CreateRepositoryNameEntry repositoryName MemoryCache.EntityDoesNotExistGuid
+                                    memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName MemoryCache.EntityDoesNotExistGuid
                                     return None
                                 else
                                     // Add this RepositoryName and RepositoryId to the MemoryCache.
                                     let repositoryId = Guid.Parse(repositoryIdString)
-                                    memoryCache.CreateRepositoryNameEntry repositoryName repositoryId
-                                    memoryCache.CreateRepositoryIdEntry repositoryId MemoryCache.Exists
+                                    memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
+                                    memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
 
                                     // Set the RepositoryId in the RepositoryName actor.
                                     do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId
@@ -1595,14 +1604,12 @@ module Services =
                                 AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                 AND c.GrainType = @grainType
-                                AND c.PartitionKey = @partitionKey
                             """
                         )
                             .WithParameter("@repositoryName", repositoryName)
                             .WithParameter("@organizationId", organizationId)
                             .WithParameter("@ownerId", ownerId)
                             .WithParameter("@grainType", StateName.Repository)
-                            .WithParameter("@partitionKey", organizationId)
 
                     let iterator = cosmosContainer.GetItemQueryIterator<RepositoryEventValue>(queryDefinition, requestOptions = queryRequestOptions)
 
@@ -1660,14 +1667,12 @@ module Services =
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     {includeDeletedEntitiesClause includeDeleted}
                                     AND c.GrainType = @grainType
-                                    AND c.PartitionKey = @partitionKey
                                 """
                             )
                                 .WithParameter("@ownerId", ownerId)
                                 .WithParameter("@organizationId", organizationId)
                                 .WithParameter("@maxCount", maxCount)
                                 .WithParameter("@grainType", StateName.Repository)
-                                .WithParameter("@partitionKey", organizationId)
 
                         let iterator = cosmosContainer.GetItemQueryIterator<RepositoryEventValue>(queryDefinition, requestOptions = queryRequestOptions)
 

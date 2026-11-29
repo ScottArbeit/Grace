@@ -203,7 +203,7 @@ module Artifact =
                 if not identityMatches then
                     return Ok()
                 else
-                    let repositoryActorProxy = Repository.CreateActorProxy artifact.OrganizationId artifact.RepositoryId reminder.CorrelationId
+                    let repositoryActorProxy = Repository.CreateActorProxy artifact.RepositoryId reminder.CorrelationId
                     let! repositoryDto = repositoryActorProxy.Get reminder.CorrelationId
 
                     if repositoryDto.OwnerId <> artifact.OwnerId

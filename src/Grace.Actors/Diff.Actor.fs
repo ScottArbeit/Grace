@@ -250,7 +250,7 @@ module Diff =
                             let ownerId = orleansContext.Value[nameof OwnerId] :?> OwnerId
                             let organizationId = orleansContext.Value[nameof OrganizationId] :?> OrganizationId
                             let repositoryId = orleansContext.Value[nameof RepositoryId] :?> RepositoryId
-                            let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                            let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
                             let! repositoryDto = repositoryActorProxy.Get correlationId
 
                             // Build a GraceIndex for each DirectoryId.

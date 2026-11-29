@@ -2432,6 +2432,52 @@ module AspireTestHost =
                 requireEnv graceServerResourceName Constants.EnvironmentVariables.OrleansServiceId env
         }
 
+    /// Connects a real Orleans client to the hosted silo, for tests that reach a grain no route reaches the way they
+    /// need, such as sending a counter command or forcing an activation to deactivate.
+    module OrleansClient =
+        open global.Azure.Data.Tables
+        open Microsoft.Extensions.Hosting
+        open Orleans
+        open Orleans.Configuration
+        open Orleans.Hosting
+        open Orleans.Serialization
+
+        /// Runs `useClient` with a client connected to the hosted silo, then disconnects it.
+        let withClientAsync (state: TestHostState) (useClient: IClusterClient -> Task) =
+            task {
+                let! azureStorageConnectionString, clusterId, serviceId = getOrleansClientConfigurationAsync state
+
+                use host =
+                    Host
+                        .CreateDefaultBuilder()
+                        .UseOrleansClient(fun clientBuilder ->
+                            clientBuilder.Configure<ClusterOptions> (fun (options: ClusterOptions) ->
+                                options.ClusterId <- clusterId
+                                options.ServiceId <- serviceId)
+                            |> ignore
+
+                            clientBuilder.UseAzureStorageClustering (fun (options: Orleans.Clustering.AzureStorage.AzureStorageGatewayOptions) ->
+                                options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
+                            |> ignore
+
+                            clientBuilder.Services.AddSerializer (fun serializerBuilder ->
+                                serializerBuilder.AddJsonSerializer(
+                                    isSupported =
+                                        (fun valueType ->
+                                            not (String.IsNullOrEmpty valueType.Namespace)
+                                            && valueType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                                    jsonSerializerOptions = Constants.JsonSerializerOptions
+                                )
+                                |> ignore)
+                            |> ignore)
+                        .Build()
+
+                use startTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+                do! host.StartAsync(startTimeout.Token)
+                do! useClient (host.Services.GetRequiredService<IClusterClient>())
+                do! host.StopAsync()
+            }
+
     /// Resolves the live Azure Storage connection configured for a running Aspire test host.
     let getAzureStorageConnectionStringAsync (state: TestHostState) =
         task {

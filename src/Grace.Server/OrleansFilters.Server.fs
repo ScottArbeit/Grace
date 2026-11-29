@@ -46,8 +46,6 @@ module Orleans =
                         //orleansContext
                         //|> Seq.iter (fun kvp -> logToConsole $"**** - {kvp.Key}: {kvp.Value}")
 
-                        /// Implements organization id for the server request pipeline.
-                        let organizationId () = $"{orleansContext[nameof OrganizationId]}"
                         /// Implements repository id for the server request pipeline.
                         let repositoryId () = $"{orleansContext[nameof RepositoryId]}"
                         /// Implements first grain key segment for the server request pipeline.
@@ -80,7 +78,8 @@ module Orleans =
                             | StateName.ManifestContributionWorkflow -> firstGrainKeySegment ()
                             | StateName.Reference -> repositoryId ()
                             | StateName.Reminder -> StateName.Reminder
-                            | StateName.Repository -> organizationId ()
+                            // Keyed by the grain's own ID, so no request can choose where a repository's record is read or written.
+                            | StateName.Repository -> $"{grainId.GetGuidKey()}"
                             | StateName.RepositoryPermission -> repositoryId ()
                             | StateName.Review -> repositoryId ()
                             | StateName.User -> StateName.User

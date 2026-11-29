@@ -138,7 +138,7 @@ module Artifact =
                     let createdAt = getCurrentInstant ()
                     let blobPath = buildBlobPath createdAt artifactId
                     let artifactType = parseArtifactType parameters.ArtifactType
-                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
                     let! repositoryDto = repositoryActorProxy.Get correlationId
                     let! uploadUri = getUriWithWriteSharedAccessSignature repositoryDto blobPath correlationId
 
@@ -227,7 +227,7 @@ module Artifact =
                                 && artifact.RepositoryId = repositoryId
                                 && not artifact.IsDeleted
                                 ->
-                                let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                                let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
                                 let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto artifact.BlobPath correlationId
 
@@ -294,7 +294,7 @@ module Artifact =
     /// Requires a present, nondeleted repository bound to the three requested identifiers.
     let private checkArtifactSizeRepository (scope: UsageScope) correlationId (token: CancellationToken) =
         task {
-            let repositoryActor = Repository.CreateActorProxy scope.OrganizationId scope.RepositoryId correlationId
+            let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
 
             let! repository =
                 (repositoryActor.Get correlationId)

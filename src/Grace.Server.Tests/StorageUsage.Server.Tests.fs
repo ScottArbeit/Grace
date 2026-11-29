@@ -1,6 +1,5 @@
 namespace Grace.Server.Tests
 
-open Azure.Data.Tables
 open Grace.Actors
 open Grace.Actors.Interfaces
 open Grace.Server.Tests.Services
@@ -10,13 +9,7 @@ open Grace.Types
 open Grace.Types.Common
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.RepositoryContentCounter
-open Microsoft.Extensions.DependencyInjection
-open Microsoft.Extensions.Hosting
 open NUnit.Framework
-open Orleans
-open Orleans.Configuration
-open Orleans.Hosting
-open Orleans.Serialization
 open System
 open System.Collections.Generic
 open System.Net
@@ -122,46 +115,11 @@ type StorageUsageAspireTests() =
 
     /// Sends counter commands through a real Orleans client connected to the hosted silo.
     let withCounter (state: TestHostState) (repositoryId: string) (manifest: FileManifest) (send: IRepositoryContentCounterActor -> Task) =
-        task {
-            let! azureStorageConnectionString, clusterId, serviceId = AspireTestHost.getOrleansClientConfigurationAsync state
-
-            use host =
-                Host
-                    .CreateDefaultBuilder()
-                    .UseOrleansClient(fun clientBuilder ->
-                        clientBuilder.Configure<ClusterOptions> (fun (options: ClusterOptions) ->
-                            options.ClusterId <- clusterId
-                            options.ServiceId <- serviceId)
-                        |> ignore
-
-                        clientBuilder.UseAzureStorageClustering (fun (options: Orleans.Clustering.AzureStorage.AzureStorageGatewayOptions) ->
-                            options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
-                        |> ignore
-
-                        clientBuilder.Services.AddSerializer (fun serializerBuilder ->
-                            serializerBuilder.AddJsonSerializer(
-                                isSupported =
-                                    (fun valueType ->
-                                        not (String.IsNullOrEmpty valueType.Namespace)
-                                        && valueType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
-                                jsonSerializerOptions = Constants.JsonSerializerOptions
-                            )
-                            |> ignore)
-                        |> ignore)
-                    .Build()
-
-            use startTimeout = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(20.0))
-            do! host.StartAsync(startTimeout.Token)
-            let client = host.Services.GetRequiredService<IClusterClient>()
-
-            let counter =
-                client.GetGrain<IRepositoryContentCounterActor>(
-                    RepositoryContentCounter.primaryKey (Guid.Parse repositoryId) manifest.StoragePoolId manifest.ManifestAddress
-                )
-
-            do! send counter
-            do! host.StopAsync()
-        }
+        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+            client.GetGrain<IRepositoryContentCounterActor>(
+                RepositoryContentCounter.primaryKey (Guid.Parse repositoryId) manifest.StoragePoolId manifest.ManifestAddress
+            )
+            |> send)
 
     /// Done-when checks: a save shows the file's bytes, another branch with the same content leaves them unchanged, and
     /// releasing the last reference reads zero as a number.

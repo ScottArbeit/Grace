@@ -820,7 +820,7 @@ module Branch =
                 return Error(annotationError correlationId (BranchError.getErrorMessage BranchError.InvalidReferenceId))
             | Ok () ->
                 let normalizedPath = normalizeAnnotationPath parameters.Path
-                let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
                 let referenceActorProxy = Reference.CreateActorProxy parameters.TargetReferenceId graceIds.RepositoryId correlationId

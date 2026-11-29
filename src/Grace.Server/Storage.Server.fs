@@ -1535,7 +1535,7 @@ module Storage =
                 try
                     let! parameters = context.BindJsonAsync<GetDownloadUriParameters>()
                     let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1683,7 +1683,7 @@ module Storage =
                     else
                         let graceIds = getGraceIds context
                         let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                        let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1719,7 +1719,7 @@ module Storage =
                     let! parameters = context.BindJsonAsync<StartManifestUploadSessionParameters>()
                     let ownerId = resolveOwnerId graceIds parameters
                     let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -2190,7 +2190,7 @@ module Storage =
                 try
                     let! parameters = context.BindJsonAsync<GetUploadUriParameters>()
                     let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     for fileVersion in parameters.FileVersions do
@@ -2252,7 +2252,7 @@ module Storage =
                                 |> result400BadRequest (GraceError.Create (getErrorMessage VersionHashError.InvalidBlake3Hash) correlationId)
                         else
                             let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                            let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                            let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                             let! repositoryDto = repositoryActor.Get correlationId
 
                             let uploadMetadata = ConcurrentQueue<StorageParameterContracts.UploadMetadata>()
