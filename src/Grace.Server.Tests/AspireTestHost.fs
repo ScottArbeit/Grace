@@ -656,8 +656,21 @@ module AspireTestHost =
                                 let name = if parts.Length > 1 then parts[1] else "<unknown>"
                                 Some(id, name))
                         |> Seq.choose id
-                        |> Seq.truncate 10
                         |> Seq.toArray
+
+                    // Attach only this run's container logs; other worktrees' runs may share the Docker host.
+                    let ownContainers =
+                        match tryGetEnvironmentValue "GRACE_TEST_RUN_ID" with
+                        | None -> containers
+                        | Some runId ->
+                            let ownNames =
+                                TestRunResources.ownedBy runId (containers |> Seq.map snd)
+                                |> set
+
+                            containers
+                            |> Array.filter (fun (_, name) -> ownNames.Contains name)
+
+                    let containers = ownContainers |> Array.truncate 10
 
                     let tasks =
                         containers
@@ -1549,8 +1562,6 @@ module AspireTestHost =
                     )
                 )
 
-            let diagnosticsPath = Path.Combine(Path.GetTempPath(), "grace-server-tests.host.log")
-
             /// Tries to resolve get conn value without failing the caller.
             let tryGetConnValue (prefix: string) (value: string) =
                 value.Split(';', StringSplitOptions.RemoveEmptyEntries)
@@ -1579,7 +1590,8 @@ module AspireTestHost =
             let diagnosticsLine =
                 $"GraceServer endpoint={endpointUri}; EndpointName={endpointName}; UsingBase={client.BaseAddress}; CosmosEndpoint={cosmosEndpoint}; CosmosConn={cosmosConnRedacted}; ServiceBusEndpoint={serviceBusEndpoint}"
 
-            File.AppendAllText(diagnosticsPath, diagnosticsLine + Environment.NewLine)
+            // Progress output, not a shared temp file: concurrent runs appending to one file can fail with IOException.
+            logProgress diagnosticsLine
 
             /// Defines service bus connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
             let serviceBusConnectionString, serviceBusTopic, serviceBusSubscription, serviceBusTestSubscription =

@@ -301,9 +301,8 @@ type TestRunIsolationTests() =
               5672
               5300 ]
 
-    /// Builds the AppHost model, without starting it, under the given environment, and returns each emulator
-    /// endpoint's host port by name, with the run id left out of the name.
-    let emulatorHostPortsAsync (environment: (string * string) list) =
+    /// Builds the AppHost model, without starting it, under the given environment, and reads it with `read`.
+    let readAppHostModelAsync (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
         task {
             let originals =
                 environment
@@ -314,24 +313,47 @@ type TestRunIsolationTests() =
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
-
-                return
-                    builder.Resources
-                    |> Seq.collect (fun resource ->
-                        resource.Annotations.OfType<EndpointAnnotation>()
-                        |> Seq.filter (fun endpoint ->
-                            endpoint.TargetPort.HasValue
-                            && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
-                        |> Seq.map (fun endpoint ->
-                            resource.Name.Replace("-" + liveRunId, String.Empty)
-                            + "/"
-                            + endpoint.Name,
-                            (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
-                    |> Map.ofSeq
+                return read builder
             finally
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
         }
+
+    /// Returns each emulator endpoint's host port by name, with the run id left out of the name.
+    let emulatorHostPortsAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.collect (fun resource ->
+                resource.Annotations.OfType<EndpointAnnotation>()
+                |> Seq.filter (fun endpoint ->
+                    endpoint.TargetPort.HasValue
+                    && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
+                |> Seq.map (fun endpoint ->
+                    resource.Name.Replace("-" + liveRunId, String.Empty)
+                    + "/"
+                    + endpoint.Name,
+                    (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
+            |> Map.ofSeq)
+
+    /// Returns the host folder bound to Azurite's /data.
+    let azuriteDataFolderAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.filter (fun resource -> resource.Name.StartsWith("azurite", StringComparison.Ordinal))
+            |> Seq.collect (fun resource -> resource.Annotations.OfType<ContainerMountAnnotation>())
+            |> Seq.filter (fun mount -> mount.Target = "/data")
+            |> Seq.exactlyOne
+            |> fun mount -> mount.Source)
+
+    /// The environment the DebugLocal launch profile sets: GRACE_TESTING for local authentication, fixed ports, and no
+    /// run id.
+    let debugLocalProfile =
+        [
+            "GRACE_TESTING", "1"
+            "GRACE_TEST_RUN_ID", null
+            "GRACE_TEST_FIXED_PORTS", "1"
+            "ASPIRE_RESOURCE_MODE", "Local"
+        ]
 
     /// The host port DebugLocal gives each emulator endpoint, which the AppHost wires into Grace.Server by name.
     let debugLocalHostPorts =
@@ -417,6 +439,33 @@ type TestRunIsolationTests() =
                                          "ASPIRE_RESOURCE_MODE", "Local" ]
 
             Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
+        }
+
+    /// The DebugLocal profile reuses one Azurite data folder across launches, so a restart keeps its blobs.
+    [<Test>]
+    member _.DebugLocalProfileKeepsItsAzuriteDataAcrossLaunches() =
+        task {
+            let! firstLaunch = azuriteDataFolderAsync debugLocalProfile
+            let! secondLaunch = azuriteDataFolderAsync debugLocalProfile
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(firstLaunch, Is.EqualTo(System.IO.Path.Combine(Program.LocalStateRoot, "azurite")))
+                    Assert.That(secondLaunch, Is.EqualTo(firstLaunch)))
+            )
+        }
+
+    /// A hosted test run keeps its Azurite data in its own run folder, apart from DebugLocal and other runs.
+    [<Test>]
+    member _.TestRunKeepsItsAzuriteDataInItsRunFolder() =
+        task {
+            let! dataFolder =
+                azuriteDataFolderAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(dataFolder, Is.EqualTo(System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "azurite")))
         }
 
     /// Startup keeps going when it can't remove an orphan, for example because another run's startup is removing the

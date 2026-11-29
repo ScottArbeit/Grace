@@ -91,6 +91,11 @@ public partial class Program
             var runSuffix = isTestRun
                 ? (Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") ?? Guid.NewGuid().ToString("N"))
                 : null;
+            // Only the hosted test harness supplies GRACE_TEST_RUN_ID, and only its runs get disposable per-run folders.
+            // DebugLocal also sets GRACE_TESTING, and it must keep reusing the same Azurite data and log folder.
+            var testRunId = isTestRun && Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") is { Length: > 0 } suppliedRunId
+                ? suppliedRunId
+                : null;
             static bool IsTruthy(string? value) =>
                 !string.IsNullOrWhiteSpace(value)
                 && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
@@ -128,7 +133,7 @@ public partial class Program
                 var stateRoot = LocalStateRoot;
                 // A test run's logs get their own folder, so its failure diagnostics read its own newest log.
                 var logDirectory =
-                    runSuffix is null ? Path.Combine(stateRoot, "logs") : Path.Combine(stateRoot, "logs", "test-runs", runSuffix);
+                    testRunId is null ? Path.Combine(stateRoot, "logs") : Path.Combine(stateRoot, "logs", "test-runs", testRunId);
 
                 Directory.CreateDirectory(stateRoot);
                 Directory.CreateDirectory(logDirectory);
@@ -227,7 +232,7 @@ public partial class Program
                         context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
                     });
                     var azuriteDataPath =
-                        runSuffix is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(runSuffix), "azurite");
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
                     var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
                     var serviceBusConfigPath = Path.Combine(stateRoot, "servicebus");
 
