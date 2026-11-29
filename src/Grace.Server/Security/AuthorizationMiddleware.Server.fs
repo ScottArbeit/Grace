@@ -10,6 +10,7 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open System
+open System.Threading
 open System.Threading.Tasks
 
 /// Contains Grace Server authorization middleware behavior and supporting helpers.
@@ -234,8 +235,14 @@ module AuthorizationMiddleware =
                         return! forbidden reason next context
             }
 
-    /// Handles the Grace Server requires permission resolved request.
-    let requiresPermissionResolved (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError>>) : HttpHandler =
+    /// Checks the permission a route resolves from its request, giving up at `deadline`. A route with a time budget
+    /// passes its deadline so the permission check and its reads share one budget; a check the deadline cuts short is
+    /// a retryable 503, not a decision.
+    let requiresPermissionResolvedWithin
+        (deadline: HttpContext -> CancellationToken)
+        (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError>>)
+        : HttpHandler
+        =
         fun next context ->
             task {
                 match PrincipalMapper.tryGetUserId context.User with
@@ -256,14 +263,37 @@ module AuthorizationMiddleware =
                         let principalSummary = formatPrincipals principals
                         let claims = PrincipalMapper.getEffectiveClaims context.User
                         let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-                        let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
+                        let token = deadline context
+
+                        let! decision =
+                            task {
+                                try
+                                    let! decision =
+                                        evaluator
+                                            .CheckAsync(principals, claims, operation, resource)
+                                            .WaitAsync(token)
+
+                                    return Some decision
+                                with
+                                | :? OperationCanceledException when token.IsCancellationRequested -> return None
+                            }
 
                         match decision with
-                        | Allowed _ -> return! next context
-                        | Denied reason ->
+                        | None ->
+                            return!
+                                ServerErrors.SERVICE_UNAVAILABLE
+                                    (GraceError.Create "Permission could not be checked in time. Retry the request." (getCorrelationId context))
+                                    next
+                                    context
+                        | Some (Allowed _) -> return! next context
+                        | Some (Denied reason) ->
                             logDenied context operation principalSummary (formatResource resource) reason
                             return! forbidden reason next context
             }
+
+    /// Handles the Grace Server requires permission resolved request.
+    let requiresPermissionResolved (resolve: HttpContext -> Task<Result<Operation * Resource, GraceError>>) : HttpHandler =
+        requiresPermissionResolvedWithin (fun _ -> CancellationToken.None) resolve
 
     /// Handles the Grace Server requires permission resolved optional request.
     let requiresPermissionResolvedOptional (resolve: HttpContext -> Task<Result<(Operation * Resource) option, GraceError>>) : HttpHandler =

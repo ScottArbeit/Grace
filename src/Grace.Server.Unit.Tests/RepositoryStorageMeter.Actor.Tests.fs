@@ -141,6 +141,35 @@ type RepositoryStorageMeterTests() =
                 rounds <- rounds + 1
         }
 
+    /// Builds sweep dependencies whose releases can be switched off and whose writes fail above `maxStoredIds` ids, the
+    /// way Cosmos refuses a document over its item limit.
+    let limitedDependencies
+        (counters: MeterTestCounters)
+        (persisted: RepositoryStorageMeterDto ref)
+        (releasesWork: bool ref)
+        (maxStoredIds: int)
+        (largestWrite: int ref)
+        : Meter.SweepDependencies
+        =
+        {
+            Collect = fun target -> Task.FromResult (counters.Get target).PendingMeterChanges
+            Release =
+                fun target revisions ->
+                    task {
+                        if not releasesWork.Value then failwith "counter cannot release"
+                        counters.Release target revisions
+                    }
+            Persist =
+                fun next ->
+                    task {
+                        if next.AppliedChanges.Length > maxStoredIds then
+                            failwith "request entity too large"
+
+                        largestWrite.Value <- max largestWrite.Value next.AppliedChanges.Length
+                        persisted.Value <- next
+                    }
+        }
+
     /// Done-when check: a replayed counter intent plus a meter restart must not double count.
     [<Test>]
     member _.``replaying a counter add and restarting the meter counts the change once``() =
@@ -391,6 +420,85 @@ type RepositoryStorageMeterTests() =
             let! outcome = Meter.drainForRead (fun _ -> Task.FromResult [ manifestA ]) sweep (fun () -> []) deadline.Token
             Assert.That(sweepToken, Is.EqualTo deadline.Token, "The sweep's counter calls must see the read's deadline.")
             Assert.That(outcome, Is.EqualTo Meter.BudgetExhausted)
+        }
+
+    /// A backlog of applied ids left while counters could not release is released before new changes are applied, so a
+    /// write that would be too large with them never blocks the cleanup that makes room.
+    [<Test>]
+    member _.``a sweep releases earlier applied ids before it applies new changes``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            let releasesWork = ref false
+            let largestWrite = ref 0
+
+            let targets =
+                [
+                    for index in 1..6 -> ("pool-main", $"manifest:blake3:{index}"): Meter.CounterTarget
+                ]
+
+            targets
+            |> List.take 4
+            |> List.iter (fun target ->
+                counters.Add target $"add-{snd target}" 100L
+                |> ignore)
+
+            // Counters cannot release, so four applied ids stay in the meter.
+            let deps maxStoredIds = limitedDependencies counters persisted releasesWork maxStoredIds largestWrite
+            let! _ = Meter.sweepWithLimit 100 (deps 100) persisted.Value (targets |> List.take 4)
+            Assert.That(persisted.Value.AppliedChanges, Has.Length.EqualTo 4)
+
+            // Releases recover, two new changes arrive, and storage now refuses any write above four ids.
+            releasesWork.Value <- true
+
+            targets
+            |> List.skip 4
+            |> List.iter (fun target ->
+                counters.Add target $"add-{snd target}" 100L
+                |> ignore)
+
+            let! result = Meter.sweepWithLimit 100 (deps 4) persisted.Value targets
+            Assert.That(result.Unreached, Is.Empty)
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 600L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(counters.PendingCount, Is.Zero)
+        }
+
+    /// While counters cannot release, the meter holds at most its cap of applied ids. Changes past the cap stay in their
+    /// counters, which are reported so a read does not answer without them, and they apply once releases recover.
+    [<Test>]
+    member _.``the meter never holds more applied ids than its cap``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref RepositoryStorageMeterDto.Default
+            let releasesWork = ref false
+            let largestWrite = ref 0
+
+            let targets =
+                [
+                    for index in 1..6 -> ("pool-main", $"manifest:blake3:{index}"): Meter.CounterTarget
+                ]
+
+            targets
+            |> List.iter (fun target ->
+                counters.Add target $"add-{snd target}" 100L
+                |> ignore)
+
+            let deps = limitedDependencies counters persisted releasesWork Int32.MaxValue largestWrite
+            let! first = Meter.sweepWithLimit 4 deps persisted.Value targets
+            Assert.That(first.Unreached, Has.Length.EqualTo 2, "Counters past the cap must be reported, not drained.")
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 400L)
+
+            let! second = Meter.sweepWithLimit 4 deps persisted.Value targets
+            Assert.That(second.Unreached, Has.Length.EqualTo 2)
+            Assert.That(largestWrite.Value, Is.EqualTo 4)
+
+            releasesWork.Value <- true
+            let! third = Meter.sweepWithLimit 4 deps persisted.Value targets
+            Assert.That(third.Unreached, Is.Empty)
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 600L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(largestWrite.Value, Is.EqualTo 4)
         }
 
     /// A meter write that committed but lost its acknowledgement reloads the stored state and ETag, so the next write

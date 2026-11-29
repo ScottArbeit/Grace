@@ -3,7 +3,7 @@
       tags: [Usage]
       operationId: GetStorageUsage
       summary: Read the logical bytes Grace keeps for one repository, by content class.
-      description: Requires OwnerAdmin on the given owner, including system-role inheritance. Supply all three IDs; names are not accepted. Permission is checked on the OwnerId before anything is read, so a caller without it gets the same 403 for a repository that exists and one that does not. The answer states its coverage; while it is partial, classes Grace does not count yet have no number and there is no total. A reading includes every change the meter has been told about or finds in its partition query when the read runs. A change committed just before the request can be missing from that reading. That happens when its hint has not reached the meter yet or was lost, and Cosmos has not yet returned its counter to the query. Such a change appears on a later read, normally within seconds.
+      description: Requires OwnerAdmin on the given owner, including system-role inheritance. Supply all three IDs; names are not accepted. Permission is checked on the OwnerId before anything is read, so a caller without it gets the same 403 for a repository that exists and one that does not. The answer states its coverage; while it is partial, classes Grace does not count yet have no number and there is no total. Readings are eventually consistent, not read-your-writes. A save returns before Grace counts its content. The content's retention is recorded in the background after the save's reference event is processed, so a read made right after a save can miss that save's bytes. A reading includes every change the meter has been told about or finds in its partition query when the read runs. A recorded change can also be missing when its hint has not reached the meter yet or was lost, and Cosmos has not yet returned its counter to the query. Such a change appears on a later read, normally within seconds.
       parameters:
         - name: OwnerId
           in: query
@@ -42,7 +42,7 @@
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
         '503':
-          description: The storage meter could not be read. Retry the read.
+          description: The permission check or the storage read did not finish within the route's 30-second budget, or the storage meter could not be read. Retry the read.
           content:
             application/json:
               schema:

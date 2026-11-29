@@ -29,9 +29,14 @@ module RepositoryStorageMeter =
     /// Keys the meter by repository in the same "N" format as RepositoryContentCounter, so both share a partition.
     let primaryKey (repositoryId: RepositoryId) = RepositoryContentCounter.storageMeterPrimaryKey repositoryId
 
-    /// The most counters one sweep collects from, which bounds the applied ids the meter holds at once.
+    /// The most counters one sweep collects from.
     [<Literal>]
     let SweepBatchLimit = 256
+
+    /// The most applied-but-unreleased change ids the meter holds. Each id is about 150 bytes of the meter's document,
+    /// so the cap keeps that document far below Cosmos's 2 MB item limit even while counters cannot release.
+    [<Literal>]
+    let MaxAppliedChanges = 4096
 
     /// How long one read may spend draining pending changes, inside the route's 30-second deadline.
     let ReadBudget = TimeSpan.FromSeconds 20.0
@@ -56,7 +61,8 @@ module RepositoryStorageMeter =
             Persist: RepositoryStorageMeterDto -> Task
         }
 
-    /// What one sweep did: the meter after the sweep and the counters it could not read.
+    /// What one sweep did: the meter after the sweep, and the counters whose changes it could not read or had no room
+    /// to apply.
     type SweepResult = { Meter: RepositoryStorageMeterDto; Unreached: CounterTarget list }
 
     /// Saves the meter's whole state in one write. A write that throws may still have committed, so the meter reloads
@@ -119,10 +125,47 @@ module RepositoryStorageMeter =
             | _ -> return []
         }
 
-    /// Runs one sweep over the given counters and returns the new meter state. A failed persist of the applied changes
-    /// throws and leaves the meter unchanged; every other failure is retried by a later sweep.
-    let sweepWith (dependencies: SweepDependencies) (meter: RepositoryStorageMeterDto) (targets: CounterTarget list) =
+    /// Releases every applied id the counters confirm and saves the shorter list. A failed save keeps the ids applied;
+    /// releasing them again is harmless.
+    let private releaseApplied (dependencies: SweepDependencies) (meter: RepositoryStorageMeterDto) =
         task {
+            let! released =
+                meter.AppliedChanges
+                |> List.groupBy (fun id -> id.StoragePoolId, id.ManifestAddress)
+                |> List.map (tryRelease dependencies.Release)
+                |> Task.WhenAll
+
+            let releasedIds = HashSet<RepositoryStorageMeterChangeId>(Seq.concat released)
+
+            if releasedIds.Count = 0 then
+                return meter
+            else
+                let next =
+                    { meter with
+                        AppliedChanges =
+                            meter.AppliedChanges
+                            |> List.filter (releasedIds.Contains >> not)
+                    }
+
+                try
+                    do! dependencies.Persist next
+                    return next
+                with
+                | _ -> return meter
+        }
+
+    /// Runs one sweep over the given counters and returns the new meter state, holding at most `maxApplied` applied ids.
+    ///
+    /// It first releases what earlier sweeps applied, so a backlog left while counters could not release never blocks
+    /// the next write. Only then does it collect: a collection taken before the release would still hold the released
+    /// ids after the meter forgot them, and would apply them twice. It applies only as many new changes as fit under
+    /// the cap; the rest stay pending in their counters, which are reported unreached so a read does not answer without
+    /// them. A failed persist of the applied changes throws and leaves the meter unchanged; every other failure is
+    /// retried by a later sweep.
+    let sweepWithLimit (maxApplied: int) (dependencies: SweepDependencies) (meter: RepositoryStorageMeterDto) (targets: CounterTarget list) =
+        task {
+            let! cleaned = releaseApplied dependencies meter
+
             let! collected =
                 targets
                 |> List.distinct
@@ -136,7 +179,7 @@ module RepositoryStorageMeter =
                     | Ok _ -> None)
                 |> Array.toList
 
-            let applied = HashSet<RepositoryStorageMeterChangeId>(meter.AppliedChanges)
+            let applied = HashSet<RepositoryStorageMeterChangeId>(cleaned.AppliedChanges)
 
             let fresh =
                 collected
@@ -151,55 +194,37 @@ module RepositoryStorageMeter =
                 |> List.distinctBy fst
                 |> List.filter (fun (id, _) -> not (applied.Contains id))
 
-            let! afterApply =
-                task {
-                    if fresh.IsEmpty then
-                        return meter
-                    else
-                        let next =
-                            { meter with
-                                RetainedManifestBytes =
-                                    meter.RetainedManifestBytes
-                                    + (fresh |> List.sumBy snd)
-                                AppliedChanges = meter.AppliedChanges @ (fresh |> List.map fst)
-                            }
+            let applying =
+                fresh
+                |> List.truncate (max 0 (maxApplied - cleaned.AppliedChanges.Length))
 
-                        do! dependencies.Persist next
-                        return next
-                }
+            let deferred =
+                fresh
+                |> List.skip applying.Length
+                |> List.map (fun (id, _) -> id.StoragePoolId, id.ManifestAddress)
 
-            // Release everything applied, including ids left by an earlier sweep that crashed or lost a response.
-            let! released =
-                afterApply.AppliedChanges
-                |> List.groupBy (fun id -> id.StoragePoolId, id.ManifestAddress)
-                |> List.map (tryRelease dependencies.Release)
-                |> Task.WhenAll
+            if applying.IsEmpty then
+                return { Meter = cleaned; Unreached = List.distinct (unreached @ deferred) }
+            else
+                let afterApply =
+                    { cleaned with
+                        RetainedManifestBytes =
+                            cleaned.RetainedManifestBytes
+                            + (applying |> List.sumBy snd)
+                        AppliedChanges =
+                            cleaned.AppliedChanges
+                            @ (applying |> List.map fst)
+                    }
 
-            let releasedIds = HashSet<RepositoryStorageMeterChangeId>(Seq.concat released)
+                do! dependencies.Persist afterApply
 
-            let! afterRelease =
-                task {
-                    if releasedIds.Count = 0 then
-                        return afterApply
-                    else
-                        let next =
-                            { afterApply with
-                                AppliedChanges =
-                                    afterApply.AppliedChanges
-                                    |> List.filter (releasedIds.Contains >> not)
-                            }
-
-                        try
-                            do! dependencies.Persist next
-                            return next
-                        with
-                        | _ ->
-                            // The released ids stay applied; releasing them again is harmless.
-                            return afterApply
-                }
-
-            return { Meter = afterRelease; Unreached = unreached }
+                let! afterRelease = releaseApplied dependencies afterApply
+                return { Meter = afterRelease; Unreached = List.distinct (unreached @ deferred) }
         }
+
+    /// Runs one sweep with the production cap on applied ids.
+    let sweepWith (dependencies: SweepDependencies) (meter: RepositoryStorageMeterDto) (targets: CounterTarget list) =
+        sweepWithLimit MaxAppliedChanges dependencies meter targets
 
     /// Reads the counters in this repository's partition that still hold pending meter changes. Staleness only delays a
     /// change: the sweep reads each live counter, so a stale row can never apply a change twice. A container that was
@@ -413,11 +438,16 @@ module RepositoryStorageMeter =
                     sweepTimer.Dispose()
                     sweepTimer <- null
 
+                // Work left after a sweep that ran cleanly is a backlog past one batch; work left by a failure, a counter
+                // that could not be read, or a release that did not go through waits longer before the next try.
                 let! failed =
                     task {
                         try
-                            let! _ = this.SweepOnce()
-                            return false
+                            let! result = this.SweepOnce()
+
+                            return
+                                not result.Unreached.IsEmpty
+                                || not meter.AppliedChanges.IsEmpty
                         with
                         | ex ->
                             log.LogWarning(
@@ -431,10 +461,15 @@ module RepositoryStorageMeter =
                             return true
                     }
 
-                if hints.Count > 0
-                   || not meter.AppliedChanges.IsEmpty then
-                    this.ScheduleSweep(if failed then SweepRetryDelay else SweepDebounce)
+                this.ScheduleSweepIfPending(if failed then SweepRetryDelay else SweepDebounce)
             }
+
+        /// Schedules a sweep while hinted counters or unreleased applied ids remain, so no path leaves work behind
+        /// without a timer to finish it.
+        member private this.ScheduleSweepIfPending(delay: TimeSpan) =
+            if hints.Count > 0
+               || not meter.AppliedChanges.IsEmpty then
+                this.ScheduleSweep delay
 
         interface IRepositoryStorageMeterActor with
             /// Records the hint and schedules a sweep; the counter that sent it never waits.
@@ -445,25 +480,32 @@ module RepositoryStorageMeter =
                 this.ScheduleSweep SweepDebounce
                 Task.CompletedTask
 
-            /// Drains every pending change the partition query finds, then answers from the total.
+            /// Drains every pending change the partition query finds, then answers from the total. Work the read found
+            /// but could not finish gets a timer, so it is applied even if no other request or hint arrives.
             member this.ReadRetainedManifestBytes correlationId =
                 task {
                     this.correlationId <- correlationId
                     use deadline = new CancellationTokenSource(ReadBudget)
 
                     let! drained =
-                        drainForRead
-                            (fun token -> queryPendingCounters cosmosContainer this.RepositoryId token)
-                            (fun token targets -> this.SweepTargets(token, targets))
-                            (fun () -> hints |> Seq.toList)
-                            deadline.Token
+                        task {
+                            try
+                                return!
+                                    drainForRead
+                                        (fun token -> queryPendingCounters cosmosContainer this.RepositoryId token)
+                                        (fun token targets -> this.SweepTargets(token, targets))
+                                        (fun () -> hints |> Seq.toList)
+                                        deadline.Token
+                            finally
+                                this.ScheduleSweepIfPending SweepRetryDelay
+                        }
 
                     match drained with
                     | Drained -> return meter.RetainedManifestBytes
                     | CountersUnreached count ->
                         return
                             invalidOp
-                                $"The storage meter could not read {count} counter(s) with pending changes for repository {this.RepositoryId}. Retry the read."
+                                $"The storage meter could not apply pending changes from {count} counter(s) for repository {this.RepositoryId}. Retry the read."
                     | BudgetExhausted ->
                         return
                             invalidOp $"The storage meter did not finish applying pending changes for repository {this.RepositoryId} in time. Retry the read."

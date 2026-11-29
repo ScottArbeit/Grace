@@ -51,9 +51,11 @@ type StorageUsageReadTests() =
                         )
                     )
 
-            /// Supplies fresh assignments on each permission check.
+            /// Supplies fresh assignments on each permission check; a slow check answers long after the test's budget.
             let assignments (scope, _) =
                 task {
+                    if scenario = "slow-first-check" then do! Task.Delay 2000
+
                     let roleScope =
                         match role with
                         | "SystemAdmin"
@@ -109,7 +111,13 @@ type StorageUsageReadTests() =
                     return 2765L
                 }
 
-            let! _ = StorageUsage.handleWith lookup readBytes (fun ctx -> Task.FromResult(Some ctx)) context
+            let budget =
+                if scenario = "slow-first-check" then
+                    TimeSpan.FromMilliseconds 200.0
+                else
+                    StorageUsage.RouteBudget
+
+            let! _ = StorageUsage.handleWith budget lookup readBytes (fun ctx -> Task.FromResult(Some ctx)) context
             context.Response.Body.Position <- 0L
             use reader = new StreamReader(context.Response.Body)
             let! body = reader.ReadToEndAsync()
@@ -280,6 +288,17 @@ type StorageUsageReadTests() =
                     deadline.Token
 
             Assert.That(outcome, Is.EqualTo StorageUsage.Unavailable)
+        }
+
+    /// The route's deadline covers the first permission check too: a check that never answers is a retryable 503
+    /// within the budget, and nothing is read.
+    [<Test>]
+    member _.``a first permission check that outlives the deadline is unavailable and reads nothing``() =
+        task {
+            let! status, body, reads = invoke true "OwnerAdmin" query "exists" "slow-first-check"
+            Assert.That(status, Is.EqualTo 503, body)
+            Assert.That(reads, Is.Zero)
+            Assert.That(errorText body, Is.EqualTo "Permission could not be checked in time. Retry the request.")
         }
 
     /// Authentication comes first; malformed IDs and name selectors are rejected before any read.

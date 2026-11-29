@@ -111,46 +111,62 @@ module StorageUsage =
             | _ -> return Unavailable
         }
 
-    /// Runs the route with injectable reads so tests can exercise hidden, missing, revoked, and failed reads.
+    /// How long one usage request may take, from the first permission check to the answer.
+    let RouteBudget = TimeSpan.FromSeconds 30.0
+
+    /// Runs the route with injectable reads so tests can exercise hidden, missing, revoked, slow, and failed reads. The
+    /// budget starts before the first permission check, so both checks and the reads between them share it.
     let internal handleWith
+        (budget: TimeSpan)
         (lookupRepository: HttpContext -> UsageScope -> CancellationToken -> Task<(OwnerId * OrganizationId) option>)
         (readManifestBytes: HttpContext -> UsageScope -> CancellationToken -> Task<int64>)
         : HttpHandler
         =
-        AuthorizationMiddleware.requiresPermissionResolved resolve
-        >=> fun next context ->
-                task {
-                    let correlationId = Grace.Server.Services.getCorrelationId context
+        fun next context ->
+            task {
+                use deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted)
+                deadline.CancelAfter budget
 
-                    match parseScope context.Request.Query with
-                    | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
-                    | Ok scope ->
-                        use deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted)
-                        deadline.CancelAfter(TimeSpan.FromSeconds 30.)
-                        let evaluator = context.GetService<IGracePermissionEvaluator>()
+                let read: HttpHandler =
+                    fun next context ->
+                        task {
+                            let correlationId = Grace.Server.Services.getCorrelationId context
 
-                        /// Reloads assignments for the same caller and owner.
-                        let check () =
-                            evaluator.CheckAsync(
-                                PrincipalMapper.getPrincipals context.User,
-                                PrincipalMapper.getEffectiveClaims context.User,
-                                Operation.OwnerAdmin,
-                                Resource.Owner scope.OwnerId
-                            )
+                            match parseScope context.Request.Query with
+                            | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
+                            | Ok scope ->
+                                let evaluator = context.GetService<IGracePermissionEvaluator>()
 
-                        let! outcome = readWith check (lookupRepository context scope) (readManifestBytes context scope) getCurrentInstant scope deadline.Token
+                                /// Reloads assignments for the same caller and owner.
+                                let check () =
+                                    evaluator.CheckAsync(
+                                        PrincipalMapper.getPrincipals context.User,
+                                        PrincipalMapper.getEffectiveClaims context.User,
+                                        Operation.OwnerAdmin,
+                                        Resource.Owner scope.OwnerId
+                                    )
 
-                        match outcome with
-                        | Usage usage -> return! json (GraceReturnValue.Create usage correlationId) next context
-                        | Forbidden -> return! RequestErrors.FORBIDDEN (GraceError.Create "Forbidden." correlationId) next context
-                        | NotFound -> return! RequestErrors.NOT_FOUND (GraceError.Create "Repository was not found." correlationId) next context
-                        | Unavailable ->
-                            return!
-                                ServerErrors.SERVICE_UNAVAILABLE
-                                    (GraceError.Create "Storage usage could not be read. Retry the read." correlationId)
-                                    next
-                                    context
-                }
+                                let! outcome =
+                                    readWith check (lookupRepository context scope) (readManifestBytes context scope) getCurrentInstant scope deadline.Token
+
+                                match outcome with
+                                | Usage usage -> return! json (GraceReturnValue.Create usage correlationId) next context
+                                | Forbidden -> return! RequestErrors.FORBIDDEN (GraceError.Create "Forbidden." correlationId) next context
+                                | NotFound -> return! RequestErrors.NOT_FOUND (GraceError.Create "Repository was not found." correlationId) next context
+                                | Unavailable ->
+                                    return!
+                                        ServerErrors.SERVICE_UNAVAILABLE
+                                            (GraceError.Create "Storage usage could not be read. Retry the read." correlationId)
+                                            next
+                                            context
+                        }
+
+                return!
+                    (AuthorizationMiddleware.requiresPermissionResolvedWithin (fun _ -> deadline.Token) resolve
+                     >=> read)
+                        next
+                        context
+            }
 
     /// Reads the repository's recorded owner and organization; a deleted repository still answers until it is reclaimed.
     let private lookupRepository (context: HttpContext) (scope: UsageScope) (token: CancellationToken) =
@@ -175,4 +191,4 @@ module StorageUsage =
             .WaitAsync(token)
 
     /// `GET /usage/storage?OwnerId=&OrganizationId=&RepositoryId=`.
-    let GetStorage: HttpHandler = handleWith lookupRepository readManifestBytes
+    let GetStorage: HttpHandler = handleWith RouteBudget lookupRepository readManifestBytes
