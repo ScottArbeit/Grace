@@ -122,22 +122,40 @@ type RepositoryScopeAspireTests() =
             .ToJsonString()
             .Replace(repositoryId, "<repositoryId>", StringComparison.OrdinalIgnoreCase)
 
-    /// Asks for `repositoryId` under the other organization, then for a repository ID that doesn't exist under the same
-    /// organization, and checks that the two answers are the same.
-    let assertAnswersLikeMissingAsync (client: HttpClient) (repositoryId: string) (situation: string) =
+    /// Calls `POST /repository/get` naming the organization and the repository's name instead of its ID.
+    let getRepositoryByNameAsync (client: HttpClient) (organization: string) (repositoryName: string) (correlationId: string) =
+        let parameters = Parameters.Repository.GetRepositoryParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organization
+        parameters.RepositoryName <- repositoryName
+        parameters.CorrelationId <- correlationId
+        postAsync client "/repository/get" parameters correlationId
+
+    /// Asks `get` for `present` (a repository recorded in organization A) under the other organization, then for
+    /// `missing` (one no repository has) under the same organization. Both must get the missing-repository answer, the
+    /// same status and body, which on a ValidateIds route is 400 (Decision 3 on #1137).
+    let assertAnswersLikeMissingWithAsync
+        (get: string -> string -> string -> Task<HttpStatusCode * string>)
+        (present: string)
+        (missing: string)
+        (situation: string)
+        =
         task {
             let correlationId = generateCorrelationId ()
-            let missingRepositoryId = $"{Guid.NewGuid()}"
-            let! wrongStatus, wrongBody = getRepositoryAsync client otherOrganizationId repositoryId correlationId
-            let! missingStatus, missingBody = getRepositoryAsync client otherOrganizationId missingRepositoryId correlationId
+            let! wrongStatus, wrongBody = get otherOrganizationId present correlationId
+            let! missingStatus, missingBody = get otherOrganizationId missing correlationId
 
             TestContext.Progress.WriteLine($"{situation}: wrong organization -> {int wrongStatus} {wrongBody}")
             TestContext.Progress.WriteLine($"{situation}: missing repository -> {int missingStatus} {missingBody}")
 
+            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.BadRequest, $"{situation}: a missing repository's answer. Body: {missingBody}")
             Assert.That(wrongStatus, Is.EqualTo missingStatus, $"{situation}: status. Wrong-organization body: {wrongBody}")
-
-            Assert.That(normalize repositoryId wrongBody, Is.EqualTo(normalize missingRepositoryId missingBody), $"{situation}: body.")
+            Assert.That(normalize present wrongBody, Is.EqualTo(normalize missing missingBody), $"{situation}: body.")
         }
+
+    /// Asks for `repositoryId` under the other organization and checks that it gets the missing-repository answer.
+    let assertAnswersLikeMissingAsync (client: HttpClient) (repositoryId: string) (situation: string) =
+        assertAnswersLikeMissingWithAsync (getRepositoryAsync client) repositoryId $"{Guid.NewGuid()}" situation
 
     /// Forces the repository's grain to deactivate, so the next request loads it from storage again.
     let deactivateRepositoryAsync (state: TestHostState) (repositoryId: string) =
@@ -213,6 +231,22 @@ type RepositoryScopeAspireTests() =
             do! assertRepositoryReadsAsync warmUnloaded None
         }
 
+    /// A request that names a repository by name finds only that organization's repository, including after an
+    /// earlier lookup has put the name in the server's cache.
+    [<Test>]
+    member _.``a repository name names a repository only in its own organization``() =
+        task {
+            let! _ = AspireTestHost.startAsync testUserId
+            let repositoryName = $"scope-{Guid.NewGuid():N}"
+            let! createdStatus, createdBody = createRepositoryAsync organizationId $"{Guid.NewGuid()}" repositoryName
+            Assert.That(createdStatus, Is.EqualTo HttpStatusCode.OK, createdBody)
+
+            let! foundStatus, foundBody = getRepositoryByNameAsync Client organizationId repositoryName (generateCorrelationId ())
+            Assert.That(foundStatus, Is.EqualTo HttpStatusCode.OK, $"A name finds the repository in its own organization. Body: {foundBody}")
+
+            do! assertAnswersLikeMissingWithAsync (getRepositoryByNameAsync Client) repositoryName $"scope-{Guid.NewGuid():N}" "by name, cache warm"
+        }
+
     /// Done when: `GET /usage/storage` with the right owner, a wrong organization, and the repository's ID answers 404
     /// after the grain deactivates, and the right organization then gets the reading.
     [<Test>]
@@ -231,6 +265,21 @@ type RepositoryScopeAspireTests() =
             let! rightBody = right.Content.ReadAsStringAsync()
             TestContext.Progress.WriteLine($"usage, right organization -> {int right.StatusCode} {rightBody}")
             Assert.That(right.StatusCode, Is.EqualTo HttpStatusCode.OK, rightBody)
+            use reading = JsonDocument.Parse rightBody
+
+            let manifestClass =
+                reading
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .GetProperty("ContentClasses")[0]
+
+            Assert.That(
+                manifestClass
+                    .GetProperty("RetainedLogicalBytes")
+                    .GetInt64(),
+                Is.EqualTo 0L,
+                "A new repository keeps nothing yet."
+            )
         }
 
     /// Done when: creating a repository in organization B with the ID of organization A's repository, while A's grain
@@ -267,7 +316,7 @@ type RepositoryScopeAspireTests() =
                 "The create is rejected before it writes anything, not by a later collision."
             )
 
-            Assert.That(partitions.Length, Is.EqualTo 1, "Grace keeps exactly one Repository record per repository ID.")
+            Assert.That(partitions, Is.EqualTo [ repositoryId ], "Grace keeps one Repository record, in the partition named by its own ID.")
             do! assertRepositoryReadsAsync repositoryId (Some repositoryName)
         }
 

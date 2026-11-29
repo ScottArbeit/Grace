@@ -774,7 +774,7 @@ module WorkItem =
         }
 
     /// Verifies immutable content before reporting an exact create replay, while keeping description-free creates free of text storage work.
-    let private ensureExactCreateDescriptionStorage organizationId repositoryId workItemId correlationId text expectedDescription =
+    let private ensureExactCreateDescriptionStorage repositoryId workItemId correlationId text expectedDescription =
         match expectedDescription with
         | None -> Task.FromResult(Ok())
         | Some expectedDescription ->
@@ -1139,7 +1139,6 @@ module WorkItem =
                                 task {
                                     match!
                                         ensureExactCreateDescriptionStorage
-                                            graceIds.OrganizationId
                                             graceIds.RepositoryId
                                             workItemId
                                             correlationId
@@ -1190,7 +1189,6 @@ module WorkItem =
                                                 | ExactDescriptionReplay ->
                                                     match!
                                                         ensureExactCreateDescriptionStorage
-                                                            graceIds.OrganizationId
                                                             graceIds.RepositoryId
                                                             workItemId
                                                             correlationId
@@ -1769,12 +1767,7 @@ module WorkItem =
         }
 
     /// Attempts to read attachment content and returns an option or result instead of throwing.
-    let private tryReadAttachmentContent
-        (organizationId: OrganizationId)
-        (repositoryId: RepositoryId)
-        (correlationId: CorrelationId)
-        (attachment: WorkItemAttachment)
-        =
+    let private tryReadAttachmentContent (repositoryId: RepositoryId) (correlationId: CorrelationId) (attachment: WorkItemAttachment) =
         task {
             if isTextMimeType attachment.Metadata.MimeType then
                 let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
@@ -1805,7 +1798,7 @@ module WorkItem =
         =
         task {
             let isTextContent = isTextMimeType selectedAttachment.Metadata.MimeType
-            let! contentResult = tryReadAttachmentContent organizationId repositoryId correlationId selectedAttachment
+            let! contentResult = tryReadAttachmentContent repositoryId correlationId selectedAttachment
 
             match contentResult with
             | Error graceError ->

@@ -266,16 +266,11 @@ module ActorProxy =
 
     /// Groups Orleans actor helpers for repository keys, proxies, state, or workflow transitions.
     module Repository =
-        /// Creates an ActorProxy for a Repository actor, and adds the correlationId to the server's MemoryCache so
-        ///   it's available in the OnActivateAsync() method. A Repository record lives in the partition named by its own
-        ///   ID, so the proxy needs nothing from the request; callers compare the recorded owner and organization.
+        /// Creates an ActorProxy for a Repository actor with the correlationId. A Repository record lives in the partition
+        ///   named by its own ID, so the proxy needs nothing from the request; callers compare the recorded owner and
+        ///   organization with the request's.
         let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IRepositoryActor>(repositoryId, correlationId)
-            let orleansContext = Dictionary<string, obj>()
-            orleansContext.Add(nameof RepositoryId, repositoryId)
-            orleansContext.Add(Constants.ActorNameProperty, ActorName.Repository)
-            memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-            grain
+            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryActor>(repositoryId, correlationId)
 
     /// Groups Orleans actor helpers for repository name keys, proxies, state, or workflow transitions.
     module RepositoryName =

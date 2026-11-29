@@ -1267,32 +1267,34 @@ module Services =
                                     .WithParameter("@grainType", StateName.Repository)
 
                             let iterator = cosmosContainer.GetItemQueryIterator<RepositoryIdRecord>(queryDefinition)
+                            let mutable repositoryIdString = String.Empty
 
-                            if iterator.HasMoreResults then
+                            // The query searches every partition, and Cosmos can answer it with empty pages before the
+                            // page that holds the match, so read until a match or the last page.
+                            while String.IsNullOrEmpty(repositoryIdString)
+                                  && iterator.HasMoreResults do
                                 let! currentResultSet = iterator.ReadNextAsync()
 
-                                let repositoryIdString =
+                                repositoryIdString <-
                                     currentResultSet
                                         .FirstOrDefault(
                                             { repositoryId = String.Empty }
                                         )
                                         .repositoryId
 
-                                if String.IsNullOrEmpty(repositoryIdString) then
-                                    // We didn't find the RepositoryId, so add this RepositoryName to the MemoryCache and indicate that we have already checked.
-                                    memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName MemoryCache.EntityDoesNotExistGuid
-                                    return None
-                                else
-                                    // Add this RepositoryName and RepositoryId to the MemoryCache.
-                                    let repositoryId = Guid.Parse(repositoryIdString)
-                                    memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
-                                    memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
-
-                                    // Set the RepositoryId in the RepositoryName actor.
-                                    do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId
-                                    return Some repositoryId
-                            else
+                            if String.IsNullOrEmpty(repositoryIdString) then
+                                // We didn't find the RepositoryId, so add this RepositoryName to the MemoryCache and indicate that we have already checked.
+                                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName MemoryCache.EntityDoesNotExistGuid
                                 return None
+                            else
+                                // Add this RepositoryName and RepositoryId to the MemoryCache.
+                                let repositoryId = Guid.Parse(repositoryIdString)
+                                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
+                                memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
+
+                                // Set the RepositoryId in the RepositoryName actor.
+                                do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId
+                                return Some repositoryId
                         | MongoDB -> return None
         }
 
