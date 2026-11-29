@@ -215,6 +215,9 @@ module Constants =
         let RepositoryContentCounter = "RepoContentCounter"
 
         [<Literal>]
+        let RepositoryStorageMeter = "RepoStorageMeter"
+
+        [<Literal>]
         let ManifestContributionWorkflow = "ManifestContributionWorkflow"
 
         [<Literal>]
