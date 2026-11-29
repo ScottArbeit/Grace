@@ -1431,11 +1431,22 @@ module AspireTestHost =
         task {
             let mutable address = tryReadListenAddress addressFile
 
+            let waitStarted = Stopwatch.StartNew()
+
             while address.IsNone do
                 if hasGraceServerStopped notificationService then
                     invalidOp $"Grace.Server stopped before it recorded the address it bound in '{addressFile}'."
 
-                do! Task.Delay(TimeSpan.FromMilliseconds(250.0), ct)
+                if ct.IsCancellationRequested then
+                    raise (
+                        TimeoutException($"Grace.Server did not record the address it bound in '{addressFile}' within {waitStarted.Elapsed.TotalSeconds:n0}s.")
+                    )
+
+                try
+                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0), ct)
+                with
+                | :? OperationCanceledException -> ()
+
                 address <- tryReadListenAddress addressFile
 
             logProgress $"Grace.Server recorded its address {address.Value}."

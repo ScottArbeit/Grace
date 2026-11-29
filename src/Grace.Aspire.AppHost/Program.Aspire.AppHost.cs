@@ -158,8 +158,9 @@ public partial class Program
                 Directory.CreateDirectory(stateRoot);
                 Directory.CreateDirectory(logDirectory);
 
-                // The hosted test harness doesn't host Grace.Cache: it supplies no Cache__DatabasePath, so the cache would
-                // exit at startup, and the tests that need a cache start their own.
+                // Hosted test runs don't host Grace.Cache: no test uses it, and the tests that need a cache start their
+                // own on port 0. Without Cache__DatabasePath it would exit at startup, and with it, runs from separate
+                // worktrees would share one cache database.
                 IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource>? graceCache = null;
                 if (testRunId is null)
                 {
