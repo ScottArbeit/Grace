@@ -1,9 +1,13 @@
 namespace Grace.Server.TestDiagnostics
 
+open Aspire.Hosting.ApplicationModel
+open Aspire.Hosting.Testing
 open Grace.Server.Tests
 open Grace.Shared
 open NUnit.Framework
 open System
+open System.Collections.Generic
+open System.Linq
 open System.Threading.Tasks
 
 /// Covers aspire test host diagnostics scenarios.
@@ -253,3 +257,419 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(startMessage, Does.Not.Contain("Grace.Server restart"))
                 Assert.That(healthyMessage, Does.Not.Contain("Grace.Server restart")))
         )
+
+/// Covers how a test run keeps its containers, host ports, and local state apart from other runs on the same machine.
+[<TestFixture>]
+[<NonParallelizable>]
+type TestRunIsolationTests() =
+
+    /// The process-id space of the test host doing the cleanup, and the one a test host in WSL would have.
+    let localScope = "aaaaaaaa"
+    let otherScope = "bbbbbbbb"
+
+    /// Names a run's owner.
+    let owner scope processId : AspireTestHost.TestRunResources.RunOwner = { ProcessScope = scope; ProcessId = processId }
+
+    /// Names what a run id says about its run.
+    let identity owner startedAt : AspireTestHost.TestRunResources.RunIdentity = { Owner = owner; StartedAt = startedAt }
+    /// When cleanup runs, and when the recent runs started.
+    let now = DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero)
+    let recently = now.AddHours(-1.0)
+
+    /// Builds a run id; `fill` picks the GUID, so each run's id differs.
+    let runId scope processId (startedAt: DateTimeOffset) (fill: char) =
+        AspireTestHost.TestRunResources.newRunId (owner scope processId) startedAt (Guid(String(fill, 32)))
+
+    let liveProcessId = 100
+    let liveRunId = runId localScope liveProcessId recently '1'
+    let exitedRunId = runId localScope 200 recently '2'
+    let olderFormatRunId = "33333333333333333333333333333333"
+
+    /// A live run from another process-id space whose process id isn't in use in this one.
+    let otherSpaceRunId = runId otherScope 200 recently '4'
+
+    /// A run from another process-id space that started two days ago, such as one from before WSL restarted.
+    let staleOtherSpaceRunId = runId otherScope 300 (now.AddDays(-2.0)) '5'
+
+    /// A run older than a day whose process id the OS has since given to a running process.
+    let staleReusedProcessIdRunId = runId localScope liveProcessId (now.AddHours(-25.0)) '6'
+
+    /// A run from another process-id space that started exactly `maxRunAge` ago.
+    let dayOldOtherSpaceRunId = runId otherScope 400 (now - AspireTestHost.TestRunResources.maxRunAge) '7'
+
+    /// Treats only the live run's test host as running in this process-id space.
+    let isProcessAlive processId = processId = liveProcessId
+
+    /// Judges owners the way the test host in `localScope` does.
+    let mayBeRunning = AspireTestHost.TestRunResources.mayBeRunning localScope isProcessAlive
+
+    /// Judges runs the way the test host in `localScope` does at `now`.
+    let hasFinished = AspireTestHost.TestRunResources.hasFinished mayBeRunning now
+
+    /// The runs startup should remove: one whose owner exited, and two older than a day.
+    let finishedRunIds =
+        [
+            exitedRunId
+            staleOtherSpaceRunId
+            staleReusedProcessIdRunId
+        ]
+
+    /// Names every emulator container the AppHost creates for one run.
+    let containersFor runId =
+        AspireTestHost.TestRunResources.containerPrefixes
+        |> List.map (fun prefix -> $"{prefix}-{runId}")
+
+    /// What `docker ps -a` lists while another worktree's run is live: three runs' emulators, DebugLocal's
+    /// unsuffixed containers, and containers Grace doesn't own.
+    let dockerContainers =
+        containersFor liveRunId
+        @ containersFor exitedRunId
+          @ containersFor olderFormatRunId
+            @ containersFor otherSpaceRunId
+              @ containersFor staleOtherSpaceRunId
+                @ containersFor staleReusedProcessIdRunId
+                  @ containersFor dayOldOtherSpaceRunId
+                    @ [
+                        "redis"
+                        "azurite"
+                        "servicebus-sql"
+                        "redis-cache"
+                        "tunnel-proxy-b36a24e1"
+                    ]
+
+    /// The container ports of the emulators that DebugLocal publishes on fixed host ports.
+    let emulatorTargetPorts =
+        set [ 6379
+              10000
+              10001
+              10002
+              8081
+              1234
+              5672
+              5300 ]
+
+    /// Builds the AppHost model, without starting it, under the given environment, and reads it with `read`.
+    let readAppHostModelAsync (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
+        task {
+            let originals =
+                environment
+                |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+
+            try
+                environment
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+
+                use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+                return read builder
+            finally
+                originals
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+        }
+
+    /// Returns each emulator endpoint's host port by name, with the run id left out of the name.
+    let emulatorHostPortsAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.collect (fun resource ->
+                resource.Annotations.OfType<EndpointAnnotation>()
+                |> Seq.filter (fun endpoint ->
+                    endpoint.TargetPort.HasValue
+                    && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
+                |> Seq.map (fun endpoint ->
+                    resource.Name.Replace("-" + liveRunId, String.Empty)
+                    + "/"
+                    + endpoint.Name,
+                    (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
+            |> Map.ofSeq)
+
+    /// Returns the host folder bound to Azurite's /data.
+    let azuriteDataFolderAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.filter (fun resource -> resource.Name.StartsWith("azurite", StringComparison.Ordinal))
+            |> Seq.collect (fun resource -> resource.Annotations.OfType<ContainerMountAnnotation>())
+            |> Seq.filter (fun mount -> mount.Target = "/data")
+            |> Seq.exactlyOne
+            |> fun mount -> mount.Source)
+
+    /// The environment the DebugLocal launch profile sets: GRACE_TESTING for local authentication, fixed ports, and no
+    /// run id.
+    let debugLocalProfile =
+        [
+            "GRACE_TESTING", "1"
+            "GRACE_TEST_RUN_ID", null
+            "GRACE_TEST_FIXED_PORTS", "1"
+            "ASPIRE_RESOURCE_MODE", "Local"
+        ]
+
+    /// The host port DebugLocal gives each emulator endpoint, which the AppHost wires into Grace.Server by name.
+    let debugLocalHostPorts =
+        Map.ofList [ "redis/tcp", Some 6379
+                     "azurite/blob", Some 10000
+                     "azurite/queue", Some 10001
+                     "azurite/table", Some 10002
+                     "cosmos/emulator", Some 8081
+                     "cosmos/data-explorer", Some 1234
+                     "servicebus-emulator/amqp", Some 5672
+                     "servicebus-emulator/management", Some 5300 ]
+
+    /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
+    [<Test>]
+    member _.TeardownRemovesOnlyTheRunsOwnContainers() =
+        Assert.That(AspireTestHost.TestRunResources.ownedBy liveRunId dockerContainers, Is.EqualTo(containersFor liveRunId))
+
+    /// Startup removes only containers whose run has finished: its test host exited, or it started more than a day ago.
+    /// A recent run's containers stay when it's live or from another process-id space, and so do containers named in
+    /// the older format, which can't say whether their run is still going.
+    [<Test>]
+    member _.StartupRemovesOnlyContainersWhoseRunFinished() =
+        Assert.That(AspireTestHost.TestRunResources.orphanedContainers hasFinished dockerContainers, Is.EqualTo(finishedRunIds |> List.collect containersFor))
+
+    /// Startup sweeps both kinds of run folder, the run's disposable state and its Grace.Server logs, and removes only
+    /// the folders of runs that have finished.
+    [<Test>]
+    member _.StartupRemovesOnlyRunFoldersWhoseRunFinished() =
+        let scratch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-run-folders-{Guid.NewGuid():N}")
+        let stateRoot = System.IO.Path.Combine(scratch, "test-runs")
+        let logsRoot = System.IO.Path.Combine(scratch, "logs")
+
+        let runIds =
+            [
+                liveRunId
+                exitedRunId
+                olderFormatRunId
+                otherSpaceRunId
+                staleOtherSpaceRunId
+                staleReusedProcessIdRunId
+                dayOldOtherSpaceRunId
+            ]
+
+        try
+            for root in [ stateRoot; logsRoot ] do
+                for runId in runIds do
+                    System.IO.Directory.CreateDirectory(System.IO.Path.Combine(root, runId))
+                    |> ignore
+
+            let orphaned =
+                AspireTestHost.orphanedRunFolders
+                    hasFinished
+                    [
+                        stateRoot
+                        logsRoot
+                        System.IO.Path.Combine(scratch, "missing")
+                    ]
+
+            let roots = AspireTestHost.runFolderRoots ()
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        orphaned,
+                        Is.EquivalentTo(
+                            [
+                                for root in [ stateRoot; logsRoot ] do
+                                    for finished in finishedRunIds -> System.IO.Path.Combine(root, finished)
+                            ]
+                        )
+                    )
+
+                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunStateRoot liveRunId)))
+                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunLogDirectory liveRunId))))
+            )
+        finally
+            System.IO.Directory.Delete(scratch, true)
+
+    /// A run from another process-id space, such as a WSL test host seen from Windows, is never judged by a process id
+    /// that means something else here, even when that process id isn't in use locally.
+    [<Test>]
+    member _.StartupLeavesRunsFromAnotherProcessIdSpace() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished otherSpaceRunId, Is.False)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished exitedRunId, Is.True))
+        )
+
+    /// A run older than a day counts as finished even when its owner can't be checked, because it's from another
+    /// process-id space or its process id now belongs to a running process. A run exactly a day old doesn't yet.
+    [<Test>]
+    member _.RunsOlderThanADayCountAsFinished() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleOtherSpaceRunId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleReusedProcessIdRunId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished dayOldOtherSpaceRunId, Is.False)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished liveRunId, Is.False))
+        )
+
+    /// A run id names its test host's process id, process-id space, and start time; any other shape names no run.
+    [<Test>]
+    member _.RunIdNamesItsOwnerAndStartTime() =
+        let noRun: AspireTestHost.TestRunResources.RunIdentity option = None
+
+        /// The run id format before the start time was added.
+        let withoutStartTime = $"{liveProcessId}-{localScope}-1111111111111111"
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity liveRunId, Is.EqualTo(Some(identity (owner localScope liveProcessId) recently)))
+
+                Assert.That(
+                    AspireTestHost.TestRunResources.tryIdentity staleOtherSpaceRunId,
+                    Is.EqualTo(Some(identity (owner otherScope 300) (now.AddDays(-2.0))))
+                )
+
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity olderFormatRunId, Is.EqualTo(noRun))
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity withoutStartTime, Is.EqualTo(noRun))
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity $"cache-{olderFormatRunId}", Is.EqualTo(noRun)))
+        )
+
+    /// The longest container name a run gets, from the longest prefix and process id, stays within Aspire's 64-character
+    /// resource name limit.
+    [<Test>]
+    member _.LongestRunIdFitsAspireResourceNames() =
+        let longestRunId = AspireTestHost.TestRunResources.newRunId (owner localScope Int32.MaxValue) now (Guid.NewGuid())
+
+        let longestName =
+            AspireTestHost.TestRunResources.containerPrefixes
+            |> List.map (fun prefix -> $"{prefix}-{longestRunId}")
+            |> List.maxBy String.length
+
+        Assert.That(longestName.Length, Is.LessThanOrEqualTo(64))
+
+    /// This test host names itself in its run id, and from here it counts as running.
+    [<Test>]
+    member _.ThisTestHostOwnsTheRunsItStarts() =
+        let current = AspireTestHost.TestRunResources.currentOwner ()
+        let startedAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+
+        let parsed =
+            AspireTestHost.TestRunResources.newRunId current startedAt (Guid.NewGuid())
+            |> AspireTestHost.TestRunResources.tryIdentity
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(current.ProcessScope, Does.Match("^[0-9a-f]{8}$"))
+                Assert.That(parsed, Is.EqualTo(Some(identity current startedAt)))
+
+                Assert.That(
+                    parsed
+                    |> Option.exists AspireTestHost.TestRunResources.localRunHasFinished,
+                    Is.False
+                ))
+        )
+
+    /// The test host's own process counts as running, and a process id that isn't in use counts as exited.
+    [<Test>]
+    member _.ProcessLivenessReflectsTheOperatingSystem() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Environment.ProcessId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Int32.MaxValue, Is.False))
+        )
+
+    /// A test run lets Aspire choose every emulator's host port, so it can't collide with another run or DebugLocal.
+    [<Test>]
+    member _.TestRunEmulatorsUseAspireAssignedHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(
+                hostPorts,
+                Is.EqualTo(
+                    debugLocalHostPorts
+                    |> Map.map (fun _ _ -> (None: int option))
+                )
+            )
+        }
+
+    /// GRACE_TEST_FIXED_PORTS keeps DebugLocal's fixed host ports for a test run started by hand.
+    [<Test>]
+    member _.FixedTestPortsKeepTheDebugLocalHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", "1"
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
+        }
+
+    /// DebugLocal, which is not a test run, keeps every emulator on its fixed host port.
+    [<Test>]
+    member _.DebugLocalKeepsItsFixedHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", null
+                                         "GRACE_TEST_RUN_ID", null
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
+        }
+
+    /// The DebugLocal profile reuses one Azurite data folder across launches, so a restart keeps its blobs.
+    [<Test>]
+    member _.DebugLocalProfileKeepsItsAzuriteDataAcrossLaunches() =
+        task {
+            let! firstLaunch = azuriteDataFolderAsync debugLocalProfile
+            let! secondLaunch = azuriteDataFolderAsync debugLocalProfile
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(firstLaunch, Is.EqualTo(System.IO.Path.Combine(Program.LocalStateRoot, "azurite")))
+                    Assert.That(secondLaunch, Is.EqualTo(firstLaunch)))
+            )
+        }
+
+    /// A hosted test run keeps its Azurite data in its own run folder, apart from DebugLocal and other runs.
+    [<Test>]
+    member _.TestRunKeepsItsAzuriteDataInItsRunFolder() =
+        task {
+            let! dataFolder =
+                azuriteDataFolderAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(dataFolder, Is.EqualTo(System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "azurite")))
+        }
+
+    /// Startup keeps going when it can't remove an orphan, for example because another run's startup is removing the
+    /// same one, and still tries every other orphan.
+    [<Test>]
+    member _.StartupKeepsGoingWhenAnotherRunIsRemovingTheSameOrphan() =
+        task {
+            let attempted = List<string>()
+
+            /// Fails one Redis removal the way Docker does when another client's removal of it is in progress.
+            let remove (name: string) : Task<AspireTestHost.ProcessResult> =
+                task {
+                    attempted.Add name
+
+                    if name = $"redis-{exitedRunId}" then
+                        return
+                            {
+                                ExitCode = Some 1
+                                StdOut = ""
+                                StdErr = $"Error response from daemon: removal of container {name} is already in progress"
+                                TimedOut = false
+                                Error = None
+                            }
+                    else
+                        return { ExitCode = Some 0; StdOut = name; StdErr = ""; TimedOut = false; Error = None }
+                }
+
+            let! failures = AspireTestHost.TestRunResources.removeOrphanedContainersAsync remove hasFinished dockerContainers
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(attempted, Is.EqualTo(finishedRunIds |> List.collect containersFor))
+                    Assert.That(failures, Has.Length.EqualTo(1))
+                    Assert.That(failures[0], Does.Contain("already in progress")))
+            )
+        }

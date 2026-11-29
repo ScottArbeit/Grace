@@ -44,7 +44,25 @@ public partial class Program
 
     internal sealed record AuthorizationBootstrapSettings(string? Users, string? Groups);
 
-    private static void Main(string[] args)
+    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs.</summary>
+    internal static string LocalStateRoot =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
+
+    /// <summary>Holds a folder of disposable state for each test run.</summary>
+    internal static string TestRunsRoot => Path.Combine(LocalStateRoot, "test-runs");
+
+    /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
+    internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
+
+    /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
+    internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
+
+    /// <summary>Holds one test run's Grace.Server logs, so its failure diagnostics read its own newest log.</summary>
+    internal static string GetTestRunLogDirectory(string runId) => Path.Combine(TestRunLogsRoot, runId);
+
+    /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
+    /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
+    private static int Main(string[] args)
     {
         try
         {
@@ -80,6 +98,11 @@ public partial class Program
             var runSuffix = isTestRun
                 ? (Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") ?? Guid.NewGuid().ToString("N"))
                 : null;
+            // Only the hosted test harness supplies GRACE_TEST_RUN_ID, and only its runs get disposable per-run folders.
+            // DebugLocal also sets GRACE_TESTING, and it must keep reusing the same Azurite data and log folder.
+            var testRunId = isTestRun && Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") is { Length: > 0 } suppliedRunId
+                ? suppliedRunId
+                : null;
             static bool IsTruthy(string? value) =>
                 !string.IsNullOrWhiteSpace(value)
                 && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
@@ -88,10 +111,10 @@ public partial class Program
             var skipServiceBus = isTestRun && IsTruthy(Environment.GetEnvironmentVariable("GRACE_TEST_SKIP_SERVICEBUS"));
             var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable("GRACE_TEST_FIXED_PORTS"));
             var pubSubSystem = skipServiceBus ? "UnknownPubSubProvider" : "AzureServiceBus";
-            if (isTestRun)
-            {
-                CleanupDockerContainers(new[] { "servicebus-sql", "servicebus-emulator" });
-            }
+
+            // A test run lets Aspire pick each emulator's host port, so runs from other worktrees, and DebugLocal, can
+            // run beside it. GRACE_TEST_FIXED_PORTS keeps the DebugLocal ports for a test run started by hand.
+            int? HostPort(int port) => isTestRun && !useFixedTestPorts ? null : port;
 
             // Redis: keep local container for both run modes (Local + Azure debug), and even in publish mode if you like.
             var redisContainerName = runSuffix is null ? "redis" : $"redis-{runSuffix}";
@@ -99,7 +122,7 @@ public partial class Program
                 .WithContainerName(redisContainerName)
                 //.WithLifetime(ContainerLifetime.Session)
                 .WithEnvironment("ACCEPT_EULA", "Y")
-                .WithEndpoint(targetPort: 6379, port: 6379, name: "tcp", scheme: "tcp");
+                .WithEndpoint(targetPort: 6379, port: HostPort(6379), name: "tcp", scheme: "tcp");
             var redisEndpoint = redis.GetEndpoint("tcp");
             if (isTestRun)
             {
@@ -114,8 +137,9 @@ public partial class Program
 
                 // Common settings for local debugging
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
-                var stateRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
-                var logDirectory = Path.Combine(stateRoot, "logs");
+                var stateRoot = LocalStateRoot;
+                var logDirectory =
+                    testRunId is null ? Path.Combine(stateRoot, "logs") : GetTestRunLogDirectory(testRunId);
 
                 Directory.CreateDirectory(stateRoot);
                 Directory.CreateDirectory(logDirectory);
@@ -213,7 +237,8 @@ public partial class Program
                         context.EnvironmentVariables[EnvironmentVariables.RedisHost] = endpointUri.Host;
                         context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
                     });
-                    var azuriteDataPath = Path.Combine(stateRoot, "azurite");
+                    var azuriteDataPath =
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
                     var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
                     var serviceBusConfigPath = Path.Combine(stateRoot, "servicebus");
 
@@ -250,9 +275,9 @@ public partial class Program
                         .WithBindMount(azuriteDataPath, "/data")
                         //.WithLifetime(ContainerLifetime.Session)
                         .WithEnvironment("AZURITE_ACCOUNTS", "gracevcsdevelopment:Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")
-                        .WithEndpoint(targetPort: 10000, port: 10000, name: "blob", scheme: "http")
-                        .WithEndpoint(targetPort: 10001, port: 10001, name: "queue", scheme: "http")
-                        .WithEndpoint(targetPort: 10002, port: 10002, name: "table", scheme: "http");
+                        .WithEndpoint(targetPort: 10000, port: HostPort(10000), name: "blob", scheme: "http")
+                        .WithEndpoint(targetPort: 10001, port: HostPort(10001), name: "queue", scheme: "http")
+                        .WithEndpoint(targetPort: 10002, port: HostPort(10002), name: "table", scheme: "http");
                     if (isTestRun)
                     {
                         azurite.WithLifetime(ContainerLifetime.Session);
@@ -284,8 +309,8 @@ public partial class Program
                                 .WithEnvironment("ENABLE_OTLP_EXPORTER", "true")
                                 .WithEnvironment("LOG_LEVEL", "info")
                                 .WithArgs("--protocol", "https")
-                                .WithDataExplorer(1234)
-                                .WithGatewayPort(cosmosGatewayHostPort);
+                                .WithDataExplorer(HostPort(1234))
+                                .WithGatewayPort(HostPort(cosmosGatewayHostPort));
 
                             if (isTestRun)
                             {
@@ -365,8 +390,8 @@ public partial class Program
                             .WithEnvironment("SQL_WAIT_INTERVAL", "10")
                             //.WithLifetime(ContainerLifetime.Session)
                             .WithBindMount(serviceBusConfigFilePath, "/ServiceBus_Emulator/ConfigFiles/Config.json")
-                            .WithEndpoint(targetPort: 5672, port: 5672, name: "amqp", scheme: "amqp")
-                            .WithEndpoint(targetPort: 5300, port: 5300, name: "management", scheme: "http");
+                            .WithEndpoint(targetPort: 5672, port: HostPort(5672), name: "amqp", scheme: "amqp")
+                            .WithEndpoint(targetPort: 5300, port: HostPort(5300), name: "management", scheme: "http");
                         if (isTestRun)
                         {
                             serviceBusEmulator.WithLifetime(ContainerLifetime.Session);
@@ -402,12 +427,19 @@ public partial class Program
                     }
 
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
-                    Console.WriteLine("  - Azurite at http://localhost:10000-10002");
+                    var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
+                    Console.WriteLine(fixedPorts ? "  - Azurite at http://localhost:10000-10002" : "  - Azurite, Cosmos, and Service Bus on Aspire-assigned host ports");
                     Console.WriteLine($"  - Azurite data at {azuriteDataPath}");
-                    Console.WriteLine("  - Cosmos emulator at http://localhost:8081");
+                    if (fixedPorts)
+                    {
+                        Console.WriteLine("  - Cosmos emulator at http://localhost:8081");
+                    }
                     if (!skipServiceBus)
                     {
-                        Console.WriteLine("  - Service Bus emulator at amqp://localhost:5672");
+                        if (fixedPorts)
+                        {
+                            Console.WriteLine("  - Service Bus emulator at amqp://localhost:5672");
+                        }
                         Console.WriteLine($"  - Service Bus config at {serviceBusConfigFile}");
                     }
                     Console.WriteLine("  - Aspire dashboard at http://localhost:18888");
@@ -606,19 +638,20 @@ public partial class Program
                 appHost.Run();
                 sw.Stop();
                 logger.LogInformation("Aspire host exited normally. elapsedMs={Elapsed}", sw.ElapsedMilliseconds);
+                return 0;
             }
             catch (Exception ex)
             {
                 sw.Stop();
                 logger.LogError(ex, "Aspire host terminated with error. elapsedMs={Elapsed}", sw.ElapsedMilliseconds);
-                Environment.Exit(1);
+                return 1;
             }
         }
         catch (Exception ex)
         {
             Console.WriteLine($"Error starting Aspire host: {ex.Message}");
             Console.WriteLine(ex.StackTrace);
-            Environment.Exit(1);
+            return 1;
         }
     }
 
@@ -759,45 +792,6 @@ public partial class Program
         else
         {
             Console.WriteLine($"{label}: none detected.");
-        }
-    }
-
-    private static void CleanupDockerContainers(IEnumerable<string> containerNames)
-    {
-        foreach (var name in containerNames)
-        {
-            try
-            {
-                var startInfo = new ProcessStartInfo("docker", $"rm -f {name}")
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var proc = Process.Start(startInfo);
-                if (proc is null)
-                {
-                    continue;
-                }
-
-                if (!proc.WaitForExit(5000))
-                {
-                    try
-                    {
-                        proc.Kill(true);
-                    }
-                    catch
-                    {
-                        // Ignore cleanup errors to avoid failing test runs.
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore cleanup errors to avoid failing test runs.
-            }
         }
     }
 
