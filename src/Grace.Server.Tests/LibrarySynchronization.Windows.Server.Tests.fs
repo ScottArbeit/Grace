@@ -3805,6 +3805,49 @@ module LibrarySynchronizationWindowsServerTests =
                     [| composedCafe |]
         }
 
+    /// #1133 with #1039: B holds an empty file under the decomposed spelling of a name A syncs. Grace treats the two as
+    /// one name, so the empty file is in the way, as an empty file under the same spelling is: B leaves the incoming file
+    /// unapplied and keeps the empty file. Once the person removes it, the incoming file lands.
+    [<Test>]
+    let ``an empty file under the other spelling keeps an incoming file out`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "nfd-empty-in-the-way"
+            use proxy = createdProxy
+            let emptyB = Path.Combine(copyB, "Library", decomposedCafe + ".txt")
+            let composedB = Path.Combine(copyB, "Library", composedCafe + ".txt")
+            File.WriteAllBytes(emptyB, [||])
+            File.WriteAllText(Path.Combine(copyA, "Library", composedCafe + ".txt"), "notes from A")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
+
+            let failure =
+                (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId)
+                    .LastFailure
+
+            Assert.That(failure.IsSome, Is.True, stopped.StandardOutput + stopped.StandardError)
+            Assert.That(failure.Value.Message, Does.Contain("preserves excluded empty files"))
+            Assert.That(File.Exists(composedB), Is.False)
+            Assert.That(File.Exists(emptyB), Is.True)
+            Assert.That(FileInfo(emptyB).Length, Is.Zero)
+
+            File.Delete(emptyB)
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        composedCafe + ".txt", "notes from A"
+                    |]
+                    [||]
+        }
+
     /// #1133: B's saved edit inside 'café' is waiting to submit when the folder's name turns decomposed on disk, as when a
     /// tool from macOS rewrites it. Capture gives the folder its composed name back before applying anything, so the
     /// edit's recorded path still names the file, the edit lands, and nothing is captured twice.

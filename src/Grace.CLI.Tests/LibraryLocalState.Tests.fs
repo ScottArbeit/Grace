@@ -2251,12 +2251,12 @@ module LibraryLocalStateTests =
             let deferred = LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration
             Assert.That(deferred.Captured, Is.False)
             // The run reads this to report catchingUp rather than current.
-            Assert.That(deferred.NamesLeftToCompose, Is.True)
+            Assert.That(deferred.LeftForNextCapture, Is.True)
             Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
 
             let next = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
             Assert.That(next.Captured, Is.True)
-            Assert.That(next.NamesLeftToCompose, Is.False)
+            Assert.That(next.LeftForNextCapture, Is.False)
 
             let recorded =
                 readOperations configuration.GraceStatusFile before.RepositoryId
@@ -2284,7 +2284,7 @@ module LibraryLocalStateTests =
 
             let untouched = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
             Assert.That(untouched.Captured, Is.False)
-            Assert.That(untouched.NamesLeftToCompose, Is.False)
+            Assert.That(untouched.LeftForNextCapture, Is.False)
             Assert.That(libraryNames configuration, Does.Contain($"Library/{decomposedCafe}.txt"))
             Assert.That(libraryNames configuration, Does.Not.Contain($"Library/{composedCafe}.txt"))
             Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
@@ -2314,6 +2314,114 @@ module LibraryLocalStateTests =
                 |> Array.map (fun operation -> operation.SourcePath)
 
             Assert.That(recorded, Is.EqualTo<string array>([| $"Library/{composedCafe}.txt" |]))
+        }
+
+    /// #1133 with #1039: a file that becomes empty while earlier renames run keeps its name. Its size is read right
+    /// before its rename, not from the listing.
+    [<Test>]
+    let ``a file that becomes empty before its rename keeps its name`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+
+            let resume =
+                "re"
+                + string (char 0x0301)
+                + "sume"
+                + string (char 0x0301)
+
+            for name in [ decomposedCafe; resume ] do
+                File.WriteAllText(Path.Combine(library, name + ".txt"), name)
+
+            // After the first rename, empty whichever decomposed file is still waiting.
+            let emptied: string option ref = ref None
+
+            let emptyTheOther (_: string) =
+                for name in [ decomposedCafe; resume ] do
+                    let waiting = Path.Combine(library, name + ".txt")
+
+                    if emptied.Value.IsNone && File.Exists(waiting) then
+                        File.WriteAllBytes(waiting, [||])
+                        emptied.Value <- Some name
+
+            LibrarySynchronization.composeNamesWith emptyTheOther configuration
+            Assert.That(emptied.Value.IsSome, Is.True)
+            let name = emptied.Value.Value
+            let names = libraryNames configuration
+            Assert.That(names, Does.Contain($"Library/{name}.txt"), String.Join(", ", names))
+
+            Assert.That(names, Does.Not.Contain($"Library/{name.Normalize(Text.NormalizationForm.FormC)}.txt"), String.Join(", ", names))
+        }
+
+    /// #1133: an empty decomposed file that appears beside the composed spelling after composing ran is left for the next
+    /// capture, so the run doesn't report current. The next capture stops on the two spellings.
+    [<Test>]
+    let ``an empty file beside the other spelling is left for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let composed = Path.Combine(library, composedCafe + ".txt")
+            let empty = Path.Combine(library, decomposedCafe + ".txt")
+            File.WriteAllText(composed, "composed")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let composeThenEmpty configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllBytes(empty, [||])
+
+            let outcome = LibrarySynchronization.captureSavedAfter composeThenEmpty ignore configuration
+            Assert.That(outcome.Captured, Is.False)
+            Assert.That(outcome.LeftForNextCapture, Is.True)
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(empty), Is.True)
+            Assert.That(File.ReadAllText(composed), Is.EqualTo("composed"))
+        }
+
+    /// #1133: a working copy opened through a junction at its root is refused before any rename, as publication refuses
+    /// it, so composing names never renames through it.
+    [<Test>]
+    let ``composing names refuses a working-copy root that is a junction`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let realRoot = configuration.RootDirectory
+            let decomposed = Path.Combine(realRoot, "Library", decomposedCafe + ".txt")
+            File.WriteAllText(decomposed, "behind the junction")
+            let link = Path.Combine(Path.GetTempPath(), $"grace-library-root-link-{Guid.NewGuid():N}")
+
+            try
+                junction link realRoot
+                configuration.RootDirectory <- link
+                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                Assert.That(File.Exists(decomposed), Is.True)
+                Assert.That(File.Exists(Path.Combine(realRoot, "Library", composedCafe + ".txt")), Is.False)
+            finally
+                configuration.RootDirectory <- realRoot
+
+                // Removes only the junction; the working copy it points at stays.
+                if
+                    Directory.Exists(link)
+                    && File
+                        .GetAttributes(link)
+                        .HasFlag(FileAttributes.ReparsePoint)
+                then
+                    Directory.Delete(link)
         }
 
     /// #1133: two spellings of one name inside a decomposed folder stop sync before anything is renamed, so every path,

@@ -781,14 +781,21 @@ module internal LibrarySynchronization =
                 twoSpellingsNextStep
             )
 
-        /// Requires every existing folder from `folder` up through the Library root, and every folder above the root, to be
-        /// an ordinary directory, so a rename can't follow a junction out of the working copy.
+        /// Requires every existing folder from `folder` up through the working-copy root, that root included, to be an
+        /// ordinary directory, so a rename can't follow a junction out of the working copy. Publication checks the same
+        /// folders.
         let requireOrdinaryUpTo (libraryRoot: string) (folder: string) =
             requireOrdinaryAncestry configuration libraryRoot
-            let root = fullPath configuration libraryRoot
+
+            let workingRoot =
+                Path
+                    .GetFullPath(configuration.RootDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar)
+
             let mutable current = folder
 
-            while current.Length >= root.Length do
+            while not (isNull current)
+                  && current.Length >= workingRoot.Length do
                 if
                     Directory.Exists(current)
                     && File
@@ -842,16 +849,8 @@ module internal LibrarySynchronization =
                             if not (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) then
                                 let isDirectory = info.Attributes.HasFlag(FileAttributes.Directory)
 
-                                // Zero-byte files stay untouched (#1039), so an empty one keeps its name until it holds
-                                // content. Its name still counts above.
-                                let empty =
-                                    match info with
-                                    | :? FileInfo as file -> file.Length = 0L
-                                    | _ -> false
-
-                                if not empty then
-                                    composed
-                                    |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth, libraryRoot)))
+                                composed
+                                |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth, libraryRoot)))
 
                                 if isDirectory then directories.Push(struct (info.FullName, depth + 1))
 
@@ -873,11 +872,19 @@ module internal LibrarySynchronization =
                         composeBlockedNextStep
                     )
 
+                // Zero-byte files stay untouched (#1039), so an empty file keeps its name until it holds content. Its size
+                // is read now, not from the listing, because earlier renames take time and the file may have changed.
+                let empty =
+                    not directory
+                    && (let file = FileInfo(entry) in file.Exists && file.Length = 0L)
+
                 let moved =
                     try
-                        if directory then Directory.Move(entry, target) else File.Move(entry, target)
-
-                        true
+                        if empty then
+                            false
+                        else
+                            if directory then Directory.Move(entry, target) else File.Move(entry, target)
+                            true
                     with
                     // Removed since the listing, so there's nothing left to rename.
                     | :? FileNotFoundException
@@ -889,9 +896,32 @@ module internal LibrarySynchronization =
 
                 if moved then afterRename target
 
-    /// What one capture did: whether it recorded new work, and whether it saw a folder or nonempty file whose name turned
-    /// decomposed after composing ran. That name waits for the next capture, so the copy isn't current yet (#1133).
-    type internal CaptureOutcome = { Captured: bool; NamesLeftToCompose: bool }
+    /// Whether `target`'s folder holds an empty file under another spelling of `target`'s name (#1133). Grace treats the
+    /// two as one name, so that file is in the way of an incoming file just as an empty file at `target` is (#1039).
+    let private emptyFileUnderAnotherSpelling (target: string) =
+        let name = Path.GetFileName(target)
+        let key = composedSpelling name |> Option.defaultValue name
+
+        try
+            DirectoryInfo(Path.GetDirectoryName(target))
+                .EnumerateFiles()
+            |> Seq.exists (fun file ->
+                not (String.Equals(file.Name, name, StringComparison.OrdinalIgnoreCase))
+                && String.Equals(
+                    composedSpelling file.Name
+                    |> Option.defaultValue file.Name,
+                    key,
+                    StringComparison.OrdinalIgnoreCase
+                )
+                && file.Length = 0L)
+        with
+        | :? DirectoryNotFoundException -> false
+
+    /// What one capture did: whether it recorded new work, and whether it left a decomposed name that turned up after
+    /// composing ran for the next capture (#1133). That's a folder or a file with content, which the next capture
+    /// composes, or an empty file beside the other spelling, which the next capture stops on. Either way, the copy isn't
+    /// current yet.
+    type internal CaptureOutcome = { Captured: bool; LeftForNextCapture: bool }
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
@@ -904,7 +934,7 @@ module internal LibrarySynchronization =
         let items = readItems configuration.GraceStatusFile configuration.RepositoryId
         let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
         let mutable captured = false
-        let mutable namesLeftToCompose = false
+        let mutable leftForNextCapture = false
 
         // A directory move can reach the filesystem before its SQLite completion. Resolve observations
         // through that exact prepared placement while continuing to capture the original materialized item as the edit base.
@@ -974,14 +1004,22 @@ module internal LibrarySynchronization =
                     // A name that turned decomposed after composing ran waits for the next capture to compose it, so no
                     // work is ever recorded under a spelling the server doesn't use.
                     if (composedSpelling relative).IsSome then
-                        // An empty file stays as it is (#1039), so only a folder or a file with content is left over.
+                        // An empty file stays as it is (#1039), so it's left over only beside the other spelling, which the
+                        // next capture stops on. A file whose own name is composed is inside a folder left over already.
                         let file = FileInfo(path)
+
+                        let besideOtherSpelling () =
+                            composedSpelling (Path.GetFileName(path))
+                            |> Option.exists (fun composed ->
+                                let other = Path.Combine(Path.GetDirectoryName(path), composed)
+                                File.Exists(other) || Directory.Exists(other))
 
                         if
                             Directory.Exists(path)
-                            || (file.Exists && file.Length > 0L)
+                            || (file.Exists
+                                && (file.Length > 0L || besideOtherSpelling ()))
                         then
-                            namesLeftToCompose <- true
+                            leftForNextCapture <- true
 
                         None
                     elif pathsEqual parentRelative libraryRoot then
@@ -1149,7 +1187,7 @@ module internal LibrarySynchronization =
                         operations <- Array.append operations [| operation |]
                         captured <- true
 
-        { Captured = captured; NamesLeftToCompose = namesLeftToCompose }
+        { Captured = captured; LeftForNextCapture = leftForNextCapture }
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
     /// anything for the next capture.
@@ -1415,11 +1453,14 @@ module internal LibrarySynchronization =
                     change.Item.Content
                     |> Option.map contentFingerprint
 
-                /// Preserves excluded empty files both before preparation and immediately before later effects.
+                /// Preserves excluded empty files both before preparation and immediately before later effects, including
+                /// one under another spelling of the target's name. A removal leaves that one alone, so it may go ahead.
                 let requireNonemptyTarget () =
                     if change.Item.ItemKind = ItemKind.File
-                       && File.Exists(target)
-                       && FileInfo(target).Length = 0L then
+                       && ((File.Exists(target)
+                            && FileInfo(target).Length = 0L)
+                           || (change.Item.Tombstone.IsNone
+                               && emptyFileUnderAnotherSpelling target)) then
                         invalidOp "Library synchronization preserves excluded empty files."
 
                 requireNonemptyTarget ()
@@ -1823,7 +1864,7 @@ module internal LibrarySynchronization =
 
                 let mutable again = true
                 let mutable caughtUp = false
-                let mutable namesLeftToCompose = false
+                let mutable leftForNextCapture = false
                 let pagesLeft = ref MaximumPagesPerRun
                 let mutable catalogSwitches = 0
 
@@ -1869,7 +1910,7 @@ module internal LibrarySynchronization =
 
                         let outcome = captureSavedOutcome configuration
                         let captured = outcome.Captured
-                        namesLeftToCompose <- outcome.NamesLeftToCompose
+                        leftForNextCapture <- outcome.LeftForNextCapture
 
                         let remaining =
                             readOperations configuration.GraceStatusFile configuration.RepositoryId
@@ -1906,7 +1947,7 @@ module internal LibrarySynchronization =
                     current
                     (if caughtUp
                         && pendingCount = 0
-                        && not namesLeftToCompose then
+                        && not leftForNextCapture then
                          "current"
                      else
                          "catchingUp")
