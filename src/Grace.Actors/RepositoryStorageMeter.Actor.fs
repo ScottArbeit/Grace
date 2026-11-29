@@ -59,6 +59,8 @@ module RepositoryStorageMeter =
             Release: CounterTarget -> int64 list -> Task
             /// Saves the meter's whole state in one write.
             Persist: RepositoryStorageMeterDto -> Task
+            /// Reports why a counter could not be read, so a counter that keeps failing reads can be found in the logs.
+            ReportUnreached: CounterTarget -> exn -> unit
         }
 
     /// What one sweep did: the meter after the sweep, and the counters whose changes it could not read or had no room
@@ -106,13 +108,15 @@ module RepositoryStorageMeter =
         { StoragePoolId = storagePoolId; ManifestAddress = manifestAddress; Revision = change.Revision }
 
     /// Collects one counter's pending changes, reporting a failure instead of throwing.
-    let private tryCollect (collect: CounterTarget -> Task<RepositoryStorageMeterChange list>) target =
+    let private tryCollect (dependencies: SweepDependencies) target =
         task {
             try
-                let! changes = collect target
+                let! changes = dependencies.Collect target
                 return Ok(target, changes)
             with
-            | _ -> return Error target
+            | ex ->
+                dependencies.ReportUnreached target ex
+                return Error target
         }
 
     /// Releases one counter's applied revisions, reporting whether the counter confirmed it.
@@ -169,7 +173,7 @@ module RepositoryStorageMeter =
             let! collected =
                 targets
                 |> List.distinct
-                |> List.map (tryCollect dependencies.Collect)
+                |> List.map (tryCollect dependencies)
                 |> Task.WhenAll
 
             let unreached =
@@ -238,7 +242,7 @@ module RepositoryStorageMeter =
 
                 let query =
                     QueryDefinition(
-                        "SELECT c.State.StoragePoolId, c.State.ManifestAddress FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey AND ARRAY_LENGTH(c.State.PendingMeterChanges) > 0"
+                        "SELECT c.State.StoragePoolId, c.State.ManifestAddress FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey AND c.State.PendingMeterChangeCount > 0"
                     )
                         .WithParameter("@grainType", StateName.RepositoryContentCounter)
                         .WithParameter("@partitionKey", partitionKey)
@@ -407,6 +411,18 @@ module RepositoryStorageMeter =
                         ((counter target).ReleaseMeterChanges revisions this.correlationId)
                             .WaitAsync(deadline)
                 Persist = fun next -> this.Persist next
+                ReportUnreached =
+                    fun (storagePoolId, manifestAddress) ex ->
+                        log.LogWarning(
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; RepositoryId: {RepositoryId}; StoragePoolId: {StoragePoolId}; ManifestAddress: {ManifestAddress}; Storage meter could not read pending changes from a counter. Error: {Error}",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            this.correlationId,
+                            repositoryId,
+                            storagePoolId,
+                            manifestAddress,
+                            ex.Message
+                        )
             }
 
         /// Runs one sweep over up to a batch of hinted counters.

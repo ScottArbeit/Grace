@@ -10,6 +10,7 @@ open Grace.Types.Authorization
 open Grace.Types.Common
 open Grace.Types.Usage
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Threading
@@ -57,7 +58,10 @@ module StorageUsage =
         |> Task.FromResult
 
     /// Reads the repository and its meter, re-checking permission after the reads so a revoked caller sees nothing.
+    /// Any failure, including an evaluator that throws on the re-check, is a retryable 503 reported to
+    /// `reportFailure`. The first check already confirmed OwnerAdmin, so a 503 reveals nothing a 403 would hide.
     let internal readWith
+        (reportFailure: exn -> unit)
         (check: unit -> Task<PermissionCheckResult>)
         (lookupRepository: CancellationToken -> Task<(OwnerId * OrganizationId) option>)
         (readManifestBytes: CancellationToken -> Task<int64>)
@@ -66,15 +70,13 @@ module StorageUsage =
         (token: CancellationToken)
         =
         task {
-            /// Treats an evaluator failure as a denial; the caller checks the deadline before trusting the answer.
+            /// Re-checks permission; only a decision counts as a denial, and the caller checks the deadline before
+            /// trusting the answer.
             let allowed () =
                 task {
-                    try
-                        match! (check ()).WaitAsync(token) with
-                        | Allowed _ -> return true
-                        | Denied _ -> return false
-                    with
-                    | _ -> return false
+                    match! (check ()).WaitAsync(token) with
+                    | Allowed _ -> return true
+                    | Denied _ -> return false
                 }
 
             try
@@ -108,7 +110,9 @@ module StorageUsage =
                     token.ThrowIfCancellationRequested()
                     return if stillAllowed then NotFound else Forbidden
             with
-            | _ -> return Unavailable
+            | ex ->
+                reportFailure ex
+                return Unavailable
         }
 
     /// How long one usage request may take, from the first permission check to the answer.
@@ -146,8 +150,29 @@ module StorageUsage =
                                         Resource.Owner scope.OwnerId
                                     )
 
+                                /// Logs why a read answered 503, so a repository whose reads keep failing can be diagnosed.
+                                let reportFailure (ex: exn) =
+                                    ApplicationContext
+                                        .loggerFactory
+                                        .CreateLogger("StorageUsage.Server")
+                                        .LogWarning(
+                                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; RepositoryId: {RepositoryId}; Storage usage read failed. Error: {Error}",
+                                            getCurrentInstantExtended (),
+                                            getMachineName,
+                                            correlationId,
+                                            scope.RepositoryId,
+                                            ex.Message
+                                        )
+
                                 let! outcome =
-                                    readWith check (lookupRepository context scope) (readManifestBytes context scope) getCurrentInstant scope deadline.Token
+                                    readWith
+                                        reportFailure
+                                        check
+                                        (lookupRepository context scope)
+                                        (readManifestBytes context scope)
+                                        getCurrentInstant
+                                        scope
+                                        deadline.Token
 
                                 match outcome with
                                 | Usage usage -> return! json (GraceReturnValue.Create usage correlationId) next context

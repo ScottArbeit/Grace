@@ -51,6 +51,29 @@ type UsageTypesTests() =
             )
         )
 
+    /// The stored count the meter's indexed query filters on always matches the pending list, and it is written as a
+    /// plain number at the path the query names.
+    [<Test>]
+    member _.PendingMeterChangeCountTracksThePendingList() =
+        let counter =
+            apply [ added "a" 2765L
+                    removed "b"
+                    added "c" 2765L ]
+
+        Assert.That(counter.PendingMeterChangeCount, Is.EqualTo 3)
+        Assert.That(counter.PendingMeterChangeCount, Is.EqualTo counter.PendingMeterChanges.Length)
+
+        let replaced =
+            counter
+            |> RepositoryContentCounterDto.WithPendingMeterChanges [  ]
+
+        Assert.That(replaced.PendingMeterChangeCount, Is.Zero)
+
+        use document = JsonDocument.Parse(JsonSerializer.Serialize(counter, Constants.JsonSerializerOptions))
+        let stored = document.RootElement.GetProperty("PendingMeterChangeCount")
+        Assert.That(stored.ValueKind, Is.EqualTo JsonValueKind.Number)
+        Assert.That(stored.GetInt32(), Is.EqualTo 3)
+
     /// A release subtracts the size recorded by the first add, whatever a later add claims.
     [<Test>]
     member _.ReleaseSubtractsTheRecordedSize() =

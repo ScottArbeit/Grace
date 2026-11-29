@@ -116,7 +116,6 @@ module Constants =
         [<Literal>]
         let RepositoryContentCounter = "RepositoryContentCounterActor"
 
-
         [<Literal>]
         let ManifestContributionWorkflow = "ManifestContributionWorkflowActor"
 

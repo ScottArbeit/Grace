@@ -159,6 +159,11 @@ module RepositoryContentCounter =
             /// Zero crossings committed with the count that the repository's storage meter has not released yet.
             [<Id(9u)>]
             PendingMeterChanges: RepositoryStorageMeterChange list
+            /// The length of `PendingMeterChanges`, stored as a plain number so the meter's partition query can filter
+            /// on it through the Cosmos index; `ARRAY_LENGTH` cannot use the index and would scan every counter.
+            /// Change it only through `WithPendingMeterChanges`.
+            [<Id(10u)>]
+            PendingMeterChangeCount: int
         }
 
         /// Preserves the established read name while the durable snapshot stores the contract's `Count` field.
@@ -189,7 +194,13 @@ module RepositoryContentCounter =
                 PendingTrackedAdd = None
                 LogicalSize = 0L
                 PendingMeterChanges = []
+                PendingMeterChangeCount = 0
             }
+
+        /// Replaces the pending meter changes and their stored count together, so the count the query filters on
+        /// always matches the list.
+        static member WithPendingMeterChanges (changes: RepositoryStorageMeterChange list) (counter: RepositoryContentCounterDto) =
+            { counter with PendingMeterChanges = changes; PendingMeterChangeCount = changes.Length }
 
         /// Appends the storage meter change for a count that crossed zero at `revision`, using the recorded size.
         static member WithMeterChangeForCrossing previousCount nextCount revision (counter: RepositoryContentCounterDto) =
@@ -201,13 +212,13 @@ module RepositoryContentCounter =
             if delta = 0L then
                 counter
             else
-                { counter with
-                    PendingMeterChanges =
-                        counter.PendingMeterChanges
-                        @ [
-                            { Revision = revision; LogicalBytesDelta = delta }
-                        ]
-                }
+                counter
+                |> RepositoryContentCounterDto.WithPendingMeterChanges(
+                    counter.PendingMeterChanges
+                    @ [
+                        { Revision = revision; LogicalBytesDelta = delta }
+                    ]
+                )
 
         /// Creates the DTO shape used to carry partial updates without mutating the persisted aggregate directly.
         static member UpdateDto counterEvent current =

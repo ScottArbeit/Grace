@@ -256,6 +256,7 @@ type StorageUsageReadTests() =
 
             let! outcome =
                 StorageUsage.readWith
+                    ignore
                     (fun () -> Task.FromResult(Allowed "test"))
                     lookup
                     (fun _ -> Task.FromResult 0L)
@@ -280,6 +281,7 @@ type StorageUsageReadTests() =
 
             let! outcome =
                 StorageUsage.readWith
+                    ignore
                     check
                     (fun _ -> Task.FromResult None)
                     (fun _ -> Task.FromResult 0L)
@@ -299,6 +301,29 @@ type StorageUsageReadTests() =
             Assert.That(status, Is.EqualTo 503, body)
             Assert.That(reads, Is.Zero)
             Assert.That(errorText body, Is.EqualTo "Permission could not be checked in time. Retry the request.")
+        }
+
+    /// An evaluator that fails on the re-check is a retryable 503 with the reason reported, not a 403 the client would
+    /// not retry. The first check already confirmed OwnerAdmin, so the 503 reveals nothing.
+    [<Test>]
+    member _.``a re-check that throws is unavailable and reported``() =
+        task {
+            let scope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+            let reported = Collections.Generic.List<exn>()
+
+            let! outcome =
+                StorageUsage.readWith
+                    reported.Add
+                    (fun () -> Task.FromException<PermissionCheckResult>(InvalidOperationException "assignment store unavailable"))
+                    (fun _ -> Task.FromResult(Some(ownerId, organizationId)))
+                    (fun _ -> Task.FromResult 2765L)
+                    (fun () -> Instant.FromUnixTimeSeconds 0L)
+                    scope
+                    CancellationToken.None
+
+            Assert.That(outcome, Is.EqualTo StorageUsage.Unavailable)
+            Assert.That(reported, Has.Count.EqualTo 1)
+            Assert.That(reported[0].Message, Is.EqualTo "assignment store unavailable")
         }
 
     /// Authentication comes first; malformed IDs and name selectors are rejected before any read.

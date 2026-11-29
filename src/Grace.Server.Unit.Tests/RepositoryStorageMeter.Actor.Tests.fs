@@ -75,6 +75,11 @@ type internal MeterTestCounters(repositoryId: RepositoryId) =
         counters.Values
         |> Seq.sumBy (fun counter -> counter.PendingMeterChanges.Length)
 
+    /// Whether every counter's stored count, which the meter's query filters on, matches its pending list.
+    member _.StoredCountsMatch =
+        counters.Values
+        |> Seq.forall (fun counter -> counter.PendingMeterChangeCount = counter.PendingMeterChanges.Length)
+
     /// The retained bytes Grace's own retention state has: the recorded size of every counter above zero.
     member _.Expected =
         counters.Values
@@ -124,6 +129,7 @@ type RepositoryStorageMeterTests() =
                         if faults.Remove "persist" then failwith "meter storage unavailable"
                         persisted.Value <- next
                     }
+            ReportUnreached = fun _ _ -> ()
         }
 
     /// Sweeps from the meter's persisted state, the way a fresh activation does after a restart.
@@ -168,6 +174,7 @@ type RepositoryStorageMeterTests() =
                         largestWrite.Value <- max largestWrite.Value next.AppliedChanges.Length
                         persisted.Value <- next
                     }
+            ReportUnreached = fun _ _ -> ()
         }
 
     /// Done-when check: a replayed counter intent plus a meter restart must not double count.
@@ -255,8 +262,13 @@ type RepositoryStorageMeterTests() =
             let persisted = ref RepositoryStorageMeterDto.Default
             counters.Add manifestA "add-a" 2765L |> ignore
 
-            let! first = sweepAfterRestart counters persisted (HashSet [ "collect" ])
+            let reported = List<Meter.CounterTarget * string>()
+
+            let deps = { dependencies counters persisted (HashSet [ "collect" ]) with ReportUnreached = fun target ex -> reported.Add((target, ex.Message)) }
+
+            let! first = Meter.sweepWith deps persisted.Value counters.Targets
             Assert.That(first.Unreached, Is.EqualTo [ manifestA ])
+            Assert.That(reported |> Seq.toList, Is.EqualTo [ manifestA, "counter unavailable" ], "The unreadable counter and its reason must be reported.")
             Assert.That(first.Meter.RetainedManifestBytes, Is.Zero)
 
             do! quiesce counters persisted
@@ -280,8 +292,11 @@ type RepositoryStorageMeterTests() =
             counters.Remove manifestA "remove-a" |> ignore
             counters.Add manifestA "branch-c" 2765L |> ignore
             counters.Remove manifestA "remove-c" |> ignore
+            Assert.That(counters.PendingCount, Is.EqualTo 3)
+            Assert.That(counters.StoredCountsMatch, Is.True, "Crossings must keep the stored count with the list.")
             do! quiesce counters persisted
             Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 0L)
+            Assert.That(counters.StoredCountsMatch, Is.True, "Releases must keep the stored count with the list.")
         }
 
     /// A repair from zero keeps the manifest again with no manifest in hand, so it adds the size the counter recorded.

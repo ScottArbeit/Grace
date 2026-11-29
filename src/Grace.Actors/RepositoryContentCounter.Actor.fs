@@ -499,11 +499,11 @@ module RepositoryContentCounter =
 
     /// Removes the meter changes the repository's storage meter has applied; unknown revisions are already gone.
     let releaseMeterChanges (revisions: int64 list) (counter: RepositoryContentCounterDto) =
-        { counter with
-            PendingMeterChanges =
-                counter.PendingMeterChanges
-                |> List.filter (fun change -> not (List.contains change.Revision revisions))
-        }
+        counter
+        |> RepositoryContentCounterDto.WithPendingMeterChanges(
+            counter.PendingMeterChanges
+            |> List.filter (fun change -> not (List.contains change.Revision revisions))
+        )
 
     /// Reports whether a snapshot committed a meter change that the previous snapshot did not have.
     let hasNewMeterChange (previous: RepositoryContentCounterDto) (next: RepositoryContentCounterDto) =
