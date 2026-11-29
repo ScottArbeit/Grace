@@ -428,6 +428,7 @@ module LibraryAdmissionHttpTests =
 
             let! restored = submit repository request
             let! resubmitted = submit repository request
+            Assert.That(restored.Outcome, Is.EqualTo OutcomeKind.ConflictCopy, $"Got {restored.Outcome} {restored.ReasonCode}.")
             let item = restored.Change.Value.Item
 
             Assert.Multiple(
