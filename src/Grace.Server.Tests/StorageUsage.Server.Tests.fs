@@ -52,7 +52,30 @@ type StorageUsageAspireTests() =
             return bytes.GetInt64()
         }
 
-    /// Saves one root holding the manifest-backed file at `directoryName` on the branch, and waits for accounting.
+    /// How long a reading may take to catch up with a change. Readings are eventually consistent: a save returns
+    /// before its retention is recorded in the background, and the product promise is "within a few seconds"; the
+    /// test allows more so a slow CI host does not flake.
+    let convergenceDeadline = TimeSpan.FromSeconds 30.0
+
+    /// Reads the public route until it shows `expected` or the deadline passes, the way a user who re-runs
+    /// `grace repository usage` would see the reading catch up.
+    let waitForManifestBytes (repositoryId: string) (expected: int64) (message: string) =
+        task {
+            let deadline = DateTime.UtcNow + convergenceDeadline
+            let! first = readManifestBytes repositoryId
+            let mutable latest = first
+
+            while latest <> expected && DateTime.UtcNow < deadline do
+                do! Task.Delay 250
+                let! next = readManifestBytes repositoryId
+                latest <- next
+
+            Assert.That(latest, Is.EqualTo expected, message)
+        }
+
+    /// Saves one root holding the manifest-backed file at `directoryName` on the branch. With `waitForAccounting`, it
+    /// also waits for the background step that records the content's retention, so a caller can check that a reading
+    /// did not change.
     let saveManifestFile
         (state: TestHostState)
         (repositoryId: string)
@@ -60,6 +83,7 @@ type StorageUsageAspireTests() =
         (directoryName: string)
         (fileVersion: FileVersion)
         (manifest: FileManifest)
+        (waitForAccounting: bool)
         =
         task {
             let enableSave = Parameters.Branch.EnableFeatureParameters()
@@ -81,17 +105,17 @@ type StorageUsageAspireTests() =
             Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
 
             // The relationship is written after the counter applied the add, so its presence means the counter moved.
-
-            do!
-                AspireTestHost.waitForExactRelationshipAsync
-                    state
-                    (ExactRelationship.DirectoryVersionManifest
-                        {
-                            RepositoryId = Guid.Parse repositoryId
-                            StoragePoolId = manifest.StoragePoolId
-                            ManifestAddress = manifest.ManifestAddress
-                            DirectoryVersionId = directory.DirectoryVersionId
-                        })
+            if waitForAccounting then
+                do!
+                    AspireTestHost.waitForExactRelationshipAsync
+                        state
+                        (ExactRelationship.DirectoryVersionManifest
+                            {
+                                RepositoryId = Guid.Parse repositoryId
+                                StoragePoolId = manifest.StoragePoolId
+                                ManifestAddress = manifest.ManifestAddress
+                                DirectoryVersionId = directory.DirectoryVersionId
+                            })
 
             return directory
         }
@@ -166,12 +190,13 @@ type StorageUsageAspireTests() =
 
             fileVersion.ContentReference <- FileContentReference.FileManifest manifest
 
-            let! mainDirectory = saveManifestFile state repositoryId mainBranch "kept" fileVersion manifest
-            let! afterSave = readManifestBytes repositoryId
-            Assert.That(afterSave, Is.EqualTo manifest.Size)
+            // The save returns before Grace counts its content; the public reading catches up within the deadline.
+            let! mainDirectory = saveManifestFile state repositoryId mainBranch "kept" fileVersion manifest false
+            do! waitForManifestBytes repositoryId manifest.Size "A save's bytes reach the public reading."
 
+            // A reading that stays the same proves nothing until accounting has finished, so this save waits for it.
             let! otherBranch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"usage-{Guid.NewGuid():N}"
-            let! otherDirectory = saveManifestFile state repositoryId otherBranch "copy" fileVersion manifest
+            let! otherDirectory = saveManifestFile state repositoryId otherBranch "copy" fileVersion manifest true
             let! afterSecondBranch = readManifestBytes repositoryId
             Assert.That(afterSecondBranch, Is.EqualTo manifest.Size, "The same content on another branch is kept once.")
 
@@ -206,6 +231,5 @@ type StorageUsageAspireTests() =
                         do! release otherDirectory
                     })
 
-            let! afterRelease = readManifestBytes repositoryId
-            Assert.That(afterRelease, Is.EqualTo 0L, "Releasing the last reference reads zero, not missing.")
+            do! waitForManifestBytes repositoryId 0L "Releasing the last reference reads zero, not missing."
         }
