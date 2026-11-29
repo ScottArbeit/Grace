@@ -441,17 +441,63 @@ module AspireTestHost =
                 "redis"
             ]
 
-        /// Builds a run id that leads with the owning test host's process id, so a later run can tell orphans from live runs.
-        let newRunId (processId: int) (runGuid: Guid) = $"{processId}-{runGuid:N}"
+        /// The test host that owns a run. A process id means something only in the process-id space it came from, and
+        /// one Docker engine can serve test hosts from several: Windows and each WSL distribution share Docker Desktop.
+        type RunOwner = { ProcessScope: string; ProcessId: int }
 
-        let private runIdPattern = Regex(@"^(\d+)-[0-9a-f]{32}$", RegexOptions.CultureInvariant)
+        /// Shortens a description of a process-id space to the 8 hex characters a run id carries.
+        let processScopeOf (identity: string) =
+            Convert
+                .ToHexString(Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes identity))
+                .Substring(0, 8)
+                .ToLowerInvariant()
 
-        /// Returns the owning process id of a run id, or None for one that doesn't name its owner.
-        let tryOwnerProcessId (runId: string) =
+        /// Describes this test host's process-id space. On Linux that is the PID namespace for this boot, so WSL
+        /// distributions and containers differ from each other and from Windows. A Linux host that can't read its
+        /// namespace gets a scope of its own, so no other run ever judges its process ids.
+        let private describeLocalProcessScope () =
+            if OperatingSystem.IsLinux() then
+                let tryRead (read: unit -> string) =
+                    try
+                        read ()
+                    with
+                    | _ -> null
+
+                let pidNamespace = tryRead (fun () -> FileInfo("/proc/self/ns/pid").LinkTarget)
+
+                let bootId =
+                    tryRead (fun () ->
+                        File
+                            .ReadAllText("/proc/sys/kernel/random/boot_id")
+                            .Trim())
+
+                if String.IsNullOrEmpty pidNamespace
+                   || String.IsNullOrEmpty bootId then
+                    $"linux/unknown/{Guid.NewGuid():N}"
+                else
+                    $"linux/{pidNamespace}/{bootId}"
+            elif OperatingSystem.IsWindows() then
+                $"windows/{Environment.MachineName}"
+            else
+                $"{Environment.OSVersion.Platform}/{Environment.MachineName}"
+
+        /// This test host's process-id space.
+        let localProcessScope = lazy (processScopeOf (describeLocalProcessScope ()))
+
+        /// Builds a run id that names its owning test host, so a later run can tell orphans from live runs. It keeps 16
+        /// hex characters of the GUID, because Aspire caps resource names at 64 and `servicebus-emulator-` comes first.
+        let newRunId (owner: RunOwner) (runGuid: Guid) =
+            let runPart = runGuid.ToString("N").Substring(0, 16)
+            $"{owner.ProcessId}-{owner.ProcessScope}-{runPart}"
+
+        let private runIdPattern = Regex(@"^(\d+)-([0-9a-f]{8})-[0-9a-f]{16}$", RegexOptions.CultureInvariant)
+
+        /// Returns the test host that owns a run id, or None for one that doesn't name its owner.
+        let tryOwner (runId: string) =
             let runIdMatch = runIdPattern.Match runId
 
             match runIdMatch.Success, Int32.TryParse runIdMatch.Groups[1].Value with
-            | true, (true, processId) -> Some processId
+            | true, (true, processId) -> Some { ProcessScope = runIdMatch.Groups[2].Value; ProcessId = processId }
             | _ -> None
 
         /// Returns the run id at the end of a test container's name, or None for any other container.
@@ -469,18 +515,24 @@ module AspireTestHost =
             |> Seq.filter (fun name -> tryRunIdOfContainer name = Some runId)
             |> Seq.toList
 
+        /// Reports whether a run's owner may still be running. An owner from another process-id space, such as a WSL
+        /// test host seen from Windows, can't be checked here, so it counts as running and keeps its containers.
+        let mayBeRunning (localScope: string) (isProcessAlive: int -> bool) (owner: RunOwner) =
+            owner.ProcessScope <> localScope
+            || isProcessAlive owner.ProcessId
+
         /// Reports whether a run's owning test host has exited. A run id that doesn't name its owner, which older test
         /// code wrote, never counts, so a worktree that hasn't picked up this format keeps its containers.
-        let isOrphaned (isProcessAlive: int -> bool) (runId: string) =
-            tryOwnerProcessId runId
-            |> Option.exists (isProcessAlive >> not)
+        let isOrphaned (mayBeRunning: RunOwner -> bool) (runId: string) =
+            tryOwner runId
+            |> Option.exists (mayBeRunning >> not)
 
         /// Returns the test containers whose owning test host has exited, which startup removes.
-        let orphanedContainers (isProcessAlive: int -> bool) (names: string seq) =
+        let orphanedContainers (mayBeRunning: RunOwner -> bool) (names: string seq) =
             names
             |> Seq.filter (fun name ->
                 tryRunIdOfContainer name
-                |> Option.exists (isOrphaned isProcessAlive))
+                |> Option.exists (isOrphaned mayBeRunning))
             |> Seq.toList
 
         /// Reports whether a process is running. A process id the OS has reused counts as running, which leaves an
@@ -493,13 +545,19 @@ module AspireTestHost =
             | :? ArgumentException -> false
             | _ -> true
 
+        /// Reports whether a run's owner may still be running, judged from this test host.
+        let localOwnerMayBeRunning (owner: RunOwner) = mayBeRunning localProcessScope.Value isProcessAlive owner
+
+        /// Names this test host as a run's owner.
+        let currentOwner () = { ProcessScope = localProcessScope.Value; ProcessId = Environment.ProcessId }
+
         /// Removes orphaned containers and returns why each removal that failed did. Another run's startup may be
         /// removing the same orphan, and an orphan holds nothing this run uses, so a failure is reported, never raised.
-        let removeOrphanedContainersAsync (remove: string -> Task<ProcessResult>) (isProcessAlive: int -> bool) (names: string seq) =
+        let removeOrphanedContainersAsync (remove: string -> Task<ProcessResult>) (mayBeRunning: RunOwner -> bool) (names: string seq) =
             task {
                 let failures = List<string>()
 
-                for name in orphanedContainers isProcessAlive names do
+                for name in orphanedContainers mayBeRunning names do
                     let! result = remove name
 
                     if result.ExitCode <> Some 0 then
@@ -564,7 +622,7 @@ module AspireTestHost =
                 let! failures =
                     TestRunResources.removeOrphanedContainersAsync
                         (fun name -> runProcessAsync "docker" $"rm -f {name}" (TimeSpan.FromSeconds(20.0)))
-                        TestRunResources.isProcessAlive
+                        TestRunResources.localOwnerMayBeRunning
                         names
 
                 failures
@@ -575,7 +633,7 @@ module AspireTestHost =
                 if Directory.Exists testRunsRoot then
                     Directory.GetDirectories testRunsRoot
                     |> Array.map Path.GetFileName
-                    |> Array.filter (TestRunResources.isOrphaned TestRunResources.isProcessAlive)
+                    |> Array.filter (TestRunResources.isOrphaned TestRunResources.localOwnerMayBeRunning)
                     |> Array.toList
                     |> removeTestRunState
         }
@@ -1343,7 +1401,7 @@ module AspireTestHost =
             if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP")) then
                 Environment.SetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP", "1")
 
-            Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", TestRunResources.newRunId Environment.ProcessId (Guid.NewGuid()))
+            Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", TestRunResources.newRunId (TestRunResources.currentOwner ()) (Guid.NewGuid()))
             Environment.SetEnvironmentVariable("ASPIRE_RESOURCE_MODE", "Local")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAuthority, "https://auth.grace.test")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAudience, "https://api.grace.test")
