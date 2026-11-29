@@ -223,22 +223,15 @@ module Application =
                 )
                 .InformationalVersion
 
-        /// Authorizes a repository route against the owner and organization Grace recorded for the repository, not the ones
-        /// the request sent. ValidateIds has already answered a repository recorded elsewhere as missing; a repository
-        /// with no record has no recorded scope, so the request's IDs are all there is to check.
+        /// Authorizes a repository route against the repository's recorded owner and organization, without reading it.
+        /// ValidateIds puts a repository in GraceIds only after confirming that its recorded owner and organization match
+        /// the request, from the repository's record or from a cache entry keyed by all three. A warm request therefore
+        /// makes no Orleans call to be authorized. `/repository/create`, the one route where ValidateIds takes the
+        /// request's repository ID as given, authorizes against the organization instead.
         let repositoryResourceFromContext (context: HttpContext) =
             task {
                 let graceIds = Services.getGraceIds context
-
-                let! recordedScope =
-                    if graceIds.RepositoryId = Guid.Empty then
-                        Task.FromResult None
-                    else
-                        Grace.Actors.Services.getRecordedRepositoryScope graceIds.RepositoryId (Services.getCorrelationId context)
-
-                match recordedScope with
-                | Some (ownerId, organizationId) -> return Resource.Repository(ownerId, organizationId, graceIds.RepositoryId)
-                | None -> return Resource.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId)
+                return Resource.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId)
             }
 
         /// Implements artifact repository permission from query for the server request pipeline.
