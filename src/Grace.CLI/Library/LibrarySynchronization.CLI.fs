@@ -1747,8 +1747,7 @@ module internal LibrarySynchronization =
                     if captured then
                         keptSave <- current
                     elif File.Exists(priorTarget) then
-                        if LibraryFilesystem.fingerprint priorTarget
-                           <> materialized then
+                        if current <> materialized then
                             invalidOp "Library deletion would remove locally changed bytes."
 
                         // A save after that check is put back, not deleted.

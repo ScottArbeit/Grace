@@ -2251,8 +2251,9 @@ module LibrarySynchronizationWindowsServerTests =
                         copy
                     )
 
-            let! status = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "status")
-            Assert.That(status, Does.Contain("\"State\": \"current\""))
+            for copy in [ copyA; copyB ] do
+                let! status = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "status")
+                Assert.That(status, Does.Contain("\"State\": \"current\""), copy)
         }
 
     /// #1143: B saves after its submit step and before it pulls the delete, so the delete reaches B first. B keeps the
@@ -2277,13 +2278,17 @@ module LibrarySynchronizationWindowsServerTests =
 
             let! _ = changeNamespaceAsync repositoryId original true
             proxy.BeforeNextChangesGet(fun () -> File.WriteAllText(pathB, "saved as the delete arrived"))
-            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
-            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            for copy in [ copyA; copyB ] do
-                requireRestored copy repositoryId original.ItemId "source.txt" "saved as the delete arrived"
+            // Stop B before its save brings the item back, so what the delete itself did can be read.
+            localSql
+                copyB
+                $"CREATE TRIGGER fail_restore_completion BEFORE UPDATE OF item_json ON library_items WHEN NEW.item_id='{original.ItemId:D}' AND NEW.item_json LIKE '%%\"Tombstone\": null%%' BEGIN SELECT RAISE(ABORT,'restore completion interrupted'); END;"
+            |> ignore
 
-            // B completed the delete without removing the file, so it left no removal for Watch to treat as its own echo.
+            let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0))
+
+            // B completed the delete and kept the file, so it left no removal for Watch to treat as its own echo.
             let deleteOnB =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                 |> Array.find (fun operation ->
@@ -2293,6 +2298,25 @@ module LibrarySynchronizationWindowsServerTests =
 
             Assert.That(deleteOnB.Terminal, Is.True)
             Assert.That(deleteOnB.EchoPending, Is.False)
+            Assert.That(File.ReadAllText(pathB), Is.EqualTo("saved as the delete arrived"))
+
+            Assert.That(
+                (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+                 |> Array.exactlyOne)
+                    .Tombstone
+                    .IsSome,
+                Is.True
+            )
+
+            localSql copyB "DROP TRIGGER fail_restore_completion;"
+            |> ignore
+
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            for copy in [ copyA; copyB ] do
+                requireRestored copy repositoryId original.ItemId "source.txt" "saved as the delete arrived"
+
             Assert.That(File.ReadAllText(pathA), Is.EqualTo("saved as the delete arrived"))
         }
 
