@@ -391,6 +391,57 @@ type TestRunIsolationTests() =
     member _.StartupRemovesOnlyContainersWhoseTestHostExited() =
         Assert.That(AspireTestHost.TestRunResources.orphanedContainers mayBeRunning dockerContainers, Is.EqualTo(containersFor exitedRunId))
 
+    /// Startup sweeps both kinds of run folder, the run's disposable state and its Grace.Server logs, and removes only
+    /// the folders of runs whose test host has exited.
+    [<Test>]
+    member _.StartupRemovesOnlyRunFoldersWhoseTestHostExited() =
+        let scratch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-run-folders-{Guid.NewGuid():N}")
+        let stateRoot = System.IO.Path.Combine(scratch, "test-runs")
+        let logsRoot = System.IO.Path.Combine(scratch, "logs")
+
+        let runIds =
+            [
+                liveRunId
+                exitedRunId
+                olderFormatRunId
+                otherSpaceRunId
+            ]
+
+        try
+            for root in [ stateRoot; logsRoot ] do
+                for runId in runIds do
+                    System.IO.Directory.CreateDirectory(System.IO.Path.Combine(root, runId))
+                    |> ignore
+
+            let orphaned =
+                AspireTestHost.orphanedRunFolders
+                    mayBeRunning
+                    [
+                        stateRoot
+                        logsRoot
+                        System.IO.Path.Combine(scratch, "missing")
+                    ]
+
+            let roots = AspireTestHost.runFolderRoots ()
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        orphaned,
+                        Is.EquivalentTo(
+                            [
+                                System.IO.Path.Combine(stateRoot, exitedRunId)
+                                System.IO.Path.Combine(logsRoot, exitedRunId)
+                            ]
+                        )
+                    )
+
+                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunStateRoot liveRunId)))
+                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunLogDirectory liveRunId))))
+            )
+        finally
+            System.IO.Directory.Delete(scratch, true)
+
     /// A run from another process-id space, such as a WSL test host seen from Windows, is never judged by a process id
     /// that means something else here, even when that process id isn't in use locally.
     [<Test>]

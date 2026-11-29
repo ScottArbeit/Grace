@@ -599,18 +599,34 @@ module AspireTestHost =
                 raise (AggregateException("One or more Grace integration containers could not be removed.", failures))
         }
 
-    /// Deletes the disposable state of runs whose containers are gone. A folder that can't be deleted now is left for
-    /// a later run's startup to retry.
-    let private removeTestRunState (runIds: string list) =
-        for runId in runIds do
-            let runStateRoot = Program.GetTestRunStateRoot runId
-
+    /// Deletes run folders. A folder that can't be deleted now is left for a later run's startup to retry.
+    let private removeRunFolders (folders: string list) =
+        for folder in folders do
             try
-                if Directory.Exists runStateRoot then
-                    Directory.Delete(runStateRoot, true)
-                    Console.WriteLine($"Test run cleanup: removed {runStateRoot}.")
+                if Directory.Exists folder then
+                    Directory.Delete(folder, true)
+                    Console.WriteLine($"Test run cleanup: removed {folder}.")
             with
-            | ex -> Console.WriteLine($"Test run cleanup: could not remove {runStateRoot}: {ex.Message}")
+            | ex -> Console.WriteLine($"Test run cleanup: could not remove {folder}: {ex.Message}")
+
+    /// The folders that hold one subfolder per run, named by run id: disposable state, and Grace.Server logs.
+    let internal runFolderRoots () =
+        [
+            Program.TestRunsRoot
+            Program.TestRunLogsRoot
+        ]
+
+    /// Returns the run folders under the given roots whose owning test host has exited, which startup removes.
+    let internal orphanedRunFolders (mayBeRunning: TestRunResources.RunOwner -> bool) (roots: string list) =
+        roots
+        |> List.filter Directory.Exists
+        |> List.collect (fun root ->
+            Directory.GetDirectories root
+            |> Array.filter (
+                Path.GetFileName
+                >> TestRunResources.isOrphaned mayBeRunning
+            )
+            |> Array.toList)
 
     /// At startup, removes the containers and state that test hosts which no longer run left behind. It never touches
     /// a live run's, so hosted runs from other worktrees keep going.
@@ -628,17 +644,12 @@ module AspireTestHost =
                 failures
                 |> List.iter (fun failure -> Console.WriteLine($"Docker cleanup: left an orphan for a later run. {failure}"))
 
-                let testRunsRoot = Program.TestRunsRoot
-
-                if Directory.Exists testRunsRoot then
-                    Directory.GetDirectories testRunsRoot
-                    |> Array.map Path.GetFileName
-                    |> Array.filter (TestRunResources.isOrphaned TestRunResources.localOwnerMayBeRunning)
-                    |> Array.toList
-                    |> removeTestRunState
+                orphanedRunFolders TestRunResources.localOwnerMayBeRunning (runFolderRoots ())
+                |> removeRunFolders
         }
 
-    /// At teardown, removes this run's own containers and state.
+    /// At teardown, removes this run's own containers and state. Its Grace.Server logs stay for a post-mortem until a
+    /// later run's startup removes them.
     let private cleanupCurrentTestRunAsync () =
         task {
             if shouldCleanupDocker () then
@@ -647,7 +658,7 @@ module AspireTestHost =
                 | Some runId ->
                     let! names = listDockerContainerNamesAsync ()
                     do! removeDockerContainersAsync (TestRunResources.ownedBy runId names)
-                    removeTestRunState [ runId ]
+                    removeRunFolders [ Program.GetTestRunStateRoot runId ]
         }
 
     /// Formats log tail for diagnostics.

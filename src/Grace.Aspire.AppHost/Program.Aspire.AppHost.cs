@@ -53,6 +53,13 @@ public partial class Program
 
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
+
+    /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
+    internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
+
+    /// <summary>Holds one test run's Grace.Server logs, so its failure diagnostics read its own newest log.</summary>
+    internal static string GetTestRunLogDirectory(string runId) => Path.Combine(TestRunLogsRoot, runId);
+
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
     private static int Main(string[] args)
@@ -131,9 +138,8 @@ public partial class Program
                 // Common settings for local debugging
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
                 var stateRoot = LocalStateRoot;
-                // A test run's logs get their own folder, so its failure diagnostics read its own newest log.
                 var logDirectory =
-                    testRunId is null ? Path.Combine(stateRoot, "logs") : Path.Combine(stateRoot, "logs", "test-runs", testRunId);
+                    testRunId is null ? Path.Combine(stateRoot, "logs") : GetTestRunLogDirectory(testRunId);
 
                 Directory.CreateDirectory(stateRoot);
                 Directory.CreateDirectory(logDirectory);
