@@ -270,19 +270,49 @@ type TestRunIsolationTests() =
     /// Names a run's owner.
     let owner scope processId : AspireTestHost.TestRunResources.RunOwner = { ProcessScope = scope; ProcessId = processId }
 
+    /// Names what a run id says about its run.
+    let identity owner startedAt : AspireTestHost.TestRunResources.RunIdentity = { Owner = owner; StartedAt = startedAt }
+    /// When cleanup runs, and when the recent runs started.
+    let now = DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero)
+    let recently = now.AddHours(-1.0)
+
+    /// Builds a run id; `fill` picks the GUID, so each run's id differs.
+    let runId scope processId (startedAt: DateTimeOffset) (fill: char) =
+        AspireTestHost.TestRunResources.newRunId (owner scope processId) startedAt (Guid(String(fill, 32)))
+
     let liveProcessId = 100
-    let liveRunId = AspireTestHost.TestRunResources.newRunId (owner localScope liveProcessId) (Guid.Parse "11111111111111111111111111111111")
-    let exitedRunId = AspireTestHost.TestRunResources.newRunId (owner localScope 200) (Guid.Parse "22222222222222222222222222222222")
+    let liveRunId = runId localScope liveProcessId recently '1'
+    let exitedRunId = runId localScope 200 recently '2'
     let olderFormatRunId = "33333333333333333333333333333333"
 
     /// A live run from another process-id space whose process id isn't in use in this one.
-    let otherSpaceRunId = AspireTestHost.TestRunResources.newRunId (owner otherScope 200) (Guid.Parse "44444444444444444444444444444444")
+    let otherSpaceRunId = runId otherScope 200 recently '4'
+
+    /// A run from another process-id space that started two days ago, such as one from before WSL restarted.
+    let staleOtherSpaceRunId = runId otherScope 300 (now.AddDays(-2.0)) '5'
+
+    /// A run older than a day whose process id the OS has since given to a running process.
+    let staleReusedProcessIdRunId = runId localScope liveProcessId (now.AddHours(-25.0)) '6'
+
+    /// A run from another process-id space that started exactly `maxRunAge` ago.
+    let dayOldOtherSpaceRunId = runId otherScope 400 (now - AspireTestHost.TestRunResources.maxRunAge) '7'
 
     /// Treats only the live run's test host as running in this process-id space.
     let isProcessAlive processId = processId = liveProcessId
 
     /// Judges owners the way the test host in `localScope` does.
     let mayBeRunning = AspireTestHost.TestRunResources.mayBeRunning localScope isProcessAlive
+
+    /// Judges runs the way the test host in `localScope` does at `now`.
+    let hasFinished = AspireTestHost.TestRunResources.hasFinished mayBeRunning now
+
+    /// The runs startup should remove: one whose owner exited, and two older than a day.
+    let finishedRunIds =
+        [
+            exitedRunId
+            staleOtherSpaceRunId
+            staleReusedProcessIdRunId
+        ]
 
     /// Names every emulator container the AppHost creates for one run.
     let containersFor runId =
@@ -296,13 +326,16 @@ type TestRunIsolationTests() =
         @ containersFor exitedRunId
           @ containersFor olderFormatRunId
             @ containersFor otherSpaceRunId
-              @ [
-                  "redis"
-                  "azurite"
-                  "servicebus-sql"
-                  "redis-cache"
-                  "tunnel-proxy-b36a24e1"
-              ]
+              @ containersFor staleOtherSpaceRunId
+                @ containersFor staleReusedProcessIdRunId
+                  @ containersFor dayOldOtherSpaceRunId
+                    @ [
+                        "redis"
+                        "azurite"
+                        "servicebus-sql"
+                        "redis-cache"
+                        "tunnel-proxy-b36a24e1"
+                    ]
 
     /// The container ports of the emulators that DebugLocal publishes on fixed host ports.
     let emulatorTargetPorts =
@@ -385,16 +418,17 @@ type TestRunIsolationTests() =
     member _.TeardownRemovesOnlyTheRunsOwnContainers() =
         Assert.That(AspireTestHost.TestRunResources.ownedBy liveRunId dockerContainers, Is.EqualTo(containersFor liveRunId))
 
-    /// Startup removes only containers whose test host has exited. A live run's containers stay, and so do containers
-    /// from another process-id space or named in the older format, which can't say whether their run is still going.
+    /// Startup removes only containers whose run has finished: its test host exited, or it started more than a day ago.
+    /// A recent run's containers stay when it's live or from another process-id space, and so do containers named in
+    /// the older format, which can't say whether their run is still going.
     [<Test>]
-    member _.StartupRemovesOnlyContainersWhoseTestHostExited() =
-        Assert.That(AspireTestHost.TestRunResources.orphanedContainers mayBeRunning dockerContainers, Is.EqualTo(containersFor exitedRunId))
+    member _.StartupRemovesOnlyContainersWhoseRunFinished() =
+        Assert.That(AspireTestHost.TestRunResources.orphanedContainers hasFinished dockerContainers, Is.EqualTo(finishedRunIds |> List.collect containersFor))
 
     /// Startup sweeps both kinds of run folder, the run's disposable state and its Grace.Server logs, and removes only
-    /// the folders of runs whose test host has exited.
+    /// the folders of runs that have finished.
     [<Test>]
-    member _.StartupRemovesOnlyRunFoldersWhoseTestHostExited() =
+    member _.StartupRemovesOnlyRunFoldersWhoseRunFinished() =
         let scratch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-run-folders-{Guid.NewGuid():N}")
         let stateRoot = System.IO.Path.Combine(scratch, "test-runs")
         let logsRoot = System.IO.Path.Combine(scratch, "logs")
@@ -405,6 +439,9 @@ type TestRunIsolationTests() =
                 exitedRunId
                 olderFormatRunId
                 otherSpaceRunId
+                staleOtherSpaceRunId
+                staleReusedProcessIdRunId
+                dayOldOtherSpaceRunId
             ]
 
         try
@@ -415,7 +452,7 @@ type TestRunIsolationTests() =
 
             let orphaned =
                 AspireTestHost.orphanedRunFolders
-                    mayBeRunning
+                    hasFinished
                     [
                         stateRoot
                         logsRoot
@@ -430,8 +467,8 @@ type TestRunIsolationTests() =
                         orphaned,
                         Is.EquivalentTo(
                             [
-                                System.IO.Path.Combine(stateRoot, exitedRunId)
-                                System.IO.Path.Combine(logsRoot, exitedRunId)
+                                for root in [ stateRoot; logsRoot ] do
+                                    for finished in finishedRunIds -> System.IO.Path.Combine(root, finished)
                             ]
                         )
                     )
@@ -448,29 +485,49 @@ type TestRunIsolationTests() =
     member _.StartupLeavesRunsFromAnotherProcessIdSpace() =
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned mayBeRunning otherSpaceRunId, Is.False)
-                Assert.That(AspireTestHost.TestRunResources.isOrphaned mayBeRunning exitedRunId, Is.True))
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished otherSpaceRunId, Is.False)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished exitedRunId, Is.True))
         )
 
-    /// A run id names its test host's process id and process-id space; any other shape names no owner.
+    /// A run older than a day counts as finished even when its owner can't be checked, because it's from another
+    /// process-id space or its process id now belongs to a running process. A run exactly a day old doesn't yet.
     [<Test>]
-    member _.RunIdNamesItsOwningProcess() =
-        let noOwner: AspireTestHost.TestRunResources.RunOwner option = None
+    member _.RunsOlderThanADayCountAsFinished() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleOtherSpaceRunId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleReusedProcessIdRunId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished dayOldOtherSpaceRunId, Is.False)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished liveRunId, Is.False))
+        )
+
+    /// A run id names its test host's process id, process-id space, and start time; any other shape names no run.
+    [<Test>]
+    member _.RunIdNamesItsOwnerAndStartTime() =
+        let noRun: AspireTestHost.TestRunResources.RunIdentity option = None
+
+        /// The run id format before the start time was added.
+        let withoutStartTime = $"{liveProcessId}-{localScope}-1111111111111111"
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(AspireTestHost.TestRunResources.tryOwner liveRunId, Is.EqualTo(Some(owner localScope liveProcessId)))
-                Assert.That(AspireTestHost.TestRunResources.tryOwner otherSpaceRunId, Is.EqualTo(Some(owner otherScope 200)))
-                Assert.That(AspireTestHost.TestRunResources.tryOwner olderFormatRunId, Is.EqualTo(noOwner))
-                Assert.That(AspireTestHost.TestRunResources.tryOwner $"{liveProcessId}-{olderFormatRunId}", Is.EqualTo(noOwner))
-                Assert.That(AspireTestHost.TestRunResources.tryOwner $"cache-{olderFormatRunId}", Is.EqualTo(noOwner)))
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity liveRunId, Is.EqualTo(Some(identity (owner localScope liveProcessId) recently)))
+
+                Assert.That(
+                    AspireTestHost.TestRunResources.tryIdentity staleOtherSpaceRunId,
+                    Is.EqualTo(Some(identity (owner otherScope 300) (now.AddDays(-2.0))))
+                )
+
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity olderFormatRunId, Is.EqualTo(noRun))
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity withoutStartTime, Is.EqualTo(noRun))
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity $"cache-{olderFormatRunId}", Is.EqualTo(noRun)))
         )
 
     /// The longest container name a run gets, from the longest prefix and process id, stays within Aspire's 64-character
     /// resource name limit.
     [<Test>]
     member _.LongestRunIdFitsAspireResourceNames() =
-        let longestRunId = AspireTestHost.TestRunResources.newRunId (owner localScope Int32.MaxValue) (Guid.NewGuid())
+        let longestRunId = AspireTestHost.TestRunResources.newRunId (owner localScope Int32.MaxValue) now (Guid.NewGuid())
 
         let longestName =
             AspireTestHost.TestRunResources.containerPrefixes
@@ -483,13 +540,22 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.ThisTestHostOwnsTheRunsItStarts() =
         let current = AspireTestHost.TestRunResources.currentOwner ()
-        let runId = AspireTestHost.TestRunResources.newRunId current (Guid.NewGuid())
+        let startedAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+
+        let parsed =
+            AspireTestHost.TestRunResources.newRunId current startedAt (Guid.NewGuid())
+            |> AspireTestHost.TestRunResources.tryIdentity
 
         Assert.Multiple(
             Action (fun () ->
                 Assert.That(current.ProcessScope, Does.Match("^[0-9a-f]{8}$"))
-                Assert.That(AspireTestHost.TestRunResources.tryOwner runId, Is.EqualTo(Some current))
-                Assert.That(AspireTestHost.TestRunResources.localOwnerMayBeRunning current, Is.True))
+                Assert.That(parsed, Is.EqualTo(Some(identity current startedAt)))
+
+                Assert.That(
+                    parsed
+                    |> Option.exists AspireTestHost.TestRunResources.localRunHasFinished,
+                    Is.False
+                ))
         )
 
     /// The test host's own process counts as running, and a process id that isn't in use counts as exited.
@@ -580,12 +646,12 @@ type TestRunIsolationTests() =
         task {
             let attempted = List<string>()
 
-            /// Fails the Redis removal the way Docker does when another client's removal of it is in progress.
+            /// Fails one Redis removal the way Docker does when another client's removal of it is in progress.
             let remove (name: string) : Task<AspireTestHost.ProcessResult> =
                 task {
                     attempted.Add name
 
-                    if name.StartsWith("redis-", StringComparison.Ordinal) then
+                    if name = $"redis-{exitedRunId}" then
                         return
                             {
                                 ExitCode = Some 1
@@ -598,11 +664,11 @@ type TestRunIsolationTests() =
                         return { ExitCode = Some 0; StdOut = name; StdErr = ""; TimedOut = false; Error = None }
                 }
 
-            let! failures = AspireTestHost.TestRunResources.removeOrphanedContainersAsync remove mayBeRunning dockerContainers
+            let! failures = AspireTestHost.TestRunResources.removeOrphanedContainersAsync remove hasFinished dockerContainers
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(attempted, Is.EqualTo(containersFor exitedRunId))
+                    Assert.That(attempted, Is.EqualTo(finishedRunIds |> List.collect containersFor))
                     Assert.That(failures, Has.Length.EqualTo(1))
                     Assert.That(failures[0], Does.Contain("already in progress")))
             )

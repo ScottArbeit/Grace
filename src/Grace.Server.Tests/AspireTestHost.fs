@@ -484,20 +484,30 @@ module AspireTestHost =
         /// This test host's process-id space.
         let localProcessScope = lazy (processScopeOf (describeLocalProcessScope ()))
 
-        /// Builds a run id that names its owning test host, so a later run can tell orphans from live runs. It keeps 16
-        /// hex characters of the GUID, because Aspire caps resource names at 64 and `servicebus-emulator-` comes first.
-        let newRunId (owner: RunOwner) (runGuid: Guid) =
-            let runPart = runGuid.ToString("N").Substring(0, 16)
-            $"{owner.ProcessId}-{owner.ProcessScope}-{runPart}"
+        /// What a run id says about its run: the test host that owns it, and when it started.
+        type RunIdentity = { Owner: RunOwner; StartedAt: DateTimeOffset }
 
-        let private runIdPattern = Regex(@"^(\d+)-([0-9a-f]{8})-[0-9a-f]{16}$", RegexOptions.CultureInvariant)
+        /// Builds a run id that names its owning test host and start time, so a later run can tell orphans from live
+        /// runs. The start time is Unix seconds in 8 hex characters. The id keeps 12 hex characters of the GUID, because
+        /// Aspire caps resource names at 64 and `servicebus-emulator-` comes first.
+        let newRunId (owner: RunOwner) (startedAt: DateTimeOffset) (runGuid: Guid) =
+            let started = startedAt.ToUnixTimeSeconds().ToString("x8")
+            let runPart = runGuid.ToString("N").Substring(0, 12)
+            $"{owner.ProcessId}-{owner.ProcessScope}-{started}-{runPart}"
 
-        /// Returns the test host that owns a run id, or None for one that doesn't name its owner.
-        let tryOwner (runId: string) =
+        let private runIdPattern = Regex(@"^(\d+)-([0-9a-f]{8})-([0-9a-f]{8})-[0-9a-f]{12}$", RegexOptions.CultureInvariant)
+
+        /// Returns what a run id says about its run, or None for an id that doesn't name its owner and start time.
+        let tryIdentity (runId: string) =
             let runIdMatch = runIdPattern.Match runId
 
             match runIdMatch.Success, Int32.TryParse runIdMatch.Groups[1].Value with
-            | true, (true, processId) -> Some { ProcessScope = runIdMatch.Groups[2].Value; ProcessId = processId }
+            | true, (true, processId) ->
+                Some
+                    {
+                        Owner = { ProcessScope = runIdMatch.Groups[2].Value; ProcessId = processId }
+                        StartedAt = DateTimeOffset.FromUnixTimeSeconds(Convert.ToInt64(runIdMatch.Groups[3].Value, 16))
+                    }
             | _ -> None
 
         /// Returns the run id at the end of a test container's name, or None for any other container.
@@ -521,22 +531,30 @@ module AspireTestHost =
             owner.ProcessScope <> localScope
             || isProcessAlive owner.ProcessId
 
-        /// Reports whether a run's owning test host has exited. A run id that doesn't name its owner, which older test
-        /// code wrote, never counts, so a worktree that hasn't picked up this format keeps its containers.
-        let isOrphaned (mayBeRunning: RunOwner -> bool) (runId: string) =
-            tryOwner runId
-            |> Option.exists (mayBeRunning >> not)
+        /// How long a hosted test run can last. A run older than this counts as finished even when its owner can't be
+        /// checked: one from a WSL boot that has since restarted, or one whose process id the OS has reused.
+        let maxRunAge = TimeSpan.FromDays 1.0
 
-        /// Returns the test containers whose owning test host has exited, which startup removes.
-        let orphanedContainers (mayBeRunning: RunOwner -> bool) (names: string seq) =
+        /// Reports whether a run has finished: it started more than `maxRunAge` before `now`, or its owner has exited.
+        let hasFinished (mayBeRunning: RunOwner -> bool) (now: DateTimeOffset) (run: RunIdentity) =
+            now - run.StartedAt > maxRunAge
+            || not (mayBeRunning run.Owner)
+
+        /// Reports whether a run has finished, so startup can remove what it left. A run id that doesn't name its owner
+        /// and start time, which older test code wrote, never counts, so a worktree that hasn't picked up this format
+        /// keeps its containers.
+        let isOrphaned (hasFinished: RunIdentity -> bool) (runId: string) = tryIdentity runId |> Option.exists hasFinished
+
+        /// Returns the test containers whose run has finished, which startup removes.
+        let orphanedContainers (hasFinished: RunIdentity -> bool) (names: string seq) =
             names
             |> Seq.filter (fun name ->
                 tryRunIdOfContainer name
-                |> Option.exists (isOrphaned mayBeRunning))
+                |> Option.exists (isOrphaned hasFinished))
             |> Seq.toList
 
         /// Reports whether a process is running. A process id the OS has reused counts as running, which leaves an
-        /// orphan in place rather than risk removing a live run's containers.
+        /// orphan in place, rather than risk removing a live run's containers, until it passes `maxRunAge`.
         let isProcessAlive (processId: int) =
             try
                 use proc = Process.GetProcessById processId
@@ -545,19 +563,19 @@ module AspireTestHost =
             | :? ArgumentException -> false
             | _ -> true
 
-        /// Reports whether a run's owner may still be running, judged from this test host.
-        let localOwnerMayBeRunning (owner: RunOwner) = mayBeRunning localProcessScope.Value isProcessAlive owner
+        /// Reports whether a run has finished, judged from this test host now.
+        let localRunHasFinished (run: RunIdentity) = hasFinished (mayBeRunning localProcessScope.Value isProcessAlive) DateTimeOffset.UtcNow run
 
         /// Names this test host as a run's owner.
         let currentOwner () = { ProcessScope = localProcessScope.Value; ProcessId = Environment.ProcessId }
 
         /// Removes orphaned containers and returns why each removal that failed did. Another run's startup may be
         /// removing the same orphan, and an orphan holds nothing this run uses, so a failure is reported, never raised.
-        let removeOrphanedContainersAsync (remove: string -> Task<ProcessResult>) (mayBeRunning: RunOwner -> bool) (names: string seq) =
+        let removeOrphanedContainersAsync (remove: string -> Task<ProcessResult>) (hasFinished: RunIdentity -> bool) (names: string seq) =
             task {
                 let failures = List<string>()
 
-                for name in orphanedContainers mayBeRunning names do
+                for name in orphanedContainers hasFinished names do
                     let! result = remove name
 
                     if result.ExitCode <> Some 0 then
@@ -616,20 +634,20 @@ module AspireTestHost =
             Program.TestRunLogsRoot
         ]
 
-    /// Returns the run folders under the given roots whose owning test host has exited, which startup removes.
-    let internal orphanedRunFolders (mayBeRunning: TestRunResources.RunOwner -> bool) (roots: string list) =
+    /// Returns the run folders under the given roots whose run has finished, which startup removes.
+    let internal orphanedRunFolders (hasFinished: TestRunResources.RunIdentity -> bool) (roots: string list) =
         roots
         |> List.filter Directory.Exists
         |> List.collect (fun root ->
             Directory.GetDirectories root
             |> Array.filter (
                 Path.GetFileName
-                >> TestRunResources.isOrphaned mayBeRunning
+                >> TestRunResources.isOrphaned hasFinished
             )
             |> Array.toList)
 
-    /// At startup, removes the containers and state that test hosts which no longer run left behind. It never touches
-    /// a live run's, so hosted runs from other worktrees keep going.
+    /// At startup, removes the containers and state that finished runs left behind. It never touches a live run's
+    /// younger than `maxRunAge`, so hosted runs from other worktrees keep going.
     let private cleanupOrphanedTestRunsAsync () =
         task {
             if shouldCleanupDocker () then
@@ -638,13 +656,13 @@ module AspireTestHost =
                 let! failures =
                     TestRunResources.removeOrphanedContainersAsync
                         (fun name -> runProcessAsync "docker" $"rm -f {name}" (TimeSpan.FromSeconds(20.0)))
-                        TestRunResources.localOwnerMayBeRunning
+                        TestRunResources.localRunHasFinished
                         names
 
                 failures
                 |> List.iter (fun failure -> Console.WriteLine($"Docker cleanup: left an orphan for a later run. {failure}"))
 
-                orphanedRunFolders TestRunResources.localOwnerMayBeRunning (runFolderRoots ())
+                orphanedRunFolders TestRunResources.localRunHasFinished (runFolderRoots ())
                 |> removeRunFolders
         }
 
@@ -1412,7 +1430,11 @@ module AspireTestHost =
             if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP")) then
                 Environment.SetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP", "1")
 
-            Environment.SetEnvironmentVariable("GRACE_TEST_RUN_ID", TestRunResources.newRunId (TestRunResources.currentOwner ()) (Guid.NewGuid()))
+            Environment.SetEnvironmentVariable(
+                "GRACE_TEST_RUN_ID",
+                TestRunResources.newRunId (TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
+            )
+
             Environment.SetEnvironmentVariable("ASPIRE_RESOURCE_MODE", "Local")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAuthority, "https://auth.grace.test")
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthOidcAudience, "https://api.grace.test")
