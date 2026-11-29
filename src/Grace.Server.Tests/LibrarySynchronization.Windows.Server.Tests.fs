@@ -3805,22 +3805,38 @@ module LibrarySynchronizationWindowsServerTests =
                     [| composedCafe |]
         }
 
-    /// #1133 with #1039: B holds an empty file under the decomposed spelling of a name A syncs. Grace treats the two as
-    /// one name, so the empty file is in the way, as an empty file under the same spelling is: B leaves the incoming file
-    /// unapplied and keeps the empty file. Once the person removes it, the incoming file lands.
-    [<Test>]
-    let ``an empty file under the other spelling keeps an incoming file out`` () =
+    /// #1133: B holds a local entry under the decomposed spelling of a name A syncs, so Grace never makes the second
+    /// spelling itself. B leaves the incoming change unapplied, keeps its entry as it is, and says which entry to rename
+    /// or remove. The entry is an empty file (#1039 keeps it untouched), an empty file named like an incoming folder, or
+    /// an editor's save that lands while B downloads A's file. Once the person resolves it, both copies converge.
+    [<TestCase("empty-file"); TestCase("folder"); TestCase("saved-during-download")>]
+    let ``another local spelling keeps an incoming change out`` (scenario: string) =
         task {
             if not (OperatingSystem.IsWindows()) then
                 Assert.Ignore("Windows filesystem contract.")
 
-            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "nfd-empty-in-the-way"
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync $"nfd-incoming-{scenario}"
             use proxy = createdProxy
-            let emptyB = Path.Combine(copyB, "Library", decomposedCafe + ".txt")
-            let composedB = Path.Combine(copyB, "Library", composedCafe + ".txt")
-            File.WriteAllBytes(emptyB, [||])
-            File.WriteAllText(Path.Combine(copyA, "Library", composedCafe + ".txt"), "notes from A")
+            let folder = scenario = "folder"
+            let name = if folder then "" else ".txt"
+            let localB = Path.Combine(copyB, "Library", decomposedCafe + name)
+            let incomingB = Path.Combine(copyB, "Library", composedCafe + name)
+
+            if folder then
+                let folderA = Path.Combine(copyA, "Library", composedCafe)
+                Directory.CreateDirectory(folderA) |> ignore
+                File.WriteAllText(Path.Combine(folderA, "cover.txt"), "cover from A")
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                ()
+            else
+                File.WriteAllText(Path.Combine(copyA, "Library", composedCafe + ".txt"), "notes from A")
+
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            if scenario = "saved-during-download" then
+                proxy.AfterNextContentRead(fun () -> File.WriteAllText(localB, "saved on B"))
+            else
+                File.WriteAllBytes(localB, [||])
 
             let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
             Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
@@ -3830,22 +3846,60 @@ module LibrarySynchronizationWindowsServerTests =
                     .LastFailure
 
             Assert.That(failure.IsSome, Is.True, stopped.StandardOutput + stopped.StandardError)
-            Assert.That(failure.Value.Message, Does.Contain("preserves excluded empty files"))
-            Assert.That(File.Exists(composedB), Is.False)
-            Assert.That(File.Exists(emptyB), Is.True)
-            Assert.That(FileInfo(emptyB).Length, Is.Zero)
+            let message = failure.Value.Message
+            Assert.That(message.Contains("'cafe' + U+0301", StringComparison.Ordinal), Is.True, message)
+            Assert.That(message.Contains($"incoming '{composedCafe}{name}'", StringComparison.Ordinal), Is.True, message)
+            Assert.That(failure.Value.Path, Is.EqualTo(Some $"Library/{decomposedCafe}{name}"))
+            Assert.That(failure.Value.NextStep, Is.EqualTo(LibrarySynchronization.incomingSpellingNextStep))
 
-            File.Delete(emptyB)
+            // Nothing incoming was written, and B's entry is as it was.
+            Assert.That(
+                File.Exists(incomingB)
+                || Directory.Exists(incomingB),
+                Is.False
+            )
+
+            Assert.That(File.ReadAllText(localB), Is.EqualTo(if scenario = "saved-during-download" then "saved on B" else ""))
+
+            if scenario = "saved-during-download" then
+                // The person keeps the save under another name.
+                File.Move(localB, Path.Combine(copyB, "Library", "kept on B.txt"))
+            else
+                File.Delete(localB)
+
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            do!
-                requireConvergedAsync
-                    proxy.BaseAddress
-                    [| copyA; copyB |]
-                    [|
-                        composedCafe + ".txt", "notes from A"
-                    |]
-                    [||]
+            match scenario with
+            | "folder" ->
+                do!
+                    requireConvergedAsync
+                        proxy.BaseAddress
+                        [| copyA; copyB |]
+                        [|
+                            composedCafe + "/cover.txt", "cover from A"
+                        |]
+                        [| composedCafe |]
+            | "saved-during-download" ->
+                do!
+                    requireConvergedAsync
+                        proxy.BaseAddress
+                        [| copyA; copyB |]
+                        [|
+                            composedCafe + ".txt", "notes from A"
+                            "kept on B.txt", "saved on B"
+                        |]
+                        [||]
+            | _ ->
+                do!
+                    requireConvergedAsync
+                        proxy.BaseAddress
+                        [| copyA; copyB |]
+                        [|
+                            composedCafe + ".txt", "notes from A"
+                        |]
+                        [||]
         }
 
     /// #1133: B's saved edit inside 'café' is waiting to submit when the folder's name turns decomposed on disk, as when a

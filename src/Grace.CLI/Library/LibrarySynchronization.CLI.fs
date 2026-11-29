@@ -751,6 +751,10 @@ module internal LibrarySynchronization =
     /// Next step when a folder holds two spellings of one name, so Grace can't tell which one the person means.
     let internal twoSpellingsNextStep = "Rename or remove one of them. Library sync waits until then and changes neither. Version-control work isn't affected."
 
+    /// Next step when a local entry holds another spelling of a name an incoming change would add.
+    let internal incomingSpellingNextStep =
+        "Rename or remove the local entry. Library sync waits until then and leaves it as it is. Version-control work isn't affected."
+
     /// Next step when Grace can't give an entry its composed spelling, usually because another program has it open.
     let internal composeBlockedNextStep =
         "Close any program that has it open. Grace Watch retries automatically; run 'grace library sync run' to retry now. Version-control work isn't affected."
@@ -896,26 +900,25 @@ module internal LibrarySynchronization =
 
                 if moved then afterRename target
 
-    /// Whether `target`'s folder holds an empty file under another spelling of `target`'s name (#1133). Grace treats the
-    /// two as one name, so that file is in the way of an incoming file just as an empty file at `target` is (#1039).
-    let private emptyFileUnderAnotherSpelling (target: string) =
-        let name = Path.GetFileName(target)
+    /// The entry beside `path` that holds another spelling of its name, if any (#1133): one Windows keeps apart from
+    /// `path` but Grace treats as the same name. A spelling that differs only in case is `path` itself to Windows.
+    let private anotherSpelling (path: string) =
+        let name = Path.GetFileName(path)
         let key = composedSpelling name |> Option.defaultValue name
 
         try
-            DirectoryInfo(Path.GetDirectoryName(target))
-                .EnumerateFiles()
-            |> Seq.exists (fun file ->
-                not (String.Equals(file.Name, name, StringComparison.OrdinalIgnoreCase))
+            DirectoryInfo(Path.GetDirectoryName(path))
+                .EnumerateFileSystemInfos()
+            |> Seq.tryFind (fun entry ->
+                not (String.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase))
                 && String.Equals(
-                    composedSpelling file.Name
-                    |> Option.defaultValue file.Name,
+                    composedSpelling entry.Name
+                    |> Option.defaultValue entry.Name,
                     key,
                     StringComparison.OrdinalIgnoreCase
-                )
-                && file.Length = 0L)
+                ))
         with
-        | :? DirectoryNotFoundException -> false
+        | :? DirectoryNotFoundException -> None
 
     /// What one capture did: whether it recorded new work, and whether it left a decomposed name that turned up after
     /// composing ran for the next capture (#1133). That's a folder or a file with content, which the next capture
@@ -1009,10 +1012,8 @@ module internal LibrarySynchronization =
                         let file = FileInfo(path)
 
                         let besideOtherSpelling () =
-                            composedSpelling (Path.GetFileName(path))
-                            |> Option.exists (fun composed ->
-                                let other = Path.Combine(Path.GetDirectoryName(path), composed)
-                                File.Exists(other) || Directory.Exists(other))
+                            (composedSpelling (Path.GetFileName(path))).IsSome
+                            && (anotherSpelling path).IsSome
 
                         if
                             Directory.Exists(path)
@@ -1453,17 +1454,35 @@ module internal LibrarySynchronization =
                     change.Item.Content
                     |> Option.map contentFingerprint
 
-                /// Preserves excluded empty files both before preparation and immediately before later effects, including
-                /// one under another spelling of the target's name. A removal leaves that one alone, so it may go ahead.
-                let requireNonemptyTarget () =
+                /// Preserves excluded empty files both before preparation and immediately before later effects. Also keeps an
+                /// incoming file or folder out while a local entry holds another spelling of its name, so Grace never makes
+                /// the second spelling itself (#1133); the change stays unapplied and the cursor stays put. A removal adds
+                /// nothing, so it may go ahead.
+                let requireTargetUnobstructed () =
                     if change.Item.ItemKind = ItemKind.File
-                       && ((File.Exists(target)
-                            && FileInfo(target).Length = 0L)
-                           || (change.Item.Tombstone.IsNone
-                               && emptyFileUnderAnotherSpelling target)) then
+                       && File.Exists(target)
+                       && FileInfo(target).Length = 0L then
                         invalidOp "Library synchronization preserves excluded empty files."
 
-                requireNonemptyTarget ()
+                    if change.Item.Tombstone.IsNone then
+                        match anotherSpelling target with
+                        | Some entry ->
+                            let relative (path: string) =
+                                Path
+                                    .GetRelativePath(configuration.RootDirectory, path)
+                                    .Replace('\\', '/')
+
+                            raise (
+                                LibrarySyncFailureException(
+                                    $"'{relative (Path.GetDirectoryName(target))}' already holds {spellOut entry.Name}, another spelling of the incoming {spellOut (Path.GetFileName(target))}. Windows keeps them apart, but Grace treats them as one name, so it won't add the incoming one beside it.",
+                                    Some(relative entry.FullName),
+                                    None,
+                                    incomingSpellingNextStep
+                                )
+                            )
+                        | None -> ()
+
+                requireTargetUnobstructed ()
                 let actual = LibraryFilesystem.fingerprint target
 
                 let retainedSourceObjects = ResizeArray<FileStream>()
@@ -1549,7 +1568,7 @@ module internal LibrarySynchronization =
                     if serialize persisted <> serialize operation then
                         invalidOp "Library exact operation changed before filesystem effects."
 
-                    requireNonemptyTarget ()
+                    requireTargetUnobstructed ()
 
                     let mutable parent = Path.GetDirectoryName(target)
 

@@ -2391,6 +2391,39 @@ module LibraryLocalStateTests =
             Assert.That(File.ReadAllText(composed), Is.EqualTo("composed"))
         }
 
+    /// #1133: two empty files whose names both differ from their composed spelling, 'A' + U+030A and U+212B, are still two
+    /// spellings of 'Å'. When the second appears after composing ran, capture leaves it for the next capture, which stops.
+    [<Test>]
+    let ``two empty spellings that are neither composed are left for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let combining = Path.Combine(library, "A" + string (char 0x030A) + ".txt")
+            let angstrom = Path.Combine(library, string (char 0x212B) + ".txt")
+            File.WriteAllBytes(combining, [||])
+
+            let composeThenEmpty configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllBytes(angstrom, [||])
+
+            let outcome = LibrarySynchronization.captureSavedAfter composeThenEmpty ignore configuration
+            Assert.That(outcome.Captured, Is.False)
+            Assert.That(outcome.LeftForNextCapture, Is.True)
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(combining) && File.Exists(angstrom), Is.True)
+        }
+
     /// #1133: a working copy opened through a junction at its root is refused before any rename, as publication refuses
     /// it, so composing names never renames through it.
     [<Test>]
