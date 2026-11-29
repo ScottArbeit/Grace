@@ -2297,16 +2297,18 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// #1143: B saves `Drafts/notes.txt` while another copy deletes it and renames `Drafts` to `Archive`, in either
-    /// order. B's pull moves the kept save with the folder, and B still finds it by its item: the edit brings the file
-    /// back in `Archive` on both copies, and B captures the one save once. Found in review of PR #1150: with the rename
-    /// first, B stopped on every run with "uncaptured local bytes"; with the delete first, B captured the save twice.
-    [<TestCase(true); TestCase(false)>]
-    let ``an edit made after its file was deleted and its folder renamed brings it back in the renamed folder`` (deleteFirst: bool) =
+    /// order, and in "replaced" also puts a different file at `Archive/notes.txt`. B's pull moves the kept save with
+    /// the folder, and B still finds it there: the edit brings the file back in `Archive` on both copies, beside the
+    /// replacement under the conflict-copy name when there is one, and B captures the one save once. Found in review of
+    /// PR #1150: with the rename first, B stopped on every run with "uncaptured local bytes"; with the delete first, B
+    /// captured the save twice; with a replacement, B stopped on every run when the replacement arrived.
+    [<TestCase("delete-first"); TestCase("rename-first"); TestCase("replaced")>]
+    let ``an edit made after its file was deleted and its folder renamed brings it back in the renamed folder`` (scenario: string) =
         task {
             if not (OperatingSystem.IsWindows()) then
                 Assert.Ignore("Windows filesystem contract.")
 
-            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync (if deleteFirst then "delete-then-rename" else "rename-then-delete")
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync ("folder-renamed-" + scenario)
             use proxy = createdProxy
 
             Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts"))
@@ -2344,17 +2346,39 @@ module LibrarySynchronizationWindowsServerTests =
                     Assert.That(receipt.Change.IsSome, Is.True, serialize receipt)
                 }
 
-            if deleteFirst then
-                let! _ = changeNamespaceAsync repositoryId file true
+            if scenario = "rename-first" then
                 do! renameFolder ()
+                let! _ = changeNamespaceAsync repositoryId file true
+                ()
             else
-                do! renameFolder ()
                 let! _ = changeNamespaceAsync repositoryId file true
+                do! renameFolder ()
+
+            let replaced = scenario = "replaced"
+
+            if replaced then
+                // A pulls both changes, then puts a different file at the renamed path.
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                File.WriteAllText(Path.Combine(copyA, "Library", "Archive", "notes.txt"), "replacement on A")
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
                 ()
 
             File.WriteAllText(Path.Combine(copyB, "Library", "Drafts", "notes.txt"), "saved on B")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let localOnB =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun operation -> operation.Direction = "local")
+
+            // B captured its one save once.
+            Assert.That(localOnB.Length, Is.EqualTo(1))
+
+            let name =
+                if replaced then
+                    Validation.Library.conflictName "notes.txt" localOnB[0].OperationId 0
+                else
+                    "notes.txt"
 
             for copy in [ copyA; copyB ] do
                 let restored =
@@ -2364,8 +2388,12 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.Multiple(
                     Action (fun () ->
                         Assert.That(restored.Tombstone.IsNone, Is.True, copy)
-                        Assert.That(restored.Namespace.Value.Name, Is.EqualTo("notes.txt"), copy)
-                        Assert.That(File.ReadAllText(Path.Combine(copy, "Library", "Archive", "notes.txt")), Is.EqualTo("saved on B"), copy)
+                        Assert.That(restored.Namespace.Value.Name, Is.EqualTo(name), copy)
+                        Assert.That(File.ReadAllText(Path.Combine(copy, "Library", "Archive", name)), Is.EqualTo("saved on B"), copy)
+
+                        if replaced then
+                            Assert.That(File.ReadAllText(Path.Combine(copy, "Library", "Archive", "notes.txt")), Is.EqualTo("replacement on A"), copy)
+
                         Assert.That(Directory.Exists(Path.Combine(copy, "Library", "Drafts")), Is.False, copy)
 
                         Assert.That(
@@ -2376,7 +2404,7 @@ module LibrarySynchronizationWindowsServerTests =
                                     SearchOption.AllDirectories
                                 )
                                 .Length,
-                            Is.EqualTo(1),
+                            Is.EqualTo(if replaced then 2 else 1),
                             copy
                         )
 
@@ -2387,14 +2415,6 @@ module LibrarySynchronizationWindowsServerTests =
                             copy
                         ))
                 )
-
-            // B captured its one save once.
-            Assert.That(
-                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
-                |> Array.filter (fun operation -> operation.Direction = "local")
-                |> Array.length,
-                Is.EqualTo(1)
-            )
         }
 
     /// Proves an empty page and a later interruption between two item completions don't skip accepted changes, because

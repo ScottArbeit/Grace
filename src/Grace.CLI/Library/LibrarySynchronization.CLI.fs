@@ -1121,15 +1121,17 @@ module internal LibrarySynchronization =
                             |> Array.filter (fun operation -> pathsEqual operation.SourcePath relative)
 
                         // A save is found by its item, not only by the path it was captured at, because a folder
-                        // rename moves it. That includes a save kept when its item was deleted (#1143).
+                        // rename moves it. That includes a save kept when its item was deleted (#1143), found through
+                        // the same recovered placement as live items, so a folder move that reached the disk before
+                        // its completion still finds it.
                         let baseHere (materialized: LibraryItemDto) =
                             match prior with
                             | Some prior -> materialized.ItemId = prior.ItemId
                             | None ->
-                                items
+                                pathItems
                                 |> Array.exists (fun item ->
                                     item.ItemId = materialized.ItemId
-                                    && keptPath items item
+                                    && keptPath pathItems item
                                        |> Option.exists (pathsEqual relative))
 
                         (if samePath.Length > 0 then
@@ -1526,14 +1528,21 @@ module internal LibrarySynchronization =
                             |> Seq.iter (fun stream -> stream.Dispose())
                     }
 
-                // A captured save is found by its item as well as by its path, because a folder rename since the
-                // capture moves it (#1143).
+                // A captured save is found where it sits now, as capture finds it: at the path it was captured at, as
+                // a save of the changed item, or as a deleted item's kept save that a folder rename has moved since
+                // (#1143).
                 let savedHere (pending: PendingOperation) path =
                     pending.Direction = "local"
                     && not pending.Terminal
                     && (pathsEqual pending.SourcePath path
                         || pending.MaterializedBase
-                           |> Option.exists (fun item -> item.ItemId = change.Item.ItemId))
+                           |> Option.exists (fun materialized ->
+                               materialized.ItemId = change.Item.ItemId
+                               || items
+                                  |> Array.exists (fun item ->
+                                      item.ItemId = materialized.ItemId
+                                      && keptPath items item
+                                         |> Option.exists (pathsEqual path))))
 
                 let saved =
                     operations
