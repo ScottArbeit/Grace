@@ -2301,8 +2301,11 @@ module LibrarySynchronizationWindowsServerTests =
     /// the folder, and B still finds it there: the edit brings the file back in `Archive` on both copies, beside the
     /// replacement under the conflict-copy name when there is one, and B captures the one save once. Found in review of
     /// PR #1150: with the rename first, B stopped on every run with "uncaptured local bytes"; with the delete first, B
-    /// captured the save twice; with a replacement, B stopped on every run when the replacement arrived.
-    [<TestCase("delete-first"); TestCase("rename-first"); TestCase("replaced")>]
+    /// captured the save twice; with a replacement, B stopped on every run when the replacement arrived. In
+    /// "interrupted", B's folder move reaches the disk but its completion fails, and the next run still finds the save
+    /// in `Archive` instead of capturing it again. In "replacement-deleted", the replacement has B's exact bytes and is
+    /// deleted before B pulls: B removes it as the materialized file it is, so the removal is left for Watch to echo.
+    [<TestCase("delete-first"); TestCase("rename-first"); TestCase("replaced"); TestCase("interrupted"); TestCase("replacement-deleted")>]
     let ``an edit made after its file was deleted and its folder renamed brings it back in the renamed folder`` (scenario: string) =
         task {
             if not (OperatingSystem.IsWindows()) then
@@ -2355,15 +2358,77 @@ module LibrarySynchronizationWindowsServerTests =
                 do! renameFolder ()
 
             let replaced = scenario = "replaced"
+            let replacementDeleted = scenario = "replacement-deleted"
 
-            if replaced then
+            if replaced || replacementDeleted then
                 // A pulls both changes, then puts a different file at the renamed path.
                 let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
-                File.WriteAllText(Path.Combine(copyA, "Library", "Archive", "notes.txt"), "replacement on A")
+                let replacement = Path.Combine(copyA, "Library", "Archive", "notes.txt")
+                File.WriteAllText(replacement, (if replaced then "replacement on A" else "saved on B"))
                 let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
-                ()
+
+                if replacementDeleted then
+                    // Deleted over HTTP, as another copy or a tool would.
+                    let replacementItem =
+                        Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
+                        |> Array.find (fun item ->
+                            item.ItemKind = ItemKind.File
+                            && item.ItemId <> file.ItemId)
+
+                    let! _ = changeNamespaceAsync repositoryId replacementItem true
+                    ()
 
             File.WriteAllText(Path.Combine(copyB, "Library", "Drafts", "notes.txt"), "saved on B")
+
+            if scenario = "interrupted" then
+                // The folder rename's completion fails after its move reached the disk.
+                localSql
+                    copyB
+                    $"CREATE TRIGGER fail_folder_completion BEFORE UPDATE OF item_json ON library_items WHEN NEW.item_id='{folder.ItemId:D}' BEGIN SELECT RAISE(ABORT,'folder completion interrupted'); END;"
+                |> ignore
+
+                let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+                Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0))
+                Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", "Archive", "notes.txt")), Is.EqualTo("saved on B"))
+
+                Assert.That(
+                    (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+                     |> Array.find (fun item -> item.ItemId = folder.ItemId))
+                        .Namespace
+                        .Value
+                        .Name,
+                    Is.EqualTo("Drafts")
+                )
+
+                localSql copyB "DROP TRIGGER fail_folder_completion;"
+                |> ignore
+
+            if replacementDeleted then
+                // B's save lands later at the same path and retires earlier echoes there, so stop before it completes
+                // and read the replacement's removal while its echo still stands.
+                localSql
+                    copyB
+                    $"CREATE TRIGGER fail_restore_completion BEFORE UPDATE OF item_json ON library_items WHEN NEW.item_id='{file.ItemId:D}' AND NEW.item_json LIKE '%%\"Tombstone\": null%%' BEGIN SELECT RAISE(ABORT,'restore completion interrupted'); END;"
+                |> ignore
+
+                let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+                Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0))
+
+                let removal =
+                    Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                    |> Array.find (fun operation ->
+                        operation.Direction = "remote"
+                        && operation.Accepted
+                           |> Option.exists (fun change ->
+                               change.Item.Tombstone.IsSome
+                               && change.Item.ItemId <> file.ItemId))
+
+                Assert.That(removal.Terminal, Is.True)
+                Assert.That(removal.EchoPending, Is.True, "B removed the replacement, so Watch should see that removal as its own.")
+
+                localSql copyB "DROP TRIGGER fail_restore_completion;"
+                |> ignore
+
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
@@ -2373,6 +2438,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             // B captured its one save once.
             Assert.That(localOnB.Length, Is.EqualTo(1))
+
 
             let name =
                 if replaced then

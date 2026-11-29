@@ -1574,8 +1574,10 @@ module internal LibrarySynchronization =
 
                     let echoPending =
                         if change.Item.Tombstone.IsSome then
-                            // A file kept for its captured save isn't removed, so there's no removal to echo.
-                            actual.IsSome && not saved
+                            // A file kept for its captured save isn't removed, so there's no removal to echo. The delete
+                            // keeps only bytes that differ from the materialized ones, so the echo decides the same way.
+                            actual.IsSome
+                            && not (saved && actual <> materialized)
                         elif change.Item.ItemKind = ItemKind.Directory then
                             actual.IsNone || priorPath <> targetRelative
                         else
