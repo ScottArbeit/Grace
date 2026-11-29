@@ -1527,7 +1527,8 @@ module internal LibrarySynchronization =
 
                     let echoPending =
                         if change.Item.Tombstone.IsSome then
-                            actual.IsSome
+                            // A file kept for its captured save isn't removed, so there's no removal to echo.
+                            actual.IsSome && not saved
                         elif change.Item.ItemKind = ItemKind.Directory then
                             actual.IsNone || priorPath <> targetRelative
                         else
@@ -1669,13 +1670,36 @@ module internal LibrarySynchronization =
                     operation <- refreshed
                     revalidate ()
 
+                // #1143: a file an incoming delete would remove, but whose bytes are a captured save that hasn't
+                // applied yet, stays where it is. The delete completes, and the save's own submit brings the item back.
+                let mutable keptSave = None
+
                 if change.Item.Tombstone.IsSome then
                     let materialized =
                         previous
                         |> Option.bind (fun item -> item.Content)
                         |> Option.map contentFingerprint
 
-                    if File.Exists(priorTarget) then
+                    let current =
+                        if File.Exists(priorTarget) then
+                            LibraryFilesystem.fingerprint priorTarget
+                        else
+                            None
+
+                    let captured =
+                        current.IsSome
+                        && current <> materialized
+                        && readOperations configuration.GraceStatusFile configuration.RepositoryId
+                           |> Array.exists (fun pending ->
+                               pending.Direction = "local"
+                               && not pending.Terminal
+                               && pathsEqual pending.SourcePath priorPath
+                               && pending.SourceObject
+                                  |> Option.exists (fun reference -> current = Some(LibraryOperation.fingerprint reference.Content)))
+
+                    if captured then
+                        keptSave <- current
+                    elif File.Exists(priorTarget) then
                         if LibraryFilesystem.fingerprint priorTarget
                            <> materialized then
                             invalidOp "Library deletion would remove locally changed bytes."
@@ -1759,7 +1783,7 @@ module internal LibrarySynchronization =
                 revalidate ()
 
                 let finalExpected =
-                    if change.Item.Tombstone.IsSome then None
+                    if change.Item.Tombstone.IsSome then keptSave
                     elif change.Item.ItemKind = ItemKind.Directory then Some "directory"
                     else expectedContent
 

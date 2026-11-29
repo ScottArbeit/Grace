@@ -311,6 +311,186 @@ module LibraryAdmissionHttpTests =
             Assert.That(body, Does.Contain("capacity"))
         }
 
+    /// Uploads new bytes for a file and returns the edit request, claiming the given content as its base, so a test can
+    /// submit it more than once.
+    let private updateContentRequest repository (item: LibraryItemDto) (baseItem: LibraryItemDto) (text: string) =
+        task {
+            let operation = Guid.NewGuid()
+            let! prepared = prepare repository operation (Encoding.UTF8.GetBytes text)
+
+            return
+                Parameters.Library.SubmitLibraryChangeParameters(
+                    OperationId = operation,
+                    ChangeKind = ChangeKind.UpdateContent,
+                    ItemKind = ItemKind.File,
+                    ItemId = Nullable item.ItemId,
+                    UploadSessionId = Nullable prepared.UploadSessionId,
+                    ContentPrecondition =
+                        Some
+                            {
+                                ItemId = item.ItemId
+                                ExpectedContentVersionId = baseItem.Content.Value.ContentVersionId
+                                ExpectedContentRevision = baseItem.ContentRevision.Value
+                            }
+                )
+        }
+
+    /// Deletes an item at its current placement and content, and returns the receipt.
+    let private delete repository (item: LibraryItemDto) =
+        Parameters.Library.SubmitLibraryChangeParameters(
+            OperationId = Guid.NewGuid(),
+            ChangeKind = ChangeKind.Delete,
+            ItemKind = item.ItemKind,
+            ItemId = Nullable item.ItemId,
+            NamespacePrecondition = Some(placementOf item),
+            ContentPrecondition =
+                (item.Content
+                 |> Option.map (fun content ->
+                     { ItemId = item.ItemId; ExpectedContentVersionId = content.ContentVersionId; ExpectedContentRevision = item.ContentRevision.Value }))
+        )
+        |> submit repository
+
+    /// #1143: an edit of a deleted file wins over the delete. The deleted item itself comes back at its name with the
+    /// edit's bytes, whatever the edit's base, and adds no record, so it's accepted at the record limit. Resubmitting it
+    /// returns the same receipt, and the restored item is edited and deleted like any other.
+    [<Test>]
+    let ``an edit of a deleted file brings the same item back`` () =
+        task {
+            let repository = Guid.NewGuid().ToString("D")
+            let repositoryId = Guid.Parse repository
+            let! catalog = libraryRepository repository "Shared"
+            let! created = createFile repository catalog (rootParent "Shared") "notes.txt" "alpha"
+            let original = acceptedItem created
+            let! edited = updateContent repository catalog original original "beta"
+            let edited = acceptedItem edited
+            let! deleted = delete repository edited
+            acceptedItem deleted |> ignore
+
+            let! _ =
+                LibraryActorSnapshots.rewriteFrom<LibraryControlDocument>
+                    HostState.Value
+                    "grace-library-control"
+                    "Grace.Library.Control.v2"
+                    (fun control -> control.Catalog.RepositoryId = repositoryId)
+                    (fun control ->
+                        { control with
+                            ItemRecordCount = Grace.Actors.LibraryDecision.MaximumRecordCount
+                            SlotRecordCount = Grace.Actors.LibraryDecision.MaximumRecordCount
+                        })
+                    "Library control at record capacity"
+
+            // The edit's base is the version before "beta", which the delete already threw away.
+            let! request = updateContentRequest repository original original "gamma"
+            let! restored = submit repository request
+            let! resubmitted = submit repository request
+            let item = acceptedItem restored
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(restored.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
+                    Assert.That(restored.Change.Value.Conflict, Is.EqualTo(None: LibraryConflictProvenanceDto option))
+                    Assert.That(item.ItemId, Is.EqualTo original.ItemId)
+                    Assert.That(item.Tombstone, Is.EqualTo(None: LibraryTombstoneDto option))
+                    Assert.That(item.Namespace.Value.Parent, Is.EqualTo original.Namespace.Value.Parent)
+                    Assert.That(item.Namespace.Value.Name, Is.EqualTo "notes.txt")
+                    Assert.That(item.Namespace.Value.NamespaceVersion, Is.Not.EqualTo original.Namespace.Value.NamespaceVersion)
+                    Assert.That(item.Content.Value.Size, Is.EqualTo 5L)
+                    Assert.That(item.ContentRevision, Is.EqualTo(Some item.LastChangeCursor))
+                    Assert.That(resubmitted, Is.EqualTo restored))
+            )
+
+            let! again = updateContent repository catalog item item "delta"
+            let again = acceptedItem again
+            Assert.That(again.ItemId, Is.EqualTo original.ItemId, "An edit based on the restored item is an edit of it.")
+            Assert.That(again.Namespace, Is.EqualTo item.Namespace)
+            let! deletedAgain = delete repository again
+            Assert.That((acceptedItem deletedAgain).Tombstone.IsSome, Is.True)
+        }
+
+    /// #1143: when another item took a deleted file's name, an edit of the deleted file still brings it back, beside the
+    /// other item under the conflict-copy name named by the edit's operation. Here that first name is taken too, so it
+    /// lands at the next attempt. A conflict-copy path over 1,024 bytes is rejected.
+    [<Test>]
+    let ``an edit of a deleted file whose name was taken comes back beside it`` () =
+        task {
+            let repository = Guid.NewGuid().ToString("D")
+            let! catalog = libraryRepository repository "Shared"
+            let root = rootParent "Shared"
+            let! created = createFile repository catalog root "notes.txt" "alpha"
+            let original = acceptedItem created
+            let! deleted = delete repository original
+            acceptedItem deleted |> ignore
+            let! other = createFile repository catalog root "notes.txt" "other"
+            let other = acceptedItem other
+            let! request = updateContentRequest repository original original "restored"
+            let! taken = createDirectory repository catalog root (Validation.Library.conflictName "notes.txt" request.OperationId 0)
+            acceptedItem taken |> ignore
+
+            let! restored = submit repository request
+            let! resubmitted = submit repository request
+            let item = restored.Change.Value.Item
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(restored.Outcome, Is.EqualTo OutcomeKind.ConflictCopy)
+                    Assert.That(restored.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
+                    Assert.That(item.ItemId, Is.EqualTo original.ItemId)
+                    Assert.That(item.Tombstone, Is.EqualTo(None: LibraryTombstoneDto option))
+                    Assert.That(item.Namespace.Value.Parent, Is.EqualTo root)
+                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Validation.Library.conflictName "notes.txt" request.OperationId 1))
+
+                    Assert.That(
+                        restored.Change.Value.Conflict,
+                        Is.EqualTo(Some { OriginalItemId = other.ItemId; BaseContentVersionId = None; BaseContentRevision = None })
+                    )
+
+                    Assert.That(resubmitted, Is.EqualTo restored))
+            )
+
+            // The item at the name is untouched: an edit based on it is still an edit.
+            let! otherEdited = updateContent repository catalog other other "other, edited"
+            Assert.That((acceptedItem otherEdited).ItemId, Is.EqualTo other.ItemId)
+
+            // The original name fits at 1,009 bytes; its conflict name doesn't.
+            let longRepository = Guid.NewGuid().ToString("D")
+            let! longCatalog = libraryRepository longRepository longRoot
+            let longName = String.replicate 121 "o" + ".txt"
+            let! longCreated = createFile longRepository longCatalog (rootParent longRoot) longName "base"
+            let longOriginal = acceptedItem longCreated
+            let! longDeleted = delete longRepository longOriginal
+            acceptedItem longDeleted |> ignore
+            let! longOther = createFile longRepository longCatalog (rootParent longRoot) longName "other"
+            acceptedItem longOther |> ignore
+            let! tooLong = updateContent longRepository longCatalog longOriginal longOriginal "restored"
+            Assert.That(tooLong.ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
+        }
+
+    /// An edit of a deleted file whose folder was deleted too stays rejected with itemTombstoned, as a receipt, until
+    /// #1144 brings folders back. Holds on main, which rejects every edit of a deleted item; this guards that reading
+    /// the deleted file's parent doesn't turn it into an error.
+    [<Test>]
+    let ``an edit of a deleted file whose folder was deleted too is rejected`` () =
+        task {
+            let repository = Guid.NewGuid().ToString("D")
+            let! catalog = libraryRepository repository "Shared"
+            let! folder = createDirectory repository catalog (rootParent "Shared") "Docs"
+            let folder = acceptedItem folder
+            let! created = createFile repository catalog (itemParent folder.ItemId) "notes.txt" "alpha"
+            let original = acceptedItem created
+            let! deletedFile = delete repository original
+            acceptedItem deletedFile |> ignore
+            let! deletedFolder = delete repository folder
+            acceptedItem deletedFolder |> ignore
+
+            let! edited = updateContent repository catalog original original "edited offline"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(edited.Outcome, Is.EqualTo OutcomeKind.Rejected)
+                    Assert.That(edited.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned)))
+            )
+        }
+
     /// Removing a Library is refused while any live item is under its root, and allowed once only tombstones remain.
     [<Test>]
     let ``removing a Library needs every item under it deleted`` () =
