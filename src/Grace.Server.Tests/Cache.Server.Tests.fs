@@ -79,14 +79,12 @@ type CacheServerIntegrationTests() =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), response.Content.ReadAsStringAsync().Result)
         }
 
-    /// Reserves a local TCP port for the disposable Cache process.
-    let reservePort () =
-        use listener = new TcpListener(IPAddress.Loopback, 0)
-        listener.Start()
-        (listener.LocalEndpoint :?> IPEndPoint).Port
+    /// Names the file where a disposable Cache process records the address it bound.
+    let cacheAddressFile root = Path.Combine(root, "cache.address")
 
-    /// Starts one disposable Cache process pointed at the Aspire-hosted Grace Server.
-    let startCache root port =
+    /// Starts one disposable Cache process on port 0, so the OS picks its port at bind time, pointed at the
+    /// Aspire-hosted Grace Server.
+    let startCache root =
         let assembly = typeof<Grace.Cache.Program>.Assembly.Location
         let info = ProcessStartInfo("dotnet", $"\"{assembly}\"")
         info.UseShellExecute <- false
@@ -96,8 +94,33 @@ type CacheServerIntegrationTests() =
         info.Environment[ "Cache__DatabasePath" ] <- Path.Combine(root, "cache.db")
         info.Environment[ "Cache__ManagedRoot" ] <- Path.Combine(root, "managed")
         info.Environment[ "GRACE_SERVER_URI" ] <- graceServerBaseAddress
-        info.Environment[ "ASPNETCORE_URLS" ] <- $"http://127.0.0.1:{port}"
+        info.Environment[ "ASPNETCORE_URLS" ] <- "http://127.0.0.1:0"
+
+        info.Environment[
+            Constants.EnvironmentVariables.GraceListenAddressFile
+        ] <- cacheAddressFile root
+
         Process.Start(info)
+
+    /// Points the client at the address the Cache process recorded once it bound, and fails if the process exits first.
+    let useRecordedCacheAddress root (cache: Process) (client: HttpClient) =
+        task {
+            let addressFile = cacheAddressFile root
+            let mutable address = tryReadListenAddress addressFile
+            let mutable attempts = 0
+
+            while address.IsNone && attempts < 600 do
+                if cache.HasExited then
+                    failwith $"Grace Cache exited with code {cache.ExitCode} before it recorded the address it bound."
+
+                attempts <- attempts + 1
+                do! Task.Delay(100)
+                address <- tryReadListenAddress addressFile
+
+            match address with
+            | Some uri -> client.BaseAddress <- uri
+            | None -> failwith "Grace Cache did not record the address it bound within 60 seconds."
+        }
 
     /// Waits until the Cache public-key route is reachable.
     let waitForCache (client: HttpClient) =
@@ -166,12 +189,12 @@ type CacheServerIntegrationTests() =
 
             let root = Path.Combine(Path.GetTempPath(), "grace-cache-server-tests", Guid.NewGuid().ToString("N"))
             Directory.CreateDirectory(root) |> ignore
-            let port = reservePort ()
-            use cache = startCache root port
-            use cacheClient = new HttpClient(BaseAddress = Uri($"http://127.0.0.1:{port}"))
+            use cache = startCache root
+            use cacheClient = new HttpClient()
             use caller = createCallerClient callerId
 
             try
+                do! useRecordedCacheAddress root cache cacheClient
                 do! waitForCache cacheClient
                 let artifactPath = $"/repositories/{repositoryId}/directory-version-zips/{directoryVersion.DirectoryVersionId}"
                 let! publicKey = cacheClient.GetFromJsonAsync<P256PublicJwk>("/fill-public-key", Constants.JsonSerializerOptions)
@@ -344,11 +367,11 @@ type CacheServerIntegrationTests() =
             let gatePort, listener = AspireTestHost.getDescriptionClearPreAppendTestGate ()
             let cacheRoot = Path.Combine(Path.GetTempPath(), "grace-cache-late-revoke-tests", Guid.NewGuid().ToString("N"))
             Directory.CreateDirectory(cacheRoot) |> ignore
-            let cachePort = reservePort ()
-            use cache = startCache cacheRoot cachePort
-            use cacheClient = new HttpClient(BaseAddress = Uri($"http://127.0.0.1:{cachePort}"))
+            use cache = startCache cacheRoot
+            use cacheClient = new HttpClient()
 
             try
+                do! useRecordedCacheAddress cacheRoot cache cacheClient
                 do! waitForCache cacheClient
                 let artifactPath = $"/repositories/{repositoryId}/directory-version-zips/{rootDirectory.DirectoryVersionId}"
                 use initialMissRequest = new HttpRequestMessage(HttpMethod.Get, artifactPath)

@@ -269,6 +269,11 @@ module Constants =
         [<Literal>]
         let GraceServerUri = "GRACE_SERVER_URI"
 
+        /// The environment variable naming a file where Grace.Server or Grace.Cache records the HTTP addresses it bound
+        /// once it starts. Hosted tests set it so the process can bind port 0 and still be reached.
+        [<Literal>]
+        let GraceListenAddressFile = "GRACE_LISTEN_ADDRESS_FILE"
+
         /// The environment variable that contains a Grace personal access token
         /// for non-interactive authentication.
         [<Literal>]

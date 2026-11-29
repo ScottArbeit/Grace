@@ -8,6 +8,7 @@ using Grace.Shared;
 using static Grace.Shared.Utilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.FSharp.Core;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -59,6 +60,19 @@ public partial class Program
 
     /// <summary>Holds one test run's Grace.Server logs, so its failure diagnostics read its own newest log.</summary>
     internal static string GetTestRunLogDirectory(string runId) => Path.Combine(TestRunLogsRoot, runId);
+
+    /// <summary>Names the file where a test run's Grace.Server records the address it bound.</summary>
+    internal static string GetGraceServerListenAddressFile(string runId) =>
+        Path.Combine(GetTestRunStateRoot(runId), "grace-server.address");
+
+    /// <summary>Gives a test run's Grace.Server port 0 at its first launch, and the port that launch bound at every
+    /// later launch, so a restart keeps the address the test host already uses.</summary>
+    internal static string GetGraceServerTestListenUrl(string listenAddressFile)
+    {
+        var recorded = Shared::Grace.Shared.Utilities.tryReadListenAddress(listenAddressFile);
+        var port = FSharpOption<Uri>.get_IsSome(recorded) ? recorded.Value.Port : 0;
+        return "http://127.0.0.1:" + port;
+    }
 
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
@@ -144,16 +158,22 @@ public partial class Program
                 Directory.CreateDirectory(stateRoot);
                 Directory.CreateDirectory(logDirectory);
 
-                var cacheTargetPort = GetAvailableTcpPort();
-                var cacheUrl = "http://127.0.0.1:" + cacheTargetPort;
-                var graceCache = builder.AddDotnetProject("grace-cache", "..\\Grace.Cache\\Grace.Cache.fsproj")
-                    .WithEnvironment("ASPNETCORE_URLS", cacheUrl)
-                    .WithHttpEndpoint(targetPort: cacheTargetPort, name: "http");
-                var forwardedCacheKeys = new List<string>();
-                AddOptionalEnvironment(graceCache, configuration, "Cache__DatabasePath", forwardedCacheKeys);
-                AddOptionalEnvironment(graceCache, configuration, "Cache__ManagedRoot", forwardedCacheKeys);
-                AddOptionalEnvironment(graceCache, configuration, "GRACE_CACHE_MAX_CONCURRENT_FILLS", forwardedCacheKeys);
-                LogForwardedSettings("Grace.Cache local settings", forwardedCacheKeys);
+                // The hosted test harness doesn't host Grace.Cache: it supplies no Cache__DatabasePath, so the cache would
+                // exit at startup, and the tests that need a cache start their own.
+                IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource>? graceCache = null;
+                if (testRunId is null)
+                {
+                    var cacheTargetPort = GetAvailableTcpPort();
+                    var cacheUrl = "http://127.0.0.1:" + cacheTargetPort;
+                    graceCache = builder.AddDotnetProject("grace-cache", "..\\Grace.Cache\\Grace.Cache.fsproj")
+                        .WithEnvironment("ASPNETCORE_URLS", cacheUrl)
+                        .WithHttpEndpoint(targetPort: cacheTargetPort, name: "http");
+                    var forwardedCacheKeys = new List<string>();
+                    AddOptionalEnvironment(graceCache, configuration, "Cache__DatabasePath", forwardedCacheKeys);
+                    AddOptionalEnvironment(graceCache, configuration, "Cache__ManagedRoot", forwardedCacheKeys);
+                    AddOptionalEnvironment(graceCache, configuration, "GRACE_CACHE_MAX_CONCURRENT_FILLS", forwardedCacheKeys);
+                    LogForwardedSettings("Grace.Cache local settings", forwardedCacheKeys);
+                }
 
                 // These get set in both Local and Azure-debug runs.
                 var orleansClusterId = configuration[getConfigKey(EnvironmentVariables.OrleansClusterId)] ?? "local";
@@ -182,7 +202,7 @@ public partial class Program
                     .AsHttp2Service()
                     .WithOtlpExporter();
 
-                graceCache
+                graceCache?
                     .WithReference(graceServer)
                     .WithEnvironment("GRACE_SERVER_URI", graceServer.GetEndpoint("http"));
 
@@ -202,7 +222,21 @@ public partial class Program
                     forwardedAuthKeys);
                 LogForwardedSettings("Grace.Server auth settings", forwardedAuthKeys);
 
-                if (isTestRun && !useFixedTestPorts)
+                if (testRunId is not null && !useFixedTestPorts)
+                {
+                    // Grace.Server binds port 0, so the OS picks the port at bind time and nothing can take it first.
+                    // It records the port it bound for the test host, and a restart binds that same port again so
+                    // the test host's address stays valid. Aspire's proxy needs the port up front, so there's no
+                    // Aspire endpoint here.
+                    var listenAddressFile = GetGraceServerListenAddressFile(testRunId);
+                    graceServer
+                        .WithEnvironment(EnvironmentVariables.GraceListenAddressFile, listenAddressFile)
+                        .WithEnvironment(context =>
+                        {
+                            context.EnvironmentVariables["ASPNETCORE_URLS"] = GetGraceServerTestListenUrl(listenAddressFile);
+                        });
+                }
+                else if (isTestRun && !useFixedTestPorts)
                 {
                     var graceTargetPort = GetAvailableTcpPort();
 

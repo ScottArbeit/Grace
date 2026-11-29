@@ -8,6 +8,8 @@ open Grace.Shared.Parameters.Cache
 open Grace.Types.ArtifactGrant
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
+open Microsoft.AspNetCore.Hosting.Server
+open Microsoft.AspNetCore.Hosting.Server.Features
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 
@@ -100,6 +102,23 @@ module Host =
         let artifacts = CacheArtifactStore.create store managedRoot
         let processKey = CacheProcessKey.Create()
         let app = builder.Build()
+
+        // A Cache started on port 0 records the port it bound, so whoever started it can reach it.
+        match builder.Configuration[Grace.Shared.Constants.EnvironmentVariables.GraceListenAddressFile] with
+        | path when not (String.IsNullOrWhiteSpace path) ->
+            app.Lifetime.ApplicationStarted.Register (fun () ->
+                let addresses =
+                    app
+                        .Services
+                        .GetRequiredService<IServer>()
+                        .Features
+                        .Get<IServerAddressesFeature>()
+                        .Addresses
+
+                Grace.Shared.Utilities.writeListenAddressFile path addresses)
+            |> ignore
+        | _ -> ()
+
         let httpClient = app.Services.GetRequiredService<HttpClient>()
         let grantValidator = new CacheArtifactGrantValidator(serverUri, httpClient, Func<DateTimeOffset>(fun () -> DateTimeOffset.UtcNow))
         let coordinator = new CacheFillCoordinator(artifacts, processKey, serverUri, httpClient, maxConcurrentFills)

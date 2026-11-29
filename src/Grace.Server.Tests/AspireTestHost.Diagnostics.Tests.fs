@@ -382,6 +382,28 @@ type TestRunIsolationTests() =
                     (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
             |> Map.ofSeq)
 
+    /// Returns each Grace.Server and Grace.Cache resource's endpoints as (name, target port), by resource name.
+    let serverAndCacheEndpointsAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.filter (fun resource ->
+                resource.Name = "grace-server"
+                || resource.Name = "grace-cache")
+            |> Seq.map (fun resource ->
+                resource.Name,
+                resource.Annotations.OfType<EndpointAnnotation>()
+                |> Seq.map (fun endpoint -> endpoint.Name, (if endpoint.TargetPort.HasValue then Some endpoint.TargetPort.Value else None))
+                |> Seq.sortBy fst
+                |> Seq.toList)
+            |> Map.ofSeq)
+
+    /// The endpoints DebugLocal gives Grace.Server: http on 5000 and https on 5001.
+    let graceServerDebugLocalEndpoints =
+        [
+            "http", Some 5000
+            "https", Some 5001
+        ]
+
     /// Returns the host folder bound to Azurite's /data.
     let azuriteDataFolderAsync (environment: (string * string) list) =
         readAppHostModelAsync environment (fun builder ->
@@ -611,6 +633,86 @@ type TestRunIsolationTests() =
 
             Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
         }
+
+    /// A hosted test run hands Grace.Server no port: it has no Aspire endpoint, whose proxy would need a port chosen
+    /// before Grace.Server starts, and the run hosts no Grace.Cache.
+    [<Test>]
+    member _.TestRunGivesGraceServerNoPortChosenAheadOfBinding() =
+        task {
+            let! model =
+                serverAndCacheEndpointsAsync [ "GRACE_TESTING", "1"
+                                               "GRACE_TEST_RUN_ID", liveRunId
+                                               "GRACE_TEST_FIXED_PORTS", null
+                                               "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            let noEndpoints: (string * int option) list = []
+            Assert.That(model, Is.EqualTo(Map.ofList [ "grace-server", noEndpoints ]))
+        }
+
+    /// GRACE_TEST_FIXED_PORTS keeps Grace.Server on DebugLocal's ports for a test run started by hand.
+    [<Test>]
+    member _.FixedTestPortsKeepGraceServerOnTheDebugLocalPorts() =
+        task {
+            let! model =
+                serverAndCacheEndpointsAsync [ "GRACE_TESTING", "1"
+                                               "GRACE_TEST_RUN_ID", liveRunId
+                                               "GRACE_TEST_FIXED_PORTS", "1"
+                                               "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(model, Is.EqualTo(Map.ofList [ "grace-server", graceServerDebugLocalEndpoints ]))
+        }
+
+    /// The DebugLocal profile keeps Grace.Server on ports 5000 and 5001 and hosts Grace.Cache with an http port.
+    [<Test>]
+    member _.DebugLocalKeepsGraceServerAndCachePorts() =
+        task {
+            let! model = serverAndCacheEndpointsAsync debugLocalProfile
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(model["grace-server"], Is.EqualTo(graceServerDebugLocalEndpoints))
+
+                    Assert.That(
+                        model["grace-cache"]
+                        |> List.exists (fun (name, targetPort) -> name = "http" && targetPort.IsSome),
+                        Is.True
+                    ))
+            )
+        }
+
+    /// A test run's Grace.Server asks for port 0 until it records the port it bound, and then asks for that port again,
+    /// so a restart keeps the address the test host uses.
+    [<Test>]
+    member _.TestRunGraceServerBindsPortZeroThenKeepsItsPort() =
+        let folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-listen-address-{Guid.NewGuid():N}")
+        let addressFile = System.IO.Path.Combine(folder, "grace-server.address")
+
+        try
+            let firstLaunch = Program.GetGraceServerTestListenUrl addressFile
+
+            Utilities.writeListenAddressFile
+                addressFile
+                [
+                    "https://127.0.0.1:44321"
+                    "http://127.0.0.1:54321"
+                ]
+
+            let restart = Program.GetGraceServerTestListenUrl addressFile
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(firstLaunch, Is.EqualTo("http://127.0.0.1:0"))
+                    Assert.That(restart, Is.EqualTo("http://127.0.0.1:54321"))
+                    Assert.That(Utilities.tryReadListenAddress addressFile, Is.EqualTo(Some(Uri("http://127.0.0.1:54321"))))
+
+                    Assert.That(
+                        Program.GetGraceServerListenAddressFile liveRunId,
+                        Is.EqualTo(System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "grace-server.address"))
+                    ))
+            )
+        finally
+            if System.IO.Directory.Exists folder then
+                System.IO.Directory.Delete(folder, true)
 
     /// The DebugLocal profile reuses one Azurite data folder across launches, so a restart keeps its blobs.
     [<Test>]

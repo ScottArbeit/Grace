@@ -134,6 +134,34 @@ module Utilities =
     /// Converts an environment variable name to a key used to look up the value in IConfiguration.
     let getConfigKey (environmentVariableName: string) = environmentVariableName.Replace("__", ":")
 
+    /// Records the HTTP addresses a started process bound, one per line, for whoever started it on port 0.
+    /// Side effect: creates the file's folder and replaces the file through a temporary sibling, so a reader never sees
+    /// a partial write.
+    let writeListenAddressFile (path: string) (addresses: string seq) =
+        let fullPath = Path.GetFullPath(path)
+
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath))
+        |> ignore
+
+        let temporaryPath = $"{fullPath}.{Guid.NewGuid():N}.tmp"
+        File.WriteAllLines(temporaryPath, addresses)
+        File.Move(temporaryPath, fullPath, true)
+
+    /// Reads the first http address recorded by writeListenAddressFile, or None while nothing is recorded yet.
+    let tryReadListenAddress (path: string) =
+        try
+            if File.Exists path then
+                File.ReadAllLines path
+                |> Array.tryPick (fun line ->
+                    match Uri.TryCreate(line.Trim(), UriKind.Absolute) with
+                    | true, uri when uri.Scheme = Uri.UriSchemeHttp -> Some uri
+                    | _ -> None)
+            else
+                None
+        with
+        // Windows can refuse a read while the writer replaces the file; callers read again.
+        | :? IOException -> None
+
     /// Gets the elapsed time since the start time, in milliseconds, right-aligned in a string of not less than 7 characters.
     ///
     /// If the duration is less than 7 characters, it is padded with spaces.

@@ -26,6 +26,9 @@ The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaul
 
 - `GRACE_TESTING`: enables test mode in Aspire and local TestAuth paths.
 - `GRACE_TEST_CLEANUP`: set to `1` or `true` to enable cleanup in server tests.
+- `GRACE_LISTEN_ADDRESS_FILE`: a file where `Grace.Server` or `Grace.Cache` writes the HTTP addresses it bound, one
+  per line, once it starts. Hosted test runs start `Grace.Server`, and their own `Grace.Cache` processes, on port `0`
+  and read the port back from this file, so no other process can take the port between choosing it and binding it.
 
 ## Auth Forwarding In Aspire
 
