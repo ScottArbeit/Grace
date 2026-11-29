@@ -361,7 +361,11 @@ type RepositoryScopeAspireTests() =
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- listedOrganization
             parameters.CorrelationId <- generateCorrelationId ()
-            let! status, body = postAsync Client "/organization/listRepositories" parameters parameters.CorrelationId
+            // This route writes its answer and then a second body after it, and the server closes that connection. A
+            // client of its own keeps the shared client from sending its next request on the closed connection.
+            use listingClient = new HttpClient(BaseAddress = Client.BaseAddress)
+            listingClient.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+            let! status, body = postAsync listingClient "/organization/listRepositories" parameters parameters.CorrelationId
             Assert.That(status, Is.EqualTo HttpStatusCode.OK, body)
 
             use document = JsonDocument.Parse body
