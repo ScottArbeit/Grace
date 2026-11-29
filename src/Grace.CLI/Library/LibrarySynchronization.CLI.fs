@@ -179,6 +179,27 @@ module internal LibrarySynchronization =
 
         parentPath items ns.Parent + "/" + ns.Name
 
+    /// Resolves a parent's current path, or None when a folder on the way isn't live on this copy.
+    let rec private tryParentPath (items: LibraryItemDto array) (parent: LibraryParentDto) =
+        match parent.Kind, parent.LibraryPath, parent.ItemId with
+        | "root", Some path, None -> Some path
+        | "item", None, Some id ->
+            items
+            |> Array.tryFind (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+            |> Option.bind (fun item -> item.Namespace)
+            |> Option.bind (fun ns ->
+                tryParentPath items ns.Parent
+                |> Option.map (fun path -> path + "/" + ns.Name))
+        | _ -> None
+
+    /// #1143: where a deleted item's kept save sits now. A delete leaves a captured save's file in place, and a later
+    /// rename of its folder moves it, so it's the item's last name under its parent's current path.
+    let private keptPath items (item: LibraryItemDto) =
+        item.Tombstone
+        |> Option.bind (fun tombstone ->
+            tryParentPath items tombstone.LastNamespace.Parent
+            |> Option.map (fun path -> path + "/" + tombstone.LastNamespace.Name))
+
     /// Captures the exact materialized item and parent chain used to choose an effect.
     let private ancestry (items: LibraryItemDto array) (item: LibraryItemDto) =
         /// Retains every materialized parent whose namespace determines the target path.
@@ -1099,15 +1120,25 @@ module internal LibrarySynchronization =
                             pending
                             |> Array.filter (fun operation -> pathsEqual operation.SourcePath relative)
 
+                        // A save is found by its item, not only by the path it was captured at, because a folder
+                        // rename moves it. That includes a save kept when its item was deleted (#1143).
+                        let baseHere (materialized: LibraryItemDto) =
+                            match prior with
+                            | Some prior -> materialized.ItemId = prior.ItemId
+                            | None ->
+                                items
+                                |> Array.exists (fun item ->
+                                    item.ItemId = materialized.ItemId
+                                    && keptPath items item
+                                       |> Option.exists (pathsEqual relative))
+
                         (if samePath.Length > 0 then
                              samePath
                          else
                              pending
                              |> Array.filter (fun operation ->
-                                 prior
-                                 |> Option.exists (fun prior ->
-                                     operation.MaterializedBase
-                                     |> Option.exists (fun item -> item.ItemId = prior.ItemId))))
+                                 operation.MaterializedBase
+                                 |> Option.exists baseHere))
                         |> Array.tryLast
                         |> Option.exists (fun operation ->
                             (operation.SourceObject
@@ -1495,12 +1526,19 @@ module internal LibrarySynchronization =
                             |> Seq.iter (fun stream -> stream.Dispose())
                     }
 
+                // A captured save is found by its item as well as by its path, because a folder rename since the
+                // capture moves it (#1143).
+                let savedHere (pending: PendingOperation) path =
+                    pending.Direction = "local"
+                    && not pending.Terminal
+                    && (pathsEqual pending.SourcePath path
+                        || pending.MaterializedBase
+                           |> Option.exists (fun item -> item.ItemId = change.Item.ItemId))
+
                 let saved =
                     operations
                     |> Array.exists (fun pending ->
-                        pending.Direction = "local"
-                        && not pending.Terminal
-                        && pathsEqual pending.SourcePath targetRelative
+                        savedHere pending targetRelative
                         && pending.SourceObject
                            |> Option.exists (fun reference ->
                                if actual = Some(LibraryOperation.fingerprint reference.Content) then
@@ -1691,9 +1729,7 @@ module internal LibrarySynchronization =
                         && current <> materialized
                         && readOperations configuration.GraceStatusFile configuration.RepositoryId
                            |> Array.exists (fun pending ->
-                               pending.Direction = "local"
-                               && not pending.Terminal
-                               && pathsEqual pending.SourcePath priorPath
+                               savedHere pending priorPath
                                && pending.SourceObject
                                   |> Option.exists (fun reference -> current = Some(LibraryOperation.fingerprint reference.Content)))
 

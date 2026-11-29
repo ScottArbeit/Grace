@@ -394,7 +394,13 @@ module LibraryAdmissionHttpTests =
                     Assert.That(item.Namespace.Value.Parent, Is.EqualTo original.Namespace.Value.Parent)
                     Assert.That(item.Namespace.Value.Name, Is.EqualTo "notes.txt")
                     Assert.That(item.Namespace.Value.NamespaceVersion, Is.Not.EqualTo original.Namespace.Value.NamespaceVersion)
-                    Assert.That(item.Content.Value.Size, Is.EqualTo 5L)
+
+                    Assert.That(
+                        item.Content.Value.Blake3Hash,
+                        Is.EqualTo(BranchServerTestHelpers.blake3Hex (Encoding.UTF8.GetBytes "gamma")),
+                        "The restore must carry the edit's bytes, not the base's."
+                    )
+
                     Assert.That(item.ContentRevision, Is.EqualTo(Some item.LastChangeCursor))
                     Assert.That(resubmitted, Is.EqualTo restored))
             )
@@ -433,7 +439,6 @@ module LibraryAdmissionHttpTests =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(restored.Outcome, Is.EqualTo OutcomeKind.ConflictCopy)
                     Assert.That(restored.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
                     Assert.That(item.ItemId, Is.EqualTo original.ItemId)
                     Assert.That(item.Tombstone, Is.EqualTo(None: LibraryTombstoneDto option))

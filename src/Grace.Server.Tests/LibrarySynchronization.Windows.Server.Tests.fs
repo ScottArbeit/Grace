@@ -2296,6 +2296,107 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(File.ReadAllText(pathA), Is.EqualTo("saved as the delete arrived"))
         }
 
+    /// #1143: B saves `Drafts/notes.txt` while another copy deletes it and renames `Drafts` to `Archive`, in either
+    /// order. B's pull moves the kept save with the folder, and B still finds it by its item: the edit brings the file
+    /// back in `Archive` on both copies, and B captures the one save once. Found in review of PR #1150: with the rename
+    /// first, B stopped on every run with "uncaptured local bytes"; with the delete first, B captured the save twice.
+    [<TestCase(true); TestCase(false)>]
+    let ``an edit made after its file was deleted and its folder renamed brings it back in the renamed folder`` (deleteFirst: bool) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync (if deleteFirst then "delete-then-rename" else "rename-then-delete")
+            use proxy = createdProxy
+
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(copyA, "Library", "Drafts", "notes.txt"), "X")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+
+            let file =
+                items
+                |> Array.find (fun item -> item.ItemKind = ItemKind.File)
+
+            let folder =
+                items
+                |> Array.find (fun item -> item.ItemKind = ItemKind.Directory)
+
+            /// Renames the folder over HTTP, as another copy or a tool would.
+            let renameFolder () =
+                task {
+                    let request = Parameters.Library.SubmitLibraryChangeParameters()
+                    request.OwnerId <- ownerId
+                    request.OrganizationId <- organizationId
+                    request.RepositoryId <- repositoryId.ToString("D")
+                    request.OperationId <- Guid.NewGuid()
+                    request.ChangeKind <- ChangeKind.Rename
+                    request.ItemKind <- ItemKind.Directory
+                    request.ItemId <- Nullable folder.ItemId
+                    request.NamespacePrecondition <- Some { ItemId = folder.ItemId; ExpectedNamespaceVersion = folder.Namespace.Value.NamespaceVersion }
+                    request.DestinationName <- "Archive"
+                    request.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent request)
+                    let! receipt = requireReturnValueAsync<LibraryOperationReceiptDto> response
+                    Assert.That(receipt.Change.IsSome, Is.True, serialize receipt)
+                }
+
+            if deleteFirst then
+                let! _ = changeNamespaceAsync repositoryId file true
+                do! renameFolder ()
+            else
+                do! renameFolder ()
+                let! _ = changeNamespaceAsync repositoryId file true
+                ()
+
+            File.WriteAllText(Path.Combine(copyB, "Library", "Drafts", "notes.txt"), "saved on B")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            for copy in [ copyA; copyB ] do
+                let restored =
+                    Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+                    |> Array.find (fun item -> item.ItemId = file.ItemId)
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(restored.Tombstone.IsNone, Is.True, copy)
+                        Assert.That(restored.Namespace.Value.Name, Is.EqualTo("notes.txt"), copy)
+                        Assert.That(File.ReadAllText(Path.Combine(copy, "Library", "Archive", "notes.txt")), Is.EqualTo("saved on B"), copy)
+                        Assert.That(Directory.Exists(Path.Combine(copy, "Library", "Drafts")), Is.False, copy)
+
+                        Assert.That(
+                            Directory
+                                .GetFiles(
+                                    Path.Combine(copy, "Library"),
+                                    "*",
+                                    SearchOption.AllDirectories
+                                )
+                                .Length,
+                            Is.EqualTo(1),
+                            copy
+                        )
+
+                        Assert.That(
+                            Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
+                            |> Array.filter (fun operation -> not operation.Terminal),
+                            Is.Empty,
+                            copy
+                        ))
+                )
+
+            // B captured its one save once.
+            Assert.That(
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun operation -> operation.Direction = "local")
+                |> Array.length,
+                Is.EqualTo(1)
+            )
+        }
+
     /// Proves an empty page and a later interruption between two item completions don't skip accepted changes, because
     /// every pull restarts from the applied cursor.
     [<Test>]
