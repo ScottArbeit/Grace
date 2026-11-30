@@ -1534,7 +1534,7 @@ module Storage =
 
                 try
                     let! parameters = context.BindJsonAsync<GetDownloadUriParameters>()
-                    let organizationId, repositoryId = resolveStorageIds graceIds parameters
+                    let _, repositoryId = resolveStorageIds graceIds parameters
                     let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
@@ -1682,7 +1682,7 @@ module Storage =
                             )
                     else
                         let graceIds = getGraceIds context
-                        let organizationId, repositoryId = resolveStorageIds graceIds parameters
+                        let _, repositoryId = resolveStorageIds graceIds parameters
                         let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
@@ -2189,7 +2189,7 @@ module Storage =
 
                 try
                     let! parameters = context.BindJsonAsync<GetUploadUriParameters>()
-                    let organizationId, repositoryId = resolveStorageIds graceIds parameters
+                    let _, repositoryId = resolveStorageIds graceIds parameters
                     let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
@@ -2251,7 +2251,7 @@ module Storage =
                                 context
                                 |> result400BadRequest (GraceError.Create (getErrorMessage VersionHashError.InvalidBlake3Hash) correlationId)
                         else
-                            let organizationId, repositoryId = resolveStorageIds graceIds parameters
+                            let _, repositoryId = resolveStorageIds graceIds parameters
                             let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                             let! repositoryDto = repositoryActor.Get correlationId
 

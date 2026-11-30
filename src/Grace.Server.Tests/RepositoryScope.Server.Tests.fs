@@ -192,6 +192,25 @@ type RepositoryScopeAspireTests() =
             return List.ofSeq partitions
         }
 
+    /// Creates a repository in organization A and sets up the server the way `situation` names: `warmCache` puts its
+    /// ID in the repository-ID cache with a right-organization read, and `loadedGrain = false` deactivates its grain.
+    /// Then a wrong-organization read must answer like a missing repository, and a right-organization read right
+    /// after it must succeed.
+    let assertWrongOrganizationReadAsync (warmCache: bool) (loadedGrain: bool) (situation: string) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+
+            // A new repository's ID isn't in the server's cache until a request finds it.
+            let! repositoryId = createRepositoryInAsync organizationId
+
+            if warmCache then do! assertRepositoryReadsAsync repositoryId None
+
+            if not loadedGrain then do! deactivateRepositoryAsync state repositoryId
+
+            do! assertAnswersLikeMissingAsync Client repositoryId situation
+            do! assertRepositoryReadsAsync repositoryId None
+        }
+
     /// Creates the second organization once for every test in this fixture.
     [<OneTimeSetUp>]
     member _.CreateOtherOrganization() =
@@ -201,35 +220,29 @@ type RepositoryScopeAspireTests() =
             otherOrganizationId <- created
         }
 
-    /// Done when: `POST /repository/get` with a wrong organization answers like a missing repository whether the grain
-    /// is loaded or not and whether the repository-ID cache is warm or cold, and a right-organization read right after
-    /// it succeeds.
+    // Done when: `POST /repository/get` with a wrong organization answers like a missing repository whether the grain
+    // is loaded or not and whether the repository-ID cache is warm or cold, and a right-organization read right after
+    // it succeeds. One test per case, so each case shows its own result.
+
+    /// The repository's ID isn't cached and its grain is loaded.
     [<Test>]
-    member _.``a repository read naming another organization answers like a missing repository``() =
-        task {
-            let! state = AspireTestHost.startAsync testUserId
+    member _.``a repository read naming another organization answers like a missing repository with a cold cache and a loaded grain``() =
+        assertWrongOrganizationReadAsync false true "cache cold, grain loaded"
 
-            // A new repository's ID isn't in the server's cache until a request finds it.
-            let! coldLoaded = createRepositoryInAsync organizationId
-            do! assertAnswersLikeMissingAsync Client coldLoaded "cache cold, grain loaded"
-            do! assertRepositoryReadsAsync coldLoaded None
+    /// The repository's ID isn't cached and its grain isn't loaded.
+    [<Test>]
+    member _.``a repository read naming another organization answers like a missing repository with a cold cache and an unloaded grain``() =
+        assertWrongOrganizationReadAsync false false "cache cold, grain not loaded"
 
-            let! coldUnloaded = createRepositoryInAsync organizationId
-            do! deactivateRepositoryAsync state coldUnloaded
-            do! assertAnswersLikeMissingAsync Client coldUnloaded "cache cold, grain not loaded"
-            do! assertRepositoryReadsAsync coldUnloaded None
+    /// The repository's ID is cached and its grain is loaded.
+    [<Test>]
+    member _.``a repository read naming another organization answers like a missing repository with a warm cache and a loaded grain``() =
+        assertWrongOrganizationReadAsync true true "cache warm, grain loaded"
 
-            let! warmLoaded = createRepositoryInAsync organizationId
-            do! assertRepositoryReadsAsync warmLoaded None
-            do! assertAnswersLikeMissingAsync Client warmLoaded "cache warm, grain loaded"
-            do! assertRepositoryReadsAsync warmLoaded None
-
-            let! warmUnloaded = createRepositoryInAsync organizationId
-            do! assertRepositoryReadsAsync warmUnloaded None
-            do! deactivateRepositoryAsync state warmUnloaded
-            do! assertAnswersLikeMissingAsync Client warmUnloaded "cache warm, grain not loaded"
-            do! assertRepositoryReadsAsync warmUnloaded None
-        }
+    /// The repository's ID is cached and its grain isn't loaded.
+    [<Test>]
+    member _.``a repository read naming another organization answers like a missing repository with a warm cache and an unloaded grain``() =
+        assertWrongOrganizationReadAsync true false "cache warm, grain not loaded"
 
     /// A request that names a repository by name finds only that organization's repository, including after an
     /// earlier lookup has put the name in the server's cache.
