@@ -15,6 +15,8 @@ open Grace.Shared.Utilities
 open MessagePack
 open Microsoft.AspNetCore
 open Microsoft.AspNetCore.Hosting
+open Microsoft.AspNetCore.Hosting.Server
+open Microsoft.AspNetCore.Hosting.Server.Features
 open Microsoft.AspNetCore.Server.Kestrel.Core
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.Configuration
@@ -527,6 +529,26 @@ module Program =
                 logToConsole "Configuration settings saved in memory cache."
 
                 use host = createHostBuilder args configuration
+
+                // A process started on port 0 records the port it bound, so whoever started it can reach it.
+                match configuration[EnvironmentVariables.GraceListenAddressFile] with
+                | path when not (String.IsNullOrWhiteSpace path) ->
+                    host
+                        .Services
+                        .GetRequiredService<IHostApplicationLifetime>()
+                        .ApplicationStarted
+                        .Register(fun () ->
+                            let addresses =
+                                host
+                                    .Services
+                                    .GetRequiredService<IServer>()
+                                    .Features
+                                    .Get<IServerAddressesFeature>()
+                                    .Addresses
+
+                            writeListenAddressFile path addresses)
+                    |> ignore
+                | _ -> ()
 
                 // Placing some much-used services into ApplicationContext where they're easy to find.
                 Context.setHostServiceProvider host.Services

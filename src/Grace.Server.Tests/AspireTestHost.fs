@@ -1416,6 +1416,43 @@ module AspireTestHost =
                     do! delayAsync ()
         }
 
+    /// Reports whether Aspire last saw Grace.Server in a state it doesn't leave on its own.
+    let private hasGraceServerStopped (notificationService: ResourceNotificationService) =
+        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+        notificationService.TryGetCurrentState(graceServerResourceName, &resourceEvent)
+        && not (isNull resourceEvent.Snapshot.State)
+        && (resourceEvent.Snapshot.State.Text = KnownResourceStates.Exited
+            || resourceEvent.Snapshot.State.Text = KnownResourceStates.Finished
+            || resourceEvent.Snapshot.State.Text = KnownResourceStates.FailedToStart)
+
+    /// Waits until a test run's Grace.Server records the address it bound, and fails as soon as it stops instead.
+    let private waitForGraceServerListenAddressAsync (notificationService: ResourceNotificationService) (addressFile: string) (ct: CancellationToken) =
+        task {
+            let mutable address = tryReadListenAddress addressFile
+
+            let waitStarted = Stopwatch.StartNew()
+
+            while address.IsNone do
+                if hasGraceServerStopped notificationService then
+                    invalidOp $"Grace.Server stopped before it recorded the address it bound in '{addressFile}'."
+
+                if ct.IsCancellationRequested then
+                    raise (
+                        TimeoutException($"Grace.Server did not record the address it bound in '{addressFile}' within {waitStarted.Elapsed.TotalSeconds:n0}s.")
+                    )
+
+                try
+                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0), ct)
+                with
+                | :? OperationCanceledException -> ()
+
+                address <- tryReadListenAddress addressFile
+
+            logProgress $"Grace.Server recorded its address {address.Value}."
+            return address.Value
+        }
+
     /// Defines start new host behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let private startNewHostAsync (bootstrapUserId: string) =
         let mutable appToCleanup: DistributedApplication option = None
@@ -1623,35 +1660,61 @@ module AspireTestHost =
                     )
                 )
 
-            let endpointName = getEndpointName app graceServerResourceName
-            let endpointUri = app.GetEndpoint(graceServerResourceName, endpointName)
-            let client = app.CreateHttpClient(graceServerResourceName, endpointName)
+            /// Describes a readiness failure with Grace.Server's state, its logs, and this run's container diagnostics.
+            let describeHttpReadinessFailureAsync (ex: exn) =
+                task {
+                    let details = describeResourceState notificationService graceServerResourceName
+                    let! graceResourceLogs = getResourceLogsAsync app graceServerResourceName
+                    let graceResourceLogDetails = formatLogTail "Grace.Server resource logs" graceResourceLogs 50
+                    let envDetails = formatEnvDiagnostics env
+
+                    let graceFileLog =
+                        env
+                        |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
+                        |> Option.bind tryGetLatestLogTail
+                        |> Option.defaultValue "No Grace.Server log file captured."
+
+                    let! aspireLogSnapshot = getResourceLogSnapshotAsync app
+                    let! dockerDiagnostics = tryGetDockerDiagnosticsAsync ()
+
+                    return
+                        Exception(
+                            $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
+                            ex
+                        )
+                }
+
+            // A test run's Grace.Server binds port 0 and records the address it bound; fixed ports use the Aspire endpoint.
+            let! endpointUri =
+                task {
+                    match env
+                          |> Map.tryFind Constants.EnvironmentVariables.GraceListenAddressFile
+                        with
+                    | Some addressFile when not (String.IsNullOrWhiteSpace addressFile) ->
+                        try
+                            return! waitForGraceServerListenAddressAsync notificationService addressFile cts.Token
+                        with
+                        | ex ->
+                            let! failure = describeHttpReadinessFailureAsync ex
+                            return raise failure
+                    | _ -> return app.GetEndpoint(graceServerResourceName, getEndpointName app graceServerResourceName)
+                }
+
+            let client =
+                app
+                    .Services
+                    .GetRequiredService<IHttpClientFactory>()
+                    .CreateClient()
+
+            client.BaseAddress <- endpointUri
             client.Timeout <- getTimeout (TimeSpan.FromSeconds(100.0)) (TimeSpan.FromMinutes(5.0))
 
             try
                 do! waitForGraceServerHttpReadyAsync client cts.Token
             with
             | ex ->
-                let details = describeResourceState notificationService graceServerResourceName
-                let! graceResourceLogs = getResourceLogsAsync app graceServerResourceName
-                let graceResourceLogDetails = formatLogTail "Grace.Server resource logs" graceResourceLogs 50
-                let envDetails = formatEnvDiagnostics env
-
-                let graceFileLog =
-                    env
-                    |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-                    |> Option.bind tryGetLatestLogTail
-                    |> Option.defaultValue "No Grace.Server log file captured."
-
-                let! aspireLogSnapshot = getResourceLogSnapshotAsync app
-                let! dockerDiagnostics = tryGetDockerDiagnosticsAsync ()
-
-                raise (
-                    Exception(
-                        $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
-                        ex
-                    )
-                )
+                let! failure = describeHttpReadinessFailureAsync ex
+                raise failure
 
             /// Tries to resolve get conn value without failing the caller.
             let tryGetConnValue (prefix: string) (value: string) =
@@ -1679,7 +1742,7 @@ module AspireTestHost =
             let serviceBusEndpoint = tryGetConnValue "Endpoint=" serviceBusConn
 
             let diagnosticsLine =
-                $"GraceServer endpoint={endpointUri}; EndpointName={endpointName}; UsingBase={client.BaseAddress}; CosmosEndpoint={cosmosEndpoint}; CosmosConn={cosmosConnRedacted}; ServiceBusEndpoint={serviceBusEndpoint}"
+                $"GraceServer endpoint={endpointUri}; UsingBase={client.BaseAddress}; CosmosEndpoint={cosmosEndpoint}; CosmosConn={cosmosConnRedacted}; ServiceBusEndpoint={serviceBusEndpoint}"
 
             // Progress output, not a shared temp file: concurrent runs appending to one file can fail with IOException.
             logProgress diagnosticsLine
