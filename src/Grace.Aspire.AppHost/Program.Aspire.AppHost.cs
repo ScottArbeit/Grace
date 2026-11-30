@@ -160,9 +160,9 @@ public partial class Program
 
                 // Hosted test runs don't host Grace.Cache: no test uses it, and the tests that need a cache start their
                 // own on port 0. Without Cache__DatabasePath it would exit at startup, and with it, runs from separate
-                // worktrees would share one cache database.
+                // worktrees would share one cache database. A GRACE_TEST_FIXED_PORTS run keeps it, as before.
                 IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource>? graceCache = null;
-                if (testRunId is null)
+                if (testRunId is null || useFixedTestPorts)
                 {
                     var cacheTargetPort = GetAvailableTcpPort();
                     var cacheUrl = "http://127.0.0.1:" + cacheTargetPort;

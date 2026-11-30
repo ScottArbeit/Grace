@@ -397,6 +397,43 @@ type TestRunIsolationTests() =
                 |> Seq.toList)
             |> Map.ofSeq)
 
+    /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values. Callbacks
+    /// that wait for endpoint allocation never finish in a model that hasn't started, so this reads what the others set
+    /// and then cancels the waiting ones.
+    let graceServerLaunchEnvironmentAsync (environment: (string * string) list) (names: string list) =
+        task {
+            let! callbacks =
+                readAppHostModelAsync environment (fun builder ->
+                    let resource =
+                        builder.Resources
+                        |> Seq.find (fun resource -> resource.Name = "grace-server")
+
+                    builder.ExecutionContext,
+                    resource,
+                    resource.Annotations.OfType<EnvironmentCallbackAnnotation>()
+                    |> Seq.toList)
+
+            let executionContext, resource, annotations = callbacks
+            use cancellation = new System.Threading.CancellationTokenSource()
+            let variables = Dictionary<string, obj>()
+            let context = EnvironmentCallbackContext(executionContext, resource, variables, cancellation.Token)
+
+            for annotation in annotations do
+                annotation.Callback.Invoke(context) |> ignore
+
+            let values =
+                names
+                |> List.map (fun name ->
+                    name,
+                    (match variables.TryGetValue name with
+                     | true, value -> Some(string value)
+                     | _ -> None))
+                |> Map.ofList
+
+            cancellation.Cancel()
+            return values
+        }
+
     /// The endpoints DebugLocal gives Grace.Server: http on 5000 and https on 5001.
     let graceServerDebugLocalEndpoints =
         [
@@ -635,21 +672,51 @@ type TestRunIsolationTests() =
         }
 
     /// A hosted test run hands Grace.Server no port: it has no Aspire endpoint, whose proxy would need a port chosen
-    /// before Grace.Server starts, and the run hosts no Grace.Cache.
+    /// before Grace.Server starts, its first launch binds port 0 and records the port in the run's address file, and
+    /// the run hosts no Grace.Cache.
     [<Test>]
     member _.TestRunGivesGraceServerNoPortChosenAheadOfBinding() =
         task {
-            let! model =
-                serverAndCacheEndpointsAsync [ "GRACE_TESTING", "1"
-                                               "GRACE_TEST_RUN_ID", liveRunId
-                                               "GRACE_TEST_FIXED_PORTS", null
-                                               "ASPIRE_RESOURCE_MODE", "Local" ]
+            let hostedRun =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", liveRunId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let addressFile = Program.GetGraceServerListenAddressFile liveRunId
+
+            if System.IO.File.Exists addressFile then System.IO.File.Delete addressFile
+
+            let! model = serverAndCacheEndpointsAsync hostedRun
+
+            let! launch =
+                graceServerLaunchEnvironmentAsync
+                    hostedRun
+                    [
+                        "ASPNETCORE_URLS"
+                        Constants.EnvironmentVariables.GraceListenAddressFile
+                    ]
 
             let noEndpoints: (string * int option) list = []
-            Assert.That(model, Is.EqualTo(Map.ofList [ "grace-server", noEndpoints ]))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(model, Is.EqualTo(Map.ofList [ "grace-server", noEndpoints ]))
+
+                    Assert.That(
+                        launch,
+                        Is.EqualTo(
+                            Map.ofList [ "ASPNETCORE_URLS", Some "http://127.0.0.1:0"
+                                         Constants.EnvironmentVariables.GraceListenAddressFile, Some addressFile ]
+                        )
+                    ))
+            )
         }
 
-    /// GRACE_TEST_FIXED_PORTS keeps Grace.Server on DebugLocal's ports for a test run started by hand.
+    /// GRACE_TEST_FIXED_PORTS keeps Grace.Server on DebugLocal's ports for a test run started by hand, and keeps its
+    /// hosted Grace.Cache.
     [<Test>]
     member _.FixedTestPortsKeepGraceServerOnTheDebugLocalPorts() =
         task {
@@ -659,7 +726,16 @@ type TestRunIsolationTests() =
                                                "GRACE_TEST_FIXED_PORTS", "1"
                                                "ASPIRE_RESOURCE_MODE", "Local" ]
 
-            Assert.That(model, Is.EqualTo(Map.ofList [ "grace-server", graceServerDebugLocalEndpoints ]))
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(model["grace-server"], Is.EqualTo(graceServerDebugLocalEndpoints))
+
+                    Assert.That(
+                        model.TryFind "grace-cache"
+                        |> Option.exists (List.exists (fun (name, targetPort) -> name = "http" && targetPort.IsSome)),
+                        Is.True
+                    ))
+            )
         }
 
     /// The DebugLocal profile keeps Grace.Server on ports 5000 and 5001 and hosts Grace.Cache with an http port.
