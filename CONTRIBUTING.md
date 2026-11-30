@@ -165,7 +165,8 @@ check (no Aspire). `-Full` runs everything, including the Aspire integration tes
 integration failures, or when CI is unavailable.
 
 When `Validate` fails, read the newest run for the current head and separate failures your change caused from unrelated
-ones before fixing anything.
+ones before fixing anything. Before you re-run a failure your change didn't cause, record it: open an issue titled
+`Flaky: <test name>` with the run link and the failing output, or add the run to the issue that already exists.
 
 ## Pull requests
 
