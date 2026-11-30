@@ -2257,8 +2257,8 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// #1143: B saves after its submit step and before it pulls the delete, so the delete reaches B first. B keeps the
-    /// file, completes the delete, and its save then brings the item back. On main, B stops with "Library deletion would
-    /// remove locally changed bytes."
+    /// file, completes the delete, and its save then brings the item back in the same run. On main, B stops with
+    /// "Library deletion would remove locally changed bytes."
     [<Test>]
     let ``an edit saved as the delete arrives brings the file back`` () =
         task {
@@ -2279,39 +2279,38 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = changeNamespaceAsync repositoryId original true
             proxy.BeforeNextChangesGet(fun () -> File.WriteAllText(pathB, "saved as the delete arrived"))
 
-            // Stop B before its save brings the item back, so what the delete itself did can be read.
-            localSql
-                copyB
-                $"CREATE TRIGGER fail_restore_completion BEFORE UPDATE OF item_json ON library_items WHEN NEW.item_id='{original.ItemId:D}' AND NEW.item_json LIKE '%%\"Tombstone\": null%%' BEGIN SELECT RAISE(ABORT,'restore completion interrupted'); END;"
-            |> ignore
+            // B's save reaches the server only after B has applied the delete, and before anything brings the file
+            // back, so what the delete itself did can be read here.
+            let beforeRestore = ref None
 
-            let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
-            Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0))
+            proxy.BeforeNextSubmit (fun () ->
+                let deleteOnB =
+                    Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                    |> Array.find (fun operation ->
+                        operation.Direction = "remote"
+                        && operation.Accepted
+                           |> Option.exists (fun change -> change.Item.Tombstone.IsSome))
 
-            // B completed the delete and kept the file, so it left no removal for Watch to treat as its own echo.
-            let deleteOnB =
-                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
-                |> Array.find (fun operation ->
-                    operation.Direction = "remote"
-                    && operation.Accepted
-                       |> Option.exists (fun change -> change.Item.Tombstone.IsSome))
+                let item =
+                    Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+                    |> Array.exactlyOne
 
-            Assert.That(deleteOnB.Terminal, Is.True)
-            Assert.That(deleteOnB.EchoPending, Is.False)
-            Assert.That(File.ReadAllText(pathB), Is.EqualTo("saved as the delete arrived"))
+                let bytes = if File.Exists(pathB) then Some(File.ReadAllText(pathB)) else None
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
-                 |> Array.exactlyOne)
-                    .Tombstone
-                    .IsSome,
-                Is.True
-            )
-
-            localSql copyB "DROP TRIGGER fail_restore_completion;"
-            |> ignore
+                beforeRestore.Value <- Some(deleteOnB, item.Tombstone.IsSome, bytes)
+                Task.CompletedTask)
 
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+
+            // B completed the delete and kept the file, so it left no removal for Watch to treat as its own echo.
+            match beforeRestore.Value with
+            | Some (deleteOnB, tombstoned, bytes) ->
+                Assert.That(deleteOnB.Terminal, Is.True)
+                Assert.That(deleteOnB.EchoPending, Is.False)
+                Assert.That(tombstoned, Is.True)
+                Assert.That(bytes, Is.EqualTo(Some "saved as the delete arrived"))
+            | None -> Assert.Fail("B didn't submit its save.")
+
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
             for copy in [ copyA; copyB ] do

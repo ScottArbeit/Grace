@@ -949,9 +949,9 @@ module internal LibrarySynchronization =
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
-    /// and protected; already-captured positive sources and exact submitted requests are retained. Preserve
-    /// `ItemTombstoned` rejection and saved input after deletion. `compose` gives decomposed names their composed
-    /// spelling first (#1133); tests pass one that changes the folder after it runs.
+    /// and protected; already-captured positive sources and exact submitted requests are retained. A save of a deleted
+    /// file stays on disk and is captured as an edit that brings the item back (#1143). `compose` gives decomposed names
+    /// their composed spelling first (#1133); tests pass one that changes the folder after it runs.
     let internal captureSavedAfter compose afterInsert (configuration: GraceConfiguration) =
         compose configuration
         let current = state configuration
