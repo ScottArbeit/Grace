@@ -1,6 +1,9 @@
 name: Validate
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - main
@@ -20,6 +23,7 @@ permissions:
 jobs:
   full:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
