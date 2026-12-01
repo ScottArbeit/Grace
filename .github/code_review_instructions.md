@@ -16,6 +16,12 @@ For each "Done when" item, the PR shows a result on the current head. Also check
 Missing, stale, or unconvincing evidence is the first finding. Spot-check doubtful evidence; you don't need to rerun
 everything.
 
+When the proof is the "Logic or contract types" or "Durable state" row of that table, also mutate. Choose up to five
+changed conditions or values where a plausible wrong version exists: a flipped comparison, a bound off by one, the other
+branch's value, a skipped step. In a scratch worktree at the reviewed SHA, apply one at a time, run the tests the PR
+names, and report each as killed or survived. A survivor is an evidence finding; say which wrong behavior the tests
+accept.
+
 ## 2. What can go
 
 Ask what in the diff could be deleted while every "Done when" check still passes. A new abstraction, type, option,
