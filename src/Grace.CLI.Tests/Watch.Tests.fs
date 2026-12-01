@@ -24212,6 +24212,172 @@ module WatchTests =
             predecessorBoundary.EventCursor
             |> should not' (equal advancedBoundary.EventCursor))
 
+    /// Closes pooled connections so the local-state database has no sidecars, as after the last grace process exits.
+    let private closeLocalStateConnections () =
+        SqliteConnection.ClearAllPools()
+        GC.Collect()
+        GC.WaitForPendingFinalizers()
+
+    /// Leaves the local-state database with only a `-wal` sidecar, the state SQLite leaves while it closes its last connection.
+    let private leaveOnlyWalSidecar () =
+        let dbPath = Current().GraceStatusFile
+        closeLocalStateConnections ()
+
+        if File.Exists(dbPath + "-shm") then File.Delete(dbPath + "-shm")
+        File.WriteAllBytes(dbPath + "-wal", Array.empty)
+        File.Exists(dbPath + "-shm") |> should equal false
+        dbPath + "-wal"
+
+    /// Gives Watch startup's sidecar re-checks a fake monotonic clock that only their waits advance. `advance` maps each
+    /// requested wait to the time that actually passes, and `afterWait` runs with the number of waits so far. Returns the
+    /// clock and the requested waits.
+    let private useFakeWatchStartupSidecarTime (advance: TimeSpan -> TimeSpan) (afterWait: int -> unit) =
+        let now = ref TimeSpan.Zero
+        let waits = List<TimeSpan>()
+
+        Watch.setWatchStartupWalSidecarTimeForTests
+            (fun () -> now.Value)
+            (fun interval ->
+                waits.Add(interval)
+                now.Value <- now.Value + advance interval
+                afterWait waits.Count
+                Task.CompletedTask)
+
+        now, waits
+
+    /// Runs Watch's pre-runtime startup and returns the refusal it raises.
+    let private watchStartupRefusal () =
+        Assert.Throws<InvalidOperationException>(
+            Action (fun () ->
+                Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
+                |> fun task -> task.GetAwaiter().GetResult()
+                |> ignore)
+        )
+
+    /// Proves Watch startup's inspection retries when it finds `-wal` without `-shm` and proceeds once `-wal` goes away.
+    [<Test; Category("WatchStartupWalSidecarWindow")>]
+    let ``watch startup inspection proceeds when a lone wal sidecar is removed within the bound`` () =
+        withTempRepo (fun _ ->
+            let rootDirectoryId = DirectoryVersionId.NewGuid()
+            writeTrustedRootOnlyWatchState rootDirectoryId
+            let walPath = leaveOnlyWalSidecar ()
+            let _, waits = useFakeWatchStartupSidecarTime id (fun count -> if count = 3 then File.Delete(walPath))
+
+            try
+                Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
+                |> fun task -> task.GetAwaiter().GetResult()
+                |> fun status ->
+                    status.RootDirectoryId
+                    |> should equal rootDirectoryId
+            finally
+                Watch.resetWatchStartupWalSidecarSeamsForTests ()
+
+            waits.Count |> should equal 3)
+
+    /// Proves Watch startup's status read retries when another grace process closes local state after the inspection.
+    [<Test; Category("WatchStartupWalSidecarWindow")>]
+    let ``watch startup status read proceeds when a lone wal sidecar appears after inspection and goes within the bound`` () =
+        withTempRepo (fun _ ->
+            let rootDirectoryId = DirectoryVersionId.NewGuid()
+            writeTrustedRootOnlyWatchState rootDirectoryId
+            closeLocalStateConnections ()
+            let walPath = Current().GraceStatusFile + "-wal"
+            let reads = List<string>()
+
+            Watch.setBeforeWatchStartupGuardedReadForTests (fun readName ->
+                reads.Add(readName)
+
+                if readName = "status" && reads.Count = 2 then
+                    File.WriteAllBytes(walPath, Array.empty))
+
+            let _, waits = useFakeWatchStartupSidecarTime id (fun count -> if count = 2 then File.Delete(walPath))
+
+            try
+                Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
+                |> fun task -> task.GetAwaiter().GetResult()
+                |> fun status ->
+                    status.RootDirectoryId
+                    |> should equal rootDirectoryId
+            finally
+                Watch.resetWatchStartupWalSidecarSeamsForTests ()
+
+            reads
+            |> Seq.take 4
+            |> Seq.toList
+            |> should
+                equal
+                [
+                    "inspection"
+                    "status"
+                    "status"
+                    "status"
+                ]
+
+            waits.Count |> should equal 2)
+
+    /// Proves Watch startup refuses a lone `-wal` that outlasts a deadline set by the monotonic clock, not by counting waits.
+    [<Test; Category("WatchStartupWalSidecarWindow")>]
+    let ``watch startup refuses a lone wal sidecar that outlasts the bound`` () =
+        withTempRepo (fun _ ->
+            writeTrustedRootOnlyWatchState (DirectoryVersionId.NewGuid())
+            let walPath = leaveOnlyWalSidecar ()
+            let firstWaitOverrun = TimeSpan.FromMilliseconds(30.0)
+
+            // The first wait runs 30 ms long, as a slow timer would; later waits run exactly as requested.
+            let overrunApplied = ref false
+
+            let now, waits =
+                useFakeWatchStartupSidecarTime
+                    (fun interval ->
+                        if overrunApplied.Value then
+                            interval
+                        else
+                            overrunApplied.Value <- true
+                            interval + firstWaitOverrun)
+                    ignore
+
+            let error =
+                try
+                    watchStartupRefusal ()
+                finally
+                    Watch.resetWatchStartupWalSidecarSeamsForTests ()
+
+            error.Message
+            |> should startWith "Grace Watch requires healthy initialized local state"
+
+            now.Value
+            |> should equal (TimeSpan.FromSeconds(2.0))
+
+            waits[waits.Count - 1]
+            |> should equal (TimeSpan.FromMilliseconds(20.0))
+
+            File.Exists(walPath) |> should equal true
+
+            (LocalStateDb.inspectReadOnly (Current().GraceStatusFile))
+                .OpenError
+            |> Option.defaultValue ""
+            |> should startWith "Database has an incomplete WAL sidecar set; missing: grace-local.db-shm")
+
+    /// Proves Watch startup refuses a lone `-shm` at once, because SQLite never leaves that state while closing.
+    [<Test; Category("WatchStartupWalSidecarWindow")>]
+    let ``watch startup refuses a lone shm sidecar without waiting`` () =
+        withTempRepo (fun _ ->
+            writeTrustedRootOnlyWatchState (DirectoryVersionId.NewGuid())
+            let walPath = leaveOnlyWalSidecar ()
+            File.Move(walPath, Current().GraceStatusFile + "-shm")
+            let _, waits = useFakeWatchStartupSidecarTime id ignore
+
+            let error =
+                try
+                    watchStartupRefusal ()
+                finally
+                    Watch.resetWatchStartupWalSidecarSeamsForTests ()
+
+            error.Message
+            |> should startWith "Grace Watch requires healthy initialized local state"
+
+            waits.Count |> should equal 0)
+
     /// Proves production Watch publishes clean IPC only after exact terminal completion and cursor compare-and-set.
     [<Test; Category("CurrentBranchCursorReplay"); Category("CurrentBranchMaterializationPublication")>]
     let ``terminal Watch completion advances exact cursor before clean ipc publication`` () =
