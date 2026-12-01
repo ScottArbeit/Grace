@@ -138,8 +138,10 @@ try {
     $counts = "{0} passed, {1} failed, {2} skipped" -f $summary.Passed, $summary.Failed, $summary.Skipped
     if ($testExit -eq 0 -and $summary.Ok) {
         Set-CommitStatus $repository $commitSha "success" "$counts on Windows."
-    } else {
+    } elseif ($summary.Skipped -gt 0) {
         Set-CommitStatus $repository $commitSha "failure" "$counts on Windows. A skipped test is not a pass."
+    } else {
+        Set-CommitStatus $repository $commitSha "failure" "$counts on Windows."
     }
 
     $finalStatusPosted = $true
