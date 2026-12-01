@@ -283,6 +283,66 @@ module Branch =
         |> Seq.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
         |> Seq.toArray
 
+    /// Reports whether a Commit, Checkpoint, or Save slot names a Reference the latest-Reference query didn't return.
+    /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
+    /// moments ago yet, or the slot's Reference may have been deleted since.
+    let internal shouldReadDurableTypedSlot (currentSlot: ReferenceDto) (queriedReference: ReferenceDto option) =
+        currentSlot.ReferenceId <> ReferenceId.Empty
+        && queriedReference
+           |> Option.forall (fun referenceDto ->
+               referenceDto.ReferenceId
+               <> currentSlot.ReferenceId)
+
+    /// Chooses a Commit, Checkpoint, or Save slot during recomputation. The durable Reference the slot already names wins
+    /// when it still exists, isn't deleted, belongs to this Branch's repository and Branch with the slot's type, and is
+    /// newer than the query's pick, so a query that hasn't caught up never moves the slot back to an older Reference.
+    /// On a CreatedAt tie between different References, the query's pick stays.
+    let internal selectTypedSlotReference
+        (branchDto: BranchDto)
+        (referenceType: ReferenceType)
+        (queriedReference: ReferenceDto option)
+        (durableSlotReference: ReferenceDto)
+        =
+        let usableDurableReference =
+            if durableSlotReference.ReferenceId
+               <> ReferenceId.Empty
+               && durableSlotReference.DeletedAt.IsNone
+               && durableSlotReference.RepositoryId = branchDto.RepositoryId
+               && durableSlotReference.BranchId = branchDto.BranchId
+               && durableSlotReference.ReferenceType = referenceType then
+                Some durableSlotReference
+            else
+                None
+
+        match queriedReference, usableDurableReference with
+        | Some queried, Some durable when durable.CreatedAt > queried.CreatedAt -> Some durable
+        | None, Some durable -> Some durable
+        | queried, _ -> queried
+
+    /// Chooses the Reference one queried type contributes to recomputation. The query reads through a different Cosmos
+    /// client than grain storage, so it can miss a Reference persisted moments ago. For the Commit, Checkpoint, and Save
+    /// slots, when the query disagrees with the slot, the slot's durable Reference is read and kept if it's newer.
+    let internal selectLatestOfType
+        (branchDto: BranchDto)
+        (referenceType: ReferenceType)
+        (queriedReference: ReferenceDto option)
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            let typedSlot =
+                match referenceType with
+                | ReferenceType.Commit -> Some branchDto.LatestCommit
+                | ReferenceType.Checkpoint -> Some branchDto.LatestCheckpoint
+                | ReferenceType.Save -> Some branchDto.LatestSave
+                | _ -> None
+
+            match typedSlot with
+            | Some currentSlot when shouldReadDurableTypedSlot currentSlot queriedReference ->
+                let! durableSlotReference = readReference currentSlot.ReferenceId
+                return selectTypedSlotReference branchDto referenceType queriedReference durableSlotReference
+            | _ -> return queriedReference
+        }
+
     /// Selects BasedOn from the newest projectable Promotion or Rebase transition while leaving typed slots independent.
     let internal selectBasedOnProjection
         (durableBase: ReferenceDto)
@@ -294,6 +354,88 @@ module Branch =
         | _, Some promotion -> promotion
         | Some (_, rebaseTarget), None -> rebaseTarget
         | None, None -> durableBase
+
+    /// Rebuilds a Branch's latest-Reference projection from the latest-Reference query result, the newest projectable
+    /// Promotion, and durable Reference reads. `branchDto` is the current projection, `durableBranchDto` the one folded
+    /// from durable Branch events, and `readReference` reads one Reference's durable state.
+    let internal projectLatestReferences
+        (branchDto: BranchDto)
+        (durableBranchDto: BranchDto)
+        (referenceTypes: ReferenceType array)
+        (queriedReferences: IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+        (latestProjectablePromotion: ReferenceDto option)
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            let mutable newBranchDto = { branchDto with BasedOn = durableBranchDto.BasedOn; LatestPromotion = ReferenceDto.Default }
+            let mutable latestRebaseProjection: (ReferenceDto * ReferenceDto) option = None
+            let selectedReferences = List<ReferenceDto>()
+            let mutable typeIndex = 0
+
+            while typeIndex < referenceTypes.Length do
+                let referenceType = referenceTypes[typeIndex]
+
+                let queriedReference =
+                    match queriedReferences.TryGetValue referenceType with
+                    | true, referenceDto -> Some referenceDto
+                    | false, _ -> None
+
+                let! selected = selectLatestOfType branchDto referenceType queriedReference readReference
+
+                match selected with
+                | Some referenceDto ->
+                    selectedReferences.Add(referenceDto)
+
+                    match referenceType with
+                    | ReferenceType.Save -> newBranchDto <- { newBranchDto with LatestSave = referenceDto }
+                    | ReferenceType.Checkpoint -> newBranchDto <- { newBranchDto with LatestCheckpoint = referenceDto }
+                    | ReferenceType.Commit -> newBranchDto <- { newBranchDto with LatestCommit = referenceDto }
+                    | ReferenceType.Rebase ->
+                        let basedOnReferenceId =
+                            referenceDto.Links
+                            |> Seq.tryPick (fun link ->
+                                match link with
+                                | ReferenceLinkType.BasedOn referenceId -> Some referenceId
+                                | _ -> None)
+
+                        match basedOnReferenceId with
+                        | Some referenceId ->
+                            let! basedOnReferenceDto = readReference referenceId
+                            latestRebaseProjection <- Some(referenceDto, basedOnReferenceDto)
+                        | None -> ()
+                    | ReferenceType.Promotion
+                    | ReferenceType.External
+                    | ReferenceType.Tag -> ()
+                | None -> ()
+
+                typeIndex <- typeIndex + 1
+
+            // The latest Reference of any type.
+            let latestReference =
+                selectedReferences
+                    .Where(fun referenceDto ->
+                        referenceDto.ReferenceType
+                        <> ReferenceType.Promotion)
+                    .Concat(
+                        match latestProjectablePromotion with
+                        | Some referenceDto -> [| referenceDto |]
+                        | None -> Array.Empty<ReferenceDto>()
+                    )
+                    .OrderByDescending(fun referenceDto -> referenceDto.UpdatedAt)
+                    .FirstOrDefault(durableBranchDto.BasedOn)
+
+            newBranchDto <- { newBranchDto with LatestReference = latestReference }
+
+            match latestProjectablePromotion with
+            | Some referenceDto -> newBranchDto <- { newBranchDto with LatestPromotion = referenceDto }
+            | None -> ()
+
+            return
+                { newBranchDto with
+                    BasedOn = selectBasedOnProjection durableBranchDto.BasedOn latestRebaseProjection latestProjectablePromotion
+                    ShouldRecomputeLatestReferences = false
+                }
+        }
 
     /// Builds the public Branch command result without mutating the aggregate a second time for exact Commit retries.
     let private createBranchCommandReturnValue (branchDto: BranchDto) (branchEvent: BranchEvent) =
@@ -391,69 +533,14 @@ module Branch =
                     state.State
                     |> Seq.fold (fun current branchEvent -> current |> BranchDto.UpdateDto branchEvent) BranchDto.Default
 
-                let mutable newBranchDto = { branchDto with BasedOn = durableBranchDto.BasedOn; LatestPromotion = ReferenceDto.Default }
-
-                let mutable latestRebaseProjection: (ReferenceDto * ReferenceDto) option = None
-
                 let referenceTypes = projectionReconstructionReferenceTypes branchDto
-
-                // Get the latest references.
-                let! latestReferences = getLatestReferenceByReferenceTypes referenceTypes branchDto.RepositoryId branchDto.BranchId
-
+                let! queriedReferences = getLatestReferenceByReferenceTypes referenceTypes branchDto.RepositoryId branchDto.BranchId
                 let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
 
-                // Get the latest reference of any type.
-                let latestReference =
-                    latestReferences
-                        .Values
-                        .Where(fun referenceDto ->
-                            referenceDto.ReferenceType
-                            <> ReferenceType.Promotion)
-                        .Concat(
-                            match latestProjectablePromotion with
-                            | Some referenceDto -> [| referenceDto |]
-                            | None -> Array.Empty<ReferenceDto>()
-                        )
-                        .OrderByDescending(fun referenceDto -> referenceDto.UpdatedAt)
-                        .FirstOrDefault(durableBranchDto.BasedOn)
-
-                newBranchDto <- { newBranchDto with LatestReference = latestReference }
-
-                // Get the latest reference of each type.
-                for kvp in latestReferences do
-                    let referenceDto = kvp.Value
-
-                    match kvp.Key with
-                    | Save -> newBranchDto <- { newBranchDto with LatestSave = referenceDto }
-                    | Checkpoint -> newBranchDto <- { newBranchDto with LatestCheckpoint = referenceDto }
-                    | Commit -> newBranchDto <- { newBranchDto with LatestCommit = referenceDto }
-                    | Promotion -> ()
-                    | Rebase ->
-                        let basedOnReferenceId =
-                            kvp.Value.Links
-                            |> Seq.tryPick (fun link ->
-                                match link with
-                                | ReferenceLinkType.BasedOn referenceId -> Some referenceId
-                                | _ -> None)
-
-                        match basedOnReferenceId with
-                        | Some referenceId ->
-                            let basedOnReferenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
-                            let! basedOnReferenceDto = basedOnReferenceActorProxy.Get correlationId
-                            latestRebaseProjection <- Some(referenceDto, basedOnReferenceDto)
-                        | None -> ()
-                    | External -> ()
-                    | Tag -> ()
-
-                match latestProjectablePromotion with
-                | Some referenceDto -> newBranchDto <- { newBranchDto with LatestPromotion = referenceDto }
-                | None -> ()
-
-                return
-                    { newBranchDto with
-                        BasedOn = selectBasedOnProjection durableBranchDto.BasedOn latestRebaseProjection latestProjectablePromotion
-                        ShouldRecomputeLatestReferences = false
-                    }
+                return!
+                    projectLatestReferences branchDto durableBranchDto referenceTypes queriedReferences latestProjectablePromotion (fun referenceId ->
+                        let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
+                        referenceActorProxy.Get correlationId)
             }
 
         /// Stores the correlation id used by this actor while reporting timings and errors.

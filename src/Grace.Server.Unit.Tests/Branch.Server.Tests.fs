@@ -321,6 +321,35 @@ type BranchActorReferenceRetryTests() =
             List.empty
         )
 
+    /// A Branch that owns the References the slot tests build.
+    let owningBranch = { BranchDto.Default with RepositoryId = repositoryId; BranchId = branchId }
+
+    /// Builds a Save on the owning Branch with the given identity and creation time.
+    let saveAt (identity: string) timestamp =
+        { persistedCommitAt (Guid.Parse(identity)) timestamp with ReferenceType = ReferenceType.Save; CreatedAt = timestamp }
+
+    /// Runs the production recomputation selection with a query result and a recording durable-Reference reader.
+    let projectWith (branch: BranchDto) (referenceTypes: ReferenceType array) (queried: (ReferenceType * ReferenceDto) list) (durable: ReferenceDto list) =
+        task {
+            let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
+
+            for referenceType, referenceDto in queried do
+                queriedReferences[referenceType] <- referenceDto
+
+            let reads = List<ReferenceId>()
+
+            let readReference referenceId =
+                reads.Add(referenceId)
+
+                durable
+                |> List.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
+                |> Option.defaultValue ReferenceDto.Default
+                |> Task.FromResult
+
+            let! projected = projectLatestReferences branch BranchDto.Default referenceTypes queriedReferences None readReference
+            return projected, reads
+        }
+
     /// Verifies an exact retry with the original correlation repairs an absent projection without a durable Branch transition.
     [<Test>]
     member _.SameCorrelationRetryAfterUnknownOutcomeRecoversProjectionOnly() =
@@ -786,6 +815,129 @@ type BranchActorReferenceRetryTests() =
 
         Assert.That(candidates, Has.Length.EqualTo(1))
         Assert.That(candidates[0], Is.EqualTo(currentPromotion))
+
+    /// A Save just applied to the Branch stays its LatestSave while the latest-Reference query still returns an older
+    /// Save, so a Branch read right after a save never moves LatestSave backward (#1180).
+    [<Test>]
+    member _.CurrentDurableSaveBridgesQueryVisibilityLag() =
+        let olderSave = saveAt "a0a0a0a0-7300-4000-8000-a0a0a0a0a0a0" earlier
+        let newerSave = saveAt "a1a1a1a1-7300-4000-8000-a1a1a1a1a1a1" later
+
+        Assert.That(shouldReadDurableTypedSlot newerSave (Some olderSave), Is.True)
+        Assert.That(selectTypedSlotReference owningBranch ReferenceType.Save (Some olderSave) newerSave, Is.EqualTo(Some newerSave))
+        Assert.That(selectTypedSlotReference owningBranch ReferenceType.Save None newerSave, Is.EqualTo(Some newerSave))
+
+    /// Once the query returns the slot's own Reference, recomputation reads nothing more; an empty slot reads nothing.
+    [<Test>]
+    member _.TypedSlotReadsDurableReferenceOnlyWhenQueryDisagrees() =
+        let save = saveAt "a2a2a2a2-7300-4000-8000-a2a2a2a2a2a2" later
+
+        Assert.That(shouldReadDurableTypedSlot save (Some save), Is.False)
+        Assert.That(shouldReadDurableTypedSlot ReferenceDto.Default (Some save), Is.False)
+        Assert.That(shouldReadDurableTypedSlot ReferenceDto.Default None, Is.False)
+        Assert.That(shouldReadDurableTypedSlot save None, Is.True)
+
+    /// A slot whose durable Reference was deleted, no longer exists, or is older than the query's pick yields to the query.
+    [<Test>]
+    member _.TypedSlotYieldsToQueryWhenDurableReferenceCannotWin() =
+        let olderSave = saveAt "a3a3a3a3-7300-4000-8000-a3a3a3a3a3a3" earlier
+        let newerSave = saveAt "a4a4a4a4-7300-4000-8000-a4a4a4a4a4a4" later
+        let deletedNewerSave = { newerSave with DeletedAt = Some later }
+        let select = selectTypedSlotReference owningBranch ReferenceType.Save
+
+        Assert.That(select (Some olderSave) deletedNewerSave, Is.EqualTo(Some olderSave))
+        Assert.That(select (Some olderSave) ReferenceDto.Default, Is.EqualTo(Some olderSave))
+        Assert.That(select (Some newerSave) olderSave, Is.EqualTo(Some newerSave))
+        Assert.That(select None deletedNewerSave, Is.EqualTo(None))
+
+    /// On a CreatedAt tie between two different Saves, the query's pick stays; the slot's Reference must be strictly newer.
+    [<Test>]
+    member _.TypedSlotTieOnCreatedAtKeepsQueryPick() =
+        let queriedSave = saveAt "a9a9a9a9-7300-4000-8000-a9a9a9a9a9a9" later
+        let slotSave = saveAt "aaaaaaaa-7300-4000-8000-aaaaaaaaaaaa" later
+
+        Assert.That(selectTypedSlotReference owningBranch ReferenceType.Save (Some queriedSave) slotSave, Is.EqualTo(Some queriedSave))
+
+    /// A Reference read at the slot's ID wins only when it belongs to this Branch's repository and Branch and has the
+    /// slot's type; otherwise it counts as unusable, like a deleted or missing one.
+    [<Test>]
+    member _.TypedSlotRejectsDurableReferenceFromAnotherBranchRepositoryOrType() =
+        let olderSave = saveAt "abababab-7300-4000-8000-abababababab" earlier
+        let newerSave = saveAt "acacacac-7300-4000-8000-acacacacacac" later
+        let select = selectTypedSlotReference owningBranch ReferenceType.Save
+
+        Assert.That(select (Some olderSave) { newerSave with BranchId = Guid.NewGuid() }, Is.EqualTo(Some olderSave))
+        Assert.That(select (Some olderSave) { newerSave with RepositoryId = Guid.NewGuid() }, Is.EqualTo(Some olderSave))
+        Assert.That(select (Some olderSave) { newerSave with ReferenceType = ReferenceType.Checkpoint }, Is.EqualTo(Some olderSave))
+        Assert.That(select None { newerSave with BranchId = Guid.NewGuid() }, Is.EqualTo(None))
+
+    /// Recomputation keeps the Branch's newer Save, read from its durable Reference, when the query still returns an
+    /// older Save: LatestSave and LatestReference stay on it, and the other queried types stay as the query returned
+    /// them (#1180).
+    [<Test>]
+    member _.RecomputationKeepsNewerDurableSaveOverLaggingQuery() =
+        task {
+            let olderSave = saveAt "a5a5a5a5-7300-4000-8000-a5a5a5a5a5a5" earlier
+            let newerSave = saveAt "a6a6a6a6-7300-4000-8000-a6a6a6a6a6a6" later
+            let commit = { persistedCommit () with CreatedAt = earlier }
+            let branch = { owningBranch with LatestSave = newerSave; LatestCommit = commit; SaveEnabled = true; CommitEnabled = true }
+
+            let! projected, reads =
+                projectWith
+                    branch
+                    [|
+                        ReferenceType.Commit
+                        ReferenceType.Save
+                    |]
+                    [
+                        ReferenceType.Save, olderSave
+                        ReferenceType.Commit, commit
+                    ]
+                    [ newerSave ]
+
+            Assert.That(projected.LatestSave, Is.EqualTo(newerSave))
+            Assert.That(projected.LatestReference, Is.EqualTo(newerSave))
+            Assert.That(projected.LatestCommit, Is.EqualTo(commit))
+            Assert.That(projected.ShouldRecomputeLatestReferences, Is.False)
+            Assert.That(reads, Is.EqualTo([ newerSave.ReferenceId ]))
+        }
+
+    /// When the slot's ID resolves to another Branch's newer Reference, recomputation keeps the query's Save.
+    [<Test>]
+    member _.RecomputationIgnoresSlotReferenceFromAnotherBranch() =
+        task {
+            let olderSave = saveAt "adadadad-7300-4000-8000-adadadadadad" earlier
+            let foreignSave = { saveAt "aeaeaeae-7300-4000-8000-aeaeaeaeaeae" later with BranchId = Guid.NewGuid() }
+            let branch = { owningBranch with LatestSave = foreignSave; SaveEnabled = true }
+
+            let! projected, reads = projectWith branch [| ReferenceType.Save |] [ ReferenceType.Save, olderSave ] [ foreignSave ]
+
+            Assert.That(reads, Is.EqualTo([ foreignSave.ReferenceId ]))
+            Assert.That(projected.LatestSave, Is.EqualTo(olderSave))
+            Assert.That(projected.LatestReference, Is.EqualTo(olderSave))
+        }
+
+    /// When the query already returns each slot's own Reference, or a type wasn't queried, recomputation reads no durable
+    /// Reference and projects the query result.
+    [<Test>]
+    member _.RecomputationReadsNothingWhenQueryAgreesWithSlots() =
+        task {
+            let save = saveAt "a7a7a7a7-7300-4000-8000-a7a7a7a7a7a7" later
+
+            let unqueriedCheckpoint =
+                { persistedCommitAt (Guid.Parse("a8a8a8a8-7300-4000-8000-a8a8a8a8a8a8")) later with
+                    ReferenceType = ReferenceType.Checkpoint
+                    CreatedAt = later
+                }
+
+            let branch = { owningBranch with LatestSave = save; LatestCheckpoint = unqueriedCheckpoint; SaveEnabled = true }
+
+            let! projected, reads = projectWith branch [| ReferenceType.Save |] [ ReferenceType.Save, save ] []
+
+            Assert.That(reads, Is.Empty)
+            Assert.That(projected.LatestSave, Is.EqualTo(save))
+            Assert.That(projected.LatestCheckpoint, Is.EqualTo(unqueriedCheckpoint))
+        }
 
 /// Proves Connect boundary selection follows durable branch-event order instead of Reference timestamps.
 [<Parallelizable(ParallelScope.All)>]
