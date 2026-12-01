@@ -7240,10 +7240,40 @@ module Watch =
     /// Restores the production callback/runtime setup boundary after public startup-order tests.
     let internal resetBeforeWatchCallbackRuntimeSetupForTests () = beforeWatchCallbackRuntimeSetup <- fun () -> ()
 
+    /// When SQLite closes its last connection to .grace/grace-local.db, it deletes `-shm` before `-wal`, so a Watch that
+    /// starts right after another grace command exits can find `-wal` alone. Watch startup re-checks for up to this long
+    /// before it treats a lone `-wal` as a damaged sidecar set and refuses to start.
+    let private watchStartupWalSidecarSettleBound = TimeSpan.FromSeconds(2.0)
+
+    /// How often Watch startup re-checks a lone `-wal` within watchStartupWalSidecarSettleBound.
+    let private watchStartupWalSidecarPollInterval = TimeSpan.FromMilliseconds(50.0)
+
+    let mutable private watchStartupWalSidecarDelay: TimeSpan -> Task = fun interval -> Task.Delay(interval)
+
+    /// Replaces the wait between Watch startup's sidecar re-checks so tests control time instead of sleeping.
+    let internal setWatchStartupWalSidecarDelayForTests delay = watchStartupWalSidecarDelay <- delay
+
+    /// Restores the real wait between Watch startup's sidecar re-checks.
+    let internal resetWatchStartupWalSidecarDelayForTests () = watchStartupWalSidecarDelay <- fun interval -> Task.Delay(interval)
+
+    /// Gives another grace process that is closing local state time to delete its lone `-wal`, so Watch startup's
+    /// read-only reads see agreeing sidecars. Elapsed time is the sum of the requested waits. A `-wal` still alone after
+    /// the bound is left for the read to refuse as damage. Only Watch startup waits; other callers refuse at once.
+    let private waitForWatchStartupWalSidecarsToAgree dbPath =
+        task {
+            let mutable waited = TimeSpan.Zero
+
+            while Grace.CLI.LocalStateDb.hasWalWithoutShm dbPath
+                  && waited < watchStartupWalSidecarSettleBound do
+                do! watchStartupWalSidecarDelay watchStartupWalSidecarPollInterval
+                waited <- waited + watchStartupWalSidecarPollInterval
+        }
+
     /// Reads a complete status tree and permits only an exact recoverable Watch completion to explain a predecessor boundary.
     let private requireInitializedLocalStateForWatch allowRecoverableWatchCompletion cachedConfiguration operationalConfiguration =
         task {
             requireOperationalConfigurationSnapshotCurrent "Watch" cachedConfiguration operationalConfiguration
+            do! waitForWatchStartupWalSidecarsToAgree operationalConfiguration.GraceStatusFile
             let inspection = Grace.CLI.LocalStateDb.inspectReadOnly operationalConfiguration.GraceStatusFile
 
             if not inspection.OpenedReadOnly
@@ -7256,6 +7286,7 @@ module Watch =
                 invalidOp "Grace Watch requires healthy initialized local state; run materializing grace connect or grace doctor --repair-local-state."
 
             let! revisionBefore = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly operationalConfiguration.GraceStatusFile
+            do! waitForWatchStartupWalSidecarsToAgree operationalConfiguration.GraceStatusFile
 
             let! statusResult =
                 Grace.CLI.LocalStateDb.readCompleteStatusSnapshotReadOnly

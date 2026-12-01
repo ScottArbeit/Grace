@@ -379,6 +379,12 @@ module LocalStateDb =
                 if not shmExists then Path.GetFileName(shmPath)
             |]
 
+    /// Reports a `-wal` without its `-shm`: SQLite leaves this state for a moment while it closes the last connection, and
+    /// a damaged sidecar set has the same shape. Callers that may wait out the first case use this to decide whether to wait.
+    let internal hasWalWithoutShm (dbPath: string) =
+        let walPath, shmPath = walSidecarPaths (Path.GetFullPath(dbPath))
+        File.Exists(walPath) && not (File.Exists(shmPath))
+
     /// Reads should use immutable read only snapshot data from the local SQLite state database.
     let private shouldUseImmutableReadOnlySnapshot (dbPath: string) =
         let walPath, shmPath = walSidecarPaths dbPath
