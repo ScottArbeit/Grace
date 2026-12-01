@@ -188,9 +188,10 @@ wasn't verified.
 
 ## Review
 
-Every PR gets one independent review of the whole change, from a reviewer with fresh context (a different model family
-is preferred when available). Brief the reviewer with the issue and the diff, not the implementer's summary, and give it
-its own worktree at the PR head so it can run tests. The rubric is `.github/code_review_instructions.md`: check the
+Every PR gets one independent review of the whole change, from a reviewer with fresh context. Use a model from a
+different provider than the one that wrote the change if possible, and otherwise a different model from the same
+provider. Brief the reviewer with the issue and the diff, not the implementer's summary, and give it its own worktree at
+the PR head so it can run tests. The rubric is `.github/code_review_instructions.md`: check the
 evidence first, then look for what can be removed, then for defects. A defect finding comes with a failing test, a
 reproduction, or direct static evidence; speculative hardening is not a finding.
 
