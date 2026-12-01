@@ -370,11 +370,12 @@ module RepositoryStorageMeter =
                     state.State <- next
 
                     try
-                        // The meter's costliest lost acknowledgement is on a write that applies a change.
+                        // The test-only lost acknowledgement targets a write that replaces the stored document and
+                        // applies a change.
                         if not (String.IsNullOrEmpty state.Etag)
                            && next.RetainedManifestBytes
                               <> previous.RetainedManifestBytes
-                           && LostStorageAcknowledgement.shouldLose repositoryId StateName.RepositoryStorageMeter then
+                           && LostStorageAcknowledgement.shouldLose repositoryId then
                             do!
                                 LostStorageAcknowledgement.commitAndLose
                                     services
@@ -382,6 +383,14 @@ module RepositoryStorageMeter =
                                     StateName.RepositoryStorageMeter
                                     grainId
                                     state
+                                    (fun () ->
+                                        log.LogWarning(
+                                            "{CurrentInstant}: Node: {HostName}; RepositoryId: {RepositoryId}; {Marker}.",
+                                            getCurrentInstantExtended (),
+                                            getMachineName,
+                                            repositoryId,
+                                            LostStorageAcknowledgement.CommittedMarker
+                                        ))
                         else
                             do! state.WriteStateAsync()
 

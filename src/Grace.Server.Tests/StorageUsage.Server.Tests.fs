@@ -329,4 +329,28 @@ type StorageUsageAspireTests() =
 
             let! settled = readManifestBytes repositoryId
             Assert.That(settled, Is.EqualTo expected, "The bytes are counted once after every retry has finished.")
+
+            // The test proves nothing unless the fault fired: storage committed the meter's write, then its
+            // acknowledgement was lost. The meter logs that once, whichever caller started the sweep.
+            let faultLines () =
+                task {
+                    let! lines = AspireTestHost.readGraceServerFileLogLinesAsync state
+
+                    return
+                        lines
+                        |> List.filter (fun line ->
+                            line.Contains(Grace.Actors.LostStorageAcknowledgement.CommittedMarker)
+                            && line.Contains(repositoryId))
+                }
+
+            let deadline = DateTime.UtcNow + convergenceDeadline
+            let! first = faultLines ()
+            let mutable fired = first
+
+            while fired.IsEmpty && DateTime.UtcNow < deadline do
+                do! Task.Delay 250
+                let! next = faultLines ()
+                fired <- next
+
+            Assert.That(fired, Has.Length.EqualTo 1, "Storage should commit the meter write whose acknowledgement is lost exactly once.")
         }

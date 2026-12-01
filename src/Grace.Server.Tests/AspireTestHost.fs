@@ -2543,6 +2543,28 @@ module AspireTestHost =
                 |> Option.defaultValue "No Grace.Server log file captured."
         }
 
+    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
+    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+        task {
+            let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
+
+            match env
+                  |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
+                with
+            | Some directory when Directory.Exists directory ->
+                match Directory.EnumerateFiles(directory, "*.log")
+                      |> Seq.sortByDescending File.GetLastWriteTimeUtc
+                      |> Seq.tryHead
+                    with
+                | Some path ->
+                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+                    use reader = new StreamReader(stream)
+                    let! text = reader.ReadToEndAsync()
+                    return text.Split('\n') |> Array.toList
+                | None -> return []
+            | _ -> return []
+        }
+
     /// Peeks active and dead-letter messages on the Grace.Server subscription for subscriber diagnostics.
     let describeGraceServerSubscriptionAsync (state: TestHostState) =
         task {
