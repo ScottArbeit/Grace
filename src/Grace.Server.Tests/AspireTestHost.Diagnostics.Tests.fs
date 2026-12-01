@@ -184,7 +184,7 @@ type AspireTestHostDiagnosticsTests() =
             ]
             |> Map.ofList
 
-        let missing = AspireTestHost.FixtureDiagnostics.getMissingStartupKeys false env
+        let missing = AspireTestHost.FixtureDiagnostics.getMissingStartupKeys env
         let diagnostics = AspireTestHost.FixtureDiagnostics.formatEnvDiagnostics env
 
         let expectedMissing =
@@ -200,18 +200,6 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(diagnostics, Does.Contain("AccountKey=***"))
                 Assert.That(diagnostics, Does.Not.Contain("cosmos-secret"))
                 Assert.That(diagnostics, Does.Not.Contain("storage-secret")))
-        )
-
-    /// Verifies the service bus skip mode is classified unsupported for shared server setup scenario.
-    [<Test>]
-    member _.ServiceBusSkipModeIsClassifiedUnsupportedForSharedServerSetup() =
-        let message = AspireTestHost.FixtureDiagnostics.serviceBusSkipModeMessage
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(message, Does.Contain("GRACE_TEST_SKIP_SERVICEBUS=1"))
-                Assert.That(message, Does.Contain("unsupported for Grace.Server.Tests"))
-                Assert.That(message, Does.Contain("Owner Created event")))
         )
 
     /// Verifies ordinary resource health progress keeps the startup wording scenario.
@@ -247,13 +235,13 @@ type AspireTestHostDiagnosticsTests() =
     /// Verifies restart context does not relabel non Grace.Server resource waits scenario.
     [<Test>]
     member _.ResourceHealthProgressDoesNotRelabelNonGraceServerResourcesAsRestarts() =
-        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "servicebus-emulator" (Some "RestartDurability")
-        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "servicebus-emulator" (Some "RestartDurability")
+        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "azurite" (Some "RestartDurability")
+        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "azurite" (Some "RestartDurability")
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(startMessage, Is.EqualTo("waiting for resource 'servicebus-emulator' to become healthy."))
-                Assert.That(healthyMessage, Is.EqualTo("resource 'servicebus-emulator' is healthy."))
+                Assert.That(startMessage, Is.EqualTo("waiting for resource 'azurite' to become healthy."))
+                Assert.That(healthyMessage, Is.EqualTo("resource 'azurite' is healthy."))
                 Assert.That(startMessage, Does.Not.Contain("Grace.Server restart"))
                 Assert.That(healthyMessage, Does.Not.Contain("Grace.Server restart")))
         )
@@ -332,7 +320,6 @@ type TestRunIsolationTests() =
                     @ [
                         "redis"
                         "azurite"
-                        "servicebus-sql"
                         "redis-cache"
                         "tunnel-proxy-b36a24e1"
                     ]
@@ -468,9 +455,7 @@ type TestRunIsolationTests() =
                      "azurite/queue", Some 10001
                      "azurite/table", Some 10002
                      "cosmos/emulator", Some 8081
-                     "cosmos/data-explorer", Some 1234
-                     "servicebus-emulator/amqp", Some 5672
-                     "servicebus-emulator/management", Some 5300 ]
+                     "cosmos/data-explorer", Some 1234 ]
 
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]

@@ -42,13 +42,3 @@ type OperationsSchemaBootstrapTests() =
                 Assert.That(creationBuilder.InitialCatalog, Is.EqualTo("master"))
                 Assert.That(schemaBuilder.InitialCatalog, Is.EqualTo("GraceOperations")))
         )
-
-
-    /// Verifies the AppHost builds the Server's Operations SQL data source with SqlClient comma-port syntax and IPv4 loopback.
-    [<Test>]
-    member _.AppHostFormatsLocalSqlDataSourceWithCommaPort() =
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(global.Program.BuildSqlTcpDataSource("localhost", 21433), Is.EqualTo("tcp:127.0.0.1,21433"))
-                Assert.That(global.Program.BuildSqlTcpDataSource("tcp:localhost", "21433"), Is.EqualTo("tcp:127.0.0.1,21433")))
-        )

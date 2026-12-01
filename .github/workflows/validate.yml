@@ -64,10 +64,8 @@ jobs:
           fi
 
           images=(
-            "redis:latest"
+            "redis:8.6.3"
             "mcr.microsoft.com/azure-storage/azurite:latest"
-            "mcr.microsoft.com/mssql/server:2022-latest"
-            "mcr.microsoft.com/azure-messaging/servicebus-emulator:latest"
             "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest"
           )
 
@@ -101,9 +99,22 @@ jobs:
 
           exit "${pull_failed}"
       - name: Test every solution project through the shared Full profile
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
+          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+
+      - name: Test every non-hosted project on fork pull requests
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        shell: pwsh
+        run: |
+          [xml]$solution = Get-Content src/Grace.slnx -Raw
+          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
+            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
+            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
   # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
   # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
