@@ -798,8 +798,8 @@ type BranchActorReferenceRetryTests() =
             { persistedCommitAt (Guid.Parse("a1a1a1a1-7300-4000-8000-a1a1a1a1a1a1")) later with ReferenceType = ReferenceType.Save; CreatedAt = later }
 
         Assert.That(shouldReadDurableTypedSlot newerSave (Some olderSave), Is.True)
-        Assert.That(selectTypedSlotReference (Some olderSave) (Some newerSave), Is.EqualTo(Some newerSave))
-        Assert.That(selectTypedSlotReference None (Some newerSave), Is.EqualTo(Some newerSave))
+        Assert.That(selectTypedSlotReference (Some olderSave) newerSave, Is.EqualTo(Some newerSave))
+        Assert.That(selectTypedSlotReference None newerSave, Is.EqualTo(Some newerSave))
 
     /// Once the query returns the slot's own Reference, recomputation reads nothing more; an empty slot reads nothing.
     [<Test>]
@@ -822,10 +822,81 @@ type BranchActorReferenceRetryTests() =
 
         let deletedNewerSave = { newerSave with DeletedAt = Some later }
 
-        Assert.That(selectTypedSlotReference (Some olderSave) (Some deletedNewerSave), Is.EqualTo(Some olderSave))
-        Assert.That(selectTypedSlotReference (Some olderSave) (Some ReferenceDto.Default), Is.EqualTo(Some olderSave))
-        Assert.That(selectTypedSlotReference (Some newerSave) (Some olderSave), Is.EqualTo(Some newerSave))
-        Assert.That(selectTypedSlotReference None (Some deletedNewerSave), Is.EqualTo(None))
+        Assert.That(selectTypedSlotReference (Some olderSave) deletedNewerSave, Is.EqualTo(Some olderSave))
+        Assert.That(selectTypedSlotReference (Some olderSave) ReferenceDto.Default, Is.EqualTo(Some olderSave))
+        Assert.That(selectTypedSlotReference (Some newerSave) olderSave, Is.EqualTo(Some newerSave))
+        Assert.That(selectTypedSlotReference None deletedNewerSave, Is.EqualTo(None))
+
+    /// Recomputation keeps the Branch's newer Save, read from its durable Reference, when the query still returns an
+    /// older Save, and leaves the other queried types as the query returned them (#1180).
+    [<Test>]
+    member _.RecomputationKeepsNewerDurableSaveOverLaggingQuery() =
+        task {
+            let olderSave =
+                { persistedCommitAt (Guid.Parse("a5a5a5a5-7300-4000-8000-a5a5a5a5a5a5")) earlier with ReferenceType = ReferenceType.Save; CreatedAt = earlier }
+
+            let newerSave =
+                { persistedCommitAt (Guid.Parse("a6a6a6a6-7300-4000-8000-a6a6a6a6a6a6")) later with ReferenceType = ReferenceType.Save; CreatedAt = later }
+
+            let commit = { persistedCommit () with CreatedAt = earlier }
+            let branch = { BranchDto.Default with LatestSave = newerSave; LatestCommit = commit }
+
+            let queried =
+                Dictionary<ReferenceType, ReferenceDto>(
+                    dict [ ReferenceType.Save, olderSave
+                           ReferenceType.Commit, commit ]
+                )
+
+            let reads = List<ReferenceId>()
+
+            let readDurableReference referenceId =
+                reads.Add(referenceId)
+                Task.FromResult(if referenceId = newerSave.ReferenceId then newerSave else ReferenceDto.Default)
+
+            let! latest =
+                bridgeTypedSlotQueryLag
+                    [|
+                        ReferenceType.Commit
+                        ReferenceType.Save
+                    |]
+                    branch
+                    (queried :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+                    readDurableReference
+
+            Assert.That(latest[ReferenceType.Save], Is.EqualTo(newerSave))
+            Assert.That(latest[ReferenceType.Commit], Is.EqualTo(commit))
+            Assert.That(reads, Is.EqualTo([ newerSave.ReferenceId ]))
+        }
+
+    /// When the query already returns each slot's own Reference, or a type wasn't queried, recomputation reads no durable
+    /// Reference and returns the query result unchanged.
+    [<Test>]
+    member _.RecomputationReadsNothingWhenQueryAgreesWithSlots() =
+        task {
+            let save =
+                { persistedCommitAt (Guid.Parse("a7a7a7a7-7300-4000-8000-a7a7a7a7a7a7")) later with ReferenceType = ReferenceType.Save; CreatedAt = later }
+
+            let unqueriedCheckpoint =
+                { persistedCommitAt (Guid.Parse("a8a8a8a8-7300-4000-8000-a8a8a8a8a8a8")) later with
+                    ReferenceType = ReferenceType.Checkpoint
+                    CreatedAt = later
+                }
+
+            let branch = { BranchDto.Default with LatestSave = save; LatestCheckpoint = unqueriedCheckpoint }
+            let queried = Dictionary<ReferenceType, ReferenceDto>(dict [ ReferenceType.Save, save ])
+            let reads = List<ReferenceId>()
+
+            let readDurableReference referenceId =
+                reads.Add(referenceId)
+                Task.FromResult(ReferenceDto.Default)
+
+            let! latest =
+                bridgeTypedSlotQueryLag [| ReferenceType.Save |] branch (queried :> IReadOnlyDictionary<ReferenceType, ReferenceDto>) readDurableReference
+
+            Assert.That(reads, Is.Empty)
+            Assert.That(latest.Count, Is.EqualTo(1))
+            Assert.That(latest[ReferenceType.Save], Is.EqualTo(save))
+        }
 
 /// Proves Connect boundary selection follows durable branch-event order instead of Reference timestamps.
 [<Parallelizable(ParallelScope.All)>]

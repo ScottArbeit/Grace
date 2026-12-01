@@ -296,17 +296,62 @@ module Branch =
     /// Chooses a Commit, Checkpoint, or Save slot during recomputation. The durable Reference the slot already names wins
     /// when it still exists, isn't deleted, and is newer than the query's pick, so a query that hasn't caught up never
     /// moves the slot back to an older Reference.
-    let internal selectTypedSlotReference (queriedReference: ReferenceDto option) (durableSlotReference: ReferenceDto option) =
+    let internal selectTypedSlotReference (queriedReference: ReferenceDto option) (durableSlotReference: ReferenceDto) =
         let usableDurableReference =
-            durableSlotReference
-            |> Option.filter (fun referenceDto ->
-                referenceDto.ReferenceId <> ReferenceId.Empty
-                && referenceDto.DeletedAt.IsNone)
+            if durableSlotReference.ReferenceId
+               <> ReferenceId.Empty
+               && durableSlotReference.DeletedAt.IsNone then
+                Some durableSlotReference
+            else
+                None
 
         match queriedReference, usableDurableReference with
         | Some queried, Some durable when durable.CreatedAt > queried.CreatedAt -> Some durable
         | None, Some durable -> Some durable
         | queried, _ -> queried
+
+    /// Builds the latest Reference of each queried type for recomputation. The query reads through a different Cosmos
+    /// client than grain storage, so it can miss a Reference persisted moments ago; for the Commit, Checkpoint, and Save
+    /// slots, a newer durable Reference the slot already names replaces the query's older pick, so the slot never moves
+    /// back. `readDurableReference` reads one Reference's durable state and runs only when the query disagrees with a slot.
+    let internal bridgeTypedSlotQueryLag
+        (referenceTypes: ReferenceType array)
+        (branchDto: BranchDto)
+        (queriedReferences: IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+        (readDurableReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            let latestReferences = Dictionary<ReferenceType, ReferenceDto>(queriedReferences)
+
+            let typedSlots =
+                [|
+                    ReferenceType.Commit, branchDto.LatestCommit
+                    ReferenceType.Checkpoint, branchDto.LatestCheckpoint
+                    ReferenceType.Save, branchDto.LatestSave
+                |]
+                |> Array.filter (fun (referenceType, _) -> referenceTypes |> Array.contains referenceType)
+
+            let mutable slotIndex = 0
+
+            while slotIndex < typedSlots.Length do
+                let referenceType, currentSlot = typedSlots[slotIndex]
+
+                let queriedReference =
+                    match latestReferences.TryGetValue referenceType with
+                    | true, referenceDto -> Some referenceDto
+                    | false, _ -> None
+
+                if shouldReadDurableTypedSlot currentSlot queriedReference then
+                    let! durableSlotReference = readDurableReference currentSlot.ReferenceId
+
+                    match selectTypedSlotReference queriedReference durableSlotReference with
+                    | Some selected -> latestReferences[referenceType] <- selected
+                    | None -> ()
+
+                slotIndex <- slotIndex + 1
+
+            return latestReferences
+        }
 
     /// Selects BasedOn from the newest projectable Promotion or Rebase transition while leaving typed slots independent.
     let internal selectBasedOnProjection
@@ -424,37 +469,11 @@ module Branch =
 
                 // Get the latest references.
                 let! queriedReferences = getLatestReferenceByReferenceTypes referenceTypes branchDto.RepositoryId branchDto.BranchId
-                let latestReferences = Dictionary<ReferenceType, ReferenceDto>(queriedReferences)
 
-                // The query reads through a different Cosmos client than grain storage, so it can miss a Reference that
-                // was persisted moments ago. Keep a typed slot's newer durable Reference rather than move the slot back.
-                let typedSlots =
-                    [|
-                        ReferenceType.Commit, branchDto.LatestCommit
-                        ReferenceType.Checkpoint, branchDto.LatestCheckpoint
-                        ReferenceType.Save, branchDto.LatestSave
-                    |]
-                    |> Array.filter (fun (referenceType, _) -> referenceTypes |> Array.contains referenceType)
-
-                let mutable slotIndex = 0
-
-                while slotIndex < typedSlots.Length do
-                    let referenceType, currentSlot = typedSlots[slotIndex]
-
-                    let queriedReference =
-                        match latestReferences.TryGetValue referenceType with
-                        | true, referenceDto -> Some referenceDto
-                        | false, _ -> None
-
-                    if shouldReadDurableTypedSlot currentSlot queriedReference then
-                        let referenceActorProxy = Reference.CreateActorProxy currentSlot.ReferenceId branchDto.RepositoryId correlationId
-                        let! durableSlotReference = referenceActorProxy.Get correlationId
-
-                        match selectTypedSlotReference queriedReference (Some durableSlotReference) with
-                        | Some selected -> latestReferences[referenceType] <- selected
-                        | None -> ()
-
-                    slotIndex <- slotIndex + 1
+                let! latestReferences =
+                    bridgeTypedSlotQueryLag referenceTypes branchDto queriedReferences (fun referenceId ->
+                        let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
+                        referenceActorProxy.Get correlationId)
 
                 let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
 
