@@ -81,8 +81,8 @@ module AspireTestHost =
     /// fails a change. Every other repository's wakes are sent normally.
     let libraryWakeFaultRepositoryId = Guid.Parse("5b1f0c3e-6a52-4d7e-9a0f-1c2b3d4e5f60")
 
-    /// The one repository whose first content counter write and first storage meter write the hosted server commits and
-    /// then reports as failed, so a test can prove a lost acknowledgement is retried and counted once (#1181).
+    /// The one repository where the hosted server commits a content counter write and a storage meter write and then
+    /// reports each as failed, so a test can prove a lost acknowledgement is retried and counted once (#1181).
     let lostStorageAcknowledgementRepositoryId = Guid.Parse("0e6c2b7a-4f1d-4c39-8a5e-2d7b9f3c1a84")
 
     let private sharedStateLock = new SemaphoreSlim(1, 1)

@@ -100,13 +100,16 @@ type StorageUsageAspireTests() =
                 let! next = tryReadManifestBytes repositoryId
                 latest <- next
 
-            Assert.That(latest, Is.EqualTo(Ok expected: Result<int64, string>), message)
+            Assert.That(latest, Is.EqualTo(Ok expected: Result<int64, string>), $"{message} Last answer: %A{latest}")
         }
 
-    /// Uploads a confirmed manifest and returns it with a FileVersion that refers to it.
-    let createManifestFile (repositoryId: string) =
+    /// Uploads a confirmed manifest whose content starts with `firstByte` and returns it with a FileVersion that refers
+    /// to it.
+    let createManifestFileStartingWith (repositoryId: string) (firstByte: byte) =
         task {
-            let! uploadCorrelationId, uploadSessionId, _, manifest = RestartDurabilityHelpers.createConfirmedUploadSessionAsync repositoryId
+            let! uploadCorrelationId, uploadSessionId, _, manifest =
+                RestartDurabilityHelpers.createConfirmedUploadSessionWithFirstByteAsync repositoryId firstByte
+
             let! _ = RestartDurabilityHelpers.finalizeManifestUploadAsync repositoryId uploadCorrelationId uploadSessionId manifest
 
             let fileVersion =
@@ -121,6 +124,10 @@ type StorageUsageAspireTests() =
             fileVersion.ContentReference <- FileContentReference.FileManifest manifest
             return manifest, fileVersion
         }
+
+    /// Uploads a confirmed manifest and returns it with a FileVersion that refers to it.
+    let createManifestFile (repositoryId: string) = createManifestFileStartingWith repositoryId 11uy
+
 
     /// Saves one root holding the manifest-backed file at `directoryName` on the branch. With `waitForAccounting`, it
     /// also waits for the background step that records the content's retention, so a caller can check that a reading
@@ -271,10 +278,10 @@ type StorageUsageAspireTests() =
             do! waitForManifestBytes repositoryId 0L "Releasing the last reference reads zero, not missing."
         }
 
-    /// #1181: storage commits the content counter's first write and the storage meter's first write for this repository,
-    /// and each write's acknowledgement is lost. The Service Bus subscriber retries the save's counter change, the meter
-    /// retries its sweep or the user re-runs a read that answered 503, and the user reads the file's bytes once, also
-    /// after the counter has nothing left for the meter to apply.
+    /// #1181: storage commits a write and its acknowledgement is lost, once at the content counter (its release of the
+    /// first save's change) and once at the storage meter (its write that applies the second save). The meter retries the
+    /// release, the user re-runs a read that answered 503, and the user reads both files' bytes, each counted once, also
+    /// after both counters have nothing left for the meter to apply.
     [<Test>]
     member _.``a storage write whose acknowledgement is lost is retried and its bytes are counted once``() =
         task {
@@ -287,25 +294,9 @@ type StorageUsageAspireTests() =
 
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
             let mainBranch = branches |> Seq.head
-            let! manifest, fileVersion = createManifestFile repositoryId
-            let! directory = saveManifestFile state repositoryId mainBranch "kept" fileVersion manifest false
 
-            do! waitForManifestBytesThroughRetries repositoryId manifest.Size "A save whose storage acknowledgements were lost is counted once."
-
-            // The relationship is written only after a counter call returns, so it shows the subscriber's retry finished.
-            do!
-                AspireTestHost.waitForExactRelationshipAsync
-                    state
-                    (ExactRelationship.DirectoryVersionManifest
-                        {
-                            RepositoryId = Guid.Parse repositoryId
-                            StoragePoolId = manifest.StoragePoolId
-                            ManifestAddress = manifest.ManifestAddress
-                            DirectoryVersionId = directory.DirectoryVersionId
-                        })
-
-            // Once the counter holds no pending change, no later sweep can apply it again.
-            do!
+            /// Waits until the counter for one manifest holds no pending meter change, so no later sweep can apply it again.
+            let waitForCounterReleased (manifest: FileManifest) =
                 withCounter state repositoryId manifest (fun counter ->
                     task {
                         let deadline = DateTime.UtcNow + convergenceDeadline
@@ -317,9 +308,24 @@ type StorageUsageAspireTests() =
                             let! next = counter.GetPendingMeterChanges(generateCorrelationId ())
                             pending <- next
 
-                        Assert.That(pending, Is.Empty, "The meter should release the change it applied.")
+                        Assert.That(pending, Is.Empty, $"The meter should release the change it applied from {manifest.ManifestAddress}.")
                     })
 
+            // The first save creates the counter and meter documents; the counter's release of its change replaces one.
+            let! firstManifest, firstFile = createManifestFileStartingWith repositoryId 21uy
+            let! _ = saveManifestFile state repositoryId mainBranch "first" firstFile firstManifest false
+            do! waitForManifestBytesThroughRetries repositoryId firstManifest.Size "The first save is counted once."
+            do! waitForCounterReleased firstManifest
+
+            // The second save's change is applied by a write that replaces the meter's document.
+            let! secondManifest, secondFile = createManifestFileStartingWith repositoryId 22uy
+            Assert.That(secondManifest.ManifestAddress, Is.Not.EqualTo firstManifest.ManifestAddress)
+            let! _ = saveManifestFile state repositoryId mainBranch "second" secondFile secondManifest false
+            let expected = firstManifest.Size + secondManifest.Size
+            do! waitForManifestBytesThroughRetries repositoryId expected "Both saves are counted once."
+            do! waitForCounterReleased firstManifest
+            do! waitForCounterReleased secondManifest
+
             let! settled = readManifestBytes repositoryId
-            Assert.That(settled, Is.EqualTo manifest.Size, "The bytes are counted once after every retry has finished.")
+            Assert.That(settled, Is.EqualTo expected, "The bytes are counted once after every retry has finished.")
         }

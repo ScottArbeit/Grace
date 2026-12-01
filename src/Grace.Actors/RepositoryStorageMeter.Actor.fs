@@ -370,7 +370,11 @@ module RepositoryStorageMeter =
                     state.State <- next
 
                     try
-                        if LostStorageAcknowledgement.shouldLose repositoryId StateName.RepositoryStorageMeter then
+                        // The meter's costliest lost acknowledgement is on a write that applies a change.
+                        if not (String.IsNullOrEmpty state.Etag)
+                           && next.RetainedManifestBytes
+                              <> previous.RetainedManifestBytes
+                           && LostStorageAcknowledgement.shouldLose repositoryId StateName.RepositoryStorageMeter then
                             do!
                                 LostStorageAcknowledgement.commitAndLose
                                     services

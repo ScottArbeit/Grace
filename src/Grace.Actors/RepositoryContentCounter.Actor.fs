@@ -590,7 +590,10 @@ module RepositoryContentCounter =
                         state.State <- next
 
                         try
-                            if LostStorageAcknowledgement.shouldLose next.RepositoryId StateName.RepositoryContentCounter then
+                            if
+                                not (String.IsNullOrEmpty state.Etag)
+                                && LostStorageAcknowledgement.shouldLose next.RepositoryId StateName.RepositoryContentCounter
+                            then
                                 do!
                                     LostStorageAcknowledgement.commitAndLose
                                         services

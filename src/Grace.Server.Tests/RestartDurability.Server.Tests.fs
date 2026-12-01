@@ -244,13 +244,14 @@ module RestartDurabilityHelpers =
             return response.Value.ETag.ToString()
         }
 
-    /// Builds a deterministic confirmed upload session for integration setup fixture for the server integration restart Durability assertions.
-    let createConfirmedUploadSessionAsync repositoryId =
+    /// Builds a deterministic confirmed upload session whose content starts with `firstByte`, so a test can upload two
+    /// files with different manifests.
+    let createConfirmedUploadSessionWithFirstByteAsync repositoryId (firstByte: byte) =
         task {
             let correlationId = generateCorrelationId ()
             let sessionId = Guid.NewGuid()
             let payload = pseudoRandomBytes 220000
-            payload[0] <- 11uy
+            payload[0] <- firstByte
             let block = encodeBlock payload
             let manifest = manifestFor payload block
 
@@ -307,6 +308,9 @@ module RestartDurabilityHelpers =
 
             return correlationId, sessionId, block, manifest
         }
+
+    /// Builds a deterministic confirmed upload session for integration setup fixture for the server integration restart Durability assertions.
+    let createConfirmedUploadSessionAsync repositoryId = createConfirmedUploadSessionWithFirstByteAsync repositoryId 11uy
 
     /// Defines finalize manifest upload behavior for the surrounding tests used by the server integration restart Durability scenario.
     let finalizeManifestUploadAsync repositoryId correlationId sessionId manifest =
