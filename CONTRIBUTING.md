@@ -59,7 +59,9 @@ A request to plan stays in chat until someone asks for tracked work. A good plan
 - done when: checks anyone can run on the finished PR (a command and its expected output, a test that fails on `main`
   today, an HTTP call, a screenshot);
 - what is deliberately left out;
-- the risky parts: durable state, effect order, authority, public or persisted contracts.
+- the risky parts: durable state, effect order, authority, public or persisted contracts;
+- for a new read route: how soon a read must reflect a write, what the caller gets when a dependency fails, the
+  deadline, and what one read costs at the size you expect (documents read, grain calls).
 
 Ask about real product decisions and bring a recommendation. Look up facts yourself.
 
@@ -119,6 +121,12 @@ Don't run parallel branches that edit the same `.fsproj` compile list, `Startup.
 compile order makes those conflicts predictable. Land them one after another.
 
 ## Building in slices
+
+Before the first slice, try each "Done when" check by hand on current `main` and note on the issue what `main` does
+today. Each check should fail for the reason the issue gives. If one already passes, fails for a different reason, or
+needs something that doesn't exist yet (a route, a command, a user action that produces the state), correct the issue
+first: narrow the check, or name the missing piece as a prerequisite. If that changes what the issue promises, ask
+Scott.
 
 Work in vertical slices. For each behavior change:
 
