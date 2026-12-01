@@ -223,7 +223,11 @@ module Application =
                 )
                 .InformationalVersion
 
-        /// Implements repository resource from context for the server request pipeline.
+        /// Authorizes a repository route against the repository's recorded owner and organization, without reading it.
+        /// ValidateIds puts a repository in GraceIds only after confirming that its recorded owner and organization match
+        /// the request, from the repository's record or from a cache entry keyed by all three. A warm request therefore
+        /// makes no Orleans call to be authorized. `/repository/create`, the one route where ValidateIds takes the
+        /// request's repository ID as given, authorizes against the organization instead.
         let repositoryResourceFromContext (context: HttpContext) =
             task {
                 let graceIds = Services.getGraceIds context

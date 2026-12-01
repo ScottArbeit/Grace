@@ -715,7 +715,7 @@ module Reference =
                     match referenceDto.ReferenceType with
                     | ReferenceType.Save
                     | ReferenceType.Checkpoint ->
-                        let repositoryActor = Repository.CreateActorProxy referenceDto.OrganizationId referenceDto.RepositoryId correlationId
+                        let repositoryActor = Repository.CreateActorProxy referenceDto.RepositoryId correlationId
 
                         let! repositoryDto = repositoryActor.Get correlationId
 
@@ -979,8 +979,7 @@ module Reference =
                                             | Some days -> Task.FromResult days
                                             | None ->
                                                 task {
-                                                    let repositoryActorProxy =
-                                                        Repository.CreateActorProxy referenceDto.OrganizationId referenceDto.RepositoryId this.correlationId
+                                                    let repositoryActorProxy = Repository.CreateActorProxy referenceDto.RepositoryId this.correlationId
 
                                                     let! repositoryDto = repositoryActorProxy.Get this.correlationId
                                                     return repositoryDto.LogicalDeleteDays

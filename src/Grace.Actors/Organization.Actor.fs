@@ -120,8 +120,7 @@ module Organization =
                             ValueTask(
                                 task {
                                     if repository.DeletedAt |> Option.isNone then
-                                        let repositoryActor =
-                                            Repository.CreateActorProxy repository.OrganizationId repository.RepositoryId metadata.CorrelationId
+                                        let repositoryActor = Repository.CreateActorProxy repository.RepositoryId metadata.CorrelationId
 
                                         let! result =
                                             repositoryActor.Handle

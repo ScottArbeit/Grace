@@ -197,7 +197,7 @@ module StorageUsage =
     let private lookupRepository (context: HttpContext) (scope: UsageScope) (token: CancellationToken) =
         task {
             let correlationId = Grace.Server.Services.getCorrelationId context
-            let actor = Repository.CreateActorProxy scope.OrganizationId scope.RepositoryId correlationId
+            let actor = Repository.CreateActorProxy scope.RepositoryId correlationId
 
             match! (actor.Exists correlationId).WaitAsync(token) with
             | false -> return None

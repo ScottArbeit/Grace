@@ -774,12 +774,12 @@ module WorkItem =
         }
 
     /// Verifies immutable content before reporting an exact create replay, while keeping description-free creates free of text storage work.
-    let private ensureExactCreateDescriptionStorage organizationId repositoryId workItemId correlationId text expectedDescription =
+    let private ensureExactCreateDescriptionStorage repositoryId workItemId correlationId text expectedDescription =
         match expectedDescription with
         | None -> Task.FromResult(Ok())
         | Some expectedDescription ->
             task {
-                let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
                 return! ensureExactDescriptionStorage repositoryDto repositoryId workItemId correlationId text expectedDescription
@@ -935,7 +935,7 @@ module WorkItem =
                     | Ok workItemId ->
                         let requestMetadata = createMetadata context
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                         let! repositoryDto =
                             repositoryActorProxy.Get correlationId
@@ -1139,7 +1139,6 @@ module WorkItem =
                                 task {
                                     match!
                                         ensureExactCreateDescriptionStorage
-                                            graceIds.OrganizationId
                                             graceIds.RepositoryId
                                             workItemId
                                             correlationId
@@ -1164,7 +1163,7 @@ module WorkItem =
                                 Task.FromResult(Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists) correlationId))
                             | FreshDescriptionOperation ->
                                 task {
-                                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                                     let! repositoryDto = repositoryActorProxy.Get correlationId
 
@@ -1190,7 +1189,6 @@ module WorkItem =
                                                 | ExactDescriptionReplay ->
                                                     match!
                                                         ensureExactCreateDescriptionStorage
-                                                            graceIds.OrganizationId
                                                             graceIds.RepositoryId
                                                             workItemId
                                                             correlationId
@@ -1370,7 +1368,7 @@ module WorkItem =
                 | Error error -> return! context |> result400BadRequest error
                 | Ok workItemId ->
                     let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                     let! repositoryDto = repositoryActorProxy.Get correlationId
                     let! stateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
@@ -1444,7 +1442,7 @@ module WorkItem =
                                     correlationId
                                 with
                             | ExactDescriptionReplay ->
-                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
                                 match!
@@ -1466,7 +1464,7 @@ module WorkItem =
                                     context
                                     |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
                             | FreshDescriptionOperation ->
-                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
                                 let! stateBeforeWriteResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
@@ -1769,15 +1767,10 @@ module WorkItem =
         }
 
     /// Attempts to read attachment content and returns an option or result instead of throwing.
-    let private tryReadAttachmentContent
-        (organizationId: OrganizationId)
-        (repositoryId: RepositoryId)
-        (correlationId: CorrelationId)
-        (attachment: WorkItemAttachment)
-        =
+    let private tryReadAttachmentContent (repositoryId: RepositoryId) (correlationId: CorrelationId) (attachment: WorkItemAttachment) =
         task {
             if isTextMimeType attachment.Metadata.MimeType then
-                let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
                 let! repositoryDto = repositoryActorProxy.Get correlationId
                 let! bytesResult = downloadArtifactContentBytes repositoryDto attachment.Metadata.BlobPath correlationId
 
@@ -1805,7 +1798,7 @@ module WorkItem =
         =
         task {
             let isTextContent = isTextMimeType selectedAttachment.Metadata.MimeType
-            let! contentResult = tryReadAttachmentContent organizationId repositoryId correlationId selectedAttachment
+            let! contentResult = tryReadAttachmentContent repositoryId correlationId selectedAttachment
 
             match contentResult with
             | Error graceError ->
@@ -2176,7 +2169,7 @@ module WorkItem =
                                             |> withContext
                                         )
                                 | Some attachmentType ->
-                                    let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                                    let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
 
                                     let! repositoryDto = repositoryActorProxy.Get correlationId
                                     let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto metadata.BlobPath correlationId
@@ -2474,7 +2467,7 @@ module WorkItem =
                                 && tryGetReviewerAttachmentTypeName artifact.ArtifactType
                                    |> Option.isSome
                                 ->
-                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
                                 let deletedAt = getCurrentInstant ()
 
@@ -2750,7 +2743,7 @@ module WorkItem =
                     match validateTextContentSizeDiagnosticParameters parameters with
                     | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
                     | Ok scope ->
-                        let repositoryActor = Repository.CreateActorProxy scope.OrganizationId scope.RepositoryId correlationId
+                        let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
 
                         let! repository =
                             (repositoryActor.Get correlationId)

@@ -210,7 +210,7 @@ module Reminder =
                             let organizationActorProxy = Organization.CreateActorProxy actorId correlationId
                             return! organizationActorProxy.ReceiveReminderAsync reminderDto
                         | ActorName.Repository ->
-                            let repositoryActorProxy = Repository.CreateActorProxy actorId reminderDto.RepositoryId correlationId
+                            let repositoryActorProxy = Repository.CreateActorProxy reminderDto.RepositoryId correlationId
                             return! repositoryActorProxy.ReceiveReminderAsync reminderDto
                         | ActorName.Branch ->
                             let branchActorProxy = Branch.CreateActorProxy actorId reminderDto.RepositoryId correlationId

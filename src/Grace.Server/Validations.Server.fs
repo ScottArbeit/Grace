@@ -290,8 +290,9 @@ module Validations =
     /// Contains Grace Server repository behavior and supporting helpers.
     module Repository =
 
-        /// Implements repository id exists for the server request pipeline.
-        let repositoryIdExists<'T> (organizationId: OrganizationId) (repositoryId: string) correlationId (error: 'T) =
+        /// Passes when the repository has this ID under the owner and organization Grace recorded for it. A repository
+        /// recorded under another organization fails the same way as one that doesn't exist.
+        let repositoryIdExists<'T> (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: string) correlationId (error: 'T) =
             task {
                 let mutable repositoryGuid = Guid.Empty
 
@@ -299,63 +300,29 @@ module Validations =
                     (not <| String.IsNullOrEmpty(repositoryId))
                     && Guid.TryParse(repositoryId, &repositoryGuid)
                 then
-                    match memoryCache.GetRepositoryIdEntry repositoryGuid with
-                    | Some value ->
-                        match value with
-                        | MemoryCache.Exists -> return Ok()
-                        | MemoryCache.DoesNotExist -> return Error error
-                        | _ ->
-                            return!
-                                repositoryExists organizationId repositoryId correlationId
-                                |> optionToResult error
-                    | None ->
+                    match memoryCache.GetRepositoryIdEntry ownerId organizationId repositoryGuid with
+                    | Some MemoryCache.Exists -> return Ok()
+                    | _ ->
                         return!
-                            repositoryExists organizationId repositoryId correlationId
+                            repositoryExists ownerId organizationId repositoryId correlationId
                             |> optionToResult error
                 else
                     return Ok()
             }
             |> ValidationResult
 
-        /// Implements repository id does not exist for the server request pipeline.
-        let repositoryIdDoesNotExist<'T> (organizationId: OrganizationId) (repositoryId: string) correlationId (error: 'T) =
+        /// Passes when no repository has this ID in any organization, so a create can't reuse another organization's
+        /// repository ID.
+        let repositoryIdDoesNotExist<'T> (repositoryId: string) correlationId (error: 'T) =
             task {
-                if not <| String.IsNullOrEmpty(repositoryId) then
-                    match! repositoryIdExists organizationId repositoryId correlationId error with
-                    | Ok _ -> return Error error
-                    | Error _ -> return Ok()
+                let mutable repositoryGuid = Guid.Empty
+
+                if Guid.TryParse(repositoryId, &repositoryGuid) then
+                    match! getRecordedRepositoryScope repositoryGuid correlationId with
+                    | Some _ -> return Error error
+                    | None -> return Ok()
                 else
                     return Ok()
-            }
-            |> ValidationResult
-
-        /// Implements repository exists for the server request pipeline.
-        let repositoryExists<'T> ownerId ownerName organizationId organizationName repositoryId repositoryName correlationId (error: 'T) =
-            task {
-                match! resolveRepositoryId ownerId organizationId repositoryId repositoryName correlationId with
-                | Some repositoryId ->
-                    let exists = memoryCache.Get<string>(repositoryId)
-
-                    match exists with
-                    | MemoryCache.Exists -> return Ok()
-                    | MemoryCache.DoesNotExist -> return Error error
-                    | _ ->
-                        let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
-
-                        let! exists = repositoryActorProxy.Exists correlationId
-
-                        if exists then
-                            use newCacheEntry =
-                                memoryCache.CreateEntry(
-                                    repositoryId,
-                                    Value = MemoryCache.Exists,
-                                    AbsoluteExpirationRelativeToNow = MemoryCache.DefaultExpirationTime
-                                )
-
-                            return Ok()
-                        else
-                            return Error error
-                | None -> return Error error
             }
             |> ValidationResult
 
@@ -372,11 +339,11 @@ module Validations =
                     | MemoryCache.Exists -> return Error error
                     | _ ->
                         return!
-                            repositoryIsDeleted graceIds.OrganizationId graceIds.RepositoryIdString correlationId
+                            repositoryIsDeleted graceIds.RepositoryIdString correlationId
                             |> optionToResult error
                 | None ->
                     return!
-                        repositoryIsDeleted graceIds.OrganizationId graceIds.RepositoryIdString correlationId
+                        repositoryIsDeleted graceIds.RepositoryIdString correlationId
                         |> optionToResult error
             }
             |> ValidationResult
@@ -651,8 +618,6 @@ module Validations =
         /// Computes sha256 hash exists data used by Grace Server.
         let sha256HashExists<'T> repositoryId sha256Hash correlationId (error: 'T) =
             task {
-                let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
-
                 match! getDirectoryVersionBySha256Hash repositoryId sha256Hash correlationId with
                 | Some directoryVersion -> return Ok()
                 | None -> return Error error

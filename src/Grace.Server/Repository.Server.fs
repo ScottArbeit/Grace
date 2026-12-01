@@ -68,9 +68,9 @@ module Repository =
                 parameters.RepositoryId <- graceIds.RepositoryIdString
 
                 /// Coordinates handle command processing for Grace Server.
-                let handleCommand organizationId repositoryId cmd =
+                let handleCommand repositoryId cmd =
                     task {
-                        let actorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let actorProxy = Repository.CreateActorProxy repositoryId correlationId
 
                         match! actorProxy.Handle cmd (createMetadata context) with
                         | Ok graceReturnValue ->
@@ -136,7 +136,7 @@ module Repository =
 
                 if validationsPassed then
                     let! cmd = command parameters
-                    let! result = handleCommand graceIds.OrganizationId graceIds.RepositoryId cmd
+                    let! result = handleCommand graceIds.RepositoryId cmd
 
                     log.LogInformation(
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Finished {path}; Status code: {statusCode}; OwnerId: {ownerId}; OrganizationId: {organizationId}; RepositoryId: {repositoryId}.",
@@ -212,7 +212,7 @@ module Repository =
 
                 if validationsPassed then
                     // Get the actor proxy for the repository.
-                    let actorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                    let actorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                     // Execute the query.
                     let! queryResult = query context maxCount actorProxy
@@ -271,7 +271,7 @@ module Repository =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: CreateRepositoryParameters) =
                     [|
-                        Repository.repositoryIdDoesNotExist graceIds.OrganizationId parameters.RepositoryId parameters.CorrelationId RepositoryIdAlreadyExists
+                        Repository.repositoryIdDoesNotExist parameters.RepositoryId parameters.CorrelationId RepositoryIdAlreadyExists
                         Repository.repositoryNameIsUnique
                             parameters.OwnerId
                             parameters.OrganizationId

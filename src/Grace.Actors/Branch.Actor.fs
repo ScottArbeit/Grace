@@ -1256,8 +1256,7 @@ module Branch =
                                                 | Some days -> Task.FromResult days
                                                 | None ->
                                                     task {
-                                                        let repositoryActorProxy =
-                                                            Repository.CreateActorProxy branchDto.OrganizationId branchDto.RepositoryId metadata.CorrelationId
+                                                        let repositoryActorProxy = Repository.CreateActorProxy branchDto.RepositoryId metadata.CorrelationId
 
                                                         let! repositoryDto = repositoryActorProxy.Get(metadata.CorrelationId)
                                                         return repositoryDto.LogicalDeleteDays
