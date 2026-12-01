@@ -104,3 +104,32 @@ jobs:
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+
+  # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
+  # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
+  # left out here rather than skipped.
+  windows-cli:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Build Grace.CLI.Tests
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
+        run: dotnet build src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release
+      - name: Run Grace.CLI.Tests on Windows with no skips allowed
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP "windows-cli"
+          dotnet test src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
+            --filter "TestCategory!=NonWindows" `
+            --logger "trx;LogFileName=windows-cli.trx" --results-directory $results
+          $testExit = $LASTEXITCODE
+          $summary = ./scripts/test-results.ps1 -TrxPath (Join-Path $results "windows-cli.trx")
+          if ($testExit -ne 0 -or -not $summary.Ok) { exit 1 }

@@ -156,6 +156,7 @@ the kind of change; a change gets every row that applies.
 | Authorization or hidden resources | A test that an unauthorized caller can't tell hidden from missing |
 | Scripts or workflows | Parse them, then a meaningful dry run |
 | Performance | Measured numbers before and after |
+| Windows-only behavior (Library sync, the Windows filesystem contract) | The `windows-cli` job in `Validate`, plus `pwsh ./scripts/validate-windows-hosted.ps1` on the PR head. A skipped test is not a pass. |
 
 **Red-on-revert.** Every new or changed test must fail when the behavior it covers is absent. Run it against the base,
 or against the head with the change's logic reverted or stubbed out, and record "red without the change, green with it"
@@ -208,7 +209,7 @@ explains the changed types and what states they allow.
 ## Merge and cleanup
 
 Scott approves every merge, and the approval covers the exact head he reviewed. The PR needs a green `Validate` on that
-head. After merge:
+head; a change to Windows-only behavior also needs a green `windows-hosted` status on that head. After merge:
 
 1. Confirm `main` contains the change and the issue is closed.
 2. Delete the remote branch, remove the worktree, and delete the local branch.
