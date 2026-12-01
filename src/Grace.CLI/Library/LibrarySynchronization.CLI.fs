@@ -179,6 +179,27 @@ module internal LibrarySynchronization =
 
         parentPath items ns.Parent + "/" + ns.Name
 
+    /// Resolves a parent's current path, or None when a folder on the way isn't live on this copy.
+    let rec private tryParentPath (items: LibraryItemDto array) (parent: LibraryParentDto) =
+        match parent.Kind, parent.LibraryPath, parent.ItemId with
+        | "root", Some path, None -> Some path
+        | "item", None, Some id ->
+            items
+            |> Array.tryFind (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+            |> Option.bind (fun item -> item.Namespace)
+            |> Option.bind (fun ns ->
+                tryParentPath items ns.Parent
+                |> Option.map (fun path -> path + "/" + ns.Name))
+        | _ -> None
+
+    /// #1143: where a deleted item's kept save sits now. A delete leaves a captured save's file in place, and a later
+    /// rename of its folder moves it, so it's the item's last name under its parent's current path.
+    let private keptPath items (item: LibraryItemDto) =
+        item.Tombstone
+        |> Option.bind (fun tombstone ->
+            tryParentPath items tombstone.LastNamespace.Parent
+            |> Option.map (fun path -> path + "/" + tombstone.LastNamespace.Name))
+
     /// Captures the exact materialized item and parent chain used to choose an effect.
     let private ancestry (items: LibraryItemDto array) (item: LibraryItemDto) =
         /// Retains every materialized parent whose namespace determines the target path.
@@ -928,9 +949,9 @@ module internal LibrarySynchronization =
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
-    /// and protected; already-captured positive sources and exact submitted requests are retained. Preserve
-    /// `ItemTombstoned` rejection and saved input after deletion. `compose` gives decomposed names their composed
-    /// spelling first (#1133); tests pass one that changes the folder after it runs.
+    /// and protected; already-captured positive sources and exact submitted requests are retained. A save of a deleted
+    /// file stays on disk and is captured as an edit that brings the item back (#1143). `compose` gives decomposed names
+    /// their composed spelling first (#1133); tests pass one that changes the folder after it runs.
     let internal captureSavedAfter compose afterInsert (configuration: GraceConfiguration) =
         compose configuration
         let current = state configuration
@@ -1099,15 +1120,27 @@ module internal LibrarySynchronization =
                             pending
                             |> Array.filter (fun operation -> pathsEqual operation.SourcePath relative)
 
+                        // A save is found by its item, not only by the path it was captured at, because a folder
+                        // rename moves it. That includes a save kept when its item was deleted (#1143), found through
+                        // the same recovered placement as live items, so a folder move that reached the disk before
+                        // its completion still finds it.
+                        let baseHere (materialized: LibraryItemDto) =
+                            match prior with
+                            | Some prior -> materialized.ItemId = prior.ItemId
+                            | None ->
+                                pathItems
+                                |> Array.exists (fun item ->
+                                    item.ItemId = materialized.ItemId
+                                    && keptPath pathItems item
+                                       |> Option.exists (pathsEqual relative))
+
                         (if samePath.Length > 0 then
                              samePath
                          else
                              pending
                              |> Array.filter (fun operation ->
-                                 prior
-                                 |> Option.exists (fun prior ->
-                                     operation.MaterializedBase
-                                     |> Option.exists (fun item -> item.ItemId = prior.ItemId))))
+                                 operation.MaterializedBase
+                                 |> Option.exists baseHere))
                         |> Array.tryLast
                         |> Option.exists (fun operation ->
                             (operation.SourceObject
@@ -1495,12 +1528,26 @@ module internal LibrarySynchronization =
                             |> Seq.iter (fun stream -> stream.Dispose())
                     }
 
+                // A captured save is found where it sits now, as capture finds it: at the path it was captured at, as
+                // a save of the changed item, or as a deleted item's kept save that a folder rename has moved since
+                // (#1143).
+                let savedHere (pending: PendingOperation) path =
+                    pending.Direction = "local"
+                    && not pending.Terminal
+                    && (pathsEqual pending.SourcePath path
+                        || pending.MaterializedBase
+                           |> Option.exists (fun materialized ->
+                               materialized.ItemId = change.Item.ItemId
+                               || items
+                                  |> Array.exists (fun item ->
+                                      item.ItemId = materialized.ItemId
+                                      && keptPath items item
+                                         |> Option.exists (pathsEqual path))))
+
                 let saved =
                     operations
                     |> Array.exists (fun pending ->
-                        pending.Direction = "local"
-                        && not pending.Terminal
-                        && pathsEqual pending.SourcePath targetRelative
+                        savedHere pending targetRelative
                         && pending.SourceObject
                            |> Option.exists (fun reference ->
                                if actual = Some(LibraryOperation.fingerprint reference.Content) then
@@ -1527,7 +1574,10 @@ module internal LibrarySynchronization =
 
                     let echoPending =
                         if change.Item.Tombstone.IsSome then
+                            // A file kept for its captured save isn't removed, so there's no removal to echo. The delete
+                            // keeps only bytes that differ from the materialized ones, so the echo decides the same way.
                             actual.IsSome
+                            && not (saved && actual <> materialized)
                         elif change.Item.ItemKind = ItemKind.Directory then
                             actual.IsNone || priorPath <> targetRelative
                         else
@@ -1669,15 +1719,35 @@ module internal LibrarySynchronization =
                     operation <- refreshed
                     revalidate ()
 
+                // #1143: a file an incoming delete would remove, but whose bytes are a captured save that hasn't
+                // applied yet, stays where it is. The delete completes, and the save's own submit brings the item back.
+                let mutable keptSave = None
+
                 if change.Item.Tombstone.IsSome then
                     let materialized =
                         previous
                         |> Option.bind (fun item -> item.Content)
                         |> Option.map contentFingerprint
 
-                    if File.Exists(priorTarget) then
-                        if LibraryFilesystem.fingerprint priorTarget
-                           <> materialized then
+                    let current =
+                        if File.Exists(priorTarget) then
+                            LibraryFilesystem.fingerprint priorTarget
+                        else
+                            None
+
+                    let captured =
+                        current.IsSome
+                        && current <> materialized
+                        && readOperations configuration.GraceStatusFile configuration.RepositoryId
+                           |> Array.exists (fun pending ->
+                               savedHere pending priorPath
+                               && pending.SourceObject
+                                  |> Option.exists (fun reference -> current = Some(LibraryOperation.fingerprint reference.Content)))
+
+                    if captured then
+                        keptSave <- current
+                    elif File.Exists(priorTarget) then
+                        if current <> materialized then
                             invalidOp "Library deletion would remove locally changed bytes."
 
                         // A save after that check is put back, not deleted.
@@ -1759,7 +1829,7 @@ module internal LibrarySynchronization =
                 revalidate ()
 
                 let finalExpected =
-                    if change.Item.Tombstone.IsSome then None
+                    if change.Item.Tombstone.IsSome then keptSave
                     elif change.Item.ItemKind = ItemKind.Directory then Some "directory"
                     else expectedContent
 
