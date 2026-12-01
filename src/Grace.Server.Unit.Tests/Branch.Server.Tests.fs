@@ -787,6 +787,46 @@ type BranchActorReferenceRetryTests() =
         Assert.That(candidates, Has.Length.EqualTo(1))
         Assert.That(candidates[0], Is.EqualTo(currentPromotion))
 
+    /// A Save just applied to the Branch stays its LatestSave while the latest-Reference query still returns an older
+    /// Save, so a Branch read right after a save never moves LatestSave backward (#1180).
+    [<Test>]
+    member _.CurrentDurableSaveBridgesQueryVisibilityLag() =
+        let olderSave =
+            { persistedCommitAt (Guid.Parse("a0a0a0a0-7300-4000-8000-a0a0a0a0a0a0")) earlier with ReferenceType = ReferenceType.Save; CreatedAt = earlier }
+
+        let newerSave =
+            { persistedCommitAt (Guid.Parse("a1a1a1a1-7300-4000-8000-a1a1a1a1a1a1")) later with ReferenceType = ReferenceType.Save; CreatedAt = later }
+
+        Assert.That(shouldReadDurableTypedSlot newerSave (Some olderSave), Is.True)
+        Assert.That(selectTypedSlotReference (Some olderSave) (Some newerSave), Is.EqualTo(Some newerSave))
+        Assert.That(selectTypedSlotReference None (Some newerSave), Is.EqualTo(Some newerSave))
+
+    /// Once the query returns the slot's own Reference, recomputation reads nothing more; an empty slot reads nothing.
+    [<Test>]
+    member _.TypedSlotReadsDurableReferenceOnlyWhenQueryDisagrees() =
+        let save = { persistedCommitAt (Guid.Parse("a2a2a2a2-7300-4000-8000-a2a2a2a2a2a2")) later with ReferenceType = ReferenceType.Save; CreatedAt = later }
+
+        Assert.That(shouldReadDurableTypedSlot save (Some save), Is.False)
+        Assert.That(shouldReadDurableTypedSlot ReferenceDto.Default (Some save), Is.False)
+        Assert.That(shouldReadDurableTypedSlot ReferenceDto.Default None, Is.False)
+        Assert.That(shouldReadDurableTypedSlot save None, Is.True)
+
+    /// A slot whose durable Reference was deleted, no longer exists, or is older than the query's pick yields to the query.
+    [<Test>]
+    member _.TypedSlotYieldsToQueryWhenDurableReferenceCannotWin() =
+        let olderSave =
+            { persistedCommitAt (Guid.Parse("a3a3a3a3-7300-4000-8000-a3a3a3a3a3a3")) earlier with ReferenceType = ReferenceType.Save; CreatedAt = earlier }
+
+        let newerSave =
+            { persistedCommitAt (Guid.Parse("a4a4a4a4-7300-4000-8000-a4a4a4a4a4a4")) later with ReferenceType = ReferenceType.Save; CreatedAt = later }
+
+        let deletedNewerSave = { newerSave with DeletedAt = Some later }
+
+        Assert.That(selectTypedSlotReference (Some olderSave) (Some deletedNewerSave), Is.EqualTo(Some olderSave))
+        Assert.That(selectTypedSlotReference (Some olderSave) (Some ReferenceDto.Default), Is.EqualTo(Some olderSave))
+        Assert.That(selectTypedSlotReference (Some newerSave) (Some olderSave), Is.EqualTo(Some newerSave))
+        Assert.That(selectTypedSlotReference None (Some deletedNewerSave), Is.EqualTo(None))
+
 /// Proves Connect boundary selection follows durable branch-event order instead of Reference timestamps.
 [<Parallelizable(ParallelScope.All)>]
 type ReferenceMaterializationBoundarySelectionTests() =

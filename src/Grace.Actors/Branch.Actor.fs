@@ -283,6 +283,31 @@ module Branch =
         |> Seq.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
         |> Seq.toArray
 
+    /// Reports whether a Commit, Checkpoint, or Save slot names a Reference the latest-Reference query didn't return.
+    /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
+    /// moments ago yet, or the slot's Reference may have been deleted since.
+    let internal shouldReadDurableTypedSlot (currentSlot: ReferenceDto) (queriedReference: ReferenceDto option) =
+        currentSlot.ReferenceId <> ReferenceId.Empty
+        && queriedReference
+           |> Option.forall (fun referenceDto ->
+               referenceDto.ReferenceId
+               <> currentSlot.ReferenceId)
+
+    /// Chooses a Commit, Checkpoint, or Save slot during recomputation. The durable Reference the slot already names wins
+    /// when it still exists, isn't deleted, and is newer than the query's pick, so a query that hasn't caught up never
+    /// moves the slot back to an older Reference.
+    let internal selectTypedSlotReference (queriedReference: ReferenceDto option) (durableSlotReference: ReferenceDto option) =
+        let usableDurableReference =
+            durableSlotReference
+            |> Option.filter (fun referenceDto ->
+                referenceDto.ReferenceId <> ReferenceId.Empty
+                && referenceDto.DeletedAt.IsNone)
+
+        match queriedReference, usableDurableReference with
+        | Some queried, Some durable when durable.CreatedAt > queried.CreatedAt -> Some durable
+        | None, Some durable -> Some durable
+        | queried, _ -> queried
+
     /// Selects BasedOn from the newest projectable Promotion or Rebase transition while leaving typed slots independent.
     let internal selectBasedOnProjection
         (durableBase: ReferenceDto)
@@ -398,7 +423,38 @@ module Branch =
                 let referenceTypes = projectionReconstructionReferenceTypes branchDto
 
                 // Get the latest references.
-                let! latestReferences = getLatestReferenceByReferenceTypes referenceTypes branchDto.RepositoryId branchDto.BranchId
+                let! queriedReferences = getLatestReferenceByReferenceTypes referenceTypes branchDto.RepositoryId branchDto.BranchId
+                let latestReferences = Dictionary<ReferenceType, ReferenceDto>(queriedReferences)
+
+                // The query reads through a different Cosmos client than grain storage, so it can miss a Reference that
+                // was persisted moments ago. Keep a typed slot's newer durable Reference rather than move the slot back.
+                let typedSlots =
+                    [|
+                        ReferenceType.Commit, branchDto.LatestCommit
+                        ReferenceType.Checkpoint, branchDto.LatestCheckpoint
+                        ReferenceType.Save, branchDto.LatestSave
+                    |]
+                    |> Array.filter (fun (referenceType, _) -> referenceTypes |> Array.contains referenceType)
+
+                let mutable slotIndex = 0
+
+                while slotIndex < typedSlots.Length do
+                    let referenceType, currentSlot = typedSlots[slotIndex]
+
+                    let queriedReference =
+                        match latestReferences.TryGetValue referenceType with
+                        | true, referenceDto -> Some referenceDto
+                        | false, _ -> None
+
+                    if shouldReadDurableTypedSlot currentSlot queriedReference then
+                        let referenceActorProxy = Reference.CreateActorProxy currentSlot.ReferenceId branchDto.RepositoryId correlationId
+                        let! durableSlotReference = referenceActorProxy.Get correlationId
+
+                        match selectTypedSlotReference queriedReference (Some durableSlotReference) with
+                        | Some selected -> latestReferences[referenceType] <- selected
+                        | None -> ()
+
+                    slotIndex <- slotIndex + 1
 
                 let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
 
