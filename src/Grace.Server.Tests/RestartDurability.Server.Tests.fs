@@ -85,10 +85,10 @@ module RestartDurabilityHelpers =
             Assert.Fail("Aspire test host was not started by the shared setup fixture.")
             Unchecked.defaultof<TestHostState>
 
-    /// Builds a deterministic repository for integration setup fixture for the server integration restart Durability assertions.
-    let createRepositoryAsync repositoryNamePrefix =
+    /// Creates a repository with the given id, for a test that needs the one repository the hosted server treats
+    /// specially.
+    let createRepositoryWithIdAsync (repositoryId: string) repositoryNamePrefix =
         task {
-            let repositoryId = $"{Guid.NewGuid()}"
             let parameters = Parameters.Repository.CreateRepositoryParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
@@ -109,6 +109,9 @@ module RestartDurabilityHelpers =
 
             return repositoryId
         }
+
+    /// Builds a deterministic repository for integration setup fixture for the server integration restart Durability assertions.
+    let createRepositoryAsync repositoryNamePrefix = createRepositoryWithIdAsync $"{Guid.NewGuid()}" repositoryNamePrefix
 
     /// Gets owner from the running test server.
     let getOwnerAsync () =

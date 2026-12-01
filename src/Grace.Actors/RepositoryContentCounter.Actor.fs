@@ -555,7 +555,8 @@ module RepositoryContentCounter =
     type RepositoryContentCounterActor
         (
             [<PersistentState(StateName.RepositoryContentCounter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryContentCounterDto>,
-            recentResult: IRepositoryCounterRecentResult
+            recentResult: IRepositoryCounterRecentResult,
+            services: IServiceProvider
         ) =
         inherit Grain()
 
@@ -579,6 +580,7 @@ module RepositoryContentCounter =
         /// repository's storage meter when the snapshot committed a zero crossing.
         member private this.ApplySnapshot(snapshot: RepositoryContentCounterDto) : Task =
             let grainFactory = this.GrainFactory
+            let grainId = this.GetGrainId()
             let previous = counter
 
             commitSnapshot
@@ -588,7 +590,16 @@ module RepositoryContentCounter =
                         state.State <- next
 
                         try
-                            do! state.WriteStateAsync()
+                            if LostStorageAcknowledgement.shouldLose next.RepositoryId StateName.RepositoryContentCounter then
+                                do!
+                                    LostStorageAcknowledgement.commitAndLose
+                                        services
+                                        Grace.Shared.Constants.GraceActorStorage
+                                        StateName.RepositoryContentCounter
+                                        grainId
+                                        state
+                            else
+                                do! state.WriteStateAsync()
                         with
                         | ex ->
                             state.State <- previous
