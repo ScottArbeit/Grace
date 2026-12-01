@@ -64,7 +64,8 @@ capability is a decision for Scott. A concern outside the issue's goal is a sugg
   of findings. Stop when the change has been reviewed once.
 - **Fix check:** after accepted findings are fixed, check only those findings, the repair diff, anything it directly
   affects, and the current-head CI. Don't reopen untouched code. If you happen to see a new blocker outside that scope,
-  report it and stop.
+  report it and stop. For each fixed defect, confirm the PR names the rule it broke and that the other callers of that
+  rule now hold; those callers are in scope.
 
 ## Finding format
 
