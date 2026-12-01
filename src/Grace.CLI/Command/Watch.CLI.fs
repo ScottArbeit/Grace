@@ -7248,33 +7248,78 @@ module Watch =
     /// How often Watch startup re-checks a lone `-wal` within watchStartupWalSidecarSettleBound.
     let private watchStartupWalSidecarPollInterval = TimeSpan.FromMilliseconds(50.0)
 
-    let mutable private watchStartupWalSidecarDelay: TimeSpan -> Task = fun interval -> Task.Delay(interval)
+    /// Reads the monotonic clock that sets Watch startup's sidecar deadline.
+    let private systemWatchStartupWalSidecarClock () = System.Diagnostics.Stopwatch.GetElapsedTime(0L)
 
-    /// Replaces the wait between Watch startup's sidecar re-checks so tests control time instead of sleeping.
-    let internal setWatchStartupWalSidecarDelayForTests delay = watchStartupWalSidecarDelay <- delay
+    /// Waits between Watch startup's sidecar re-checks.
+    let private systemWatchStartupWalSidecarDelay (interval: TimeSpan) = Task.Delay(interval)
 
-    /// Restores the real wait between Watch startup's sidecar re-checks.
-    let internal resetWatchStartupWalSidecarDelayForTests () = watchStartupWalSidecarDelay <- fun interval -> Task.Delay(interval)
+    let mutable private watchStartupWalSidecarClock: unit -> TimeSpan = systemWatchStartupWalSidecarClock
+    let mutable private watchStartupWalSidecarDelay: TimeSpan -> Task = systemWatchStartupWalSidecarDelay
+    let mutable private beforeWatchStartupGuardedRead: string -> unit = fun _ -> ()
 
-    /// Gives another grace process that is closing local state time to delete its lone `-wal`, so Watch startup's
-    /// read-only reads see agreeing sidecars. Elapsed time is the sum of the requested waits. A `-wal` still alone after
-    /// the bound is left for the read to refuse as damage. Only Watch startup waits; other callers refuse at once.
-    let private waitForWatchStartupWalSidecarsToAgree dbPath =
+    /// Replaces the clock and the wait for Watch startup's sidecar re-checks so tests control time instead of sleeping.
+    let internal setWatchStartupWalSidecarTimeForTests clock delay =
+        watchStartupWalSidecarClock <- clock
+        watchStartupWalSidecarDelay <- delay
+
+    /// Installs an observer that runs before each attempt of a guarded Watch startup read ("inspection" or "status"), so
+    /// tests can stage another process's close at that exact point.
+    let internal setBeforeWatchStartupGuardedReadForTests probe = beforeWatchStartupGuardedRead <- probe
+
+    /// Restores the real clock, wait, and read boundary for Watch startup's sidecar re-checks.
+    let internal resetWatchStartupWalSidecarSeamsForTests () =
+        watchStartupWalSidecarClock <- systemWatchStartupWalSidecarClock
+        watchStartupWalSidecarDelay <- systemWatchStartupWalSidecarDelay
+        beforeWatchStartupGuardedRead <- fun _ -> ()
+
+    /// Runs one of Watch startup's read-only reads. While that read refuses because its own sidecar check found `-wal`
+    /// without `-shm`, re-runs it until a monotonic deadline one bound away, capping each wait to the time left. After
+    /// the deadline the last refusal stands, so a damaged sidecar set still fails with today's message. Only Watch startup
+    /// retries; other callers of these reads refuse at once.
+    let private retryWatchStartupReadWhileWalWithoutShm (readName: string) (read: unit -> Task<'T * bool>) =
         task {
-            let mutable waited = TimeSpan.Zero
+            let deadline =
+                watchStartupWalSidecarClock ()
+                + watchStartupWalSidecarSettleBound
 
-            while Grace.CLI.LocalStateDb.hasWalWithoutShm dbPath
-                  && waited < watchStartupWalSidecarSettleBound do
-                do! watchStartupWalSidecarDelay watchStartupWalSidecarPollInterval
-                waited <- waited + watchStartupWalSidecarPollInterval
+            beforeWatchStartupGuardedRead readName
+            let! first = read ()
+            let mutable result = fst first
+            let mutable walWithoutShm = snd first
+            let mutable remaining = deadline - watchStartupWalSidecarClock ()
+
+            if walWithoutShm && remaining > TimeSpan.Zero then
+                logToAnsiConsole
+                    Colors.Verbose
+                    $"Grace Watch found local state's -wal without its -shm; re-checking for up to {watchStartupWalSidecarSettleBound.TotalSeconds:F0} s while another grace process finishes closing it."
+
+            while walWithoutShm && remaining > TimeSpan.Zero do
+                do!
+                    watchStartupWalSidecarDelay (
+                        if remaining < watchStartupWalSidecarPollInterval then
+                            remaining
+                        else
+                            watchStartupWalSidecarPollInterval
+                    )
+
+                beforeWatchStartupGuardedRead readName
+                let! next = read ()
+                result <- fst next
+                walWithoutShm <- snd next
+                remaining <- deadline - watchStartupWalSidecarClock ()
+
+            return result
         }
 
     /// Reads a complete status tree and permits only an exact recoverable Watch completion to explain a predecessor boundary.
     let private requireInitializedLocalStateForWatch allowRecoverableWatchCompletion cachedConfiguration operationalConfiguration =
         task {
             requireOperationalConfigurationSnapshotCurrent "Watch" cachedConfiguration operationalConfiguration
-            do! waitForWatchStartupWalSidecarsToAgree operationalConfiguration.GraceStatusFile
-            let inspection = Grace.CLI.LocalStateDb.inspectReadOnly operationalConfiguration.GraceStatusFile
+
+            let! inspection =
+                retryWatchStartupReadWhileWalWithoutShm "inspection" (fun () ->
+                    Task.FromResult(Grace.CLI.LocalStateDb.inspectReadOnlyReportingWalWithoutShm operationalConfiguration.GraceStatusFile))
 
             if not inspection.OpenedReadOnly
                || inspection.SchemaVersion
@@ -7286,14 +7331,14 @@ module Watch =
                 invalidOp "Grace Watch requires healthy initialized local state; run materializing grace connect or grace doctor --repair-local-state."
 
             let! revisionBefore = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly operationalConfiguration.GraceStatusFile
-            do! waitForWatchStartupWalSidecarsToAgree operationalConfiguration.GraceStatusFile
 
             let! statusResult =
-                Grace.CLI.LocalStateDb.readCompleteStatusSnapshotReadOnly
-                    operationalConfiguration.GraceStatusFile
-                    operationalConfiguration.OwnerId
-                    operationalConfiguration.OrganizationId
-                    operationalConfiguration.RepositoryId
+                retryWatchStartupReadWhileWalWithoutShm "status" (fun () ->
+                    Grace.CLI.LocalStateDb.readCompleteStatusSnapshotReadOnlyReportingWalWithoutShm
+                        operationalConfiguration.GraceStatusFile
+                        operationalConfiguration.OwnerId
+                        operationalConfiguration.OrganizationId
+                        operationalConfiguration.RepositoryId)
 
             let status =
                 match statusResult with
