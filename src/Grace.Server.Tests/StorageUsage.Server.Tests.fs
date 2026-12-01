@@ -100,7 +100,8 @@ type StorageUsageAspireTests() =
                 let! next = tryReadManifestBytes repositoryId
                 latest <- next
 
-            Assert.That(latest, Is.EqualTo(Ok expected: Result<int64, string>), $"{message} Last answer: %A{latest}")
+            // NUnit prints only the type name of an F# Result, so compare the printed values.
+            Assert.That($"%A{latest}", Is.EqualTo($"%A{(Ok expected: Result<int64, string>)}"), message)
         }
 
     /// Uploads a confirmed manifest whose content starts with `firstByte` and returns it with a FileVersion that refers
@@ -278,10 +279,10 @@ type StorageUsageAspireTests() =
             do! waitForManifestBytes repositoryId 0L "Releasing the last reference reads zero, not missing."
         }
 
-    /// #1181: storage commits a write and its acknowledgement is lost, once at the content counter (its release of the
-    /// first save's change) and once at the storage meter (its write that applies the second save). The meter retries the
-    /// release, the user re-runs a read that answered 503, and the user reads both files' bytes, each counted once, also
-    /// after both counters have nothing left for the meter to apply.
+    /// #1181: storage commits the storage meter's write that applies the second save, and the write's acknowledgement is
+    /// lost, so the meter holds an applied change its counter has not released yet. The user re-runs a read that
+    /// answered 503, and reads both files' bytes, each counted once, also after both counters have nothing left for the
+    /// meter to apply.
     [<Test>]
     member _.``a storage write whose acknowledgement is lost is retried and its bytes are counted once``() =
         task {
@@ -311,7 +312,7 @@ type StorageUsageAspireTests() =
                         Assert.That(pending, Is.Empty, $"The meter should release the change it applied from {manifest.ManifestAddress}.")
                     })
 
-            // The first save creates the counter and meter documents; the counter's release of its change replaces one.
+            // The first save creates the meter's document, so the second save's apply replaces it.
             let! firstManifest, firstFile = createManifestFileStartingWith repositoryId 21uy
             let! _ = saveManifestFile state repositoryId mainBranch "first" firstFile firstManifest false
             do! waitForManifestBytesThroughRetries repositoryId firstManifest.Size "The first save is counted once."

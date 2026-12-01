@@ -8,15 +8,14 @@ open System
 open System.Collections.Concurrent
 open System.Threading.Tasks
 
-/// Lets a hosted test lose the acknowledgement of a grain state write that storage committed, so the content counter
-/// and the storage meter are tried against that order through the real save and usage routes (#1181). It applies only
-/// while GRACE_TESTING is "1", only to the one repository a test names, and only once per state. Callers ask only for
-/// a write that replaces a stored document: a first write carries no ETag, so storage takes its retry unconditionally
-/// and a lost acknowledgement there leaves nothing stale.
+/// Lets a hosted test lose the acknowledgement of a storage meter write that storage committed, so the meter's sweep is
+/// tried against that order through the real save and usage routes (#1181). It applies only while GRACE_TESTING is "1",
+/// only to the one repository a test names, and only once per state. Callers ask only for a write that replaces a
+/// stored document: a first write carries no ETag, so storage takes its retry unconditionally and a lost
+/// acknowledgement there leaves nothing stale.
 module LostStorageAcknowledgement =
 
-    /// Names the test-only setting that picks the repository whose counter and meter writes may lose their
-    /// acknowledgement.
+    /// Names the test-only setting that picks the repository whose storage meter write may lose its acknowledgement.
     [<Literal>]
     let RepositoryIdVariable = "GRACE_TEST_LOST_STORAGE_ACKNOWLEDGEMENT_REPOSITORY_ID"
 
