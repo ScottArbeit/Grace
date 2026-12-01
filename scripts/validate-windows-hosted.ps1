@@ -163,9 +163,17 @@ try {
         Write-Host "Kept worktree: $worktree"
     } elseif (Test-Path -LiteralPath $worktree) {
         # Orleans code generation writes paths longer than 260 characters under obj.
-        & git -C $repoRoot -c core.longpaths=true worktree remove --force $worktree
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Could not remove worktree $worktree; remove it with 'git worktree remove --force'."
+        & git -C $repoRoot -c core.longpaths=true worktree remove --force $worktree 2>$null
+
+        # Grace.Server and the test host can hold files for a few seconds after dotnet test returns.
+        for ($attempt = 1; $attempt -le 10 -and (Test-Path -LiteralPath $worktree); $attempt++) {
+            Start-Sleep -Seconds 3
+            Remove-Item -LiteralPath $worktree -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        & git -C $repoRoot worktree prune
+        if (Test-Path -LiteralPath $worktree) {
+            Write-Warning "Could not remove $worktree; delete it, then run 'git worktree prune'."
         }
     }
 
