@@ -71,7 +71,10 @@ When correctness depends on effect order, commit points, partial failure, restar
 concurrency, or more than one authoritative store, build a small throwaway executable witness before writing production
 code. It should model the states and effects, inject failure at each meaningful step, restart from the captured state,
 and end with a verdict: proven, simplified, or blocked. Keep it off the production branch and carry its decisions into
-the issue. A diagram is not proof.
+the issue. A diagram is not proof. Before production code, give the witness and the issue to a reviewer with fresh
+context. Ask for an order of events a realistic actor could cause that the witness doesn't run, and for any step where
+the witness's commit point differs from the real code's. Add what it finds to the witness, rerun it, and record the
+decisions in the issue.
 
 ## Issues
 
