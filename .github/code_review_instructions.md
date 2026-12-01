@@ -11,7 +11,8 @@ For each "Done when" item, the PR shows a result on the current head. Also check
 - each new or changed test was shown red without the change and green with it (red-on-revert);
 - a user-visible CLI, HTTP route, or SDK change includes a demo: the real command and its output;
 - the proof matches the kind of change (the Verification table in `CONTRIBUTING.md`);
-- Fantomas (F#) and markdownlint (Markdown) ran on touched files, since `Validate` runs neither.
+- Fantomas (F#) and markdownlint (Markdown) ran on touched files, since `Validate` runs neither;
+- nothing under "Not verified" is something the issue's goal depends on; if it is, the evidence is missing.
 
 Missing, stale, or unconvincing evidence is the first finding. Spot-check doubtful evidence; you don't need to rerun
 everything.
@@ -56,6 +57,7 @@ Where defects hide in Grace:
 - **Contract propagation:** surfaces in the `src/AGENTS.md` chain that a contract change reaches but the diff misses.
 - **Tests:** tests that observe an intermediate state instead of the outcome, wait with sleeps instead of deterministic
   signals, or build states no supported producer can create.
+- **Free ports:** a port found free, released, then bound later by another process. Bind port 0 and read it back.
 - **F#:** new `async { }` where `task { }` belongs; actor calls that drop `CorrelationId` (use `RequestContext.Set` and
   the `CreateActorProxy` helpers rather than raw `IGrainFactory.GetGrain`).
 
