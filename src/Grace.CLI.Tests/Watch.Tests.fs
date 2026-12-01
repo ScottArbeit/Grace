@@ -7179,7 +7179,7 @@ module WatchTests =
             |> Array.map (fun candidate -> candidate.FullPath)
             |> should equal [| filePath |]
 
-            harness.DrainUntilCandidatesClaimed([| filePath |])
+            drainRealFilesystemWatchCandidates ()
 
             withRecordedNormalizedWatchJournal (fun appended advanced ->
                 let updateCalls, uploadCalls = processPendingWatchWorkForTestWithStatus status
