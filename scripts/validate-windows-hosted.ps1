@@ -32,6 +32,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Native exit codes are checked explicitly below. A caller's profile that turns them into errors would skip the
+# missing-SHA fetch and the worktree removal retries.
+$PSNativeCommandUseErrorActionPreference = $false
 
 $statusContext = "windows-hosted"
 $testFilter = "FullyQualifiedName~Grace.Server.Tests.LibrarySynchronizationWindowsServerTests"
