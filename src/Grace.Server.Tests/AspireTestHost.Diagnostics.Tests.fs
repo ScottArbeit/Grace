@@ -113,8 +113,8 @@ type AspireTestHostDiagnosticsTests() =
                 "DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=storage-secret;BlobEndpoint=http://127.0.0.1:10000/gracevcsdevelopment;"
 
         let serviceBus =
-            AspireTestHost.FixtureDiagnostics.redactServiceBusConnectionString
-                "Endpoint=sb://localhost:5672;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=service-bus-secret;UseDevelopmentEmulator=true;"
+            AspireTestHost.FixtureDiagnostics.describeServiceBusEndpoint
+                "Endpoint=sb://grace-validation.servicebus.windows.net/; SharedAccessKeyName=validation; SharedAccessKey=service-bus-secret;"
 
         Assert.Multiple(
             Action (fun () ->
@@ -124,8 +124,7 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(storage, Does.Contain("BlobEndpoint=http://127.0.0.1:10000/gracevcsdevelopment"))
                 Assert.That(storage, Does.Contain("AccountKey=***"))
                 Assert.That(storage, Does.Not.Contain("storage-secret"))
-                Assert.That(serviceBus, Does.Contain("Endpoint=sb://localhost:5672"))
-                Assert.That(serviceBus, Does.Contain("SharedAccessKey=***"))
+                Assert.That(serviceBus, Is.EqualTo("sb://grace-validation.servicebus.windows.net"))
                 Assert.That(serviceBus, Does.Not.Contain("service-bus-secret")))
         )
 
@@ -137,7 +136,8 @@ type AspireTestHostDiagnosticsTests() =
                 Constants.EnvironmentVariables.GraceLogDirectory, "C:\\Temp\\GraceLogs"
                 Constants.EnvironmentVariables.AzureCosmosDBConnectionString, "AccountEndpoint=https://localhost:8081/;AccountKey=cosmos-secret;"
                 Constants.EnvironmentVariables.AzureStorageConnectionString, "DefaultEndpointsProtocol=http;AccountName=grace;AccountKey=storage-secret;"
-                Constants.EnvironmentVariables.AzureServiceBusConnectionString, "Endpoint=sb://localhost:5672;SharedAccessKey=service-bus-secret;"
+                Constants.EnvironmentVariables.AzureServiceBusConnectionString,
+                "Endpoint=sb://grace-validation.servicebus.windows.net/; SharedAccessKeyName=validation; SharedAccessKey=service-bus-secret;"
                 "unrelated_secret", "must-not-appear"
             ]
             |> Map.ofList
@@ -160,10 +160,7 @@ type AspireTestHostDiagnosticsTests() =
                     )
                 )
 
-                Assert.That(
-                    diagnostics,
-                    Does.Contain($"{Constants.EnvironmentVariables.AzureServiceBusConnectionString}=Endpoint=sb://localhost:5672;SharedAccessKey=***")
-                )
+                Assert.That(diagnostics, Does.Contain("ServiceBusEndpoint=sb://grace-validation.servicebus.windows.net"))
 
                 Assert.That(diagnostics, Does.Not.Contain("cosmos-secret"))
                 Assert.That(diagnostics, Does.Not.Contain("storage-secret"))

@@ -820,14 +820,23 @@ module AspireTestHost =
                     | None -> part)
                 |> String.concat ";"
 
-        /// Defines redact service bus connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-        let redactServiceBusConnectionString (connectionString: string) =
-            redactConnectionStringSegments
-                [
-                    "SharedAccessKey="
-                    "SharedAccessSignature="
-                ]
-                connectionString
+        /// Describes only the broker endpoint. SAS fields never enter the diagnostics.
+        let describeServiceBusEndpoint (connectionString: string) =
+            if String.IsNullOrWhiteSpace connectionString then
+                "<missing>"
+            else
+                try
+                    let endpoint =
+                        (ServiceBusConnectionStringProperties.Parse connectionString)
+                            .Endpoint
+
+                    if isNull endpoint then
+                        "<invalid>"
+                    else
+                        endpoint.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
+                with
+                | :? ArgumentException
+                | :? FormatException -> "<invalid>"
 
         /// Defines redact storage connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
         let redactStorageConnectionString (connectionString: string) =
@@ -887,7 +896,7 @@ module AspireTestHost =
                         |> Map.tryFind key
                         |> Option.defaultValue String.Empty
 
-                    $"{key}={redactServiceBusConnectionString value}"
+                    $"ServiceBusEndpoint={describeServiceBusEndpoint value}"
                 else
                     $"{key}={get key}")
             |> String.concat "; "
@@ -918,7 +927,7 @@ module AspireTestHost =
         |> Map.tryFind key
         |> Option.defaultWith (fun () -> failwith $"Missing env var '{key}' for resource '{resourceName}'.")
 
-    let private redactServiceBusConnectionString = FixtureDiagnostics.redactServiceBusConnectionString
+    let private describeServiceBusEndpoint = FixtureDiagnostics.describeServiceBusEndpoint
     let private redactStorageConnectionString = FixtureDiagnostics.redactStorageConnectionString
     let private redactCosmosConnectionString = FixtureDiagnostics.redactCosmosConnectionString
 
@@ -1563,9 +1572,8 @@ module AspireTestHost =
             match env
                   |> Map.tryFind Constants.EnvironmentVariables.AzureServiceBusConnectionString
                 with
-            | Some value when not (String.IsNullOrWhiteSpace value) ->
-                Console.WriteLine($"AzureServiceBusConnectionString: {redactServiceBusConnectionString value}")
-            | _ -> Console.WriteLine("AzureServiceBusConnectionString: <missing>")
+            | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"ServiceBusEndpoint: {describeServiceBusEndpoint value}")
+            | _ -> Console.WriteLine("ServiceBusEndpoint: <missing>")
 
             match env
                   |> Map.tryFind Constants.EnvironmentVariables.AzureCosmosDBConnectionString
@@ -1705,7 +1713,7 @@ module AspireTestHost =
                 |> Map.tryFind Constants.EnvironmentVariables.AzureServiceBusConnectionString
                 |> Option.defaultValue String.Empty
 
-            let serviceBusEndpoint = tryGetConnValue "Endpoint=" serviceBusConn
+            let serviceBusEndpoint = describeServiceBusEndpoint serviceBusConn
 
             let diagnosticsLine =
                 $"GraceServer endpoint={endpointUri}; UsingBase={client.BaseAddress}; CosmosEndpoint={cosmosEndpoint}; CosmosConn={cosmosConnRedacted}; ServiceBusEndpoint={serviceBusEndpoint}"
@@ -1818,25 +1826,24 @@ module AspireTestHost =
             return! startNewHostAsync bootstrapUserId
         }
 
-    /// Disposes a fixture-owned host and attempts both local and Azure cleanup.
+    /// Stops and disposes the test host before removing its cloud topic.
     let stopIsolatedAsync (state: TestHostState) =
         task {
             try
                 let cleanupHost () = FixtureLifecycle.cleanupAsync (fun () -> task { do! state.App.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
 
+                logProgress "stopping Aspire before deleting the Azure Service Bus topic."
                 do! FixtureLifecycle.cleanupAsync cleanupHost (fun () -> deleteTestServiceBusTopicAsync state.ServiceBusConnectionString state.ServiceBusTopic)
             finally
                 resetDescriptionClearPreAppendTestGate ()
         }
 
-    /// Removes the shared run's cloud topic before the test process exits.
+    /// Disposes the shared host and its resources before the test process exits.
     let stopAsync (state: TestHostState option) =
         task {
-            resetDescriptionClearPreAppendTestGate ()
-
             match state with
-            | None -> ()
-            | Some run -> do! deleteTestServiceBusTopicAsync run.ServiceBusConnectionString run.ServiceBusTopic
+            | None -> resetDescriptionClearPreAppendTestGate ()
+            | Some run -> do! stopIsolatedAsync run
         }
 
     /// Runs offline preparation and always attempts recovery, retaining both failures when necessary.
@@ -2253,7 +2260,7 @@ module AspireTestHost =
                             .AppendLine($"ServiceBusTopic: {state.ServiceBusTopic}")
                             .AppendLine($"ServiceBusSubscription: {state.ServiceBusServerSubscription}")
                             .AppendLine($"ServiceBusTestSubscription: {state.ServiceBusTestSubscription}")
-                            .AppendLine($"ServiceBusConnectionString: {redactServiceBusConnectionString state.ServiceBusConnectionString}")
+                            .AppendLine($"ServiceBusEndpoint: {describeServiceBusEndpoint state.ServiceBusConnectionString}")
                             .AppendLine($"LastMessageBodies({lastBodies.Count}):")
                             .AppendLine(String.Join(Environment.NewLine, lastBodies))
                             .ToString()
@@ -2403,7 +2410,7 @@ module AspireTestHost =
                 return
                     raise (
                         TimeoutException(
-                            $"Timed out waiting for {description} on Service Bus test subscription. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}; Connection={redactServiceBusConnectionString state.ServiceBusConnectionString}"
+                            $"Timed out waiting for {description} on Service Bus test subscription. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}; Endpoint={describeServiceBusEndpoint state.ServiceBusConnectionString}"
                         )
                     )
         }

@@ -188,12 +188,11 @@ type AppHostWiringTests() =
                 Assert.That(directStart.Users, Is.EqualTo("configured-user"))
                 Assert.That(directStart.Groups, Is.EqualTo("configured-group")))
 
-    /// Verifies both server profiles forward the Operations SQL setting without logging its value.
+    /// Verifies DebugAzure forwards the Operations SQL setting without logging its value.
     [<Test>]
-    member _.ServerReceivesOperationsSqlInBothProfiles() =
+    member _.DebugAzureForwardsOperationsSql() =
         let source = appHostSource ()
-        Assert.That(source, Does.Contain("graceServer.WithEnvironment(async context =>"))
-        Assert.That(source, Does.Contain("Initial Catalog=GraceOperations;"))
+        Assert.That(source, Does.Not.Contain("Initial Catalog=GraceOperations;"))
         Assert.That(source, Does.Contain(".WithEnvironment(OperationsSqlConnectionStringSettingName, operationsSqlConnectionString)"))
         Assert.That(source, Does.Not.Contain("Console.WriteLine(operationsSqlConnectionString"))
         Assert.That(source, Does.Not.Contain("LogInformation(operationsSqlConnectionString"))
