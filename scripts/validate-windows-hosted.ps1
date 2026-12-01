@@ -1,0 +1,164 @@
+<#
+.SYNOPSIS
+Runs Grace.Server.Tests' Windows-only hosted tests on one commit and posts the windows-hosted commit status.
+
+.DESCRIPTION
+GitHub's Validate runs on Linux, where every Windows filesystem test in Grace.Server.Tests skips. Those tests need a
+Windows host and the Aspire emulators, which are Linux containers, so they run here: on a Windows machine with Docker
+Desktop in Linux-container mode.
+
+The script resolves the commit (a pull request's head, or a SHA), builds it in a fresh worktree so no earlier build's
+binaries are reused, runs the LibrarySynchronizationWindowsServerTests fixture, prints the SHA, every test name, and
+the counts, and posts a windows-hosted status on that SHA. Any failed or skipped test, or no tests at all, posts
+failure. The worktree is removed afterward; the TRX file is kept and its path printed.
+
+.EXAMPLE
+pwsh ./scripts/validate-windows-hosted.ps1 -PullRequest 1170
+
+.EXAMPLE
+pwsh ./scripts/validate-windows-hosted.ps1 -Sha 32f94b88ae4a7f92a5c94cab1ce86c306dbce2cf
+#>
+[CmdletBinding(DefaultParameterSetName = "PullRequest")]
+param(
+    [Parameter(Mandatory, ParameterSetName = "PullRequest", Position = 0)]
+    [int]$PullRequest,
+
+    [Parameter(Mandatory, ParameterSetName = "Sha")]
+    [string]$Sha,
+
+    # Keeps the worktree for diagnosis instead of removing it.
+    [switch]$KeepWorktree
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$statusContext = "windows-hosted"
+$testFilter = "FullyQualifiedName~Grace.Server.Tests.LibrarySynchronizationWindowsServerTests"
+
+function Invoke-Native([string]$Label, [scriptblock]$Command) {
+    $output = & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Label failed with exit code $LASTEXITCODE."
+    }
+
+    $output
+}
+
+function Set-CommitStatus([string]$Repository, [string]$CommitSha, [string]$State, [string]$Description) {
+    # GitHub limits a status description to 140 characters.
+    if ($Description.Length -gt 140) {
+        $Description = $Description.Substring(0, 137) + "..."
+    }
+
+    Invoke-Native "Posting the $statusContext status" {
+        gh api --method POST "repos/$Repository/statuses/$CommitSha" `
+            -f state=$State -f context=$statusContext -f description=$Description --jq ".state"
+    } | Out-Null
+
+    Write-Host ("Posted {0} = {1} on {2}: {3}" -f $statusContext, $State, $CommitSha, $Description)
+}
+
+if (-not $IsWindows) {
+    throw "The Windows-only hosted tests must run on Windows."
+}
+
+$repoRoot = Invoke-Native "git rev-parse" { git -C $PSScriptRoot rev-parse --show-toplevel }
+$repository = Invoke-Native "gh repo view" { gh repo view --json nameWithOwner --jq ".nameWithOwner" }
+
+$dockerOs = & docker info --format "{{.OSType}}" 2>$null
+if ($LASTEXITCODE -ne 0 -or $dockerOs -ne "linux") {
+    throw "Docker must be running Linux containers for the Aspire emulators (docker info reported '$dockerOs')."
+}
+
+if ($PSCmdlet.ParameterSetName -eq "PullRequest") {
+    $commitSha = Invoke-Native "gh pr view" { gh pr view $PullRequest --repo $repository --json headRefOid --jq ".headRefOid" }
+    Invoke-Native "Fetching pull request $PullRequest" { git -C $repoRoot fetch --quiet --no-tags origin "pull/$PullRequest/head" }
+    $label = "PR #$PullRequest head"
+} else {
+    & git -C $repoRoot cat-file -e "$Sha^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Invoke-Native "Fetching $Sha" { git -C $repoRoot fetch --quiet --no-tags origin $Sha }
+    }
+
+    $commitSha = Invoke-Native "git rev-parse" { git -C $repoRoot rev-parse --verify "$Sha^{commit}" }
+    $label = "commit"
+}
+
+& git -C $repoRoot cat-file -e "$commitSha^{commit}" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    throw "Commit $commitSha is not available locally after fetching; the pull request head may have moved. Run again."
+}
+
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$workRoot = Join-Path ([System.IO.Path]::GetTempPath()) "grace-windows-hosted"
+$worktree = Join-Path $workRoot ("{0}-{1}" -f $commitSha.Substring(0, 12), $stamp)
+$resultsDirectory = Join-Path $workRoot "results"
+$trxName = "{0}-{1}.trx" -f $commitSha.Substring(0, 12), $stamp
+$trxPath = Join-Path $resultsDirectory $trxName
+$finalStatusPosted = $false
+$startTime = Get-Date
+
+Write-Host ("Validating {0} {1} on {2}" -f $label, $commitSha, $repository)
+Set-CommitStatus $repository $commitSha "pending" "Building and running the Windows-only hosted tests."
+
+try {
+    Invoke-Native "git worktree add" { git -C $repoRoot worktree add --quiet --detach $worktree $commitSha }
+    $project = Join-Path $worktree "src/Grace.Server.Tests/Grace.Server.Tests.fsproj"
+
+    Write-Host ""
+    Write-Host "== Build ($worktree) =="
+    dotnet build $project --configuration Release -p:GraceSourceRevisionId=$commitSha | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet build failed with exit code $LASTEXITCODE."
+    }
+
+    Write-Host ""
+    Write-Host "== Test ($testFilter) =="
+    & dotnet test $project --configuration Release --no-build --filter $testFilter `
+        --logger "trx;LogFileName=$trxName" --results-directory $resultsDirectory | Out-Host
+    $testExit = $LASTEXITCODE
+
+    if (-not (Test-Path -LiteralPath $trxPath)) {
+        throw "dotnet test exited with $testExit and wrote no results file."
+    }
+
+    Write-Host ""
+    Write-Host ("== Results for {0} ==" -f $commitSha)
+    $summary = & (Join-Path $PSScriptRoot "test-results.ps1") -TrxPath $trxPath -ListTests
+    Write-Host ("Results file: {0}" -f $trxPath)
+    Write-Host ("Elapsed: {0:hh\:mm\:ss}" -f ((Get-Date) - $startTime))
+
+    $counts = "{0} passed, {1} failed, {2} skipped" -f $summary.Passed, $summary.Failed, $summary.Skipped
+    if ($testExit -eq 0 -and $summary.Ok) {
+        Set-CommitStatus $repository $commitSha "success" "$counts on Windows."
+    } else {
+        Set-CommitStatus $repository $commitSha "failure" "$counts on Windows. A skipped test is not a pass."
+    }
+
+    $finalStatusPosted = $true
+
+    if ($testExit -ne 0 -or -not $summary.Ok) {
+        exit 1
+    }
+} catch {
+    if (-not $finalStatusPosted) {
+        Set-CommitStatus $repository $commitSha "failure" ("Did not finish: {0}" -f $_.Exception.Message)
+        $finalStatusPosted = $true
+    }
+
+    throw
+} finally {
+    if (-not $finalStatusPosted) {
+        Set-CommitStatus $repository $commitSha "error" "Stopped before the hosted tests finished."
+    }
+
+    if ($KeepWorktree) {
+        Write-Host "Kept worktree: $worktree"
+    } elseif (Test-Path -LiteralPath $worktree) {
+        & git -C $repoRoot worktree remove --force $worktree
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not remove worktree $worktree; remove it with 'git worktree remove --force'."
+        }
+    }
+}

@@ -4806,7 +4806,8 @@ module LocalStateDbTests =
             })
 
     /// Verifies non-Windows filesystems can initialize case-distinct local-state paths without rewriting the temp root.
-    [<Test; Category("LocalStatePathComparison")>]
+    /// The NonWindows category keeps it out of the windows-cli job, where a skip counts as a failure.
+    [<Test; Category("LocalStatePathComparison"); Category("NonWindows")>]
     let ``ensureDbInitialized preserves case-distinct paths on non-Windows`` () =
         withTempDir (fun root configuration ->
             task {
