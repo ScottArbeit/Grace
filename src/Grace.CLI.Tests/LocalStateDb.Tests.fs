@@ -4784,8 +4784,6 @@ module LocalStateDbTests =
                 if not (OperatingSystem.IsWindows()) then
                     Assert.Ignore("Windows path aliases are case-insensitive only on Windows.")
 
-                Assert.Ignore("TEMPORARY: proves windows-cli fails on a skipped test.")
-
                 let pathA = configuration.GraceStatusFile.ToLowerInvariant()
                 let pathB = configuration.GraceStatusFile.ToUpperInvariant()
 
