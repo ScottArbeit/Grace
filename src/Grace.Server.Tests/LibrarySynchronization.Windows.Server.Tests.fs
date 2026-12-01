@@ -1009,6 +1009,8 @@ module LibrarySynchronizationWindowsServerTests =
             if not (OperatingSystem.IsWindows()) then
                 Assert.Ignore("Windows filesystem contract.")
 
+            Assert.Ignore("TEMPORARY: proves windows-hosted fails on a skipped test.")
+
             let! copyA, _, repositoryId, createdProxy = enableCopiesAsync "status-recovery"
             use proxy = createdProxy
             File.WriteAllText(Path.Combine(copyA, "Library", "status.txt"), "saved while the server is unreachable")
