@@ -20,4 +20,6 @@ an HTTP call, a screenshot. Try each one on main before filing; it should fail t
 ## Notes
 
 <!-- Optional: what's out of scope, decisions already made, and risky parts (durable state, effect order, authority,
-public or persisted contracts). For a new read route: freshness, failure responses, deadline, and cost per read. -->
+public or persisted contracts). For a new read route: freshness, failure responses, deadline, and cost per read.
+If this is a bug that reached `main` or that Scott caught at approval, add the `escape` label and name the check that
+would have caught it. -->
