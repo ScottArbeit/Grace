@@ -110,10 +110,7 @@ jobs:
   # left out here rather than skipped.
   windows-cli:
     runs-on: windows-latest
-    env:
-      GraceBuildKind: ci
-      GraceBuildNumber: ${{ github.run_number }}
-      GraceSourceRevisionId: ${{ github.sha }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh

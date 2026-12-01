@@ -64,7 +64,12 @@ if (-not $IsWindows) {
 }
 
 $repoRoot = Invoke-Native "git rev-parse" { git -C $PSScriptRoot rev-parse --show-toplevel }
-$repository = Invoke-Native "gh repo view" { gh repo view --json nameWithOwner --jq ".nameWithOwner" }
+Push-Location $repoRoot
+try {
+    $repository = Invoke-Native "gh repo view" { gh repo view --json nameWithOwner --jq ".nameWithOwner" }
+} finally {
+    Pop-Location
+}
 
 $dockerOs = & docker info --format "{{.OSType}}" 2>$null
 if ($LASTEXITCODE -ne 0 -or $dockerOs -ne "linux") {
@@ -108,7 +113,8 @@ try {
 
     Write-Host ""
     Write-Host "== Build ($worktree) =="
-    dotnet build $project --configuration Release -p:GraceSourceRevisionId=$commitSha | Out-Host
+    # Build servers (MSBuild nodes, the compiler server) would keep files in the worktree open after the run.
+    dotnet build $project --configuration Release --disable-build-servers -p:GraceSourceRevisionId=$commitSha | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet build failed with exit code $LASTEXITCODE."
     }
@@ -143,22 +149,32 @@ try {
     }
 } catch {
     if (-not $finalStatusPosted) {
-        Set-CommitStatus $repository $commitSha "failure" ("Did not finish: {0}" -f $_.Exception.Message)
         $finalStatusPosted = $true
+        try {
+            Set-CommitStatus $repository $commitSha "failure" ("Did not finish: {0}" -f $_.Exception.Message)
+        } catch {
+            Write-Warning "Could not post the $statusContext failure status: $($_.Exception.Message)"
+        }
     }
 
     throw
 } finally {
-    if (-not $finalStatusPosted) {
-        Set-CommitStatus $repository $commitSha "error" "Stopped before the hosted tests finished."
-    }
-
     if ($KeepWorktree) {
         Write-Host "Kept worktree: $worktree"
     } elseif (Test-Path -LiteralPath $worktree) {
-        & git -C $repoRoot worktree remove --force $worktree
+        # Orleans code generation writes paths longer than 260 characters under obj.
+        & git -C $repoRoot -c core.longpaths=true worktree remove --force $worktree
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "Could not remove worktree $worktree; remove it with 'git worktree remove --force'."
+        }
+    }
+
+    # Reached only when the run was stopped (Ctrl+C) before any final status was posted.
+    if (-not $finalStatusPosted) {
+        try {
+            Set-CommitStatus $repository $commitSha "error" "Stopped before the hosted tests finished."
+        } catch {
+            Write-Warning "Could not post the $statusContext error status: $($_.Exception.Message)"
         }
     }
 }
