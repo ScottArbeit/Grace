@@ -13,7 +13,8 @@ Say that Fantomas and markdownlint ran on touched files. GitHub Validate covers 
 
 ## Review
 
-<!-- Who reviewed, the findings you fixed, and the ones you declined and why. -->
+<!-- Who reviewed, the findings you fixed (for a defect: the rule it broke and the other callers you checked), and the
+ones you declined and why. -->
 
 ## Not verified
 

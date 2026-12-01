@@ -184,7 +184,9 @@ A defect finding comes with a failing test, a reproduction, or direct static evi
 finding.
 
 Decide once which findings to accept, fix them together in one pass, then have the same reviewer (or a fresh one) check
-only those fixes and anything they directly affect. Do not restart a whole-diff review because the head changed.
+only those fixes and anything they directly affect. Before fixing an accepted defect, state the rule it broke and find
+the other callers or steps that rely on the same rule; fix every one that breaks it in the same pass, and list the rule
+and the places you checked in the PR's Review section. Do not restart a whole-diff review because the head changed.
 Concerns outside the issue's goal become new issues, not fixes in this PR. If the fix check turns up a new blocker
 outside the fixes, or the review shows the issue needs a new product decision, stop and ask Scott.
 
