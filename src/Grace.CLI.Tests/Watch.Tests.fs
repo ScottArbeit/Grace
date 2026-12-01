@@ -24288,6 +24288,35 @@ module WatchTests =
             |> Option.defaultValue ""
             |> should startWith "Database has an incomplete WAL sidecar set; missing: grace-local.db-shm")
 
+    /// Proves Watch startup refuses a lone `-shm` at once, because SQLite never leaves that state while closing.
+    [<Test; Category("WatchStartupWalSidecarWindow")>]
+    let ``watch startup refuses a lone shm sidecar without waiting`` () =
+        withTempRepo (fun _ ->
+            writeTrustedRootOnlyWatchState (DirectoryVersionId.NewGuid())
+            let walPath = leaveOnlyWalSidecar ()
+            File.Move(walPath, Current().GraceStatusFile + "-shm")
+            let waits = List<TimeSpan>()
+
+            Watch.setWatchStartupWalSidecarDelayForTests (fun interval ->
+                waits.Add(interval)
+                Task.CompletedTask)
+
+            let error =
+                try
+                    Assert.Throws<InvalidOperationException>(
+                        Action (fun () ->
+                            Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
+                            |> fun task -> task.GetAwaiter().GetResult()
+                            |> ignore)
+                    )
+                finally
+                    Watch.resetWatchStartupWalSidecarDelayForTests ()
+
+            error.Message
+            |> should startWith "Grace Watch requires healthy initialized local state"
+
+            waits.Count |> should equal 0)
+
     /// Proves production Watch publishes clean IPC only after exact terminal completion and cursor compare-and-set.
     [<Test; Category("CurrentBranchCursorReplay"); Category("CurrentBranchMaterializationPublication")>]
     let ``terminal Watch completion advances exact cursor before clean ipc publication`` () =
