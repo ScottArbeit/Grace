@@ -633,6 +633,26 @@ module WatchTests =
                     |> Array.forall candidatePaths.Contains
             )
 
+        /// Drains due candidates, as Watch's timer tick does, until none of the expected paths still has a candidate; call it after the candidates exist.
+        /// A trailing same-path callback can supersede a candidate between snapshot and claim (Windows Server reports a Changed for a renamed directory),
+        /// and Watch keeps that newer candidate for its next drain, so one drain is not enough.
+        member this.DrainUntilCandidatesClaimed(expectedPaths: string array) =
+            let expectedPathText = String.Join(", ", expectedPaths)
+
+            this.WaitFor(
+                $"claimed candidates for {expectedPathText}",
+                fun () ->
+                    Watch.processDueLocalObservationCandidatesForWatchTests DateTime.MaxValue
+
+                    let candidatePaths =
+                        Watch.localObservationCandidateSnapshotForWatchTests ()
+                        |> Array.map (fun candidate -> candidate.FullPath)
+                        |> Set.ofArray
+
+                    expectedPaths
+                    |> Array.forall (fun expectedPath -> not (candidatePaths.Contains expectedPath))
+            )
+
         /// Reads the scheduler generation of one normalized path candidate without consuming it.
         member _.CandidateGeneration(fullPath: string) =
             Watch.localObservationCandidateSnapshotForWatchTests ()
@@ -7159,7 +7179,7 @@ module WatchTests =
             |> Array.map (fun candidate -> candidate.FullPath)
             |> should equal [| filePath |]
 
-            drainRealFilesystemWatchCandidates ()
+            harness.DrainUntilCandidatesClaimed([| filePath |])
 
             withRecordedNormalizedWatchJournal (fun appended advanced ->
                 let updateCalls, uploadCalls = processPendingWatchWorkForTestWithStatus status
@@ -7183,7 +7203,7 @@ module WatchTests =
             use harness = new RealFilesystemWatchHarness(root)
             File.Delete(filePath)
             harness.WaitForCandidates([| filePath |])
-            drainRealFilesystemWatchCandidates ()
+            harness.DrainUntilCandidatesClaimed([| filePath |])
 
             let pending = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
 
@@ -7226,7 +7246,7 @@ module WatchTests =
             use harness = new RealFilesystemWatchHarness(root)
             File.Move(oldPath, newPath)
             harness.WaitForCandidates([| oldPath; newPath |])
-            drainRealFilesystemWatchCandidates ()
+            harness.DrainUntilCandidatesClaimed([| oldPath; newPath |])
 
             let pending = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
 
@@ -7274,7 +7294,7 @@ module WatchTests =
             File.WriteAllText(firstNestedFile, "first nested file")
             File.WriteAllText(secondNestedFile, "second nested file")
             harness.WaitForCandidates([| directoryPath |])
-            drainRealFilesystemWatchCandidates ()
+            harness.DrainUntilCandidatesClaimed([| directoryPath |])
 
             let pending = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
 
@@ -7329,7 +7349,7 @@ module WatchTests =
             use harness = new RealFilesystemWatchHarness(root)
             Directory.Move(oldDirectoryPath, newDirectoryPath)
             harness.WaitForCandidates([| oldDirectoryPath; newDirectoryPath |])
-            drainRealFilesystemWatchCandidates ()
+            harness.DrainUntilCandidatesClaimed([| oldDirectoryPath; newDirectoryPath |])
 
             let pending = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
 
