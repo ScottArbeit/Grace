@@ -420,7 +420,7 @@ module PromotionSet =
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.
         member private this.GetConflictResolutionPolicy() =
             task {
-                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.OrganizationId promotionSetDto.RepositoryId this.correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.RepositoryId this.correlationId
                 let! repositoryDto = repositoryActorProxy.Get this.correlationId
                 return repositoryDto.ConflictResolutionPolicy
             }
@@ -428,7 +428,7 @@ module PromotionSet =
         /// Returns repository dto data from the PromotionSet actor state or related storage.
         member private this.GetRepositoryDto() =
             task {
-                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.OrganizationId promotionSetDto.RepositoryId this.correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy promotionSetDto.RepositoryId this.correlationId
                 return! repositoryActorProxy.Get this.correlationId
             }
 

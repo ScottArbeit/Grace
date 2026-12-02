@@ -234,7 +234,7 @@ module Notification =
                 let correlationId = generateCorrelationId ()
 
                 try
-                    let repositoryActor = Repository.CreateActorProxy Guid.Empty repositoryId correlationId
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     let evaluator =

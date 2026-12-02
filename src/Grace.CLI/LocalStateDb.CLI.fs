@@ -379,6 +379,12 @@ module LocalStateDb =
                 if not shmExists then Path.GetFileName(shmPath)
             |]
 
+    /// Reports whether a partial sidecar set is `-wal` without `-shm`. SQLite leaves that state for a moment while it closes
+    /// its last connection, and a damaged sidecar set has the same shape, so only a caller that may wait it out asks.
+    let private isWalWithoutShm (dbPath: string) (missingSidecars: string array) =
+        let _, shmPath = walSidecarPaths dbPath
+        missingSidecars = [| Path.GetFileName(shmPath) |]
+
     /// Reads should use immutable read only snapshot data from the local SQLite state database.
     let private shouldUseImmutableReadOnlySnapshot (dbPath: string) =
         let walPath, shmPath = walSidecarPaths dbPath
@@ -1178,8 +1184,9 @@ module LocalStateDb =
 
             Some shapeValid, Some metadataValid
 
-    /// Reads inspect read only data from the local SQLite state database.
-    let inspectReadOnly (dbPath: string) =
+    /// Inspects local state read-only and reports whether this inspection refused because its own sidecar check found
+    /// `-wal` without `-shm`, so Watch startup can tell SQLite's close window from other failures.
+    let internal inspectReadOnlyReportingWalWithoutShm (dbPath: string) =
         let normalizedPath = Path.GetFullPath(dbPath)
         let directoryPath = Path.GetDirectoryName(normalizedPath)
 
@@ -1193,7 +1200,7 @@ module LocalStateDb =
         if not parentDirectoryExists
            || (not dbFileExists && not dbPathIsDirectory)
            || dbPathIsDirectory then
-            emptyReadOnlyInspection normalizedPath parentDirectoryExists dbFileExists dbPathIsDirectory false None
+            emptyReadOnlyInspection normalizedPath parentDirectoryExists dbFileExists dbPathIsDirectory false None, false
         else
             let missingPartialWalSidecars = missingPartialWalSidecars normalizedPath
 
@@ -1207,62 +1214,69 @@ module LocalStateDb =
                     dbPathIsDirectory
                     false
                     (Some
-                        $"Database has an incomplete WAL sidecar set; missing: {missingNames}. Doctor did not open the database to avoid creating sidecar files or ignoring live WAL content.")
+                        $"Database has an incomplete WAL sidecar set; missing: {missingNames}. Doctor did not open the database to avoid creating sidecar files or ignoring live WAL content."),
+                isWalWithoutShm normalizedPath missingPartialWalSidecars
             else
-                try
-                    let immutableSnapshot = shouldUseImmutableReadOnlySnapshot normalizedPath
-                    use connection = openReadOnlyConnection normalizedPath immutableSnapshot
-                    let tableNames = readObjectNames connection "table"
-                    let indexNames = readObjectNames connection "index"
+                let inspection =
+                    try
+                        let immutableSnapshot = shouldUseImmutableReadOnlySnapshot normalizedPath
+                        use connection = openReadOnlyConnection normalizedPath immutableSnapshot
+                        let tableNames = readObjectNames connection "table"
+                        let indexNames = readObjectNames connection "index"
 
-                    let missingRequiredTables =
-                        requiredTableNames
-                        |> Array.filter (fun tableName -> not (tableNames.Contains(tableName)))
+                        let missingRequiredTables =
+                            requiredTableNames
+                            |> Array.filter (fun tableName -> not (tableNames.Contains(tableName)))
 
-                    let missingRequiredIndexes =
-                        requiredIndexNames
-                        |> Array.filter (fun indexName -> not (indexNames.Contains(indexName)))
+                        let missingRequiredIndexes =
+                            requiredIndexNames
+                            |> Array.filter (fun indexName -> not (indexNames.Contains(indexName)))
 
-                    let schemaVersion =
-                        try
-                            readSchemaVersionReadOnly connection
-                        with
-                        | _ -> None
+                        let schemaVersion =
+                            try
+                                readSchemaVersionReadOnly connection
+                            with
+                            | _ -> None
 
-                    let integrityRows =
-                        try
-                            readTextRows connection "PRAGMA integrity_check;"
-                        with
-                        | ex -> [| ex.Message |]
+                        let integrityRows =
+                            try
+                                readTextRows connection "PRAGMA integrity_check;"
+                            with
+                            | ex -> [| ex.Message |]
 
-                    let foreignKeyViolations =
-                        try
-                            readForeignKeyViolations connection
-                        with
-                        | ex -> [| ex.Message |]
+                        let foreignKeyViolations =
+                            try
+                                readForeignKeyViolations connection
+                            with
+                            | ex -> [| ex.Message |]
 
-                    let objectCacheReadable, objectCacheError = inspectObjectCacheReadOnly connection
-                    let watchJournalShapeValid, watchJournalAppliedThroughMetadataValid = inspectWatchJournalReadOnly connection
+                        let objectCacheReadable, objectCacheError = inspectObjectCacheReadOnly connection
+                        let watchJournalShapeValid, watchJournalAppliedThroughMetadataValid = inspectWatchJournalReadOnly connection
 
-                    {
-                        DbPath = normalizedPath
-                        ParentDirectoryExists = parentDirectoryExists
-                        DbFileExists = dbFileExists
-                        DbPathIsDirectory = dbPathIsDirectory
-                        OpenedReadOnly = true
-                        OpenError = None
-                        SchemaVersion = schemaVersion
-                        MissingRequiredTables = missingRequiredTables
-                        MissingRequiredIndexes = missingRequiredIndexes
-                        IntegrityCheckRows = integrityRows
-                        ForeignKeyViolations = foreignKeyViolations
-                        WatchJournalShapeValid = watchJournalShapeValid
-                        WatchJournalAppliedThroughMetadataValid = watchJournalAppliedThroughMetadataValid
-                        ObjectCacheReadable = objectCacheReadable
-                        ObjectCacheError = objectCacheError
-                    }
-                with
-                | ex -> emptyReadOnlyInspection normalizedPath parentDirectoryExists dbFileExists dbPathIsDirectory false (Some ex.Message)
+                        {
+                            DbPath = normalizedPath
+                            ParentDirectoryExists = parentDirectoryExists
+                            DbFileExists = dbFileExists
+                            DbPathIsDirectory = dbPathIsDirectory
+                            OpenedReadOnly = true
+                            OpenError = None
+                            SchemaVersion = schemaVersion
+                            MissingRequiredTables = missingRequiredTables
+                            MissingRequiredIndexes = missingRequiredIndexes
+                            IntegrityCheckRows = integrityRows
+                            ForeignKeyViolations = foreignKeyViolations
+                            WatchJournalShapeValid = watchJournalShapeValid
+                            WatchJournalAppliedThroughMetadataValid = watchJournalAppliedThroughMetadataValid
+                            ObjectCacheReadable = objectCacheReadable
+                            ObjectCacheError = objectCacheError
+                        }
+                    with
+                    | ex -> emptyReadOnlyInspection normalizedPath parentDirectoryExists dbFileExists dbPathIsDirectory false (Some ex.Message)
+
+                inspection, false
+
+    /// Reads inspect read only data from the local SQLite state database.
+    let inspectReadOnly (dbPath: string) = fst (inspectReadOnlyReportingWalWithoutShm dbPath)
 
     /// Tries to map get meta value and returns a GraceError instead of throwing on unsupported input.
     let private tryGetMetaValue (connection: SqliteConnection) (key: string) =
@@ -4575,8 +4589,14 @@ module LocalStateDb =
                 connection.Dispose()
         }
 
-    /// Reads status snapshot read only data needed by the CLI workflow.
-    let readStatusSnapshotReadOnly (dbPath: string) (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) =
+    /// Reads the status snapshot read-only and reports whether this read refused because its own sidecar check found `-wal`
+    /// without `-shm`, so Watch startup can tell SQLite's close window from other failures.
+    let internal readStatusSnapshotReadOnlyReportingWalWithoutShm
+        (dbPath: string)
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        =
         task {
             let normalizedPath = Path.GetFullPath(dbPath)
             let directoryPath = Path.GetDirectoryName(normalizedPath)
@@ -4585,11 +4605,11 @@ module LocalStateDb =
                 not (String.IsNullOrWhiteSpace(directoryPath))
                 && not (Directory.Exists(directoryPath))
             then
-                return Error $"Local state directory was not found for {normalizedPath}."
+                return Error $"Local state directory was not found for {normalizedPath}.", false
             elif Directory.Exists(normalizedPath) then
-                return Error $"Local state database path is a directory: {normalizedPath}."
+                return Error $"Local state database path is a directory: {normalizedPath}.", false
             elif not (File.Exists(normalizedPath)) then
-                return Error $"Local state database was not found at {normalizedPath}."
+                return Error $"Local state database was not found at {normalizedPath}.", false
             else
                 let missingPartialWalSidecars = missingPartialWalSidecars normalizedPath
 
@@ -4598,7 +4618,8 @@ module LocalStateDb =
 
                     return
                         Error
-                            $"Database has an incomplete WAL sidecar set; missing: {missingNames}. Doctor did not open the database to avoid creating sidecar files or ignoring live WAL content."
+                            $"Database has an incomplete WAL sidecar set; missing: {missingNames}. Doctor did not open the database to avoid creating sidecar files or ignoring live WAL content.",
+                        isWalWithoutShm normalizedPath missingPartialWalSidecars
                 else
                     try
                         let immutableSnapshot = shouldUseImmutableReadOnlySnapshot normalizedPath
@@ -4628,16 +4649,18 @@ module LocalStateDb =
 
                             return
                                 Error
-                                    $"Local state database schema version is incompatible with this Grace CLI. Expected {SchemaVersion}, found {foundSchemaVersion}. Run a normal Grace command to reset the local state database, or move the local state database aside and retry."
+                                    $"Local state database schema version is incompatible with this Grace CLI. Expected {SchemaVersion}, found {foundSchemaVersion}. Run a normal Grace command to reset the local state database, or move the local state database aside and retry.",
+                                false
                         elif missingBlake3Columns.Length > 0 then
                             let missingColumns = String.concat ", " missingBlake3Columns
 
                             return
                                 Error
-                                    $"Local state database is missing required BLAKE3 columns: {missingColumns}. Run a normal Grace command to reset the local state database, or move the local state database aside and retry."
+                                    $"Local state database is missing required BLAKE3 columns: {missingColumns}. Run a normal Grace command to reset the local state database, or move the local state database aside and retry.",
+                                false
                         else
                             match readStatusMetaInternal connection with
-                            | None -> return Error "Local state status_meta row is missing or unreadable."
+                            | None -> return Error "Local state status_meta row is missing or unreadable.", false
                             | Some meta ->
                                 let directories = List<StatusDirectoryRow>()
                                 let files = List<StatusFileRow>()
@@ -4754,13 +4777,15 @@ module LocalStateDb =
 
                                     return
                                         Error
-                                            $"Local state database contains a malformed or disconnected status tree: {rows}. Run materializing grace connect or grace doctor --repair-local-state."
+                                            $"Local state database contains a malformed or disconnected status tree: {rows}. Run materializing grace connect or grace doctor --repair-local-state.",
+                                        false
                                 elif emptyBlake3Rows.Length > 0 then
                                     let rows = String.concat ", " emptyBlake3Rows
 
                                     return
                                         Error
-                                            $"Local state database contains empty BLAKE3 values in status rows: {rows}. Run a normal Grace command to reset the local state database, or move the local state database aside and retry."
+                                            $"Local state database contains empty BLAKE3 values in status rows: {rows}. Run a normal Grace command to reset the local state database, or move the local state database aside and retry.",
+                                        false
                                 else
                                     let directoriesByParent = Dictionary<string, List<DirectoryVersionId>>()
                                     let filesByDirectory = Dictionary<DirectoryVersionId, List<LocalFileVersion>>()
@@ -4840,9 +4865,17 @@ module LocalStateDb =
                                                 RootDirectoryBlake3Hash = meta.RootDirectoryBlake3Hash
                                                 LastSuccessfulFileUpload = meta.LastSuccessfulFileUpload
                                                 LastSuccessfulDirectoryVersionUpload = meta.LastSuccessfulDirectoryVersionUpload
-                                            }
+                                            },
+                                        false
                     with
-                    | ex -> return Error ex.Message
+                    | ex -> return Error ex.Message, false
+        }
+
+    /// Reads status snapshot read only data needed by the CLI workflow.
+    let readStatusSnapshotReadOnly (dbPath: string) (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) =
+        task {
+            let! result, _ = readStatusSnapshotReadOnlyReportingWalWithoutShm dbPath ownerId organizationId repositoryId
+            return result
         }
 
     /// Verifies that a status snapshot is one complete rooted graph whose hashes cover every descendant.
@@ -4930,13 +4963,21 @@ module LocalStateDb =
         with
         | ex -> Error ex.Message
 
+    /// Like readCompleteStatusSnapshotReadOnly, and also reports whether the read refused because its own sidecar check
+    /// found `-wal` without `-shm`.
+    let internal readCompleteStatusSnapshotReadOnlyReportingWalWithoutShm dbPath ownerId organizationId repositoryId =
+        task {
+            match! readStatusSnapshotReadOnlyReportingWalWithoutShm dbPath ownerId organizationId repositoryId with
+            | Error error, walWithoutShm -> return Error error, walWithoutShm
+            | Ok status, _ ->
+                match validateCompleteStatusTree status with
+                | Ok () -> return Ok status, false
+                | Error error -> return Error $"Local state database contains an incomplete status tree: {error}", false
+        }
+
     /// Reads local status without mutation and accepts it only when its full rooted graph is internally complete.
     let readCompleteStatusSnapshotReadOnly dbPath ownerId organizationId repositoryId =
         task {
-            match! readStatusSnapshotReadOnly dbPath ownerId organizationId repositoryId with
-            | Error error -> return Error error
-            | Ok status ->
-                match validateCompleteStatusTree status with
-                | Ok () -> return Ok status
-                | Error error -> return Error $"Local state database contains an incomplete status tree: {error}"
+            let! result, _ = readCompleteStatusSnapshotReadOnlyReportingWalWithoutShm dbPath ownerId organizationId repositoryId
+            return result
         }

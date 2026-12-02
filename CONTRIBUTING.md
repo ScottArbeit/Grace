@@ -10,7 +10,8 @@ You need:
 
 - the .NET SDK selected by `global.json` (<https://dotnet.microsoft.com/download>);
 - PowerShell 7+ (<https://learn.microsoft.com/powershell/>);
-- Docker Desktop or Podman, for the local emulators and the Aspire integration tests.
+- Docker Desktop or Podman, for the local emulators and Aspire integration tests.
+- [Azure Service Bus settings](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire) for local development or hosted tests.
 
 From the repo root:
 
@@ -156,6 +157,7 @@ the kind of change; a change gets every row that applies.
 | Authorization or hidden resources | A test that an unauthorized caller can't tell hidden from missing |
 | Scripts or workflows | Parse them, then a meaningful dry run |
 | Performance | Measured numbers before and after |
+| Windows-only behavior (Library sync, the Windows filesystem contract) | The `windows-cli` job in `Validate`, plus `pwsh ./scripts/validate-windows-hosted.ps1` on the PR head. A skipped test is not a pass. |
 
 **Red-on-revert.** Every new or changed test must fail when the behavior it covers is absent. Run it against the base,
 or against the head with the change's logic reverted or stubbed out, and record "red without the change, green with it"
@@ -188,9 +190,10 @@ wasn't verified.
 
 ## Review
 
-Every PR gets one independent review of the whole change, from a reviewer with fresh context (a different model family
-is preferred when available). Brief the reviewer with the issue and the diff, not the implementer's summary, and give it
-its own worktree at the PR head so it can run tests. The rubric is `.github/code_review_instructions.md`: check the
+Every PR gets one independent review of the whole change, from a reviewer with fresh context. Use a model from a
+different provider than the one that wrote the change if possible, and otherwise a different model from the same
+provider. Brief the reviewer with the issue and the diff, not the implementer's summary, and give it its own worktree at
+the PR head so it can run tests. The rubric is `.github/code_review_instructions.md`: check the
 evidence first, then look for what can be removed, then for defects. A defect finding comes with a failing test, a
 reproduction, or direct static evidence; speculative hardening is not a finding.
 
@@ -207,7 +210,7 @@ explains the changed types and what states they allow.
 ## Merge and cleanup
 
 Scott approves every merge, and the approval covers the exact head he reviewed. The PR needs a green `Validate` on that
-head. After merge:
+head; a change to Windows-only behavior also needs a green `windows-hosted` status on that head. After merge:
 
 1. Confirm `main` contains the change and the issue is closed.
 2. Delete the remote branch, remove the worktree, and delete the local branch.

@@ -153,6 +153,7 @@ module DirectoryVersion =
                         String.isNotEmpty $"{parameters.DirectoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
                         String.isValidSha256Hash $"{parameters.DirectoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.DirectoryVersion.RepositoryId}"
                             parameters.CorrelationId
@@ -162,7 +163,7 @@ module DirectoryVersion =
                 /// Implements command for the server request pipeline.
                 let command (parameters: CreateParameters) (context: HttpContext) =
                     task {
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId (getCorrelationId context)
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId (getCorrelationId context)
 
                         let! repositoryDto = repositoryActorProxy.Get(getCorrelationId context)
 
@@ -188,6 +189,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -223,6 +225,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -258,6 +261,7 @@ module DirectoryVersion =
                     [|
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -307,6 +311,7 @@ module DirectoryVersion =
                             String.isNotEmpty parameters.Sha256Hash DirectoryVersionError.Sha256HashIsRequired
                             String.isValidSha256HashPrefix parameters.Sha256Hash DirectoryVersionError.InvalidSha256Hash
                             Repository.repositoryIdExists
+                                graceIds.OwnerId
                                 graceIds.OrganizationId
                                 $"{parameters.RepositoryId}"
                                 parameters.CorrelationId
@@ -386,6 +391,7 @@ module DirectoryVersion =
                             String.isNotEmpty parameters.Blake3Hash DirectoryVersionError.Blake3HashIsRequired
                             String.isValidBlake3HashPrefix parameters.Blake3Hash DirectoryVersionError.InvalidBlake3Hash
                             Repository.repositoryIdExists
+                                graceIds.OwnerId
                                 graceIds.OrganizationId
                                 $"{parameters.RepositoryId}"
                                 parameters.CorrelationId
@@ -447,6 +453,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -493,6 +500,7 @@ module DirectoryVersion =
                                 String.isValidSha256Hash $"{directoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
                                 String.isNotEmpty $"{directoryVersion.RelativePath}" DirectoryVersionError.RelativePathMustNotBeEmpty
                                 Repository.repositoryIdExists
+                                    graceIds.OwnerId
                                     graceIds.OrganizationId
                                     $"{directoryVersion.RepositoryId}"
                                     parameters.CorrelationId
@@ -509,7 +517,7 @@ module DirectoryVersion =
                         let correlationId = getCorrelationId context
                         let results = ConcurrentQueue<GraceResult<string>>()
 
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                         let! repositoryDto = repositoryActorProxy.Get correlationId
 
@@ -647,7 +655,7 @@ module DirectoryVersion =
                     match validateSizeDiagnosticParameters parameters with
                     | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
                     | Ok scope ->
-                        let repositoryActor = Repository.CreateActorProxy scope.OrganizationId scope.RepositoryId correlationId
+                        let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
 
                         let! repository =
                             (repositoryActor.Get correlationId)

@@ -28,6 +28,7 @@ jobs:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
+      RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@v6
       - name: Setup .NET
@@ -51,6 +52,11 @@ jobs:
             -p:GraceSourceRevisionId="${GraceSourceRevisionId}" &
           build_pid=$!
 
+          if [ "${RUN_HOSTED_TESTS}" != "true" ]; then
+            wait "${build_pid}"
+            exit $?
+          fi
+
           docker info
           docker_info_exit=$?
           if [ "${docker_info_exit}" -ne 0 ]; then
@@ -64,10 +70,8 @@ jobs:
           fi
 
           images=(
-            "redis:latest"
+            "redis:8.6.3"
             "mcr.microsoft.com/azure-storage/azurite:latest"
-            "mcr.microsoft.com/mssql/server:2022-latest"
-            "mcr.microsoft.com/azure-messaging/servicebus-emulator:latest"
             "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest"
           )
 
@@ -101,6 +105,48 @@ jobs:
 
           exit "${pull_failed}"
       - name: Test every solution project through the shared Full profile
+        if: env.RUN_HOSTED_TESTS == 'true'
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
+          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+
+      - name: Test every non-hosted project on fork pull requests
+        if: env.RUN_HOSTED_TESTS != 'true'
+        shell: pwsh
+        run: |
+          [xml]$solution = Get-Content src/Grace.slnx -Raw
+          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
+            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
+            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
+  # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
+  # left out here rather than skipped.
+  windows-cli:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Build Grace.CLI.Tests
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
+        run: dotnet build src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release
+      - name: Run Grace.CLI.Tests on Windows with no skips allowed
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP "windows-cli"
+          dotnet test src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
+            --filter "TestCategory!=NonWindows" `
+            --logger "trx;LogFileName=windows-cli.trx" --results-directory $results
+          $testExit = $LASTEXITCODE
+          $summary = ./scripts/test-results.ps1 -TrxPath (Join-Path $results "windows-cli.trx")
+          if ($testExit -ne 0 -or -not $summary.Ok) { exit 1 }

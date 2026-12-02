@@ -86,7 +86,7 @@ module Library =
                     match DirectoryVersion.validateSizeDiagnosticParameters parameters with
                     | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
                     | Ok scope ->
-                        let repositoryActor = Repository.CreateActorProxy scope.OrganizationId scope.RepositoryId correlationId
+                        let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
 
                         let! result =
                             diagnoseContentSizeWith
@@ -171,7 +171,7 @@ module Library =
     let private repositoryState context =
         task {
             let ids = Services.getGraceIds context
-            let actor = Repository.CreateActorProxy ids.OrganizationId ids.RepositoryId (Services.getCorrelationId context)
+            let actor = Repository.CreateActorProxy ids.RepositoryId (Services.getCorrelationId context)
             return! actor.Get(Services.getCorrelationId context)
         }
 
@@ -540,7 +540,7 @@ module Library =
                            |> Option.exists (fun content -> content.ContentVersionId = contentVersionId)
                         && change.Item.ContentRevision = Some contentRevision
                         ->
-                        let repositoryActor = Repository.CreateActorProxy Guid.Empty repositoryId correlationId
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repository = repositoryActor.Get correlationId
 
                         let fileVersion =

@@ -120,7 +120,7 @@ module Cache =
     /// Loads repository and immutable directory facts and rejects cross-repository identities.
     let private loadArtifact repositoryId directoryVersionId correlationId =
         task {
-            let repositoryProxy = Repository.CreateActorProxy Guid.Empty repositoryId correlationId
+            let repositoryProxy = Repository.CreateActorProxy repositoryId correlationId
             let! repository = repositoryProxy.Get correlationId
             let directoryProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
             let! directory = directoryProxy.Get correlationId

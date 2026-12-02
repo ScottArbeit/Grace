@@ -870,8 +870,7 @@ module DirectoryVersion =
 
                         let directoryVersion = directoryVersionDto.DirectoryVersion
 
-                        let repositoryActorProxy =
-                            Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId reminderState.CorrelationId
+                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId reminderState.CorrelationId
 
                         let! repositoryDto = repositoryActorProxy.Get reminderState.CorrelationId
 
@@ -911,8 +910,7 @@ module DirectoryVersion =
 
                         let directoryVersion = directoryVersionDto.DirectoryVersion
 
-                        let repositoryActorProxy =
-                            Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId reminderState.CorrelationId
+                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId reminderState.CorrelationId
 
                         let! repositoryDto = repositoryActorProxy.Get reminderState.CorrelationId
 
@@ -1090,7 +1088,7 @@ module DirectoryVersion =
                 task {
                     try
                         let directoryVersion = directoryVersionDto.DirectoryVersion
-                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId correlationId
+                        let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId correlationId
                         let! repositoryDto = repositoryActorProxy.Get correlationId
 
                         // Get the blob client for the cached recursive directory versions file.
@@ -1248,11 +1246,7 @@ module DirectoryVersion =
                                 )
                             | Ok completeSubdirectoryVersionsList ->
                                 // Save the recursive results to Azure Blob Storage only after completeness is known.
-                                let repositoryActorProxy =
-                                    Repository.CreateActorProxy
-                                        directoryVersionDto.DirectoryVersion.OrganizationId
-                                        directoryVersionDto.DirectoryVersion.RepositoryId
-                                        correlationId
+                                let repositoryActorProxy = Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId correlationId
 
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
@@ -1605,10 +1599,7 @@ module DirectoryVersion =
                                     | SetRecursiveSize recursiveSize -> return Ok(RecursiveSizeSet recursiveSize)
                                     | DeleteLogical deleteReason ->
                                         let repositoryActorProxy =
-                                            Repository.CreateActorProxy
-                                                directoryVersionDto.DirectoryVersion.OrganizationId
-                                                directoryVersionDto.DirectoryVersion.RepositoryId
-                                                metadata.CorrelationId
+                                            Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId metadata.CorrelationId
 
                                         let! repositoryDto = repositoryActorProxy.Get metadata.CorrelationId
 
@@ -1800,7 +1791,7 @@ module DirectoryVersion =
 
                 task {
                     logToConsole $"In GetZipFileUri: DirectoryVersionId: {directoryVersion.DirectoryVersionId}; RelativePath: {directoryVersion.RelativePath}."
-                    let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.OrganizationId directoryVersion.RepositoryId correlationId
+                    let repositoryActorProxy = Repository.CreateActorProxy directoryVersion.RepositoryId correlationId
                     let! repositoryDto = repositoryActorProxy.Get correlationId
 
                     let blobName = getZipFileBlobName directoryVersion.DirectoryVersionId

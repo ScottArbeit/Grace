@@ -318,10 +318,7 @@ type Setup() =
 
             if not (isNull Client) then Client.Dispose()
 
-            try
-                do! AspireTestHost.stopAsync App
-            with
-            | ex -> logCleanupFailure "apphost stop" ex.Message
+            do! AspireTestHost.stopAsync HostState
 
             logToTestConsole "Grace.Server.Tests progress: teardown concluded."
 

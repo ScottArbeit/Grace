@@ -846,3 +846,56 @@ type WorkItemServerUnitTests() =
             Assert.That(convergedState.Description, Is.EqualTo(Some description))
             Assert.That(convergedState.WorkItem.Title, Is.EqualTo("later title"))
         }
+
+    /// Verifies a contended WorkItemNumber lock is still taken after more attempts than the old fixed retry count.
+    [<Test>]
+    member _.WorkItemNumberLockKeepsWaitingPastTheOldAttemptLimit() =
+        task {
+            let mutable attempts = 0
+
+            let tryAcquire () =
+                attempts <- attempts + 1
+                Task.FromResult(attempts > 150)
+
+            let! acquired = WorkItem.acquireLockWithin (TimeSpan.FromSeconds(30.0)) TimeSpan.Zero tryAcquire
+
+            Assert.That(acquired, Is.True)
+            Assert.That(attempts, Is.EqualTo(151))
+        }
+
+    /// Verifies a WorkItemNumber lock that never frees reports failure once the wait budget elapses.
+    [<Test>]
+    member _.WorkItemNumberLockGivesUpWhenTheWaitBudgetElapses() =
+        task {
+            let mutable attempts = 0
+
+            let tryAcquire () =
+                attempts <- attempts + 1
+                Task.FromResult(false)
+
+            let waitBudget = TimeSpan.FromMilliseconds(100.0)
+            let stopwatch = Diagnostics.Stopwatch.StartNew()
+
+            let! acquired = WorkItem.acquireLockWithin waitBudget (TimeSpan.FromMilliseconds(10.0)) tryAcquire
+
+            stopwatch.Stop()
+            Assert.That(acquired, Is.False)
+            Assert.That(attempts, Is.GreaterThan(1))
+            Assert.That(stopwatch.Elapsed, Is.GreaterThanOrEqualTo(waitBudget))
+        }
+
+    /// Verifies a free WorkItemNumber lock is taken on the first attempt, even with no wait budget.
+    [<Test>]
+    member _.WorkItemNumberLockIsTakenImmediatelyWhenFree() =
+        task {
+            let mutable attempts = 0
+
+            let tryAcquire () =
+                attempts <- attempts + 1
+                Task.FromResult(true)
+
+            let! acquired = WorkItem.acquireLockWithin TimeSpan.Zero (TimeSpan.FromSeconds(30.0)) tryAcquire
+
+            Assert.That(acquired, Is.True)
+            Assert.That(attempts, Is.EqualTo(1))
+        }

@@ -7,6 +7,7 @@ open Aspire.Hosting.Azure
 open global.Azure.Storage
 open global.Azure.Storage.Blobs
 open Azure.Messaging.ServiceBus
+open Azure.Messaging.ServiceBus.Administration
 open Grace.Shared
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.DependencyInjection
@@ -112,18 +113,6 @@ module AspireTestHost =
         sharedDescriptionClearPreAppendTestGatePort <- Some boundPort
         sharedDescriptionClearPreAppendTestGate <- Some(boundPort, listener)
         boundPort, listener
-
-    /// Gets service bus sql resource name from the running test server.
-    let private getServiceBusSqlResourceName () =
-        match Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") with
-        | value when not (String.IsNullOrWhiteSpace value) -> $"servicebus-sql-{value}"
-        | _ -> "servicebus-sql"
-
-    /// Gets service bus emulator resource name from the running test server.
-    let private getServiceBusEmulatorResourceName () =
-        match Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") with
-        | value when not (String.IsNullOrWhiteSpace value) -> $"servicebus-emulator-{value}"
-        | _ -> "servicebus-emulator"
 
     let private isCi =
         match Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), Environment.GetEnvironmentVariable("CI") with
@@ -420,26 +409,12 @@ module AspireTestHost =
             | Some value -> isTruthyEnvironmentValue value
             | None -> false
 
-    /// Defines should skip service bus behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-    let private shouldSkipServiceBus () =
-        match Environment.GetEnvironmentVariable("GRACE_TEST_SKIP_SERVICEBUS") with
-        | null -> false
-        | value when
-            value.Equals("1", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("true", StringComparison.OrdinalIgnoreCase)
-            || value.Equals("yes", StringComparison.OrdinalIgnoreCase)
-            ->
-            true
-        | _ -> false
-
     /// Names what one test host owns, so its cleanup never removes another live run's containers or state.
     module internal TestRunResources =
 
         /// The container name prefixes the AppHost gives test emulators; each test container ends in `-{runId}`.
         let containerPrefixes =
             [
-                "servicebus-sql"
-                "servicebus-emulator"
                 "cosmosdb-emulator"
                 "azurite"
                 "redis"
@@ -493,7 +468,7 @@ module AspireTestHost =
 
         /// Builds a run id that names its owning test host and start time, so a later run can tell orphans from live
         /// runs. The start time is Unix seconds in 8 hex characters. The id keeps 12 hex characters of the GUID, because
-        /// Aspire caps resource names at 64 and `servicebus-emulator-` comes first.
+        /// Aspire caps resource names at 64 and `cosmosdb-emulator-` comes first.
         let newRunId (owner: RunOwner) (startedAt: DateTimeOffset) (runGuid: Guid) =
             let started = startedAt.ToUnixTimeSeconds().ToString("x8")
             let runPart = runGuid.ToString("N").Substring(0, 12)
@@ -849,14 +824,23 @@ module AspireTestHost =
                     | None -> part)
                 |> String.concat ";"
 
-        /// Defines redact service bus connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-        let redactServiceBusConnectionString (connectionString: string) =
-            redactConnectionStringSegments
-                [
-                    "SharedAccessKey="
-                    "SharedAccessSignature="
-                ]
-                connectionString
+        /// Describes only the broker endpoint. SAS fields never enter the diagnostics.
+        let describeServiceBusEndpoint (connectionString: string) =
+            if String.IsNullOrWhiteSpace connectionString then
+                "<missing>"
+            else
+                try
+                    let endpoint =
+                        (ServiceBusConnectionStringProperties.Parse connectionString)
+                            .Endpoint
+
+                    if isNull endpoint then
+                        "<invalid>"
+                    else
+                        endpoint.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
+                with
+                | :? ArgumentException
+                | :? FormatException -> "<invalid>"
 
         /// Defines redact storage connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
         let redactStorageConnectionString (connectionString: string) =
@@ -916,34 +900,30 @@ module AspireTestHost =
                         |> Map.tryFind key
                         |> Option.defaultValue String.Empty
 
-                    $"{key}={redactServiceBusConnectionString value}"
+                    $"ServiceBusEndpoint={describeServiceBusEndpoint value}"
                 else
                     $"{key}={get key}")
             |> String.concat "; "
 
         /// Gets required startup keys from the running test server.
-        let getRequiredStartupKeys skipServiceBus =
+        let getRequiredStartupKeys () =
             [
                 Constants.EnvironmentVariables.AzureCosmosDBConnectionString
                 Constants.EnvironmentVariables.AzureCosmosDBDatabaseName
                 Constants.EnvironmentVariables.AzureCosmosDBContainerName
                 Constants.EnvironmentVariables.AzureStorageConnectionString
-                if not skipServiceBus then
-                    Constants.EnvironmentVariables.AzureServiceBusConnectionString
-                    Constants.EnvironmentVariables.AzureServiceBusTopic
-                    Constants.EnvironmentVariables.AzureServiceBusSubscription
+                Constants.EnvironmentVariables.AzureServiceBusConnectionString
+                Constants.EnvironmentVariables.AzureServiceBusTopic
+                Constants.EnvironmentVariables.AzureServiceBusSubscription
             ]
 
         /// Gets missing startup keys from the running test server.
-        let getMissingStartupKeys skipServiceBus (env: Map<string, string>) =
-            getRequiredStartupKeys skipServiceBus
+        let getMissingStartupKeys (env: Map<string, string>) =
+            getRequiredStartupKeys ()
             |> List.filter (fun key ->
                 env
                 |> Map.tryFind key
                 |> Option.forall String.IsNullOrWhiteSpace)
-
-        let serviceBusSkipModeMessage =
-            "GRACE_TEST_SKIP_SERVICEBUS=1 is unsupported for Grace.Server.Tests because the shared setup drains the Service Bus test subscription and proves the Owner Created event."
 
     /// Requires env and fails the test when missing.
     let private requireEnv (resourceName: string) (key: string) (env: Map<string, string>) =
@@ -951,7 +931,7 @@ module AspireTestHost =
         |> Map.tryFind key
         |> Option.defaultWith (fun () -> failwith $"Missing env var '{key}' for resource '{resourceName}'.")
 
-    let private redactServiceBusConnectionString = FixtureDiagnostics.redactServiceBusConnectionString
+    let private describeServiceBusEndpoint = FixtureDiagnostics.describeServiceBusEndpoint
     let private redactStorageConnectionString = FixtureDiagnostics.redactStorageConnectionString
     let private redactCosmosConnectionString = FixtureDiagnostics.redactCosmosConnectionString
 
@@ -1123,8 +1103,8 @@ module AspireTestHost =
     let private formatEnvDiagnostics = FixtureDiagnostics.formatEnvDiagnostics
 
     /// Requires startup environment and fails the test when missing.
-    let private requireStartupEnvironment (resourceName: string) (skipServiceBus: bool) (env: Map<string, string>) =
-        let missing = FixtureDiagnostics.getMissingStartupKeys skipServiceBus env
+    let private requireStartupEnvironment (resourceName: string) (env: Map<string, string>) =
+        let missing = FixtureDiagnostics.getMissingStartupKeys env
 
         if not missing.IsEmpty then
             let missingText = String.Join(", ", missing)
@@ -1157,75 +1137,79 @@ module AspireTestHost =
         with
         | _ -> None
 
-    /// Waits for for service bus ready to become observable in the test host.
-    let private waitForServiceBusReadyAsync (serviceBusEmulatorName: string) (serviceBusSqlName: string) (state: TestHostState) =
-        task {
-            let sw = Stopwatch.StartNew()
-            let timeout = getTimeout (TimeSpan.FromSeconds(60.0)) (TimeSpan.FromMinutes(3.0))
-            let mutable lastError = String.Empty
-            let mutable attempt = 0
-            let mutable ready = false
-            let redactedConnectionString = redactServiceBusConnectionString state.ServiceBusConnectionString
-            let endpoint = tryGetConnValue "Endpoint=" state.ServiceBusConnectionString
+    /// Gets the namespace-scoped credential used only by hosted test runs.
+    let private requireTestServiceBusConnectionString () =
+        let setting = "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
 
-            Console.WriteLine(
-                $"Service Bus readiness probe: Endpoint={endpoint}; Topic={state.ServiceBusTopic}; Subscription={state.ServiceBusTestSubscription}; Connection={redactedConnectionString}"
-            )
-
-            /// Gets resource diagnostics from the running test server.
-            let getResourceDiagnosticsAsync (resourceName: string) =
-                task {
-                    let notificationService = state.App.Services.GetRequiredService<ResourceNotificationService>()
-
-                    let details = describeResourceState notificationService resourceName
-
-                    let! logDetails =
-                        task {
-                            try
-                                let! logLines = getResourceLogsAsync state.App resourceName
-                                return formatLogTail $"{resourceName} logs" logLines 50
-                            with
-                            | ex -> return $"{resourceName} logs: <failed to capture ({ex.Message})>"
-                        }
-
-                    return $"{resourceName}: {details}{Environment.NewLine}{logDetails}"
-                }
-
-            while not ready do
-                if sw.Elapsed >= timeout then
-                    let! emulatorDetails = getResourceDiagnosticsAsync serviceBusEmulatorName
-                    let! sqlDetails = getResourceDiagnosticsAsync serviceBusSqlName
-                    let! dockerDetails = tryGetDockerDiagnosticsAsync ()
-
-                    raise (
-                        TimeoutException(
-                            $"Timed out waiting for Service Bus emulator. Attempts={attempt}; Elapsed={sw.Elapsed.TotalSeconds:n1}s; Last error: {lastError}{Environment.NewLine}{emulatorDetails}{Environment.NewLine}{sqlDetails}{Environment.NewLine}{dockerDetails}"
-                        )
-                    )
-
-                attempt <- attempt + 1
-
+        match tryGetEnvironmentValue setting with
+        | None -> invalidOp $"Set {setting} to a Manage connection string for the Azure Service Bus test namespace."
+        | Some connection ->
+            let properties =
                 try
-                    let client = ServiceBusClient(state.ServiceBusConnectionString)
-                    use _client = client
-
-                    let receiver =
-                        client.CreateReceiver(
-                            state.ServiceBusTopic,
-                            state.ServiceBusTestSubscription,
-                            ServiceBusReceiverOptions(ReceiveMode = ServiceBusReceiveMode.PeekLock)
-                        )
-
-                    use _receiver = receiver
-
-                    let! _ = receiver.PeekMessageAsync()
-                    ready <- true
-                    logProgress $"Service Bus emulator ready after {sw.Elapsed.TotalSeconds:n1}s."
+                    ServiceBusConnectionStringProperties.Parse connection
                 with
-                | ex ->
-                    lastError <- ex.Message
-                    Console.WriteLine($"Service Bus readiness attempt {attempt} failed: {lastError}")
-                    do! Task.Delay(TimeSpan.FromSeconds(1.0))
+                | :? ArgumentException
+                | :? FormatException -> invalidOp $"{setting} is not a valid Service Bus connection string."
+
+            if
+                not (properties.Endpoint.Host.EndsWith(".servicebus.windows.net", StringComparison.OrdinalIgnoreCase))
+                || not (String.IsNullOrEmpty properties.EntityPath)
+                || connection.Contains("UseDevelopmentEmulator=true", StringComparison.OrdinalIgnoreCase)
+            then
+                invalidOp $"{setting} must identify an Azure Service Bus namespace."
+
+            connection
+
+    /// Creates both subscriptions before Grace.Server starts and can publish its first test event.
+    let private createTestServiceBusTopicAsync (connection: string) (topic: string) (subscription: string) =
+        task {
+            let timer = Stopwatch.StartNew()
+            use timeout = new CancellationTokenSource(TimeSpan.FromMinutes(1.0))
+            let admin = ServiceBusAdministrationClient(connection)
+            let lifetime = TimeSpan.FromHours(1.0)
+            let options = CreateTopicOptions(topic, AutoDeleteOnIdle = lifetime, DefaultMessageTimeToLive = lifetime)
+            let! _ = admin.CreateTopicAsync(options, timeout.Token)
+
+            let createSubscription name =
+                let options = CreateSubscriptionOptions(topic, name, LockDuration = TimeSpan.FromMinutes(1.0), DefaultMessageTimeToLive = lifetime)
+
+                admin.CreateSubscriptionAsync(options, timeout.Token)
+
+            let! _ =
+                Task.WhenAll(
+                    [|
+                        createSubscription subscription
+                        createSubscription $"{subscription}-tests"
+                    |]
+                )
+
+            logProgress $"Azure Service Bus topic '{topic}' and both subscriptions created in {timer.Elapsed.TotalSeconds:n2}s."
+        }
+
+    /// Deletes the topic owned by this run, including both child subscriptions.
+    let private deleteTestServiceBusTopicAsync (connection: string) (topic: string) =
+        task {
+            let timer = Stopwatch.StartNew()
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30.0))
+            let admin = ServiceBusAdministrationClient(connection)
+
+            try
+                let! _ = admin.DeleteTopicAsync(topic, timeout.Token)
+                logProgress $"Azure Service Bus topic '{topic}' deleted in {timer.Elapsed.TotalSeconds:n2}s."
+            with
+            | :? ServiceBusException as ex when ex.Reason = ServiceBusFailureReason.MessagingEntityNotFound -> ()
+            | :? global.Azure.RequestFailedException as ex when ex.Status = 404 -> ()
+        }
+
+    /// Verifies the test subscription is reachable over AMQP before setup publishes its owner event.
+    let private waitForServiceBusReadyAsync (state: TestHostState) =
+        task {
+            let timer = Stopwatch.StartNew()
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60.0))
+            use client = new ServiceBusClient(state.ServiceBusConnectionString)
+            use receiver = client.CreateReceiver(state.ServiceBusTopic, state.ServiceBusTestSubscription)
+            let! _ = receiver.PeekMessageAsync(cancellationToken = timeout.Token)
+            logProgress $"Azure Service Bus topic '{state.ServiceBusTopic}' ready in {timer.Elapsed.TotalSeconds:n2}s."
         }
 
     let private waitForCosmosReadyAsync
@@ -1460,6 +1444,7 @@ module AspireTestHost =
     /// Defines start new host behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let private startNewHostAsync (bootstrapUserId: string) =
         let mutable appToCleanup: DistributedApplication option = None
+        let mutable topicToCleanup: (string * string) option = None
 
         task {
             resetDescriptionClearPreAppendTestGate ()
@@ -1485,8 +1470,11 @@ module AspireTestHost =
             if not <| String.IsNullOrWhiteSpace bootstrapUserId then
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceAuthzBootstrapSystemAdminUsers, bootstrapUserId)
 
-            if shouldSkipServiceBus () then
-                invalidOp FixtureDiagnostics.serviceBusSkipModeMessage
+            let serviceBusConnectionString = requireTestServiceBusConnectionString ()
+            let serviceBusTopic = $"grace-test-{Guid.NewGuid():N}"
+            let serviceBusSubscription = "grace-server"
+            topicToCleanup <- Some(serviceBusConnectionString, serviceBusTopic)
+            do! createTestServiceBusTopicAsync serviceBusConnectionString serviceBusTopic serviceBusSubscription
 
             logProgress "Docker cleanup starting."
             do! cleanupOrphanedTestRunsAsync ()
@@ -1506,6 +1494,10 @@ module AspireTestHost =
             builder
                 .CreateResourceBuilder(graceServerResource)
                 .WithEnvironment("GRACE_TESTING", "1")
+                .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusConnectionString, serviceBusConnectionString)
+                .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusNamespace, String.Empty)
+                .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)
+                .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
@@ -1545,18 +1537,6 @@ module AspireTestHost =
                 do! waitForResourceHealthyAsync notificationService app redisResourceName cts.Token
             | None -> Console.WriteLine("Redis resource not found in model.")
 
-            let serviceBusSqlResourceName = getServiceBusSqlResourceName ()
-            let serviceBusEmulatorResourceName = getServiceBusEmulatorResourceName ()
-
-            if not (shouldSkipServiceBus ()) then
-                match tryFindResourceByName app serviceBusSqlResourceName with
-                | Some _ ->
-                    Console.WriteLine($"Service Bus SQL resource detected: {serviceBusSqlResourceName}")
-                    do! waitForResourceHealthyAsync notificationService app serviceBusSqlResourceName cts.Token
-                | None -> Console.WriteLine("Service Bus SQL resource not found in model.")
-            else
-                Console.WriteLine("Skipping Service Bus SQL readiness checks (GRACE_TEST_SKIP_SERVICEBUS=1).")
-
             let cosmosResourceName =
                 tryFindResourceName<AzureCosmosDBEmulatorResource> app
                 |> Option.orElseWith (fun () -> tryFindResourceNameForTargetPort app 8081)
@@ -1566,11 +1546,6 @@ module AspireTestHost =
                 Console.WriteLine($"Cosmos emulator resource detected: {name}")
                 Console.WriteLine("Cosmos functional readiness probe will verify emulator access.")
             | None -> Console.WriteLine("Cosmos emulator resource not found in model.")
-
-            if not (shouldSkipServiceBus ()) then
-                do! waitForResourceHealthyAsync notificationService app serviceBusEmulatorResourceName cts.Token
-            else
-                Console.WriteLine("Skipping Service Bus emulator readiness checks (GRACE_TEST_SKIP_SERVICEBUS=1).")
 
             logProgress "container resources reported healthy; validating service readiness."
 
@@ -1602,9 +1577,8 @@ module AspireTestHost =
             match env
                   |> Map.tryFind Constants.EnvironmentVariables.AzureServiceBusConnectionString
                 with
-            | Some value when not (String.IsNullOrWhiteSpace value) ->
-                Console.WriteLine($"AzureServiceBusConnectionString: {redactServiceBusConnectionString value}")
-            | _ -> Console.WriteLine("AzureServiceBusConnectionString: <missing>")
+            | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"ServiceBusEndpoint: {describeServiceBusEndpoint value}")
+            | _ -> Console.WriteLine("ServiceBusEndpoint: <missing>")
 
             match env
                   |> Map.tryFind Constants.EnvironmentVariables.AzureCosmosDBConnectionString
@@ -1612,7 +1586,7 @@ module AspireTestHost =
             | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"AzureCosmosDBConnectionString: {redactCosmosConnectionString value}")
             | _ -> Console.WriteLine("AzureCosmosDBConnectionString: <missing>")
 
-            requireStartupEnvironment graceServerResourceName (shouldSkipServiceBus ()) env
+            requireStartupEnvironment graceServerResourceName env
 
             let cosmosConnectionString =
                 env
@@ -1744,27 +1718,13 @@ module AspireTestHost =
                 |> Map.tryFind Constants.EnvironmentVariables.AzureServiceBusConnectionString
                 |> Option.defaultValue String.Empty
 
-            let serviceBusEndpoint = tryGetConnValue "Endpoint=" serviceBusConn
+            let serviceBusEndpoint = describeServiceBusEndpoint serviceBusConn
 
             let diagnosticsLine =
                 $"GraceServer endpoint={endpointUri}; UsingBase={client.BaseAddress}; CosmosEndpoint={cosmosEndpoint}; CosmosConn={cosmosConnRedacted}; ServiceBusEndpoint={serviceBusEndpoint}"
 
             // Progress output, not a shared temp file: concurrent runs appending to one file can fail with IOException.
             logProgress diagnosticsLine
-
-            /// Defines service bus connection string behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-            let serviceBusConnectionString, serviceBusTopic, serviceBusSubscription, serviceBusTestSubscription =
-                if shouldSkipServiceBus () then
-                    "", "", "", ""
-                else
-                    let connection = requireEnv graceServerResourceName Constants.EnvironmentVariables.AzureServiceBusConnectionString env
-
-                    let topic = requireEnv graceServerResourceName Constants.EnvironmentVariables.AzureServiceBusTopic env
-
-                    let subscription = requireEnv graceServerResourceName Constants.EnvironmentVariables.AzureServiceBusSubscription env
-
-                    let testSubscription = $"{subscription}-tests"
-                    connection, topic, subscription, testSubscription
 
             let baseAddress = endpointUri.ToString().TrimEnd('/')
 
@@ -1779,13 +1739,10 @@ module AspireTestHost =
                     ServiceBusConnectionString = serviceBusConnectionString
                     ServiceBusTopic = serviceBusTopic
                     ServiceBusServerSubscription = serviceBusSubscription
-                    ServiceBusTestSubscription = serviceBusTestSubscription
+                    ServiceBusTestSubscription = $"{serviceBusSubscription}-tests"
                 }
 
-            if not (shouldSkipServiceBus ()) then
-                do! waitForServiceBusReadyAsync serviceBusEmulatorResourceName serviceBusSqlResourceName state
-            else
-                Console.WriteLine("Skipping Service Bus functional readiness checks (GRACE_TEST_SKIP_SERVICEBUS=1).")
+            do! waitForServiceBusReadyAsync state
 
             logProgress "containers and service readiness checks complete."
 
@@ -1799,21 +1756,32 @@ module AspireTestHost =
                 | startupFailure ->
                     resetDescriptionClearPreAppendTestGate ()
 
-                    match appToCleanup with
-                    | None -> return raise startupFailure
-                    | Some app ->
-                        try
-                            do! FixtureLifecycle.cleanupAsync (fun () -> task { do! app.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
-                        with
-                        | cleanupFailure ->
-                            raise (
-                                AggregateException(
-                                    "Aspire test-host startup failed and its isolated resources did not clean up completely.",
-                                    [| startupFailure; cleanupFailure |]
-                                )
-                            )
+                    let cleanupHost () =
+                        task {
+                            match appToCleanup with
+                            | None -> ()
+                            | Some app -> do! FixtureLifecycle.cleanupAsync (fun () -> task { do! app.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
+                        }
 
-                        return raise startupFailure
+                    let cleanupTopic () =
+                        task {
+                            match topicToCleanup with
+                            | None -> ()
+                            | Some (connection, topic) -> do! deleteTestServiceBusTopicAsync connection topic
+                        }
+
+                    try
+                        do! FixtureLifecycle.cleanupAsync cleanupHost cleanupTopic
+                    with
+                    | cleanupFailure ->
+                        raise (
+                            AggregateException(
+                                "Grace test-host startup failed and its isolated resources did not clean up completely.",
+                                [| startupFailure; cleanupFailure |]
+                            )
+                        )
+
+                    return raise startupFailure
             }
 
     /// Defines start behavior for the surrounding tests used by the server integration aspire Test Host scenario.
@@ -1863,25 +1831,24 @@ module AspireTestHost =
             return! startNewHostAsync bootstrapUserId
         }
 
-    /// Disposes a fixture-owned host and removes its local containers while preserving every cleanup failure.
+    /// Stops and disposes the test host before removing its cloud topic.
     let stopIsolatedAsync (state: TestHostState) =
         task {
             try
-                return! FixtureLifecycle.cleanupAsync (fun () -> task { do! state.App.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
+                let cleanupHost () = FixtureLifecycle.cleanupAsync (fun () -> task { do! state.App.DisposeAsync().AsTask() }) cleanupCurrentTestRunAsync
+
+                logProgress "stopping Aspire before deleting the Azure Service Bus topic."
+                do! FixtureLifecycle.cleanupAsync cleanupHost (fun () -> deleteTestServiceBusTopicAsync state.ServiceBusConnectionString state.ServiceBusTopic)
             finally
                 resetDescriptionClearPreAppendTestGate ()
         }
 
-    /// Defines stop behavior for the surrounding tests used by the server integration aspire Test Host scenario.
-    let stopAsync (app: DistributedApplication option) =
+    /// Disposes the shared host and its resources before the test process exits.
+    let stopAsync (state: TestHostState option) =
         task {
-            resetDescriptionClearPreAppendTestGate ()
-
-            match app with
-            | None -> ()
-            | Some appHost ->
-                Console.WriteLine("Stopping Aspire host...")
-                Console.WriteLine("Aspire host shutdown skipped to avoid test host teardown crashes.")
+            match state with
+            | None -> resetDescriptionClearPreAppendTestGate ()
+            | Some run -> do! stopIsolatedAsync run
         }
 
     /// Runs offline preparation and always attempts recovery, retaining both failures when necessary.
@@ -2298,7 +2265,7 @@ module AspireTestHost =
                             .AppendLine($"ServiceBusTopic: {state.ServiceBusTopic}")
                             .AppendLine($"ServiceBusSubscription: {state.ServiceBusServerSubscription}")
                             .AppendLine($"ServiceBusTestSubscription: {state.ServiceBusTestSubscription}")
-                            .AppendLine($"ServiceBusConnectionString: {redactServiceBusConnectionString state.ServiceBusConnectionString}")
+                            .AppendLine($"ServiceBusEndpoint: {describeServiceBusEndpoint state.ServiceBusConnectionString}")
                             .AppendLine($"LastMessageBodies({lastBodies.Count}):")
                             .AppendLine(String.Join(Environment.NewLine, lastBodies))
                             .ToString()
@@ -2448,7 +2415,7 @@ module AspireTestHost =
                 return
                     raise (
                         TimeoutException(
-                            $"Timed out waiting for {description} on Service Bus test subscription. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}; Connection={redactServiceBusConnectionString state.ServiceBusConnectionString}"
+                            $"Timed out waiting for {description} on Service Bus test subscription. Topic={state.ServiceBusTopic}; TestSubscription={state.ServiceBusTestSubscription}; Endpoint={describeServiceBusEndpoint state.ServiceBusConnectionString}"
                         )
                     )
         }
@@ -2499,6 +2466,52 @@ module AspireTestHost =
                 requireEnv graceServerResourceName Constants.EnvironmentVariables.OrleansClusterId env,
                 requireEnv graceServerResourceName Constants.EnvironmentVariables.OrleansServiceId env
         }
+
+    /// Connects a real Orleans client to the hosted silo, for tests that reach a grain no route reaches the way they
+    /// need, such as sending a counter command or forcing an activation to deactivate.
+    module OrleansClient =
+        open global.Azure.Data.Tables
+        open Microsoft.Extensions.Hosting
+        open Orleans
+        open Orleans.Configuration
+        open Orleans.Hosting
+        open Orleans.Serialization
+
+        /// Runs `useClient` with a client connected to the hosted silo, then disconnects it.
+        let withClientAsync (state: TestHostState) (useClient: IClusterClient -> Task) =
+            task {
+                let! azureStorageConnectionString, clusterId, serviceId = getOrleansClientConfigurationAsync state
+
+                use host =
+                    Host
+                        .CreateDefaultBuilder()
+                        .UseOrleansClient(fun clientBuilder ->
+                            clientBuilder.Configure<ClusterOptions> (fun (options: ClusterOptions) ->
+                                options.ClusterId <- clusterId
+                                options.ServiceId <- serviceId)
+                            |> ignore
+
+                            clientBuilder.UseAzureStorageClustering (fun (options: Orleans.Clustering.AzureStorage.AzureStorageGatewayOptions) ->
+                                options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
+                            |> ignore
+
+                            clientBuilder.Services.AddSerializer (fun serializerBuilder ->
+                                serializerBuilder.AddJsonSerializer(
+                                    isSupported =
+                                        (fun valueType ->
+                                            not (String.IsNullOrEmpty valueType.Namespace)
+                                            && valueType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                                    jsonSerializerOptions = Constants.JsonSerializerOptions
+                                )
+                                |> ignore)
+                            |> ignore)
+                        .Build()
+
+                use startTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+                do! host.StartAsync(startTimeout.Token)
+                do! useClient (host.Services.GetRequiredService<IClusterClient>())
+                do! host.StopAsync()
+            }
 
     /// Resolves the live Azure Storage connection configured for a running Aspire test host.
     let getAzureStorageConnectionStringAsync (state: TestHostState) =
