@@ -328,8 +328,16 @@ type BranchActorReferenceRetryTests() =
     let saveAt (identity: string) timestamp =
         { persistedCommitAt (Guid.Parse(identity)) timestamp with ReferenceType = ReferenceType.Save; CreatedAt = timestamp }
 
-    /// Runs the production recomputation selection with a query result and a recording durable-Reference reader.
-    let projectWith (branch: BranchDto) (referenceTypes: ReferenceType array) (queried: (ReferenceType * ReferenceDto) list) (durable: ReferenceDto list) =
+    /// Runs the production recomputation selection with the durable Branch, projectable Promotion, query result, and a
+    /// recording durable-Reference reader.
+    let projectWith
+        (durableBranch: BranchDto)
+        (promotion: ReferenceDto option)
+        (branch: BranchDto)
+        (referenceTypes: ReferenceType array)
+        (queried: (ReferenceType * ReferenceDto) list)
+        (durable: ReferenceDto list)
+        =
         task {
             let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
 
@@ -346,7 +354,7 @@ type BranchActorReferenceRetryTests() =
                 |> Option.defaultValue ReferenceDto.Default
                 |> Task.FromResult
 
-            let! projected = projectLatestReferences branch BranchDto.Default referenceTypes queriedReferences None readReference
+            let! projected = projectLatestReferences branch durableBranch referenceTypes queriedReferences promotion readReference
             return projected, reads
         }
 
@@ -884,6 +892,8 @@ type BranchActorReferenceRetryTests() =
 
             let! projected, reads =
                 projectWith
+                    BranchDto.Default
+                    None
                     branch
                     [|
                         ReferenceType.Commit
@@ -910,7 +920,7 @@ type BranchActorReferenceRetryTests() =
             let foreignSave = { saveAt "aeaeaeae-7300-4000-8000-aeaeaeaeaeae" later with BranchId = Guid.NewGuid() }
             let branch = { owningBranch with LatestSave = foreignSave; SaveEnabled = true }
 
-            let! projected, reads = projectWith branch [| ReferenceType.Save |] [ ReferenceType.Save, olderSave ] [ foreignSave ]
+            let! projected, reads = projectWith BranchDto.Default None branch [| ReferenceType.Save |] [ ReferenceType.Save, olderSave ] [ foreignSave ]
 
             Assert.That(reads, Is.EqualTo([ foreignSave.ReferenceId ]))
             Assert.That(projected.LatestSave, Is.EqualTo(olderSave))
@@ -932,11 +942,152 @@ type BranchActorReferenceRetryTests() =
 
             let branch = { owningBranch with LatestSave = save; LatestCheckpoint = unqueriedCheckpoint; SaveEnabled = true }
 
-            let! projected, reads = projectWith branch [| ReferenceType.Save |] [ ReferenceType.Save, save ] []
+            let! projected, reads = projectWith BranchDto.Default None branch [| ReferenceType.Save |] [ ReferenceType.Save, save ] []
 
             Assert.That(reads, Is.Empty)
             Assert.That(projected.LatestSave, Is.EqualTo(save))
             Assert.That(projected.LatestCheckpoint, Is.EqualTo(unqueriedCheckpoint))
+        }
+
+    /// A Save, Checkpoint, and Commit the Branch still names, but whose References expired and were deleted, leave
+    /// their slots empty after recomputation, so `/branch/get` stops advertising References that no longer exist. With
+    /// every typed slot empty and no Promotion, LatestReference and BasedOn fall back to the durable BasedOn (#1190).
+    [<Test>]
+    member _.RecomputationClearsTypedSlotsWhoseReferencesNoLongerExist() =
+        task {
+            let expiredSave = saveAt "b0b0b0b0-7300-4000-8000-b0b0b0b0b0b0" earlier
+
+            let expiredCheckpoint =
+                { persistedCommitAt (Guid.Parse("b1b1b1b1-7300-4000-8000-b1b1b1b1b1b1")) earlier with
+                    ReferenceType = ReferenceType.Checkpoint
+                    CreatedAt = earlier
+                }
+
+            let expiredCommit = { persistedCommitAt (Guid.Parse("b2b2b2b2-7300-4000-8000-b2b2b2b2b2b2")) earlier with CreatedAt = earlier }
+
+            let durableBase =
+                { persistedCommitAt (Guid.Parse("b3b3b3b3-7300-4000-8000-b3b3b3b3b3b3")) earlier with
+                    ReferenceType = ReferenceType.Promotion
+                    CreatedAt = earlier
+                }
+
+            let branch =
+                { owningBranch with
+                    LatestSave = expiredSave
+                    LatestCheckpoint = expiredCheckpoint
+                    LatestCommit = expiredCommit
+                    LatestReference = expiredSave
+                    BasedOn = durableBase
+                }
+
+            let! projected, reads =
+                projectWith
+                    { owningBranch with BasedOn = durableBase }
+                    None
+                    branch
+                    [|
+                        ReferenceType.Promotion
+                        ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                        ReferenceType.Save
+                    |]
+                    []
+                    []
+
+            Assert.Multiple (fun () ->
+                Assert.That(projected.LatestSave, Is.EqualTo(ReferenceDto.Default), "LatestSave still names an expired Save.")
+                Assert.That(projected.LatestCheckpoint, Is.EqualTo(ReferenceDto.Default), "LatestCheckpoint still names an expired Checkpoint.")
+                Assert.That(projected.LatestCommit, Is.EqualTo(ReferenceDto.Default), "LatestCommit still names an expired Commit.")
+                Assert.That(projected.LatestReference, Is.EqualTo(durableBase))
+                Assert.That(projected.BasedOn, Is.EqualTo(durableBase))
+                Assert.That(projected.LatestPromotion, Is.EqualTo(ReferenceDto.Default))
+                Assert.That(projected.ShouldRecomputeLatestReferences, Is.False)
+
+                Assert.That(
+                    reads,
+                    Is.EquivalentTo(
+                        [
+                            expiredSave.ReferenceId
+                            expiredCheckpoint.ReferenceId
+                            expiredCommit.ReferenceId
+                        ]
+                    )
+                ))
+        }
+
+    /// While the query hasn't caught up with any typed Reference, a Save, Checkpoint, and Commit that still exist keep
+    /// their slots, and LatestReference is the newest of them (#1186's behavior with #1190's clearing in place).
+    [<Test>]
+    member _.RecomputationKeepsLiveTypedSlotsWhileQueryLags() =
+        task {
+            let middle = Instant.FromUtc(2026, 7, 24, 12, 0, 30)
+            let liveSave = saveAt "b4b4b4b4-7300-4000-8000-b4b4b4b4b4b4" later
+
+            let liveCheckpoint =
+                { persistedCommitAt (Guid.Parse("b5b5b5b5-7300-4000-8000-b5b5b5b5b5b5")) middle with
+                    ReferenceType = ReferenceType.Checkpoint
+                    CreatedAt = middle
+                }
+
+            let liveCommit = { persistedCommitAt (Guid.Parse("b6b6b6b6-7300-4000-8000-b6b6b6b6b6b6")) earlier with CreatedAt = earlier }
+
+            let branch = { owningBranch with LatestSave = liveSave; LatestCheckpoint = liveCheckpoint; LatestCommit = liveCommit }
+
+            let! projected, _ =
+                projectWith
+                    owningBranch
+                    None
+                    branch
+                    [|
+                        ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                        ReferenceType.Save
+                    |]
+                    []
+                    [ liveSave; liveCheckpoint; liveCommit ]
+
+            Assert.Multiple (fun () ->
+                Assert.That(projected.LatestSave, Is.EqualTo(liveSave))
+                Assert.That(projected.LatestCheckpoint, Is.EqualTo(liveCheckpoint))
+                Assert.That(projected.LatestCommit, Is.EqualTo(liveCommit))
+                Assert.That(projected.LatestReference, Is.EqualTo(liveSave)))
+        }
+
+    /// Clearing expired typed slots leaves the Promotion rules alone: the projectable Promotion is LatestPromotion and
+    /// BasedOn, and it becomes LatestReference when no typed Reference remains (#1190).
+    [<Test>]
+    member _.RecomputationClearingExpiredSlotsKeepsPromotionRules() =
+        task {
+            let expiredSave = saveAt "b7b7b7b7-7300-4000-8000-b7b7b7b7b7b7" earlier
+
+            let durableBase =
+                { persistedCommitAt (Guid.Parse("b8b8b8b8-7300-4000-8000-b8b8b8b8b8b8")) earlier with
+                    ReferenceType = ReferenceType.Promotion
+                    CreatedAt = earlier
+                }
+
+            let promotion =
+                { persistedCommitAt (Guid.Parse("b9b9b9b9-7300-4000-8000-b9b9b9b9b9b9")) later with ReferenceType = ReferenceType.Promotion; CreatedAt = later }
+
+            let branch = { owningBranch with LatestSave = expiredSave; BasedOn = durableBase }
+
+            let! projected, _ =
+                projectWith
+                    { owningBranch with BasedOn = durableBase }
+                    (Some promotion)
+                    branch
+                    [|
+                        ReferenceType.Promotion
+                        ReferenceType.Save
+                    |]
+                    [ ReferenceType.Promotion, promotion ]
+                    []
+
+            Assert.Multiple (fun () ->
+                Assert.That(projected.LatestSave, Is.EqualTo(ReferenceDto.Default))
+                Assert.That(projected.LatestPromotion, Is.EqualTo(promotion))
+                Assert.That(projected.BasedOn, Is.EqualTo(promotion))
+                Assert.That(projected.LatestReference, Is.EqualTo(promotion)))
         }
 
 /// Proves Connect boundary selection follows durable branch-event order instead of Reference timestamps.

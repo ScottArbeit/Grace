@@ -406,7 +406,17 @@ module Branch =
                     | ReferenceType.Promotion
                     | ReferenceType.External
                     | ReferenceType.Tag -> ()
-                | None -> ()
+                | None ->
+                    // Nothing selected means the query has no Reference of this type and the slot's own Reference is
+                    // gone (expired, deleted, or unusable), so a recomputed typed slot clears instead of naming it.
+                    match referenceType with
+                    | ReferenceType.Save -> newBranchDto <- { newBranchDto with LatestSave = ReferenceDto.Default }
+                    | ReferenceType.Checkpoint -> newBranchDto <- { newBranchDto with LatestCheckpoint = ReferenceDto.Default }
+                    | ReferenceType.Commit -> newBranchDto <- { newBranchDto with LatestCommit = ReferenceDto.Default }
+                    | ReferenceType.Rebase
+                    | ReferenceType.Promotion
+                    | ReferenceType.External
+                    | ReferenceType.Tag -> ()
 
                 typeIndex <- typeIndex + 1
 
