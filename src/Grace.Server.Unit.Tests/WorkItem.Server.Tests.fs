@@ -873,10 +873,15 @@ type WorkItemServerUnitTests() =
                 attempts <- attempts + 1
                 Task.FromResult(false)
 
-            let! acquired = WorkItem.acquireLockWithin (TimeSpan.FromMilliseconds(100.0)) (TimeSpan.FromMilliseconds(10.0)) tryAcquire
+            let waitBudget = TimeSpan.FromMilliseconds(100.0)
+            let stopwatch = Diagnostics.Stopwatch.StartNew()
 
+            let! acquired = WorkItem.acquireLockWithin waitBudget (TimeSpan.FromMilliseconds(10.0)) tryAcquire
+
+            stopwatch.Stop()
             Assert.That(acquired, Is.False)
             Assert.That(attempts, Is.GreaterThan(1))
+            Assert.That(stopwatch.Elapsed, Is.GreaterThanOrEqualTo(waitBudget))
         }
 
     /// Verifies a free WorkItemNumber lock is taken on the first attempt, even with no wait budget.

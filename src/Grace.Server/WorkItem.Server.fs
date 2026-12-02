@@ -119,19 +119,13 @@ module WorkItem =
     let internal acquireLockWithin (waitBudget: TimeSpan) (retryDelay: TimeSpan) (tryAcquire: unit -> Task<bool>) =
         task {
             let stopwatch = Stopwatch.StartNew()
-            let mutable acquired = false
-            let mutable keepTrying = true
+            let! acquiredFirst = tryAcquire ()
+            let mutable acquired = acquiredFirst
 
-            while keepTrying do
+            while not acquired && stopwatch.Elapsed < waitBudget do
+                do! Task.Delay(retryDelay)
                 let! acquiredNow = tryAcquire ()
-
-                if acquiredNow then
-                    acquired <- true
-                    keepTrying <- false
-                elif stopwatch.Elapsed >= waitBudget then
-                    keepTrying <- false
-                else
-                    do! Task.Delay(retryDelay)
+                acquired <- acquiredNow
 
             return acquired
         }
