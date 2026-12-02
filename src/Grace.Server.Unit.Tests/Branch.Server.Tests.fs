@@ -950,8 +950,9 @@ type BranchActorReferenceRetryTests() =
         }
 
     /// A Save, Checkpoint, and Commit the Branch still names, but whose References expired and were deleted, leave
-    /// their slots empty after recomputation, so `/branch/get` stops advertising References that no longer exist. With
-    /// every typed slot empty and no Promotion, LatestReference and BasedOn fall back to the durable BasedOn (#1190).
+    /// their slots empty after recomputation, so `/branch/get` stops advertising References that no longer exist. The
+    /// durable Branch still names them too, as folding its Saved, Checkpointed, and Committed events does. With every
+    /// typed slot empty and no Promotion, LatestReference and BasedOn fall back to the durable BasedOn (#1190).
     [<Test>]
     member _.RecomputationClearsTypedSlotsWhoseReferencesNoLongerExist() =
         task {
@@ -982,7 +983,7 @@ type BranchActorReferenceRetryTests() =
 
             let! projected, reads =
                 projectWith
-                    { owningBranch with BasedOn = durableBase }
+                    branch
                     None
                     branch
                     [|
@@ -1069,11 +1070,11 @@ type BranchActorReferenceRetryTests() =
             let promotion =
                 { persistedCommitAt (Guid.Parse("b9b9b9b9-7300-4000-8000-b9b9b9b9b9b9")) later with ReferenceType = ReferenceType.Promotion; CreatedAt = later }
 
-            let branch = { owningBranch with LatestSave = expiredSave; BasedOn = durableBase }
+            let branch = { owningBranch with LatestSave = expiredSave; LatestReference = expiredSave; BasedOn = durableBase }
 
             let! projected, _ =
                 projectWith
-                    { owningBranch with BasedOn = durableBase }
+                    branch
                     (Some promotion)
                     branch
                     [|
@@ -1088,6 +1089,110 @@ type BranchActorReferenceRetryTests() =
                 Assert.That(projected.LatestPromotion, Is.EqualTo(promotion))
                 Assert.That(projected.BasedOn, Is.EqualTo(promotion))
                 Assert.That(projected.LatestReference, Is.EqualTo(promotion)))
+        }
+
+    /// Saves, Checkpoints, and Commits made before their type was disabled still leave their slots once their
+    /// References expire: the production type selector includes every typed slot the Branch names (#1190).
+    [<Test>]
+    member _.RecomputationClearsExpiredSlotsOfTypesDisabledAfterUse() =
+        task {
+            let expiredSave = saveAt "c0c0c0c0-7300-4000-8000-c0c0c0c0c0c0" earlier
+
+            let expiredCheckpoint =
+                { persistedCommitAt (Guid.Parse("c1c1c1c1-7300-4000-8000-c1c1c1c1c1c1")) earlier with
+                    ReferenceType = ReferenceType.Checkpoint
+                    CreatedAt = earlier
+                }
+
+            let expiredCommit = { persistedCommitAt (Guid.Parse("c2c2c2c2-7300-4000-8000-c2c2c2c2c2c2")) earlier with CreatedAt = earlier }
+
+            let durableBase =
+                { persistedCommitAt (Guid.Parse("c3c3c3c3-7300-4000-8000-c3c3c3c3c3c3")) earlier with
+                    ReferenceType = ReferenceType.Promotion
+                    CreatedAt = earlier
+                }
+
+            let disable branchEventType branch =
+                BranchDto.UpdateDto ({ Event = branchEventType; Metadata = EventMetadata.New "disable-after-use" GraceSystemUser }: BranchEvent) branch
+
+            let branch =
+                { owningBranch with
+                    SaveEnabled = true
+                    CheckpointEnabled = true
+                    CommitEnabled = true
+                    LatestSave = expiredSave
+                    LatestCheckpoint = expiredCheckpoint
+                    LatestCommit = expiredCommit
+                    LatestReference = expiredSave
+                    BasedOn = durableBase
+                }
+                |> disable (EnabledSave false)
+                |> disable (EnabledCheckpoint false)
+                |> disable (EnabledCommit false)
+
+            let! projected, reads = projectWith branch None branch (projectionReconstructionReferenceTypes branch) [] []
+
+            Assert.Multiple (fun () ->
+                Assert.That(projected.LatestSave, Is.EqualTo(ReferenceDto.Default), "LatestSave still names an expired Save after Saves were disabled.")
+
+                Assert.That(
+                    projected.LatestCheckpoint,
+                    Is.EqualTo(ReferenceDto.Default),
+                    "LatestCheckpoint still names an expired Checkpoint after Checkpoints were disabled."
+                )
+
+                Assert.That(projected.LatestCommit, Is.EqualTo(ReferenceDto.Default), "LatestCommit still names an expired Commit after Commits were disabled.")
+                Assert.That(projected.LatestReference, Is.EqualTo(durableBase))
+                Assert.That(projected.BasedOn, Is.EqualTo(durableBase))
+                Assert.That(BranchDto.IsValidPublicProjection projected, Is.True)
+
+                Assert.That(
+                    reads,
+                    Is.EquivalentTo(
+                        [
+                            expiredSave.ReferenceId
+                            expiredCheckpoint.ReferenceId
+                            expiredCommit.ReferenceId
+                        ]
+                    )
+                ))
+        }
+
+    /// Disabling a type never erases a Save, Checkpoint, or Commit that still exists, and a disabled type whose slot is
+    /// empty is still left out of recomputation (#1190).
+    [<Test>]
+    member _.DisabledTypesKeepLiveSlotsAndSkipEmptyOnes() =
+        task {
+            let liveSave = saveAt "c4c4c4c4-7300-4000-8000-c4c4c4c4c4c4" later
+
+            let liveCheckpoint =
+                { persistedCommitAt (Guid.Parse("c5c5c5c5-7300-4000-8000-c5c5c5c5c5c5")) earlier with
+                    ReferenceType = ReferenceType.Checkpoint
+                    CreatedAt = earlier
+                }
+
+            let liveCommit = { persistedCommitAt (Guid.Parse("c6c6c6c6-7300-4000-8000-c6c6c6c6c6c6")) earlier with CreatedAt = earlier }
+
+            let disabledWithLiveSlots = { owningBranch with LatestSave = liveSave; LatestCheckpoint = liveCheckpoint; LatestCommit = liveCommit }
+
+            let! projected, _ =
+                projectWith
+                    disabledWithLiveSlots
+                    None
+                    disabledWithLiveSlots
+                    (projectionReconstructionReferenceTypes disabledWithLiveSlots)
+                    []
+                    [ liveSave; liveCheckpoint; liveCommit ]
+
+            let emptyDisabledTypes = projectionReconstructionReferenceTypes owningBranch
+
+            Assert.Multiple (fun () ->
+                Assert.That(projected.LatestSave, Is.EqualTo(liveSave))
+                Assert.That(projected.LatestCheckpoint, Is.EqualTo(liveCheckpoint))
+                Assert.That(projected.LatestCommit, Is.EqualTo(liveCommit))
+                Assert.That(emptyDisabledTypes, Does.Not.Contain(ReferenceType.Save))
+                Assert.That(emptyDisabledTypes, Does.Not.Contain(ReferenceType.Checkpoint))
+                Assert.That(emptyDisabledTypes, Does.Not.Contain(ReferenceType.Commit)))
         }
 
 /// Proves Connect boundary selection follows durable branch-event order instead of Reference timestamps.

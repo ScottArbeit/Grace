@@ -73,18 +73,30 @@ module Branch =
         if not (properties.ContainsKey(nameof ReferenceId)) then
             properties[nameof ReferenceId] <- $"{referenceId}"
 
-    /// Selects Reference types whose durable history can reconstruct the public Branch projection.
+    /// Selects Reference types whose durable history can reconstruct the public Branch projection. Every Commit,
+    /// Checkpoint, or Save slot the Branch names is recomputed, even after its type was disabled, so a slot whose
+    /// Reference expired can clear; a disabled type with an empty slot is left out.
     let internal projectionReconstructionReferenceTypes (branchDto: BranchDto) =
         let referenceTypes = List<ReferenceType>()
 
         // A later permission snapshot cannot erase an ordinary Promotion that previously changed the branch base.
         referenceTypes.Add(ReferenceType.Promotion)
 
-        if branchDto.CommitEnabled then referenceTypes.Add(ReferenceType.Commit)
+        if branchDto.CommitEnabled
+           || branchDto.LatestCommit.ReferenceId
+              <> ReferenceId.Empty then
+            referenceTypes.Add(ReferenceType.Commit)
 
-        if branchDto.CheckpointEnabled then referenceTypes.Add(ReferenceType.Checkpoint)
+        if branchDto.CheckpointEnabled
+           || branchDto.LatestCheckpoint.ReferenceId
+              <> ReferenceId.Empty then
+            referenceTypes.Add(ReferenceType.Checkpoint)
 
-        if branchDto.SaveEnabled then referenceTypes.Add(ReferenceType.Save)
+        if branchDto.SaveEnabled
+           || branchDto.LatestSave.ReferenceId
+              <> ReferenceId.Empty then
+            referenceTypes.Add(ReferenceType.Save)
+
         if branchDto.TagEnabled then referenceTypes.Add(ReferenceType.Tag)
 
         if branchDto.ExternalEnabled then referenceTypes.Add(ReferenceType.External)
