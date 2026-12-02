@@ -45,7 +45,7 @@ Grace is written primarily in **F#**, and uses:
   - **Azure Cosmos DB** for actor state storage (repos, branches, references, directory versions, etc.) at ludicrous scale and speed
   - **Azure Blob Storage** for objects and artifacts, including (virtually) unlimited-size binary files
   - **Azure Service Bus** for event streams that you can hook into
-  - All come with emulators for frictionless local development
+  - Local development uses emulators alongside Azure Service Bus
 - **SignalR** for live client-server coordination (`grace watch`)
 - **Redis** (used by SignalR and for caching)
 - **Aspire** to orchestrate everything for both local dev and cloud deployment
@@ -73,7 +73,7 @@ In normal development and debugging, there are three steps to running Grace.
 
 ### First time setup
 
-The first-time steps below use **local emulators** and **test authentication** (i.e. the same authentication we use in integration tests), so you don't have to set anything up in the cloud to get started. If all goes well, you should be up and running in under 10 minutes.
+The first-time steps use local emulators for storage and test authentication for Grace. Configure a development Service Bus topic and subscription before starting Aspire. See [Azure Service Bus for Local Aspire](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire).
 
 1. **Install prerequisites** for your platform:
    - [.NET SDK 11.0.100](https://dotnet.microsoft.com/en-us/download), selected by `global.json`

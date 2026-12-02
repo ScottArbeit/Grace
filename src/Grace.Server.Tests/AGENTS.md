@@ -1,6 +1,6 @@
 # Grace.Server.Tests
 
-Integration tests that boot the local Aspire stack (Cosmos, Azurite, Service Bus emulator, Redis, Grace.Server) and
+Integration tests that boot Aspire with local Cosmos, Azurite, Redis, and Grace.Server alongside Azure Service Bus and
 exercise real HTTP flows. Pure, no-Aspire coverage belongs in `Grace.Server.Unit.Tests`.
 
 - Hosting goes through `AspireTestHost.fs`. The first HTTP call of the run must be `POST /owner/create`; the

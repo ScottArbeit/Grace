@@ -16,7 +16,6 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
-using System.Text.Json;
 using static Grace.Types.Common;
 using static Shared::Grace.Shared.Constants;
 
@@ -92,7 +91,7 @@ public partial class Program
             IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(args);
 
             // Run-mode switch:
-            //   - Local (default): containers/emulators for Azurite, Cosmos emulator, ServiceBus emulator
+            //   - Local (default): Azurite, Cosmos emulator, and Redis with Azure Service Bus
             //   - Azure: debug locally, but use real Azure resources (connection strings from config/env/user-secrets)
             var resourceMode =
                 Environment.GetEnvironmentVariable(AspireResourceModeEnvVar)
@@ -122,9 +121,8 @@ public partial class Program
                 && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
                     || value.Equals("true", StringComparison.OrdinalIgnoreCase)
                     || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
-            var skipServiceBus = isTestRun && IsTruthy(Environment.GetEnvironmentVariable("GRACE_TEST_SKIP_SERVICEBUS"));
             var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable("GRACE_TEST_FIXED_PORTS"));
-            var pubSubSystem = skipServiceBus ? "UnknownPubSubProvider" : "AzureServiceBus";
+            const string pubSubSystem = "AzureServiceBus";
 
             // A test run lets Aspire pick each emulator's host port, so runs from other worktrees, and DebugLocal, can
             // run beside it. GRACE_TEST_FIXED_PORTS keeps the DebugLocal ports for a test run started by hand.
@@ -275,28 +273,9 @@ public partial class Program
                     var azuriteDataPath =
                         testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
                     var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
-                    var serviceBusConfigPath = Path.Combine(stateRoot, "servicebus");
 
                 Directory.CreateDirectory(azuriteDataPath);
                 Directory.CreateDirectory(cosmosCertPath);
-                Directory.CreateDirectory(serviceBusConfigPath);
-
-                var serviceBusTopicName =
-                    ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic)
-                    ?? Constants.GraceEventStreamTopic;
-                var serviceBusSubscriptionName =
-                    ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription)
-                    ?? "grace-server";
-
-                // Create Service Bus emulator config (when enabled for tests)
-                string? serviceBusConfigFile = null;
-                if (!skipServiceBus)
-                {
-                    serviceBusConfigFile = Path.Combine(
-                        serviceBusConfigPath,
-                        $"config_{Process.GetCurrentProcess().Id}_{Guid.NewGuid():N}.json");
-                    CreateServiceBusConfiguration(serviceBusConfigFile, configuration);
-                }
 
                     var azuriteContainerName = runSuffix is null ? "azurite" : $"azurite-{runSuffix}";
                     var azurite = builder.AddContainer("azurite", "mcr.microsoft.com/azure-storage/azurite", "latest")
@@ -382,101 +361,20 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.GraceLogDirectory, logDirectory)
                         .WithEnvironment(EnvironmentVariables.DebugEnvironment, "Local");
 
-                    if (!skipServiceBus)
-                    {
-                        // Service Bus emulator
-                        var serviceBusSqlPassword = configuration["grace:azure_service_bus:sqlpassword"] ?? "SqlIsAwesome1!";
-                        var serviceBusConfigFilePath =
-                            serviceBusConfigFile ?? throw new InvalidOperationException("Service Bus config file was not created.");
-
-                        var serviceBusSqlResourceName = runSuffix is null ? "servicebus-sql" : $"servicebus-sql-{runSuffix}";
-                        var serviceBusSql = builder.AddContainer(serviceBusSqlResourceName, "mcr.microsoft.com/mssql/server", "2022-latest")
-                            .WithContainerName(serviceBusSqlResourceName)
-                            .WithEnvironment("ACCEPT_EULA", "Y")
-                            .WithEnvironment("MSSQL_SA_PASSWORD", serviceBusSqlPassword)
-                            //.WithLifetime(ContainerLifetime.Session)
-                            .WithEndpoint(targetPort: 1433, name: "sql", scheme: "tcp");
-                        if (isTestRun)
-                        {
-                            serviceBusSql.WithEnvironment("MSSQL_MEMORY_LIMIT_MB", "1024");
-                        }
-                        else
-                        {
-                            var memoryLimit = configuration["grace:azure_service_bus:sqlmemory"];
-                            if (!string.IsNullOrWhiteSpace(memoryLimit))
-                            {
-                                serviceBusSql.WithEnvironment("MSSQL_MEMORY_LIMIT_MB", memoryLimit);
-                            }
-                        }
-                        if (isTestRun)
-                        {
-                            serviceBusSql.WithLifetime(ContainerLifetime.Session);
-                        }
-
-                        var serviceBusSqlEndpoint = serviceBusSql.GetEndpoint("sql");
-
-                        var serviceBusEmulatorResourceName = runSuffix is null ? "servicebus-emulator" : $"servicebus-emulator-{runSuffix}";
-                        var serviceBusEmulator = builder.AddContainer(serviceBusEmulatorResourceName, "mcr.microsoft.com/azure-messaging/servicebus-emulator", "latest")
-                            .WithContainerName(serviceBusEmulatorResourceName)
-                            .WithParentRelationship(serviceBusSql)
-                            .WithEnvironment("ACCEPT_EULA", "Y")
-                            .WithEnvironment("MSSQL_SA_PASSWORD", serviceBusSqlPassword)
-                            .WithEnvironment("SQL_SERVER", serviceBusSqlResourceName)
-                            .WithEnvironment("SQL_WAIT_INTERVAL", "10")
-                            //.WithLifetime(ContainerLifetime.Session)
-                            .WithBindMount(serviceBusConfigFilePath, "/ServiceBus_Emulator/ConfigFiles/Config.json")
-                            .WithEndpoint(targetPort: 5672, port: HostPort(5672), name: "amqp", scheme: "amqp")
-                            .WithEndpoint(targetPort: 5300, port: HostPort(5300), name: "management", scheme: "http");
-                        if (isTestRun)
-                        {
-                            serviceBusEmulator.WithLifetime(ContainerLifetime.Session);
-                        }
-
-                        var serviceBusAmqpEndpoint = serviceBusEmulator.GetEndpoint("amqp");
-                        var serviceBusHostAndPort = serviceBusAmqpEndpoint.Property(EndpointProperty.HostAndPort);
-
-                        graceServer
-                            .WithParentRelationship(serviceBusEmulator)
-                            .WithEnvironment(
-                                EnvironmentVariables.AzureServiceBusConnectionString,
-                                ReferenceExpression.Create(
-                                    $"Endpoint=sb://{serviceBusHostAndPort};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
-                                )
-                            )
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, "sbemulatorns")
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, serviceBusTopicName)
-                            .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscriptionName);
-
-                        graceServer.WithEnvironment(async context =>
-                        {
-                            var sqlEndpoint = await serviceBusSqlEndpoint.GetValueAsync(context.CancellationToken);
-                            var sqlEndpointUri = new Uri(sqlEndpoint ?? throw new InvalidOperationException("Operations SQL endpoint was not allocated."));
-                            var sqlDataSource = BuildSqlTcpDataSource(sqlEndpointUri.Host, sqlEndpointUri.Port);
-                            context.EnvironmentVariables[OperationsSqlConnectionStringSettingName] =
-                                $"Server={sqlDataSource};Initial Catalog=GraceOperations;User ID=sa;Password={serviceBusSqlPassword};TrustServerCertificate=True;Encrypt=False;";
-                        });
-                    }
-                    else
-                    {
-                        Console.WriteLine("Skipping Service Bus emulator for this test run (GRACE_TEST_SKIP_SERVICEBUS=1).");
-                    }
-
+                    graceServer
+                        .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusConnectionString))
+                        .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
+                        .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
+                        .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
                     var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
-                    Console.WriteLine(fixedPorts ? "  - Azurite at http://localhost:10000-10002" : "  - Azurite, Cosmos, and Service Bus on Aspire-assigned host ports");
+                    Console.WriteLine(fixedPorts ? "  - Azurite at http://localhost:10000-10002" : "  - Azurite and Cosmos on Aspire-assigned host ports");
                     Console.WriteLine($"  - Azurite data at {azuriteDataPath}");
                     if (fixedPorts)
                     {
                         Console.WriteLine("  - Cosmos emulator at http://localhost:8081");
                     }
-                    if (!skipServiceBus)
-                    {
-                        if (fixedPorts)
-                        {
-                            Console.WriteLine("  - Service Bus emulator at amqp://localhost:5672");
-                        }
-                        Console.WriteLine($"  - Service Bus config at {serviceBusConfigFile}");
-                    }
+                    Console.WriteLine("  - Service Bus: Azure.");
                     Console.WriteLine("  - Aspire dashboard at http://localhost:18888");
                     Console.WriteLine($"  - OTLP endpoint {otlpEndpoint}");
                 }
@@ -730,34 +628,6 @@ public partial class Program
             $"Missing required setting '{name}' (or '{key}') for DebugAzure.");
     }
 
-    internal static string BuildSqlTcpDataSource(object host, object port)
-    {
-        var hostValue = Convert.ToString(host)?.Trim();
-        var portValue = Convert.ToString(port)?.Trim();
-
-        if (string.IsNullOrWhiteSpace(hostValue))
-        {
-            throw new ArgumentException("SQL host is required.", nameof(host));
-        }
-
-        if (string.IsNullOrWhiteSpace(portValue))
-        {
-            throw new ArgumentException("SQL port is required.", nameof(port));
-        }
-
-        var normalizedHost = hostValue.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase)
-            ? hostValue.Substring(4)
-            : hostValue;
-
-        if (normalizedHost.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || normalizedHost.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
-        {
-            normalizedHost = IPAddress.Loopback.ToString();
-        }
-
-        return $"tcp:{normalizedHost},{portValue}";
-    }
-
     private static void AddOptionalEnvironment<T>(
         IResourceBuilder<T> resource,
         IConfiguration configuration,
@@ -837,98 +707,5 @@ public partial class Program
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         listener.Stop();
         return port;
-    }
-
-    private static readonly JsonSerializerOptions jsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = null
-    };
-
-    /// <summary>
-    /// Creates the Service Bus Emulator configuration file with namespace, topics, and subscriptions.
-    /// </summary>
-    private static void CreateServiceBusConfiguration(string configFilePath, IConfiguration configuration)
-    {
-        var topicName =
-            ResolveSetting(configuration, Constants.EnvironmentVariables.AzureServiceBusTopic)
-            ?? Constants.GraceEventStreamTopic;
-        var subscriptionName =
-            ResolveSetting(configuration, Constants.EnvironmentVariables.AzureServiceBusSubscription)
-            ?? "grace-server";
-        var testSubscriptionName = $"{subscriptionName}-tests";
-
-        var config = new
-        {
-            UserConfig = new
-            {
-                Namespaces = new[]
-                {
-                    new
-                    {
-                        Name = "sbemulatorns",
-                        Queues = Array.Empty<object>(),
-                        Topics = new object[]
-                        {
-                            new
-                            {
-                                Name = topicName,
-                                Properties = new
-                                {
-                                    DefaultMessageTimeToLive = "PT1H",
-                                    DuplicateDetectionHistoryTimeWindow = "PT20S",
-                                    RequiresDuplicateDetection = false
-                                },
-                                Subscriptions = new[]
-                                {
-                                    new
-                                    {
-                                        Name = subscriptionName,
-                                        Properties = new
-                                        {
-                                            DeadLetteringOnMessageExpiration = false,
-                                            DefaultMessageTimeToLive = "PT1H",
-                                            LockDuration = "PT1M",
-                                            MaxDeliveryCount = 10,
-                                            ForwardDeadLetteredMessagesTo = "",
-                                            ForwardTo = "",
-                                            RequiresSession = false
-                                        },
-                                        Rules = Array.Empty<object>()
-                                    },
-                                    new
-                                    {
-                                        Name = testSubscriptionName,
-                                        Properties = new
-                                        {
-                                            DeadLetteringOnMessageExpiration = false,
-                                            DefaultMessageTimeToLive = "PT1H",
-                                            LockDuration = "PT1M",
-                                            MaxDeliveryCount = 10,
-                                            ForwardDeadLetteredMessagesTo = "",
-                                            ForwardTo = "",
-                                            RequiresSession = false
-                                        },
-                                        Rules = Array.Empty<object>()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                Logging = new
-                {
-                    Type = "Console"
-                }
-            }
-        };
-
-        var json = JsonSerializer.Serialize(config, jsonOptions);
-        var existingJson = File.Exists(configFilePath) ? File.ReadAllText(configFilePath) : null;
-        if (existingJson != json)
-        {
-            Console.WriteLine($"Creating Service Bus Emulator config at {configFilePath}:\n{json}");
-            File.WriteAllText(configFilePath, json);
-        }
     }
 }

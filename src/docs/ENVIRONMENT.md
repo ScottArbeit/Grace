@@ -10,7 +10,6 @@ Local Aspire runs containers and emulators for:
 
 - Azurite (Azure Storage emulator: blob, queue, table)
 - Azure Cosmos DB emulator
-- Azure Service Bus emulator (with a SQL Server container)
 - Redis
 
 The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaults to
@@ -19,8 +18,20 @@ The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaul
 ## Aspire Run Modes
 
 - `ASPIRE_RESOURCE_MODE` (not in `EnvironmentVariables`):
-  - `Local` (default): uses emulators and containers.
+  - `Local` (default): runs Azurite, the Cosmos emulator, and Redis locally and connects to Azure Service Bus.
   - `Azure`: uses real Azure resources from config, user secrets, or environment.
+
+## Azure Service Bus for Local Aspire
+
+For DebugLocal, set `grace__azure_service_bus__connectionstring` to a development SAS policy with Send and Listen. Set `grace__azure_service_bus__topic` and
+`grace__azure_service_bus__subscription` to an existing development topic and subscription. The defaults are
+`graceeventstream` and `grace-server`.
+
+For `Grace.Server.Tests` and `scripts/validate.ps1 -Full`, supply
+`GRACE_TEST_SERVICEBUS_CONNECTION_STRING` from a Standard test namespace. Use a namespace-scoped SAS policy with
+Manage, Send, and Listen. The tests create a unique topic and two subscriptions and delete the topic at teardown.
+Azure deletes the topic after an hour of inactivity if teardown cannot run. Validate uses the repository secret of
+the same name. Pull requests from forks run the non-hosted test projects without that secret.
 
 ## Test Toggles
 
@@ -225,8 +236,7 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 ### Operations SQL
 
 - `grace__operations__sql__connectionstring`: SQL Server connection string for the `GraceOperations` database. Aspire
-  and the infrastructure lab pass it to Grace Server. Local run mode points it at the SQL Server container that also
-  backs the Service Bus emulator; DebugAzure and the infrastructure lab point it at Azure SQL.
+  and the infrastructure lab pass it to Grace Server. DebugAzure and the infrastructure lab point it at Azure SQL.
 
 ### Redis
 

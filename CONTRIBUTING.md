@@ -10,7 +10,8 @@ You need:
 
 - the .NET SDK selected by `global.json` (<https://dotnet.microsoft.com/download>);
 - PowerShell 7+ (<https://learn.microsoft.com/powershell/>);
-- Docker Desktop or Podman, for the local emulators and the Aspire integration tests.
+- Docker Desktop or Podman, for the local emulators and Aspire integration tests.
+- [Azure Service Bus settings](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire) for local development or hosted tests.
 
 From the repo root:
 
