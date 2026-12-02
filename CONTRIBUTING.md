@@ -153,7 +153,7 @@ the kind of change; a change gets every row that applies.
 | Mechanical code: rename, move, formatting | Build and existing tests; no new tests |
 | Logic or contract types | Focused tests from the issue's examples; FsCheck properties where an invariant matters |
 | User-visible CLI, HTTP route, or SDK behavior | Tests plus a **demo** (below) |
-| Durable state, effect order, retries, restart | The algorithm witness first, then restart and retry tests through the server |
+| Durable state, effect order, retries, restart | The algorithm witness first, then a test that forces the costliest interruption or retry through the real caller (a sync pass, a server route): stop between the two durable steps, restart, and assert what the user ends up with. |
 | Authorization or hidden resources | A test that an unauthorized caller can't tell hidden from missing |
 | Scripts or workflows | Parse them, then a meaningful dry run |
 | Performance | Measured numbers before and after |

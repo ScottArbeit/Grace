@@ -82,6 +82,10 @@ module AspireTestHost =
     /// fails a change. Every other repository's wakes are sent normally.
     let libraryWakeFaultRepositoryId = Guid.Parse("5b1f0c3e-6a52-4d7e-9a0f-1c2b3d4e5f60")
 
+    /// The one repository where the hosted server commits a storage meter write and then reports it as failed, so a
+    /// test can prove a lost acknowledgement is retried and the bytes are counted once (#1181).
+    let lostStorageAcknowledgementRepositoryId = Guid.Parse("0e6c2b7a-4f1d-4c39-8a5e-2d7b9f3c1a84")
+
     let private sharedStateLock = new SemaphoreSlim(1, 1)
     let mutable private sharedState: TestHostState option = None
     let mutable private sharedDescriptionClearPreAppendTestGate: (int * TcpListener) option = None
@@ -1496,6 +1500,7 @@ module AspireTestHost =
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
+                .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
             |> ignore
 
             let! app = builder.BuildAsync()
@@ -2549,6 +2554,28 @@ module AspireTestHost =
                 configuredDirectory
                 |> Option.bind tryGetLatestLogTail
                 |> Option.defaultValue "No Grace.Server log file captured."
+        }
+
+    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
+    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+        task {
+            let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
+
+            match env
+                  |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
+                with
+            | Some directory when Directory.Exists directory ->
+                match Directory.EnumerateFiles(directory, "*.log")
+                      |> Seq.sortByDescending File.GetLastWriteTimeUtc
+                      |> Seq.tryHead
+                    with
+                | Some path ->
+                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+                    use reader = new StreamReader(stream)
+                    let! text = reader.ReadToEndAsync()
+                    return text.Split('\n') |> Array.toList
+                | None -> return []
+            | _ -> return []
         }
 
     /// Peeks active and dead-letter messages on the Grace.Server subscription for subscriber diagnostics.

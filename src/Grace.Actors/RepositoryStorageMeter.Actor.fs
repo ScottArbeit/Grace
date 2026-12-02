@@ -327,7 +327,8 @@ module RepositoryStorageMeter =
     /// Implements the Orleans grain for one repository's storage meter.
     type RepositoryStorageMeterActor
         (
-            [<PersistentState(StateName.RepositoryStorageMeter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryStorageMeterDto>
+            [<PersistentState(StateName.RepositoryStorageMeter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryStorageMeterDto>,
+            services: IServiceProvider
         ) =
         inherit Grain()
 
@@ -360,13 +361,39 @@ module RepositoryStorageMeter =
         /// Saves the whole meter state; the in-memory copy changes only after the write succeeds, and a failed write
         /// reloads what storage holds, because the write may have committed even though it threw.
         member private this.Persist(next: RepositoryStorageMeterDto) : Task =
+            let repositoryId = this.RepositoryId
+            let grainId = this.GetGrainId()
+
             let write next =
                 task {
                     let previous = state.State
                     state.State <- next
 
                     try
-                        do! state.WriteStateAsync()
+                        // The test-only lost acknowledgement targets a write that replaces the stored document and
+                        // applies a change.
+                        if not (String.IsNullOrEmpty state.Etag)
+                           && next.RetainedManifestBytes
+                              <> previous.RetainedManifestBytes
+                           && LostStorageAcknowledgement.shouldLose repositoryId then
+                            do!
+                                LostStorageAcknowledgement.commitAndLose
+                                    services
+                                    Grace.Shared.Constants.GraceActorStorage
+                                    StateName.RepositoryStorageMeter
+                                    grainId
+                                    state
+                                    (fun () ->
+                                        log.LogWarning(
+                                            "{CurrentInstant}: Node: {HostName}; RepositoryId: {RepositoryId}; {Marker}.",
+                                            getCurrentInstantExtended (),
+                                            getMachineName,
+                                            repositoryId,
+                                            LostStorageAcknowledgement.CommittedMarker
+                                        ))
+                        else
+                            do! state.WriteStateAsync()
+
                         meter <- next
                     with
                     | ex ->
