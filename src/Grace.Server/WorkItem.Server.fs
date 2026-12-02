@@ -107,23 +107,43 @@ module WorkItem =
             do! workItemNumberActorProxy.SetWorkItemId workItemNumber workItemId correlationId
         }
 
+    /// How long a WorkItem create waits for its repository's WorkItemNumber lock before failing. Each holder publishes an
+    /// event while holding the lock, so a burst of creates in one repository queues for several seconds.
+    let private workItemNumberLockWaitBudget = TimeSpan.FromSeconds(30.0)
+
+    /// Pause between attempts to take a contended WorkItemNumber lock.
+    let private workItemNumberLockRetryDelay = TimeSpan.FromMilliseconds(25.0)
+
+    /// Retries a lock acquisition until it succeeds or the wait budget elapses, so contention queues callers instead of
+    /// failing them after a fixed number of attempts.
+    let internal acquireLockWithin (waitBudget: TimeSpan) (retryDelay: TimeSpan) (tryAcquire: unit -> Task<bool>) =
+        task {
+            let stopwatch = Stopwatch.StartNew()
+            let mutable acquired = false
+            let mutable keepTrying = true
+
+            while keepTrying do
+                let! acquiredNow = tryAcquire ()
+
+                if acquiredNow then
+                    acquired <- true
+                    keepTrying <- false
+                elif stopwatch.Elapsed >= waitBudget then
+                    keepTrying <- false
+                else
+                    do! Task.Delay(retryDelay)
+
+            return acquired
+        }
+
     /// Adds work item number lock to the server request model.
     let private withWorkItemNumberLock (repositoryId: RepositoryId) (correlationId: CorrelationId) (work: unit -> Task<GraceResult<string>>) =
         task {
             let lockName = $"workitem-number|{repositoryId}"
             let lockOwner = $"WorkItemCreate:{correlationId}"
             let lockActorProxy = GlobalLock.CreateActorProxy lockName correlationId
-            let mutable acquired = false
-            let mutable attempt = 0
 
-            while not acquired && attempt < 100 do
-                let! acquiredNow = lockActorProxy.AcquireLock lockOwner
-
-                if acquiredNow then
-                    acquired <- true
-                else
-                    attempt <- attempt + 1
-                    do! Task.Delay(25)
+            let! acquired = acquireLockWithin workItemNumberLockWaitBudget workItemNumberLockRetryDelay (fun () -> lockActorProxy.AcquireLock lockOwner)
 
             if not acquired then
                 return Error(GraceError.Create "Could not acquire lock while allocating WorkItemNumber." correlationId)
