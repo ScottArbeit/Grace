@@ -1802,7 +1802,7 @@ type BranchServer() =
 
     /// Verifies that the checked-in contract publishes the three branch hash lookup operations with paired locators, then
     /// resolves one known root through the real F# SDK with a SHA-256 prefix only, a BLAKE3 prefix only, and both.
-    [<Test>]
+    [<Test; NonParallelizable>]
     member _.PublishedBranchHashLookupOperationsResolveKnownRootThroughSdk() =
         task {
             let openApiRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI"))
@@ -1814,8 +1814,11 @@ type BranchServer() =
                     "/branch/getRecursiveSize", "GetBranchRecursiveSize", "GetBranchRecursiveSizeParameters"
                 ]
 
-            /// Returns the lines nested under an exact header line, using indentation to find where its block ends.
-            let blockUnder (lines: string array) (header: string) (indent: int) =
+            /// Returns the lines nested under the line equal to `header`. YAML indentation is absolute, so a header found at
+            /// its indentation inside an already bounded block is that block's direct child.
+            let blockUnder (lines: string array) (header: string) =
+                let indent = header.Length - header.TrimStart().Length
+
                 match lines
                       |> Array.tryFindIndex (fun line -> line = header)
                     with
@@ -1827,10 +1830,11 @@ type BranchServer() =
                         String.IsNullOrWhiteSpace line
                         || line.Length - line.TrimStart().Length > indent)
 
-            /// Checks whether a block holds a line whose trimmed text is exactly the expected text.
-            let hasLine (block: string array) (text: string) =
-                block
-                |> Array.exists (fun line -> line.Trim() = text)
+            /// Follows exact header lines from the document root down to one structural position.
+            let blockAt (lines: string array) (headers: string list) = headers |> List.fold blockUnder lines
+
+            /// Checks whether a block holds a line exactly equal to the expected text, indentation included.
+            let hasLine (block: string array) (text: string) = block |> Array.contains text
 
             for exportName in
                 [
@@ -1838,32 +1842,75 @@ type BranchServer() =
                     "Grace.OpenAPI.3.1.2.yaml"
                 ] do
                 let lines = File.ReadAllLines(Path.Combine(openApiRoot, exportName))
+                let schemas = blockAt lines [ "components:"; "  schemas:" ]
 
                 for path, operationId, requestSchema in published do
-                    let pathBlock = blockUnder lines $"  {path}:" 2
-                    Assert.That(hasLine pathBlock $"operationId: {operationId}", Is.True, $"{exportName} must publish {path} as {operationId}.")
+                    let post = blockAt lines [ "paths:"; $"  {path}:"; "    post:" ]
+                    Assert.That(hasLine post $"      operationId: {operationId}", Is.True, $"{exportName} must publish POST {path} as {operationId}.")
 
-                    Assert.That(hasLine pathBlock $"$ref: '#/components/schemas/{requestSchema}'", Is.True, $"{exportName} {path} must take {requestSchema}.")
-
-                    let schemaBlock = blockUnder lines $"    {requestSchema}:" 4
+                    let requestBodySchema =
+                        blockAt
+                            post
+                            [
+                                "      requestBody:"
+                                "        content:"
+                                "          application/json:"
+                                "            schema:"
+                            ]
 
                     Assert.That(
-                        hasLine schemaBlock "- $ref: '#/components/schemas/BranchHashQueryParameters'",
+                        hasLine requestBodySchema $"              $ref: '#/components/schemas/{requestSchema}'",
                         Is.True,
-                        $"{exportName} {requestSchema} must inherit the paired hash locators."
+                        $"{exportName} POST {path} request body must be {requestSchema}."
                     )
 
-                let hashBlock = blockUnder lines "    BranchHashQueryParameters:" 4
-                Assert.That(hasLine hashBlock "Blake3Hash:", Is.True, $"{exportName} BranchHashQueryParameters must declare Blake3Hash.")
+                    let requestAllOf =
+                        blockAt
+                            schemas
+                            [
+                                $"    {requestSchema}:"
+                                "      allOf:"
+                            ]
+
+                    Assert.That(
+                        hasLine requestAllOf "        - $ref: '#/components/schemas/BranchHashQueryParameters'",
+                        Is.True,
+                        $"{exportName} {requestSchema} allOf must include the paired hash locators."
+                    )
+
+                let hashAllOf =
+                    blockAt
+                        schemas
+                        [
+                            "    BranchHashQueryParameters:"
+                            "      allOf:"
+                        ]
 
                 Assert.That(
-                    hasLine hashBlock "- $ref: '#/components/schemas/BranchQueryParameters'",
+                    hasLine hashAllOf "        - $ref: '#/components/schemas/BranchQueryParameters'",
                     Is.True,
-                    $"{exportName} BranchHashQueryParameters must inherit BranchQueryParameters."
+                    $"{exportName} BranchHashQueryParameters allOf must include BranchQueryParameters."
                 )
 
-                let queryBlock = blockUnder lines "    BranchQueryParameters:" 4
-                Assert.That(hasLine queryBlock "Sha256Hash:", Is.True, $"{exportName} BranchQueryParameters must declare Sha256Hash.")
+                Assert.That(
+                    hasLine (blockUnder hashAllOf "          properties:") "            Blake3Hash:",
+                    Is.True,
+                    $"{exportName} BranchHashQueryParameters must declare Blake3Hash."
+                )
+
+                let queryAllOf =
+                    blockAt
+                        schemas
+                        [
+                            "    BranchQueryParameters:"
+                            "      allOf:"
+                        ]
+
+                Assert.That(
+                    hasLine (blockUnder queryAllOf "          properties:") "            Sha256Hash:",
+                    Is.True,
+                    $"{exportName} BranchQueryParameters must declare Sha256Hash."
+                )
 
             use routeClassification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(openApiRoot, "RouteClassification.json")))
 
@@ -1969,7 +2016,17 @@ type BranchServer() =
 
                         match! Grace.SDK.Branch.GetVersion rejectedParameters with
                         | Ok _ -> Assert.Fail("GetVersion without BranchId or BranchName must be rejected.")
-                        | Error error -> Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
+                        | Error error ->
+                            // A ValidateIds 400 carries the server's GraceError as the response body; the SDK records the
+                            // status and wraps that body, so compare the deserialized inner error.
+                            let statusCode =
+                                match error.Properties.TryGetValue "StatusCode" with
+                                | true, value -> $"{value}"
+                                | _ -> String.Empty
+
+                            Assert.That(statusCode, Is.EqualTo($"{HttpStatusCode.BadRequest}"), error.Error)
+                            let serverError = deserialize<GraceError> error.Error
+                            Assert.That(serverError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
                     })
         }
 
