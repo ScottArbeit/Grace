@@ -718,73 +718,52 @@ module BranchServerTestHelpers =
     /// Builds a deterministic slash root directory version for integration setup fixture for the server integration branch assertions.
     let createSlashRootDirectoryVersion repositoryId = createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath "/") []
 
-    /// Builds a deterministic dot root with child SHA prefix collision for integration setup fixture for the server integration branch assertions.
-    let createDotRootWithChildShaPrefixCollision repositoryId childBasePath excludedRootHashes =
-        let mutable collision = None
-        let mutable attempt = 0
+    /// Builds a dot root and a newer child whose hashes share the root's 3-character prefix, from a fixed child path known to
+    /// collide. Directory hashes depend only on paths and children, so the collision never depends on a random search.
+    let private createDotRootWithChildPrefixCollision
+        repositoryId
+        childRelativePath
+        algorithmName
+        (hashOf: Grace.Types.Common.DirectoryVersion -> string)
+        (excludedRootHashes: string seq)
+        =
         let prefixLength = 3
+        let child, root = createDotRootWithChildDirectoryVersions repositoryId childRelativePath
+        let rootPrefix = (hashOf root).Substring(0, prefixLength)
 
-        while collision.IsNone && attempt < 32768 do
-            /// Defines child behavior for the surrounding tests used by the server integration branch scenario.
-            let child, root = createDotRootWithChildDirectoryVersions repositoryId $"{childBasePath}/{attempt}"
+        let childMatchesRootPrefix =
+            (hashOf child)
+                .StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
 
-            let rootPrefix =
-                (string root.Sha256Hash)
-                    .Substring(0, prefixLength)
+        if not childMatchesRootPrefix then
+            Assert.Fail(
+                $"Child path {childRelativePath} no longer gives a root/child {algorithmName} prefix collision; the DirectoryVersion preimage changed, so choose a new fixed path."
+            )
 
-            let excludedRootMatches =
-                excludedRootHashes
-                |> Seq.exists (fun excludedHash ->
-                    (string excludedHash)
-                        .StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+        if excludedRootHashes
+           |> Seq.exists (fun excludedHash -> excludedHash.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) then
+            Assert.Fail($"The fixed {algorithmName} root prefix {rootPrefix} also matches an existing root, so the assign lookup would be ambiguous.")
 
-            if not excludedRootMatches
-               && (string child.Sha256Hash)
-                   .StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) then
-                child.CreatedAt <- getCurrentInstant ()
-                collision <- Some(child, root, rootPrefix)
+        child.CreatedAt <- getCurrentInstant ()
+        child, root, rootPrefix
 
-            attempt <- attempt + 1
+    /// Builds a dot root with a newer child that shares the root's 3-character SHA-256 prefix, for the assign regression test.
+    let createDotRootWithChildShaPrefixCollision repositoryId (excludedRootHashes: Sha256Hash seq) =
+        createDotRootWithChildPrefixCollision
+            repositoryId
+            "assign-prefix/root-child-collision/224"
+            "SHA-256"
+            (fun directoryVersion -> string directoryVersion.Sha256Hash)
+            (excludedRootHashes |> Seq.map string)
 
-        match collision with
-        | Some collision -> collision
-        | None ->
-            Assert.Fail("Could not generate a root/child SHA prefix collision for the assign regression test.")
-            Unchecked.defaultof<Grace.Types.Common.DirectoryVersion * Grace.Types.Common.DirectoryVersion * string>
-
-    /// Builds a deterministic dot root with child BLAKE3 prefix collision for integration setup fixture for the server integration branch assertions.
-    let createDotRootWithChildBlake3PrefixCollision repositoryId childBasePath excludedRootHashes =
-        let mutable collision = None
-        let mutable attempt = 0
-        let prefixLength = 3
-
-        while collision.IsNone && attempt < 32768 do
-            /// Defines child behavior for the surrounding tests used by the server integration branch scenario.
-            let child, root = createDotRootWithChildDirectoryVersions repositoryId $"{childBasePath}/{attempt}"
-
-            let rootPrefix =
-                (string root.Blake3Hash)
-                    .Substring(0, prefixLength)
-
-            let excludedRootMatches =
-                excludedRootHashes
-                |> Seq.exists (fun excludedHash ->
-                    (string excludedHash)
-                        .StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-
-            if not excludedRootMatches
-               && (string child.Blake3Hash)
-                   .StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) then
-                child.CreatedAt <- getCurrentInstant ()
-                collision <- Some(child, root, rootPrefix)
-
-            attempt <- attempt + 1
-
-        match collision with
-        | Some collision -> collision
-        | None ->
-            Assert.Fail("Could not generate a root/child BLAKE3 prefix collision for the assign regression test.")
-            Unchecked.defaultof<Grace.Types.Common.DirectoryVersion * Grace.Types.Common.DirectoryVersion * string>
+    /// Builds a dot root with a newer child that shares the root's 3-character BLAKE3 prefix, for the assign regression test.
+    let createDotRootWithChildBlake3PrefixCollision repositoryId (excludedRootHashes: Blake3Hash seq) =
+        createDotRootWithChildPrefixCollision
+            repositoryId
+            "assign-blake3-prefix/root-child-collision/1640"
+            "BLAKE3"
+            (fun directoryVersion -> string directoryVersion.Blake3Hash)
+            (excludedRootHashes |> Seq.map string)
 
     /// Builds a deterministic same BLAKE3 prefix root pair for integration setup fixture for the server integration branch assertions.
     let createSameBlake3PrefixRootPair repositoryId pathPrefix =
@@ -1344,11 +1323,7 @@ type BranchServer() =
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AssignRootPrefix{Guid.NewGuid():N}"
 
             /// Defines child behavior for the surrounding tests used by the server integration branch scenario.
-            let child, root, sharedPrefix =
-                BranchServerTestHelpers.createDotRootWithChildShaPrefixCollision
-                    repositoryId
-                    $"assign-prefix/{Guid.NewGuid():N}"
-                    [ parentBranch.BasedOn.Sha256Hash ]
+            let child, root, sharedPrefix = BranchServerTestHelpers.createDotRootWithChildShaPrefixCollision repositoryId [ parentBranch.BasedOn.Sha256Hash ]
 
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root; child ]
             do! BranchServerTestHelpers.enableAssignAsync repositoryId branch
@@ -1373,11 +1348,7 @@ type BranchServer() =
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AssignBlake3Prefix{Guid.NewGuid():N}"
 
             /// Defines child behavior for the surrounding tests used by the server integration branch scenario.
-            let child, root, sharedPrefix =
-                BranchServerTestHelpers.createDotRootWithChildBlake3PrefixCollision
-                    repositoryId
-                    $"assign-blake3-prefix/{Guid.NewGuid():N}"
-                    [ parentBranch.BasedOn.Blake3Hash ]
+            let child, root, sharedPrefix = BranchServerTestHelpers.createDotRootWithChildBlake3PrefixCollision repositoryId [ parentBranch.BasedOn.Blake3Hash ]
 
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root; child ]
             do! BranchServerTestHelpers.enableAssignAsync repositoryId branch
