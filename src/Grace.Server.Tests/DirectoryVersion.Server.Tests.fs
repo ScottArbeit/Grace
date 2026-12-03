@@ -415,7 +415,7 @@ type DirectoryVersionServer() =
 
             do!
                 DirectoryVersionServerTestHelpers.assertBadRequestGraceError
-                    $"DirectoryVersions[1].RepositoryId (RelativePath '.', DirectoryVersionId '{rootId}'): {invalidRepositoryId}"
+                    $"DirectoryVersions[1].RepositoryId (RelativePath \".\", DirectoryVersionId {rootId}): {invalidRepositoryId}"
                     saveResponse
 
             let! childResponse = Client.PostAsync("/directory/get", createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId childId))

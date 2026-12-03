@@ -423,8 +423,9 @@ type SaveDirectoryVersionsValidationMessage() =
             (System.Collections.Generic.List<FileVersion>())
             0L
 
-    /// Sends one JSON request through a real DirectoryVersion handler and returns the status and the GraceError fields.
-    let invoke (scope: GraceIds) (handler: Giraffe.Core.HttpHandler) (parameters: obj) =
+    /// Sends one JSON request to a route path through a real DirectoryVersion handler and returns the status and the
+    /// GraceError's text, correlation ID, and recorded request path.
+    let invoke (scope: GraceIds) (path: string) (handler: Giraffe.Core.HttpHandler) (parameters: obj) =
         task {
             // ASP.NET Core sets the current activity in a hosted request; the shared result helpers expect one.
             use activity = new System.Diagnostics.Activity("save-directory-versions-validation-test")
@@ -444,6 +445,8 @@ type SaveDirectoryVersionsValidationMessage() =
                 let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
                 context.RequestServices <- services
                 context.Items[ nameof GraceIds ] <- scope
+                context.Request.Method <- "POST"
+                context.Request.Path <- Microsoft.AspNetCore.Http.PathString(path)
                 context.Request.ContentType <- "application/json"
                 context.Request.Body <- new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes(serialize parameters))
                 context.Response.Body <- new System.IO.MemoryStream()
@@ -464,6 +467,11 @@ type SaveDirectoryVersionsValidationMessage() =
                     document
                         .RootElement
                         .GetProperty("CorrelationId")
+                        .GetString(),
+                    document
+                        .RootElement
+                        .GetProperty("Properties")
+                        .GetProperty("Path")
                         .GetString()
             finally
                 memoryCache.Remove(cacheKey)
@@ -477,60 +485,56 @@ type SaveDirectoryVersionsValidationMessage() =
         parameters.RepositoryId <- scope.RepositoryIdString
         parameters.CorrelationId <- generateCorrelationId ()
         parameters.DirectoryVersions.AddRange(directoryVersions)
-        invoke scope Grace.Server.DirectoryVersion.SaveDirectoryVersions (box parameters)
+        invoke scope "/directory/saveDirectoryVersions" Grace.Server.DirectoryVersion.SaveDirectoryVersions (box parameters)
 
-    /// Asserts a 400 whose GraceError text is exactly the expected message and still carries a correlation ID.
-    let assertRejected (expected: string) (statusCode: int, error: string, correlationId: string) =
+    /// Asserts a 400 whose GraceError text is exactly the expected message, with a correlation ID and the request path.
+    let assertRejected (expectedPath: string) (expected: string) (statusCode: int, error: string, correlationId: string, path: string) =
         Assert.That(statusCode, Is.EqualTo(400), error)
         Assert.That(error, Is.EqualTo(expected))
         Assert.That(correlationId, Is.Not.Empty)
+        Assert.That(path, Is.EqualTo(expectedPath))
 
-    /// Verifies that a rejected save names the failing entry's index, field, relative path, and DirectoryVersionId.
+    /// Verifies that a rejected save names the first failing entry, by index and field, when a later entry also fails.
     [<Test>]
-    member _.``rejected save names the failing entry and field``() =
+    member _.``rejected save names the first failing entry and field``() =
         task {
             let scope = newScope ()
-            let child = validDirectoryVersion scope "src"
-            let root = validDirectoryVersion scope "."
-            root.Sha256Hash <- Sha256Hash "not-a-sha-256-hash"
+            let valid = validDirectoryVersion scope "src"
+            let invalidSha256Hash = validDirectoryVersion scope "."
+            invalidSha256Hash.Sha256Hash <- Sha256Hash "not-a-sha-256-hash"
+            let laterInvalidId = validDirectoryVersion scope "docs"
+            laterInvalidId.DirectoryVersionId <- DirectoryVersionId.Empty
 
-            let! response = saveDirectoryVersions scope [ child; root ]
+            let! response =
+                saveDirectoryVersions
+                    scope
+                    [
+                        valid
+                        invalidSha256Hash
+                        laterInvalidId
+                    ]
 
             assertRejected
-                $"DirectoryVersions[1].Sha256Hash (RelativePath '.', DirectoryVersionId '{root.DirectoryVersionId}'): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidSha256Hash}"
+                "/directory/saveDirectoryVersions"
+                $"DirectoryVersions[1].Sha256Hash (RelativePath \".\", DirectoryVersionId {invalidSha256Hash.DirectoryVersionId}): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidSha256Hash}"
                 response
         }
 
-    /// Verifies that when several entries fail, the error names the first failing entry in request order.
-    [<Test>]
-    member _.``rejected save names the first failing entry in request order``() =
-        task {
-            let scope = newScope ()
-            let first = validDirectoryVersion scope "first"
-            first.RelativePath <- RelativePath String.Empty
-            let second = validDirectoryVersion scope "second"
-            second.DirectoryVersionId <- DirectoryVersionId.Empty
-
-            let! response = saveDirectoryVersions scope [ first; second ]
-
-            assertRejected
-                $"DirectoryVersions[0].RelativePath (RelativePath '', DirectoryVersionId '{first.DirectoryVersionId}'): {DirectoryVersionError.getErrorMessage DirectoryVersionError.RelativePathMustNotBeEmpty}"
-                response
-        }
-
-    /// Verifies that when one entry has several bad fields, the error names the field the route checks first.
+    /// Verifies that when one entry has several bad fields, the error names the field the route checks first, and
+    /// that quotes and newlines in the caller's path stay escaped on one line.
     [<Test>]
     member _.``rejected save names the first failing field within an entry``() =
         task {
             let scope = newScope ()
-            let entry = validDirectoryVersion scope "docs"
+            let entry = validDirectoryVersion scope "docs/\"quoted\"\nnext"
             entry.DirectoryVersionId <- DirectoryVersionId.Empty
             entry.Sha256Hash <- Sha256Hash "not-a-sha-256-hash"
 
             let! response = saveDirectoryVersions scope [ entry ]
 
             assertRejected
-                $"DirectoryVersions[0].DirectoryVersionId (RelativePath 'docs', DirectoryVersionId '{DirectoryVersionId.Empty}'): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId}"
+                "/directory/saveDirectoryVersions"
+                $"DirectoryVersions[0].DirectoryVersionId (RelativePath \"docs/\\\"quoted\\\"\\nnext\", DirectoryVersionId {DirectoryVersionId.Empty}): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId}"
                 response
         }
 
@@ -550,7 +554,7 @@ type SaveDirectoryVersionsValidationMessage() =
             parameters.DirectoryVersion <- directoryVersion
             parameters.CorrelationId <- generateCorrelationId ()
 
-            let! response = invoke scope Grace.Server.DirectoryVersion.Create (box parameters)
+            let! response = invoke scope "/directory/create" Grace.Server.DirectoryVersion.Create (box parameters)
 
-            assertRejected (DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId) response
+            assertRejected "/directory/create" (DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId) response
         }
