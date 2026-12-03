@@ -750,7 +750,7 @@ function Assert-OperationSha256ExamplesAreValid {
     }
 
     $usesDefaultValidation = -not $PSBoundParameters.ContainsKey('Pattern')
-    $isSha256PrefixLookup = $Operation.OperationId -in @('GetDiffBySha256Hash', 'GetDirectoryVersionBySha256Hash')
+    $isSha256PrefixLookup = $Operation.OperationId -in @('GetDiffBySha256Hash', 'GetDirectoryVersionBySha256Hash', 'GetBranchVersion')
     if ($usesDefaultValidation -and $isSha256PrefixLookup) {
         $Pattern = '^[A-Fa-f0-9]{2,64}$'
         $ValidationLabel = 'valid 2- to 64-character SHA-256 prefix'
@@ -809,6 +809,9 @@ function Test-OpenApiBranchReferenceDiffDetails {
         [pscustomobject]@{ File = 'Branch.Paths.OpenAPI.yaml'; OperationId = 'ListBranchCheckpoints'; Tag = 'Branches' },
         [pscustomobject]@{ File = 'Branch.Paths.OpenAPI.yaml'; OperationId = 'ListBranchSaves'; Tag = 'Branches' },
         [pscustomobject]@{ File = 'Branch.Paths.OpenAPI.yaml'; OperationId = 'ListBranchTags'; Tag = 'Branches' },
+        [pscustomobject]@{ File = 'Branch.Paths.OpenAPI.yaml'; OperationId = 'GetBranchVersion'; Tag = 'Branches' },
+        [pscustomobject]@{ File = 'Branch.Paths.OpenAPI.yaml'; OperationId = 'ListBranchContents'; Tag = 'Branches' },
+        [pscustomobject]@{ File = 'Branch.Paths.OpenAPI.yaml'; OperationId = 'GetBranchRecursiveSize'; Tag = 'Branches' },
         [pscustomobject]@{ File = 'Diff.Paths.OpenAPI.yaml'; OperationId = 'PopulateDiff'; Tag = 'Diffs' },
         [pscustomobject]@{ File = 'Diff.Paths.OpenAPI.yaml'; OperationId = 'GetDiff'; Tag = 'Diffs' },
         [pscustomobject]@{ File = 'Diff.Paths.OpenAPI.yaml'; OperationId = 'GetDiffBySha256Hash'; Tag = 'Diffs' },
@@ -840,7 +843,10 @@ function Test-OpenApiBranchReferenceDiffDetails {
         [pscustomobject]@{ OperationId = 'ListBranchCommits'; Response = 'ReferenceListResponse' },
         [pscustomobject]@{ OperationId = 'ListBranchCheckpoints'; Response = 'ReferenceListResponse' },
         [pscustomobject]@{ OperationId = 'ListBranchSaves'; Response = 'ReferenceListResponse' },
-        [pscustomobject]@{ OperationId = 'ListBranchTags'; Response = 'ReferenceListResponse' }
+        [pscustomobject]@{ OperationId = 'ListBranchTags'; Response = 'ReferenceListResponse' },
+        [pscustomobject]@{ OperationId = 'GetBranchVersion'; Response = 'BranchVersionResponse' },
+        [pscustomobject]@{ OperationId = 'ListBranchContents'; Response = 'BranchContentsResponse' },
+        [pscustomobject]@{ OperationId = 'GetBranchRecursiveSize'; Response = 'BranchRecursiveSizeResponse' }
     )
 
     $familyFiles = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -990,6 +996,150 @@ function Test-OpenApiBranchReferenceDiffDetails {
 
     if ($referenceComponentsText -match '(RepositoryText|ReferenceCommand|ReferenceEvent|Actor)') {
         Add-Failure 'Reference OpenAPI components must expose public selector fields, not internal actor command/event shapes or stale RepositoryText naming.'
+    }
+}
+
+# Issue #395: the branch version lookup routes that really read paired SHA-256/BLAKE3 locators are public, their
+# exported request schemas carry both hashes, ID-only routes gain no hash knobs, and CAS schemas gain no version locators.
+function Test-OpenApiBranchHashLookupContract {
+    param(
+        [string] $OpenApiRoot,
+        [object[]] $Operations
+    )
+
+    $failureCountBefore = $script:Failures.Count
+
+    $hashLookupOperations = @(
+        [pscustomobject]@{ OperationId = 'GetBranchVersion'; Path = '/branch/getVersion'; RequestSchema = 'GetBranchVersionParameters' },
+        [pscustomobject]@{ OperationId = 'ListBranchContents'; Path = '/branch/listContents'; RequestSchema = 'ListContentsParameters' },
+        [pscustomobject]@{ OperationId = 'GetBranchRecursiveSize'; Path = '/branch/getRecursiveSize'; RequestSchema = 'GetBranchRecursiveSizeParameters' }
+    )
+
+    foreach ($expected in $hashLookupOperations) {
+        $operation = Get-RequiredOpenApiOperation $Operations 'Branch.Paths.OpenAPI.yaml' $expected.OperationId
+        if ($null -eq $operation) {
+            continue
+        }
+
+        if ($operation.Path -ne $expected.Path) {
+            Add-Failure "Operation '$($expected.OperationId)' must document $($expected.Path), found $($operation.Path)."
+        }
+
+        Assert-OperationTextMatches `
+            $operation `
+            "(?s)requestBody:\s*.*?schema:\s*\`$ref:\s*'\./Branch\.Components\.OpenAPI\.yaml#/$($expected.RequestSchema)'" `
+            "Operation '$($expected.OperationId)' must use the '$($expected.RequestSchema)' request schema."
+
+        foreach ($hashField in @('Sha256Hash', 'Blake3Hash')) {
+            $hashExamples = @([regex]::Matches([string] $operation.OperationText, "(?m)^\s+$($hashField):\s*(?<value>\S+)\s*$"))
+            if ($hashExamples.Count -eq 0) {
+                Add-Failure "Operation '$($expected.OperationId)' must include a literal '$hashField' request example."
+            }
+
+            foreach ($hashExample in $hashExamples) {
+                $value = $hashExample.Groups['value'].Value.Trim("'`"")
+                if ($value -notmatch '^[A-Fa-f0-9]{2,64}$') {
+                    Add-Failure "Operation '$($expected.OperationId)' has '$hashField' example '$value', which is not a 2- to 64-character hex prefix."
+                }
+            }
+        }
+    }
+
+    $branchComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Branch.Components.OpenAPI.yaml') -Raw
+
+    # Positive parity: every hash lookup request schema inherits both locators through BranchHashQueryParameters.
+    foreach ($schemaName in @('GetBranchVersionParameters', 'ListContentsParameters', 'GetBranchRecursiveSizeParameters')) {
+        $block = Get-OpenApiNamedBlock $branchComponentsText $schemaName
+        if ($null -eq $block) {
+            Add-Failure "Branch hash lookup request schema '$schemaName' is missing."
+        }
+        elseif ([string] $block.Text -notmatch "(?m)^\s+-\s+\`$ref:\s*'#/BranchHashQueryParameters'\s*$") {
+            Add-Failure "Branch hash lookup request schema '$schemaName' must inherit BranchHashQueryParameters."
+        }
+    }
+
+    $hashQueryBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchHashQueryParameters'
+    if ($null -eq $hashQueryBlock -or
+        [string] $hashQueryBlock.Text -notmatch "(?m)^\s+-\s+\`$ref:\s*'#/BranchQueryParameters'\s*$" -or
+        [string] $hashQueryBlock.Text -notmatch "(?s)Blake3Hash:\s*\`$ref:\s*'Shared\.Components\.OpenAPI\.yaml#/components/schemas/Blake3HashOptionalPrefix'") {
+        Add-Failure 'BranchHashQueryParameters must inherit BranchQueryParameters and declare Blake3Hash as a Blake3HashOptionalPrefix.'
+    }
+
+    # SHA-256 regression: the shared base keeps the SHA-256 and ReferenceId locators.
+    $queryBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchQueryParameters'
+    if ($null -eq $queryBlock -or
+        [string] $queryBlock.Text -notmatch "(?s)Sha256Hash:\s*\`$ref:\s*'Shared\.Components\.OpenAPI\.yaml#/components/schemas/Sha256HashOptionalPrefix'" -or
+        [string] $queryBlock.Text -notmatch '(?m)^\s+ReferenceId:\s*$') {
+        Add-Failure 'BranchQueryParameters must keep Sha256Hash as a Sha256HashOptionalPrefix and keep ReferenceId.'
+    }
+
+    # Boundary: ID-only routes keep their inherited SHA-256 field for client compatibility but gain no BLAKE3 knob.
+    foreach ($schemaName in @('GetBranchParameters', 'GetReferenceParameters', 'GetReferenceMaterializationBoundaryParameters')) {
+        $block = Get-OpenApiNamedBlock $branchComponentsText $schemaName
+        if ($null -eq $block) {
+            Add-Failure "ID-only branch request schema '$schemaName' is missing."
+            continue
+        }
+
+        if ([string] $block.Text -match "BranchHashQueryParameters|(?m)^\s+Blake3Hash:") {
+            Add-Failure "ID-only branch request schema '$schemaName' must not expose a BLAKE3 locator its route does not read."
+        }
+
+        if ([string] $block.Text -notmatch "(?m)^\s+-\s+\`$ref:\s*'#/BranchQueryParameters'\s*$") {
+            Add-Failure "ID-only branch request schema '$schemaName' must keep its inherited BranchQueryParameters fields for client compatibility."
+        }
+    }
+
+    # New public schemas export only the fields their routes read.
+    foreach ($unreadField in @('Pattern', 'ShowDirectories', 'ShowFiles')) {
+        Assert-OpenApiNamedBlockDoesNotContain `
+            $branchComponentsText `
+            'ListContentsParameters' `
+            $unreadField `
+            "ListContentsParameters must not export '$unreadField'; /branch/listContents does not read it."
+    }
+
+    foreach ($unreadField in @('Pattern', 'ShowDirectories', 'ShowFiles', 'ForceRecompute')) {
+        Assert-OpenApiNamedBlockDoesNotContain `
+            $branchComponentsText `
+            'GetBranchRecursiveSizeParameters' `
+            $unreadField `
+            "GetBranchRecursiveSizeParameters must not export '$unreadField'; /branch/getRecursiveSize does not read it."
+    }
+
+    # Negative: CAS and Library storage contracts gain no version-graph locators.
+    foreach ($casFile in @(
+            'Storage.Components.OpenAPI.yaml',
+            'Storage.Paths.OpenAPI.yaml',
+            'Cache.Components.OpenAPI.yaml',
+            'Cache.Paths.OpenAPI.yaml',
+            'Libraries.Components.OpenAPI.yaml',
+            'Libraries.Paths.OpenAPI.yaml'
+        )) {
+        $casText = Get-Content -LiteralPath (Join-Path $OpenApiRoot $casFile) -Raw
+        foreach ($versionLocator in @('Blake3HashOptionalPrefix', 'Sha256HashOptionalPrefix', 'BranchHashQueryParameters', 'BranchQueryParameters')) {
+            if ($casText.Contains($versionLocator, [StringComparison]::Ordinal)) {
+                Add-Failure "CAS contract $casFile must not reference the version-graph locator '$versionLocator'."
+            }
+        }
+    }
+
+    # The bundled export carries the same operations and schemas as the source.
+    $bundleText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Grace.OpenAPI.yaml') -Raw
+    foreach ($expected in $hashLookupOperations) {
+        if ($bundleText -notmatch "(?m)^  $([regex]::Escape($expected.Path)):\s*$") {
+            Add-Failure "Bundled Grace.OpenAPI.yaml is missing $($expected.Path); regenerate with generate-openapi-projections.ps1."
+        }
+
+        $bundledSchema = Get-OpenApiNamedBlock $bundleText $expected.RequestSchema
+        if ($null -eq $bundledSchema -or
+            [string] $bundledSchema.Text -notmatch "(?m)^\s+-\s+\`$ref:\s*'#/components/schemas/BranchHashQueryParameters'\s*$") {
+            Add-Failure "Bundled Grace.OpenAPI.yaml schema '$($expected.RequestSchema)' must inherit BranchHashQueryParameters."
+        }
+    }
+
+    if ($script:Failures.Count -eq $failureCountBefore) {
+        Add-Pass 'Branch hash lookup routes export paired SHA-256/BLAKE3 locators; ID-only routes and CAS schemas gain none.'
     }
 }
 
@@ -1383,6 +1533,7 @@ function Test-OpenApiSharedContractDetails {
     }
 
     Test-OpenApiBranchReferenceDiffDetails $OpenApiRoot $Operations
+    Test-OpenApiBranchHashLookupContract $OpenApiRoot $Operations
     Test-OpenApiOwnerOrganizationRepositoryDirectoryDetails $OpenApiRoot $Operations
 }
 

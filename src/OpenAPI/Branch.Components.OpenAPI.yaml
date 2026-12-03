@@ -28,7 +28,10 @@
         RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
         BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
     BranchQueryParameters:
-      description: Parameters for branch query endpoints that can resolve a branch or reference by SHA-256 hash or reference id.
+      description: >-
+        Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends
+        on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to
+        select anything. Version lookup by hash uses BranchHashQueryParameters.
       allOf:
         - $ref: '#/BranchParameters'
         - type: object
@@ -38,7 +41,13 @@
             ReferenceId:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
     BranchHashQueryParameters:
-      description: Parameters for branch query endpoints that support SHA-256, BLAKE3, or reference id locators.
+      description: >-
+        Version locators for the branch version lookup routes /branch/getVersion, /branch/listContents, and
+        /branch/getRecursiveSize. The request must still select a branch with BranchId or BranchName. Sha256Hash and
+        Blake3Hash are 2- to 64-character prefixes; send one or both. When both are sent, a version must match both
+        prefixes, which disambiguates a short prefix. Hash prefixes are matched against the directory versions of the
+        selected branch's whole repository, not only the References on that branch. ReferenceId selects one Reference by
+        id. A prefix that matches more than one directory version returns 400.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
@@ -151,11 +160,17 @@
             NewParentBranchName:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
     GetReferenceParameters:
-      description: Parameters for the /branch/getReference endpoint.
+      description: >-
+        Parameters for the /branch/getReference endpoint, which selects one Reference by ReferenceId only. The
+        inherited Sha256Hash field is accepted for client compatibility but is not read. To look up a version by
+        SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/BranchQueryParameters'
     GetReferenceMaterializationBoundaryParameters:
-      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization.
+      description: >-
+        Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by
+        DirectoryVersionId, ReferenceId, or ReferenceType; the inherited Sha256Hash field is accepted for client
+        compatibility but is not read.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
@@ -270,27 +285,56 @@
               minimum: 1
               example: 50
     GetBranchParameters:
-      description: Parameters for the /branch/get endpoint.
+      description: >-
+        Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or
+        BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client
+        compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion,
+        /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
           properties:
             IncludeDeleted:
               type: boolean
+              description: Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.
               example: false
     SwitchParameters:
-      description: Parameters for the /branch/switch endpoint.
+      description: >-
+        Branch hash locator shape kept for client compatibility. Grace Server has no /branch/switch route, and no server
+        route reads this schema.
       allOf:
         - $ref: '#/BranchHashQueryParameters'
     GetBranchVersionParameters:
-      description: Parameters for the /branch/getVersion endpoint.
+      description: >-
+        Parameters for the /branch/getVersion endpoint. Uses the BranchHashQueryParameters locators to select a root
+        directory version.
       allOf:
         - $ref: '#/BranchHashQueryParameters'
         - type: object
           properties:
             IncludeDeleted:
               type: boolean
+              description: Accepted for client compatibility; /branch/getVersion does not read it.
               example: false
+    ListContentsParameters:
+      description: >-
+        Parameters for the /branch/listContents endpoint. Uses the BranchHashQueryParameters locators to select a root
+        directory version and returns that directory version and all of its descendants.
+      allOf:
+        - $ref: '#/BranchHashQueryParameters'
+        - type: object
+          properties:
+            ForceRecompute:
+              type: boolean
+              description: When true, recomputes the recursive directory listing instead of using the cached listing.
+              example: false
+    GetBranchRecursiveSizeParameters:
+      description: >-
+        Parameters for the /branch/getRecursiveSize endpoint. Uses the BranchHashQueryParameters locators; unlike the
+        other lookup routes, a hash prefix here may match any directory version in the repository, not only a root
+        directory version.
+      allOf:
+        - $ref: '#/BranchHashQueryParameters'
     BranchCommandReturnValue:
       description: Grace response envelope returned by branch command endpoints.
       type: object
@@ -986,6 +1030,58 @@
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/annotate
+    BranchVersionReturnValue:
+      description: >-
+        Grace response envelope whose ReturnValue lists the DirectoryVersionId of the selected root directory version
+        and every descendant directory version. The list is empty when no version matches.
+      type: object
+      properties:
+        ReturnValue:
+          type: array
+          items:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryVersionId'
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
+      example:
+        ReturnValue:
+          - 1686fe2c-954c-4f7d-b630-8db88ffc5982
+          - 33a4e36b-828f-4fae-9343-50b6560dc842
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          Path: /branch/getVersion
+    BranchRecursiveSizeReturnValue:
+      description: >-
+        Grace response envelope whose ReturnValue is the recursive size in bytes of the selected directory version.
+        ReturnValue is -1 when no directory version matches or the branch has no Reference yet.
+      type: object
+      properties:
+        ReturnValue:
+          type: integer
+          format: int64
+          example: 4096
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
+      example:
+        ReturnValue: 4096
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          Path: /branch/getRecursiveSize
     BranchCommandResponse:
       description: OK
       content:
@@ -1040,3 +1136,21 @@
         application/json:
           schema:
             $ref: '#/BranchAnnotationReturnValue'
+    BranchVersionResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/BranchVersionReturnValue'
+    BranchContentsResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: 'Directory.Components.OpenAPI.yaml#/DirectoryVersionListReturnValue'
+    BranchRecursiveSizeResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/BranchRecursiveSizeReturnValue'

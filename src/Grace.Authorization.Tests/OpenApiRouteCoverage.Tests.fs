@@ -106,6 +106,133 @@ type OpenApiRouteCoverageTests() =
         | [||] -> Assert.Fail($"{Path.GetFileName artifactPath} must define {schemaName} under components.schemas.")
         | _ -> Assert.Fail($"{Path.GetFileName artifactPath} must define {schemaName} only once under components.schemas.")
 
+    /// Returns the lines of one bundled block that starts at an exact line and ends before the next line at its indent or less.
+    let bundledBlock (lines: string array) (startLine: string) =
+        let indent = startLine.Length - startLine.TrimStart().Length
+
+        match lines
+              |> Array.tryFindIndex (fun line -> String.Equals(line, startLine, StringComparison.Ordinal))
+            with
+        | None -> None
+        | Some startIndex ->
+            let bodyEnd =
+                lines
+                |> Array.indexed
+                |> Array.skip (startIndex + 1)
+                |> Array.tryFind (fun (_, line) ->
+                    not (String.IsNullOrWhiteSpace line)
+                    && line.Length - line.TrimStart().Length <= indent)
+                |> Option.map fst
+                |> Option.defaultValue lines.Length
+
+            Some lines[startIndex + 1 .. bodyEnd - 1]
+
+    /// Resolves the request property names a bundled components.schemas entry exposes, following its allOf chain.
+    let rec bundledSchemaPropertyNames (lines: string array) (schemaName: string) : Set<string> =
+        match bundledBlock lines $"    {schemaName}:" with
+        | None -> invalidOp $"Bundled OpenAPI is missing components.schemas.{schemaName}."
+        | Some block ->
+            let allOfRefRegex = Regex(@"^        - \$ref: '#/components/schemas/(?<name>[A-Za-z0-9]+)'\s*$")
+            let propertyNameRegex = Regex(@"^(?<indent>\s+)(?<name>[A-Za-z0-9]+):")
+
+            let inherited =
+                block
+                |> Array.choose (fun line ->
+                    let matchItem = allOfRefRegex.Match(line)
+                    if matchItem.Success then Some matchItem.Groups["name"].Value else None)
+                |> Array.map (bundledSchemaPropertyNames lines)
+                |> Set.unionMany
+
+            // Own properties sit under a schema-level "properties:" (indent 6) or an allOf object item's (indent 10).
+            let own =
+                block
+                |> Array.indexed
+                |> Array.filter (fun (_, line) ->
+                    line = "      properties:"
+                    || line = "          properties:")
+                |> Array.collect (fun (index, propertiesLine) ->
+                    let nameIndent =
+                        propertiesLine.Length
+                        - propertiesLine.TrimStart().Length
+                        + 2
+
+                    block[index + 1 ..]
+                    |> Array.takeWhile (fun line ->
+                        String.IsNullOrWhiteSpace line
+                        || line.Length - line.TrimStart().Length
+                           >= nameIndent)
+                    |> Array.choose (fun line ->
+                        let matchItem = propertyNameRegex.Match(line)
+
+                        if matchItem.Success
+                           && matchItem.Groups["indent"].Value.Length = nameIndent then
+                            Some matchItem.Groups["name"].Value
+                        else
+                            None))
+                |> Set.ofArray
+
+            Set.union inherited own
+
+    /// Reads the components.schemas name of the JSON request body a bundled path operation declares.
+    let bundledRequestSchemaName (lines: string array) (path: string) =
+        match bundledBlock lines $"  {path}:" with
+        | None -> None
+        | Some block ->
+            let requestRefRegex = Regex(@"^\s+\$ref: '#/components/schemas/(?<name>[A-Za-z0-9]+)'\s*$")
+
+            block
+            |> Array.skipWhile (fun line -> line.Trim() <> "requestBody:")
+            |> Array.tryPick (fun line ->
+                let matchItem = requestRefRegex.Match(line)
+                if matchItem.Success then Some matchItem.Groups["name"].Value else None)
+
+    /// Maps each /branch route to the Grace.Shared parameter type Startup.Server.fs binds as its request metadata.
+    let startupBranchRequestTypes () =
+        let text = File.ReadAllText(startupPath)
+
+        let metadataRegex = Regex(@"route ""(?<path>/[A-Za-z]+)""[^\r\n]*\r?\n\s*\|> addMetadata typeof<Branch\.(?<type>[A-Za-z]+)>", RegexOptions.Multiline)
+
+        let branchParameterAssembly =
+            typeof<Grace.Shared.Parameters.Branch.BranchParameters>
+                .Assembly
+
+        metadataRegex.Matches(text)
+        |> Seq.map (fun matchItem ->
+            let shortTypeName = matchItem.Groups["type"].Value
+            let routePath = matchItem.Groups["path"].Value
+            let typeName = $"Grace.Shared.Parameters.Branch+{shortTypeName}"
+
+            match branchParameterAssembly.GetType(typeName) with
+            | null -> invalidOp $"Startup.Server.fs binds unknown branch parameter type {typeName}."
+            | parameterType -> $"/branch{routePath}", parameterType)
+        |> Map.ofSeq
+
+    /// Lists the JSON request properties a bound Grace.Shared parameter type accepts.
+    let boundPropertyNames (parameterType: Type) =
+        parameterType.GetProperties(
+            Reflection.BindingFlags.Public
+            ||| Reflection.BindingFlags.Instance
+        )
+        |> Array.filter (fun property -> property.CanWrite)
+        |> Array.map (fun property -> property.Name)
+        |> Set.ofArray
+
+    /// Branch routes whose handlers read paired SHA-256/BLAKE3 locators (Branch.Server.fs GetVersion, ListContents,
+    /// GetRecursiveSize), with the bound fields each handler never reads and so must not export.
+    let branchHashLookupRoutes =
+        [
+            "/branch/getVersion", Set.empty
+            "/branch/listContents",
+            set [ "Pattern"
+                  "ShowDirectories"
+                  "ShowFiles" ]
+            "/branch/getRecursiveSize",
+            set [ "Pattern"
+                  "ShowDirectories"
+                  "ShowFiles"
+                  "ForceRecompute" ]
+        ]
+
     /// Parses startup routes.
     let parseStartupRoutes () =
         let text = File.ReadAllText(startupPath)
@@ -245,6 +372,101 @@ type OpenApiRouteCoverageTests() =
             ] do
             assertBundledSchemaIsUnique artifactPath "GetReferencesParameters"
             assertBundledSchemaIsUnique artifactPath "AnnotateParameters"
+
+    /// Verifies that the branch routes with real paired SHA-256/BLAKE3 lookup are public in the source and both exports.
+    [<Test>]
+    member _.BranchHashLookupRoutesArePublicInSourceAndBothExports() =
+        let nonPublicRoutes =
+            routeClassificationGroups ()
+            |> List.collect (fun group -> group.Routes)
+            |> Set.ofList
+
+        for path, _ in branchHashLookupRoutes do
+            Assert.That(openApiPaths().Contains path, Is.True, $"Main.OpenAPI.yaml must publish POST {path}.")
+            Assert.That(nonPublicRoutes.Contains(route "POST" path), Is.False, $"POST {path} must not stay classified as non-public.")
+
+            for artifactPath in
+                [
+                    openApiBundlePath
+                    openApiProjectionPath
+                ] do
+                Assert.That(File.ReadAllLines(artifactPath), Does.Contain($"  {path}:"), $"{Path.GetFileName artifactPath} must export POST {path}.")
+
+    /// Verifies that each exported hash lookup request schema carries both hash locators and only fields its route reads.
+    [<Test>]
+    member _.BranchHashLookupRequestSchemasMatchTheParametersTheRoutesBind() =
+        let boundTypes = startupBranchRequestTypes ()
+
+        for artifactPath in
+            [
+                openApiBundlePath
+                openApiProjectionPath
+            ] do
+            let lines = File.ReadAllLines(artifactPath)
+            let artifact = Path.GetFileName artifactPath
+
+            for path, unreadFields in branchHashLookupRoutes do
+                let bound = boundPropertyNames boundTypes[path]
+
+                match bundledRequestSchemaName lines path with
+                | None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
+                | Some schemaName ->
+                    let exported = bundledSchemaPropertyNames lines schemaName
+
+                    for locator in
+                        [
+                            "Sha256Hash"
+                            "Blake3Hash"
+                            "ReferenceId"
+                        ] do
+                        Assert.That(bound, Does.Contain(locator), $"POST {path} must bind {locator}.")
+                        Assert.That(exported, Does.Contain(locator), $"{artifact} {schemaName} must export {locator} for POST {path}.")
+
+                    Assert.That(
+                        exported - bound,
+                        Is.Empty,
+                        $"{artifact} {schemaName} exports fields POST {path} does not bind; a generated client would send ignored input."
+                    )
+
+                    Assert.That(
+                        bound - exported,
+                        Is.EquivalentTo(unreadFields),
+                        $"{artifact} {schemaName} must export every field POST {path} reads, and only omit the fields it never reads."
+                    )
+
+    /// Verifies that ID-only branch routes keep their inherited SHA-256 field for client compatibility but gain no BLAKE3 locator.
+    [<Test>]
+    member _.IdOnlyBranchRoutesKeepInheritedSha256AndGainNoBlake3Locator() =
+        let boundTypes = startupBranchRequestTypes ()
+
+        for artifactPath in
+            [
+                openApiBundlePath
+                openApiProjectionPath
+            ] do
+            let lines = File.ReadAllLines(artifactPath)
+            let artifact = Path.GetFileName artifactPath
+
+            for path in
+                [
+                    "/branch/get"
+                    "/branch/getReference"
+                    "/branch/getReferenceMaterializationBoundary"
+                ] do
+                match bundledRequestSchemaName lines path with
+                | None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
+                | Some schemaName ->
+                    let exported = bundledSchemaPropertyNames lines schemaName
+
+                    Assert.That(exported, Does.Contain("Sha256Hash"), $"{artifact} {schemaName} must keep its inherited Sha256Hash for client compatibility.")
+
+                    Assert.That(
+                        exported,
+                        Does.Not.Contain("Blake3Hash"),
+                        $"{artifact} {schemaName} must not export a BLAKE3 locator POST {path} does not read."
+                    )
+
+                    Assert.That(boundPropertyNames boundTypes[path], Does.Not.Contain("Blake3Hash"), $"POST {path} must not bind a BLAKE3 locator.")
 
     /// Verifies that OpenAPI info version matches current api contract version.
     [<Test>]
