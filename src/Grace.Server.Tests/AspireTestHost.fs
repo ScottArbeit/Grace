@@ -905,6 +905,126 @@ module AspireTestHost =
                     $"{key}={get key}")
             |> String.concat "; "
 
+        /// Describes the Grace.Server environment the hosted fixture prints at startup. Connection strings appear only as
+        /// an endpoint or with their keys redacted.
+        let describeStartupEnvironment (env: Map<string, string>) =
+            /// Describes one setting, or marks it missing.
+            let describe label key (format: string -> string) =
+                match env |> Map.tryFind key with
+                | Some value when not (String.IsNullOrWhiteSpace value) -> $"{label}: {format value}"
+                | _ -> $"{label}: <missing>"
+
+            [
+                describe "GraceLogDirectory" Constants.EnvironmentVariables.GraceLogDirectory id
+                describe "DebugEnvironment" Constants.EnvironmentVariables.DebugEnvironment id
+                describe "AzureStorageConnectionString" Constants.EnvironmentVariables.AzureStorageConnectionString redactStorageConnectionString
+                describe "ServiceBusEndpoint" Constants.EnvironmentVariables.AzureServiceBusConnectionString describeServiceBusEndpoint
+                describe "AzureCosmosDBConnectionString" Constants.EnvironmentVariables.AzureCosmosDBConnectionString redactCosmosConnectionString
+            ]
+
+        /// Reads the last 50 lines of the newest Grace.Server log file, or None when there is none to read.
+        let tryGetLatestLogTail (logDirectory: string) =
+            try
+                if Directory.Exists(logDirectory) then
+                    let latest =
+                        Directory.EnumerateFiles(logDirectory, "*.log")
+                        |> Seq.sortByDescending (fun path -> File.GetLastWriteTimeUtc(path))
+                        |> Seq.tryHead
+
+                    match latest with
+                    | None -> None
+                    | Some path ->
+                        let lines = File.ReadAllLines(path)
+
+                        let tail =
+                            lines
+                            |> Seq.skip (max 0 (lines.Length - 50))
+                            |> String.concat Environment.NewLine
+
+                        Some($"Latest Grace.Server log: {path}{Environment.NewLine}{tail}")
+                else
+                    None
+            with
+            | _ -> None
+
+        /// Formats the failure raised when Grace.Server never reports healthy: its state, its environment, the last 20
+        /// lines of its resource logs, and the tail of its newest log file.
+        let formatStartupFailure (details: string) (env: Map<string, string>) (logLines: string list) =
+            let envDetails = formatEnvDiagnostics env
+
+            let graceLogDetails =
+                env
+                |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
+                |> Option.bind tryGetLatestLogTail
+                |> Option.defaultValue "No Grace.Server log file captured."
+
+            let lastLines =
+                logLines
+                |> List.rev
+                |> List.truncate 20
+                |> List.rev
+                |> String.concat Environment.NewLine
+
+            let logDetails =
+                if String.IsNullOrWhiteSpace lastLines then
+                    "No grace-server logs captured."
+                else
+                    $"Last grace-server logs:{Environment.NewLine}{lastLines}"
+
+            $"Grace-server failed to start. {details}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{logDetails}{Environment.NewLine}{graceLogDetails}"
+
+        /// Where an HTTP readiness failure reads Grace.Server's state and logs. A hosted run reads them from Aspire's
+        /// resource notifications and logs and from Docker.
+        type HttpReadinessFailureSources =
+            {
+                /// Describes Grace.Server's last known resource state.
+                DescribeState: unit -> string
+                /// Reads Grace.Server's resource log lines.
+                GetGraceServerLogsAsync: unit -> Task<string list>
+                /// Reads the log tail of every resource in the run.
+                GetResourceLogSnapshotAsync: unit -> Task<string>
+                /// Reads this run's container diagnostics.
+                GetDockerDiagnosticsAsync: unit -> Task<string>
+            }
+
+        /// Describes an HTTP readiness failure with Grace.Server's state, its environment, the last 50 lines of its
+        /// resource logs, the tail of its newest log file, every resource's log tail, and this run's container
+        /// diagnostics. The readiness error stays the inner exception.
+        let describeHttpReadinessFailureAsync (sources: HttpReadinessFailureSources) (env: Map<string, string>) (ex: exn) =
+            task {
+                let details = sources.DescribeState()
+                let! graceResourceLogs = sources.GetGraceServerLogsAsync()
+                let graceResourceLogDetails = formatLogTail "Grace.Server resource logs" graceResourceLogs 50
+                let envDetails = formatEnvDiagnostics env
+
+                let graceFileLog =
+                    env
+                    |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
+                    |> Option.bind tryGetLatestLogTail
+                    |> Option.defaultValue "No Grace.Server log file captured."
+
+                let! aspireLogSnapshot = sources.GetResourceLogSnapshotAsync()
+                let! dockerDiagnostics = sources.GetDockerDiagnosticsAsync()
+
+                return
+                    Exception(
+                        $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
+                        ex
+                    )
+            }
+
+        /// Runs one Grace.Server readiness wait and, when it fails, raises the failure that describeFailure builds from
+        /// the wait's error.
+        let waitWithReadinessDiagnosticsAsync (describeFailure: exn -> Task<exn>) (wait: unit -> Task<'T>) : Task<'T> =
+            task {
+                try
+                    return! wait ()
+                with
+                | ex ->
+                    let! failure = describeFailure ex
+                    return raise failure
+            }
+
         /// Gets required startup keys from the running test server.
         let getRequiredStartupKeys () =
             [
@@ -932,7 +1052,6 @@ module AspireTestHost =
         |> Option.defaultWith (fun () -> failwith $"Missing env var '{key}' for resource '{resourceName}'.")
 
     let private describeServiceBusEndpoint = FixtureDiagnostics.describeServiceBusEndpoint
-    let private redactStorageConnectionString = FixtureDiagnostics.redactStorageConnectionString
     let private redactCosmosConnectionString = FixtureDiagnostics.redactCosmosConnectionString
 
     /// Tries to resolve get conn value without failing the caller.
@@ -1112,30 +1231,7 @@ module AspireTestHost =
 
             failwith $"Missing required startup env var(s) for resource '{resourceName}': {missingText}. Env: {envDetails}"
 
-    /// Tries to resolve get latest log tail without failing the caller.
-    let private tryGetLatestLogTail (logDirectory: string) =
-        try
-            if Directory.Exists(logDirectory) then
-                let latest =
-                    Directory.EnumerateFiles(logDirectory, "*.log")
-                    |> Seq.sortByDescending (fun path -> File.GetLastWriteTimeUtc(path))
-                    |> Seq.tryHead
-
-                match latest with
-                | None -> None
-                | Some path ->
-                    let lines = File.ReadAllLines(path)
-
-                    let tail =
-                        lines
-                        |> Seq.skip (max 0 (lines.Length - 50))
-                        |> String.concat Environment.NewLine
-
-                    Some($"Latest Grace.Server log: {path}{Environment.NewLine}{tail}")
-            else
-                None
-        with
-        | _ -> None
+    let private tryGetLatestLogTail = FixtureDiagnostics.tryGetLatestLogTail
 
     /// Gets the namespace-scoped credential used only by hosted test runs.
     let private requireTestServiceBusConnectionString () =
@@ -1357,7 +1453,7 @@ module AspireTestHost =
         }
 
     /// Waits for for grace server HTTP ready to become observable in the test host.
-    let private waitForGraceServerHttpReadyAsync (client: HttpClient) (ct: CancellationToken) =
+    let internal waitForGraceServerHttpReadyAsync (client: HttpClient) (ct: CancellationToken) =
         task {
             let perRequestTimeout = getTimeout (TimeSpan.FromSeconds(10.0)) (TimeSpan.FromSeconds(20.0))
             let sw = Stopwatch.StartNew()
@@ -1556,35 +1652,8 @@ module AspireTestHost =
             if not (String.Equals(injectedDescriptionClearPreAppendTestGatePort, string descriptionClearPreAppendTestGatePort, StringComparison.Ordinal)) then
                 invalidOp "The Grace.Server test resource did not retain its generated description-clear test gate port."
 
-            match env
-                  |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-                with
-            | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"GraceLogDirectory: {value}")
-            | _ -> Console.WriteLine("GraceLogDirectory: <missing>")
-
-            match env
-                  |> Map.tryFind Constants.EnvironmentVariables.DebugEnvironment
-                with
-            | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"DebugEnvironment: {value}")
-            | _ -> Console.WriteLine("DebugEnvironment: <missing>")
-
-            match env
-                  |> Map.tryFind Constants.EnvironmentVariables.AzureStorageConnectionString
-                with
-            | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"AzureStorageConnectionString: {redactStorageConnectionString value}")
-            | _ -> Console.WriteLine("AzureStorageConnectionString: <missing>")
-
-            match env
-                  |> Map.tryFind Constants.EnvironmentVariables.AzureServiceBusConnectionString
-                with
-            | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"ServiceBusEndpoint: {describeServiceBusEndpoint value}")
-            | _ -> Console.WriteLine("ServiceBusEndpoint: <missing>")
-
-            match env
-                  |> Map.tryFind Constants.EnvironmentVariables.AzureCosmosDBConnectionString
-                with
-            | Some value when not (String.IsNullOrWhiteSpace value) -> Console.WriteLine($"AzureCosmosDBConnectionString: {redactCosmosConnectionString value}")
-            | _ -> Console.WriteLine("AzureCosmosDBConnectionString: <missing>")
+            for line in FixtureDiagnostics.describeStartupEnvironment env do
+                Console.WriteLine(line)
 
             requireStartupEnvironment graceServerResourceName env
 
@@ -1611,57 +1680,18 @@ module AspireTestHost =
             | ex ->
                 let details = describeResourceState notificationService graceServerResourceName
                 let! logLines = getResourceLogsAsync app graceServerResourceName
-                let envDetails = formatEnvDiagnostics env
+                raise (Exception(FixtureDiagnostics.formatStartupFailure details env logLines, ex))
 
-                let graceLogDetails =
+            /// Describes a readiness failure with Grace.Server's Aspire state and logs and this run's container diagnostics.
+            let describeHttpReadinessFailureAsync =
+                FixtureDiagnostics.describeHttpReadinessFailureAsync
+                    {
+                        DescribeState = fun () -> describeResourceState notificationService graceServerResourceName
+                        GetGraceServerLogsAsync = fun () -> getResourceLogsAsync app graceServerResourceName
+                        GetResourceLogSnapshotAsync = fun () -> getResourceLogSnapshotAsync app
+                        GetDockerDiagnosticsAsync = tryGetDockerDiagnosticsAsync
+                    }
                     env
-                    |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-                    |> Option.bind tryGetLatestLogTail
-                    |> Option.defaultValue "No Grace.Server log file captured."
-
-                let lastLines =
-                    logLines
-                    |> List.rev
-                    |> List.truncate 20
-                    |> List.rev
-                    |> String.concat Environment.NewLine
-
-                let logDetails =
-                    if String.IsNullOrWhiteSpace lastLines then
-                        "No grace-server logs captured."
-                    else
-                        $"Last grace-server logs:{Environment.NewLine}{lastLines}"
-
-                raise (
-                    Exception(
-                        $"Grace-server failed to start. {details}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{logDetails}{Environment.NewLine}{graceLogDetails}",
-                        ex
-                    )
-                )
-
-            /// Describes a readiness failure with Grace.Server's state, its logs, and this run's container diagnostics.
-            let describeHttpReadinessFailureAsync (ex: exn) =
-                task {
-                    let details = describeResourceState notificationService graceServerResourceName
-                    let! graceResourceLogs = getResourceLogsAsync app graceServerResourceName
-                    let graceResourceLogDetails = formatLogTail "Grace.Server resource logs" graceResourceLogs 50
-                    let envDetails = formatEnvDiagnostics env
-
-                    let graceFileLog =
-                        env
-                        |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-                        |> Option.bind tryGetLatestLogTail
-                        |> Option.defaultValue "No Grace.Server log file captured."
-
-                    let! aspireLogSnapshot = getResourceLogSnapshotAsync app
-                    let! dockerDiagnostics = tryGetDockerDiagnosticsAsync ()
-
-                    return
-                        Exception(
-                            $"Grace-server HTTP readiness failed. {details}{Environment.NewLine}Error: {ex.Message}{Environment.NewLine}Env: {envDetails}{Environment.NewLine}{graceResourceLogDetails}{Environment.NewLine}{graceFileLog}{Environment.NewLine}{aspireLogSnapshot}{Environment.NewLine}{dockerDiagnostics}",
-                            ex
-                        )
-                }
 
             // A test run's Grace.Server binds port 0 and records the address it bound; fixed ports use the Aspire endpoint.
             let! endpointUri =
@@ -1670,12 +1700,9 @@ module AspireTestHost =
                           |> Map.tryFind Constants.EnvironmentVariables.GraceListenAddressFile
                         with
                     | Some addressFile when not (String.IsNullOrWhiteSpace addressFile) ->
-                        try
-                            return! waitForGraceServerListenAddressAsync notificationService addressFile cts.Token
-                        with
-                        | ex ->
-                            let! failure = describeHttpReadinessFailureAsync ex
-                            return raise failure
+                        return!
+                            FixtureDiagnostics.waitWithReadinessDiagnosticsAsync describeHttpReadinessFailureAsync (fun () ->
+                                waitForGraceServerListenAddressAsync notificationService addressFile cts.Token)
                     | _ -> return app.GetEndpoint(graceServerResourceName, getEndpointName app graceServerResourceName)
                 }
 
@@ -1688,12 +1715,9 @@ module AspireTestHost =
             client.BaseAddress <- endpointUri
             client.Timeout <- getTimeout (TimeSpan.FromSeconds(100.0)) (TimeSpan.FromMinutes(5.0))
 
-            try
-                do! waitForGraceServerHttpReadyAsync client cts.Token
-            with
-            | ex ->
-                let! failure = describeHttpReadinessFailureAsync ex
-                raise failure
+            do!
+                FixtureDiagnostics.waitWithReadinessDiagnosticsAsync describeHttpReadinessFailureAsync (fun () ->
+                    waitForGraceServerHttpReadyAsync client cts.Token)
 
             /// Tries to resolve get conn value without failing the caller.
             let tryGetConnValue (prefix: string) (value: string) =

@@ -209,7 +209,7 @@ module Application =
         do
             ApplicationContext.setConfiguration configuration
 
-            ApplicationContext.configurePubSubSettings ()
+            ApplicationContext.loadPubSubSettings ()
             |> ApplicationContext.setPubSubSettings
 
         let notLoggedIn = RequestErrors.UNAUTHORIZED "Basic" "Some Realm" "You must be logged in."
