@@ -324,9 +324,15 @@ type PhysicalDeletionAspireTests() =
         }
 
     /// Writes one line naming the checks a case passed. Each test calls it as its last statement, so it is written
-    /// only when every assertion before it held; Validate's console otherwise lists only failed and skipped tests.
+    /// only when every assertion before it held; Validate's console otherwise lists only failed and skipped tests. Like
+    /// AspireTestHost's logProgress, it also writes to standard error, which the default console logger shows for a
+    /// passing test.
     let writeReceipt (scenario: string) (kind: string) (checks: string) =
-        TestContext.Progress.WriteLine($"Grace.Server.Tests progress: #1162 receipt {scenario} {kind}: {checks}")
+        let receipt = $"Grace.Server.Tests progress: #1162 receipt {scenario} {kind}: {checks}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
 
     /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all
     /// its events and still reads.
@@ -352,7 +358,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "undeleted-survives"
                 kind
-                "created 200; deleted 200; undeleted 200; one reminder found; one stored record before; reminder delivered Ok; stored event count unchanged after reload; get 200 same id not deleted"
+                "created 200; deleted 200; undeleted 200; one scheduled reminder found; one stored Created-event document before; reminder delivered Ok; stored event count unchanged after deactivation request; get 200 same id DeletedAt null"
         }
 
     /// Done when: delete, undelete, delete again, then deliver the first deletion's reminder. Nothing is erased; the
@@ -382,7 +388,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "replaced-deletion"
                 kind
-                "created 200; deleted 200; undeleted 200; deleted again 200; one reminder per deletion found; one stored record before; first reminder delivered Ok; stored event count unchanged after reload; second reminder delivered Ok; record erased after reload"
+                "created 200; deleted 200; undeleted 200; deleted again 200; one scheduled reminder per deletion found; one stored Created-event document before; first reminder delivered Ok; stored event count unchanged after deactivation request; second reminder delivered Ok; no stored Created-event document after deactivation request"
         }
 
     /// Done when: a reminder for a deletion that is still current still erases the state, as today.
@@ -407,5 +413,5 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "current-deletion"
                 kind
-                "created 200; deleted 200; one reminder found; one stored record with events before; reminder delivered Ok; record erased after reload"
+                "created 200; deleted 200; one scheduled reminder found; one stored Created-event document with events before; reminder delivered Ok; no stored Created-event document after deactivation request"
         }
