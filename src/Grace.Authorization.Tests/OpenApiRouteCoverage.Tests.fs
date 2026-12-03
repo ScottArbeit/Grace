@@ -15,6 +15,17 @@ type Route = { Method: string; Path: string }
 /// Contains tests covering classification group behavior.
 type ClassificationGroup = { Classification: string; Reason: string; TraceIds: string list; Routes: Route list }
 
+/// One branch route with real paired SHA-256/BLAKE3 lookup, and the bound DTO fields it never reads, each with why the
+/// exported schema treats it the way it does.
+type BranchHashLookupRoute =
+    {
+        Path: string
+        /// Unread bound fields deliberately left out of the route's new public request schema.
+        OmittedUnreadFields: Map<string, string>
+        /// Unread bound fields that an earlier export already published; kept for client compatibility with a not-read note.
+        ExportedLegacyUnreadFields: Map<string, string>
+    }
+
 /// Contains tests covering OpenAPI route coverage behavior.
 [<Parallelizable(ParallelScope.All)>]
 type OpenApiRouteCoverageTests() =
@@ -173,6 +184,26 @@ type OpenApiRouteCoverageTests() =
 
             Set.union inherited own
 
+    /// Returns the bundled text a schema declares for one of its own properties, or None when it declares none.
+    let bundledOwnPropertyText (lines: string array) (schemaName: string) (propertyName: string) =
+        bundledBlock lines $"    {schemaName}:"
+        |> Option.bind (fun block ->
+            block
+            |> Array.tryFindIndex (fun line ->
+                line = $"        {propertyName}:"
+                || line = $"            {propertyName}:")
+            |> Option.map (fun index ->
+                let indent =
+                    block[index].Length
+                    - block[index].TrimStart().Length
+
+                block[index + 1 ..]
+                |> Array.takeWhile (fun line ->
+                    String.IsNullOrWhiteSpace line
+                    || line.Length - line.TrimStart().Length > indent)
+                |> String.concat " "
+                |> fun text -> Regex.Replace(text, @"\s+", " ")))
+
     /// Reads the components.schemas name of the JSON request body a bundled path operation declares.
     let bundledRequestSchemaName (lines: string array) (path: string) =
         match bundledBlock lines $"  {path}:" with
@@ -218,19 +249,38 @@ type OpenApiRouteCoverageTests() =
         |> Set.ofArray
 
     /// Branch routes whose handlers read paired SHA-256/BLAKE3 locators (Branch.Server.fs GetVersion, ListContents,
-    /// GetRecursiveSize), with the bound fields each handler never reads and so must not export.
+    /// GetRecursiveSize). Every bound field a handler never reads is named here with the reason the export treats it so.
     let branchHashLookupRoutes =
+        let neverReadByListContents = "Branch.ListContents never reads it; ListContentsParameters is new in the export, so it does not advertise the knob."
+
+        let neverReadByRecursiveSize =
+            "Branch.GetRecursiveSize never reads it; GetBranchRecursiveSizeParameters is new in the export, so it does not advertise the knob."
+
         [
-            "/branch/getVersion", Set.empty
-            "/branch/listContents",
-            set [ "Pattern"
-                  "ShowDirectories"
-                  "ShowFiles" ]
-            "/branch/getRecursiveSize",
-            set [ "Pattern"
-                  "ShowDirectories"
-                  "ShowFiles"
-                  "ForceRecompute" ]
+            {
+                Path = "/branch/getVersion"
+                OmittedUnreadFields = Map.empty
+                ExportedLegacyUnreadFields =
+                    Map.ofList [ "IncludeDeleted",
+                                 "GetBranchVersionParameters already exported it and Branch.GetVersion never reads it; removing it would break generated client source." ]
+            }
+            {
+                Path = "/branch/listContents"
+                OmittedUnreadFields =
+                    Map.ofList [ "Pattern", neverReadByListContents
+                                 "ShowDirectories", neverReadByListContents
+                                 "ShowFiles", neverReadByListContents ]
+                ExportedLegacyUnreadFields = Map.empty
+            }
+            {
+                Path = "/branch/getRecursiveSize"
+                OmittedUnreadFields =
+                    Map.ofList [ "Pattern", neverReadByRecursiveSize
+                                 "ShowDirectories", neverReadByRecursiveSize
+                                 "ShowFiles", neverReadByRecursiveSize
+                                 "ForceRecompute", "Only Branch.ListContents honors ForceRecompute; Branch.GetRecursiveSize never reads it." ]
+                ExportedLegacyUnreadFields = Map.empty
+            }
         ]
 
     /// Parses startup routes.
@@ -381,7 +431,9 @@ type OpenApiRouteCoverageTests() =
             |> List.collect (fun group -> group.Routes)
             |> Set.ofList
 
-        for path, _ in branchHashLookupRoutes do
+        for lookupRoute in branchHashLookupRoutes do
+            let path = lookupRoute.Path
+
             Assert.That(openApiPaths().Contains path, Is.True, $"Main.OpenAPI.yaml must publish POST {path}.")
             Assert.That(nonPublicRoutes.Contains(route "POST" path), Is.False, $"POST {path} must not stay classified as non-public.")
 
@@ -405,8 +457,14 @@ type OpenApiRouteCoverageTests() =
             let lines = File.ReadAllLines(artifactPath)
             let artifact = Path.GetFileName artifactPath
 
-            for path, unreadFields in branchHashLookupRoutes do
+            for lookupRoute in branchHashLookupRoutes do
+                let path = lookupRoute.Path
                 let bound = boundPropertyNames boundTypes[path]
+
+                let describe (fields: Map<string, string>) =
+                    fields
+                    |> Seq.map (fun field -> $"{field.Key}: {field.Value}")
+                    |> String.concat "; "
 
                 match bundledRequestSchemaName lines path with
                 | None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
@@ -428,11 +486,36 @@ type OpenApiRouteCoverageTests() =
                         $"{artifact} {schemaName} exports fields POST {path} does not bind; a generated client would send ignored input."
                     )
 
+                    let omitted =
+                        lookupRoute.OmittedUnreadFields
+                        |> Map.keys
+                        |> Set.ofSeq
+
+                    let legacy =
+                        lookupRoute.ExportedLegacyUnreadFields
+                        |> Map.keys
+                        |> Set.ofSeq
+
                     Assert.That(
                         bound - exported,
-                        Is.EquivalentTo(unreadFields),
-                        $"{artifact} {schemaName} must export every field POST {path} reads, and only omit the fields it never reads."
+                        Is.EquivalentTo(omitted),
+                        $"{artifact} {schemaName} must export every field POST {path} binds except the deliberately omitted unread fields ({describe lookupRoute.OmittedUnreadFields})."
                     )
+
+                    Assert.That(Set.intersect omitted legacy, Is.Empty, $"POST {path} cannot both omit and keep the same unread field.")
+
+                    for KeyValue (field, reason) in lookupRoute.ExportedLegacyUnreadFields do
+                        Assert.That(bound, Does.Contain(field), $"POST {path} must still bind legacy field {field} ({reason}).")
+                        Assert.That(exported, Does.Contain(field), $"{artifact} {schemaName} must keep legacy field {field} ({reason}).")
+
+                        match bundledOwnPropertyText lines schemaName field with
+                        | None -> Assert.Fail($"{artifact} {schemaName} must declare legacy field {field} itself so it can carry a not-read note.")
+                        | Some propertyText ->
+                            Assert.That(
+                                propertyText,
+                                Does.Contain("does not read it"),
+                                $"{artifact} {schemaName}.{field} must say POST {path} does not read it ({reason})."
+                            )
 
     /// Verifies that ID-only branch routes keep their inherited SHA-256 field for client compatibility but gain no BLAKE3 locator.
     [<Test>]
@@ -459,6 +542,13 @@ type OpenApiRouteCoverageTests() =
                     let exported = bundledSchemaPropertyNames lines schemaName
 
                     Assert.That(exported, Does.Contain("Sha256Hash"), $"{artifact} {schemaName} must keep its inherited Sha256Hash for client compatibility.")
+
+                    let schemaText =
+                        bundledBlock lines $"    {schemaName}:"
+                        |> Option.map (fun block -> Regex.Replace(String.concat " " block, @"\s+", " "))
+                        |> Option.defaultValue String.Empty
+
+                    Assert.That(schemaText, Does.Contain("not read"), $"{artifact} {schemaName} must say POST {path} does not read its inherited Sha256Hash.")
 
                     Assert.That(
                         exported,
