@@ -1,5 +1,6 @@
 namespace Grace.Types.Tests
 
+open DiffPlex.DiffBuilder.Model
 open Grace.Shared
 open Grace.Types.Common
 open NodaTime
@@ -85,12 +86,14 @@ module OpenApiStructureWalker =
     /// Walks a JSON payload against the named component schema in a bundled OpenAPI document.
     let walk (root: YamlNode) (rootSchemaName: string) (payload: JsonElement) =
         let structural = List<string>()
-        let values = SortedSet<string>(StringComparer.Ordinal)
+        let values = List<string>()
 
         let rootSchema = YamlMappingNode()
         rootSchema.Add("$ref", $"{schemaPrefix}{rootSchemaName}")
 
-        let rec visit (location: string) (schemaName: string) (schemaNode: YamlNode) (json: JsonElement) =
+        /// Visits one payload value. `location` names the schema path for structural messages; `jsonPath` names the exact
+        /// payload position, so every value mismatch is recorded once per occurrence.
+        let rec visit (location: string) (jsonPath: string) (schemaName: string) (schemaNode: YamlNode) (json: JsonElement) =
             match resolve root 0 schemaName schemaNode with
             | Error message -> structural.Add($"{location}: {message}")
             | Ok (schema, owner) ->
@@ -115,9 +118,16 @@ module OpenApiStructureWalker =
                             structural.Add($"{location}: sends an object, but schema {owner} has type {shownType}")
                         else
                             for property in json.EnumerateObject() do
+                                let propertyPath =
+                                    if String.IsNullOrEmpty(jsonPath) then
+                                        property.Name
+                                    else
+                                        $"{jsonPath}.{property.Name}"
+
                                 match properties |> Option.bind (tryChild property.Name), additionalProperties with
-                                | Some propertySchema, _ -> visit $"{owner}.{property.Name}" owner propertySchema property.Value
-                                | None, Some (:? YamlMappingNode as valueSchema) -> visit $"{owner}[{property.Name}]" owner valueSchema property.Value
+                                | Some propertySchema, _ -> visit $"{owner}.{property.Name}" propertyPath owner propertySchema property.Value
+                                | None, Some (:? YamlMappingNode as valueSchema) ->
+                                    visit $"{owner}[{property.Name}]" propertyPath owner valueSchema property.Value
                                 | None, _ -> structural.Add($"{location}: sends property '{property.Name}', which schema {owner} does not declare")
 
                             match tryChild "required" schema with
@@ -125,15 +135,13 @@ module OpenApiStructureWalker =
                                 for requiredName in required.Children |> Seq.choose scalarText do
                                     match json.TryGetProperty(requiredName) with
                                     | true, _ -> ()
-                                    | _ ->
-                                        values.Add($"{owner}: omits required property '{requiredName}'")
-                                        |> ignore
+                                    | _ -> values.Add($"{jsonPath}: omits required property '{requiredName}' of schema {owner}")
                             | _ -> ()
                     | JsonValueKind.Array ->
                         match typeName, items with
                         | Some "array", Some itemSchema ->
-                            for element in json.EnumerateArray() do
-                                visit $"{location}[]" owner itemSchema element
+                            json.EnumerateArray()
+                            |> Seq.iteri (fun index element -> visit $"{location}[]" $"{jsonPath}[{index}]" owner itemSchema element)
                         | _ -> structural.Add($"{location}: sends an array, but schema {owner} has type {shownType}")
                     | _ ->
                         let kind = jsonKind json
@@ -155,8 +163,7 @@ module OpenApiStructureWalker =
                                 | Some expected -> expected = kind
 
                             if not compatible then
-                                values.Add($"{location}: sends {kind} {json.GetRawText()}, but schema {owner} has type {shownType}")
-                                |> ignore
+                                values.Add($"{jsonPath}: sends {kind} {json.GetRawText()}, but schema {owner} has type {shownType}")
                             else
                                 match tryChild "enum" schema with
                                 | Some (:? YamlSequenceNode as members) ->
@@ -174,11 +181,10 @@ module OpenApiStructureWalker =
                                     if not (memberTexts |> List.contains text) then
                                         let allowed = String.Join(", ", memberTexts)
 
-                                        values.Add($"{location}: sends {json.GetRawText()}, but schema {owner} allows [{allowed}]")
-                                        |> ignore
+                                        values.Add($"{jsonPath}: sends {json.GetRawText()}, but schema {owner} allows [{allowed}]")
                                 | _ -> ()
 
-        visit rootSchemaName rootSchemaName rootSchema payload
+        visit rootSchemaName String.Empty rootSchemaName rootSchema payload
         { Structural = List.ofSeq structural; Values = List.ofSeq values }
 
 /// Covers the Diff response contract in both checked-in OpenAPI exports, using a Diff produced by Grace's own diff code
@@ -195,8 +201,8 @@ type OpenApiDiffStructureTests() =
     let openApiPath fileName = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI", fileName))
 
     /// Builds a Diff response the way the server does: DiffPlex sections from Grace.Shared.Diff.diffTwoFiles, wrapped in
-    /// a GraceReturnValue and serialized with Constants.JsonSerializerOptions.
-    let serializedDiffResponse () =
+    /// a GraceReturnValue.
+    let diffResponse () : GraceReturnValue<Grace.Types.Diff.DiffDto> =
         let oldText = "alpha\nbeta\ngamma\ndelta\n"
         let newText = "alpha\nbeta changed\ngamma\ndelta\nepsilon\n"
 
@@ -243,29 +249,98 @@ type OpenApiDiffStructureTests() =
         let properties = Dictionary<string, obj>()
         properties["DirectoryVersionId1"] <- "33a4e36b-828f-4fae-9343-50b6560dc842"
 
-        let response: GraceReturnValue<Grace.Types.Diff.DiffDto> =
-            { ReturnValue = diffDto; EventTime = createdAt2; CorrelationId = "cli-20260604T181500Z-0001"; Properties = properties }
+        { ReturnValue = diffDto; EventTime = createdAt2; CorrelationId = "cli-20260604T181500Z-0001"; Properties = properties }
 
-        JsonSerializer.Serialize(response, Constants.JsonSerializerOptions)
+    /// Serializes a Diff response with the server's JSON options.
+    let serializedDiffResponse () = JsonSerializer.Serialize(diffResponse (), Constants.JsonSerializerOptions)
 
-    /// The value mismatches every current export inherits from main: response enums are camelCase while the schema
-    /// lists PascalCase members, ChangeType is written as a camelCase string while the schema says integer, and an
-    /// Unchanged DiffPiece omits Type and an Imaginary DiffPiece omits its null Text because the serializer skips
-    /// default values. They are outside the structural repair and are pinned here so a change to any of them is seen,
-    /// not silently absorbed.
-    let inheritedValueMismatches =
-        [
-            "DiffPiece.Type: sends string \"deleted\", but schema ChangeType has type integer"
-            "DiffPiece.Type: sends string \"imaginary\", but schema ChangeType has type integer"
-            "DiffPiece.Type: sends string \"inserted\", but schema ChangeType has type integer"
-            "DiffPiece.Type: sends string \"modified\", but schema ChangeType has type integer"
-            "DiffPiece: omits required property 'Text'"
-            "DiffPiece: omits required property 'Type'"
-            "FileSystemDifference.DifferenceType: sends \"add\", but schema DifferenceType allows [Add, Change, Delete]"
-            "FileSystemDifference.DifferenceType: sends \"change\", but schema DifferenceType allows [Add, Change, Delete]"
-            "FileSystemDifference.FileSystemEntryType: sends \"directory\", but schema FileSystemEntryType allows [Directory, File]"
-            "FileSystemDifference.FileSystemEntryType: sends \"file\", but schema FileSystemEntryType allows [Directory, File]"
-        ]
+    /// Lists, per payload occurrence, the value mismatches every current export inherits from unchanged main, derived from
+    /// the Diff objects themselves rather than from the walk:
+    /// - response enums are camelCase while the schema lists PascalCase members (DifferenceType, FileSystemEntryType);
+    /// - ChangeType is written as a camelCase string while the schema says integer;
+    /// - an Unchanged DiffPiece omits Type, because the serializer skips default values;
+    /// - an Imaginary DiffPiece with null Text omits Text, for the same reason.
+    /// They are outside the structural repair. Any other omission or mismatch, on any piece, is a test failure.
+    let inheritedValueMismatches (diff: Grace.Types.Diff.DiffDto) =
+        let findings = List<string>()
+
+        let camelCase (text: string) = $"{Char.ToLowerInvariant(text[0])}{text.Substring(1)}"
+
+        diff.Differences
+        |> Seq.iteri (fun index difference ->
+            let path = $"ReturnValue.Differences[{index}]"
+
+            let differenceType =
+                match difference.DifferenceType with
+                | DifferenceType.Add -> "Add"
+                | DifferenceType.Change -> "Change"
+                | DifferenceType.Delete -> "Delete"
+
+            let entryType =
+                match difference.FileSystemEntryType with
+                | FileSystemEntryType.Directory -> "Directory"
+                | FileSystemEntryType.File -> "File"
+
+            findings.Add($"{path}.DifferenceType: sends \"{camelCase differenceType}\", but schema DifferenceType allows [Add, Change, Delete]")
+            findings.Add($"{path}.FileSystemEntryType: sends \"{camelCase entryType}\", but schema FileSystemEntryType allows [Directory, File]"))
+
+        let rec addPiece (path: string) (piece: DiffPiece) =
+            if piece.Type = ChangeType.Unchanged then
+                findings.Add($"{path}: omits required property 'Type' of schema DiffPiece")
+            else
+                findings.Add($"{path}.Type: sends string \"{camelCase (string piece.Type)}\", but schema ChangeType has type integer")
+
+            if isNull piece.Text
+               && piece.Type = ChangeType.Imaginary then
+                findings.Add($"{path}: omits required property 'Text' of schema DiffPiece")
+
+            piece.SubPieces
+            |> Seq.iteri (fun index subPiece -> addPiece $"{path}.SubPieces[{index}]" subPiece)
+
+        diff.FileDiffs
+        |> Seq.iteri (fun fileIndex fileDiff ->
+            for name, sections in
+                [
+                    "InlineDiff", fileDiff.InlineDiff
+                    "SideBySideOld", fileDiff.SideBySideOld
+                    "SideBySideNew", fileDiff.SideBySideNew
+                ] do
+                sections
+                |> Seq.iteri (fun sectionIndex section ->
+                    section
+                    |> Array.iteri (fun pieceIndex piece -> addPiece $"ReturnValue.FileDiffs[{fileIndex}].{name}[{sectionIndex}][{pieceIndex}]" piece)))
+
+        findings |> Seq.sort |> List.ofSeq
+
+    /// Returns the walk's value mismatches that are not inherited, and the inherited ones the walk did not report.
+    let unexplainedValueMismatches (walked: string list) =
+        let expected =
+            inheritedValueMismatches (diffResponse ()).ReturnValue
+            |> Set.ofList
+
+        let actual = walked |> Set.ofList
+
+        Assert.That(walked.Length, Is.EqualTo(actual.Count), "A value mismatch was reported twice for the same payload path")
+        Set.difference actual expected |> Set.toList, Set.difference expected actual |> Set.toList
+
+    /// Finds the first SideBySideNew piece whose serialized Type is "modified", with its payload path.
+    let firstModifiedSideBySideNewPiece (payload: JsonNode) =
+        (payload
+         |> property "ReturnValue"
+         |> property "FileDiffs"
+         |> element 0
+         |> property "SideBySideNew")
+            .AsArray()
+        |> Seq.mapi (fun sectionIndex section -> sectionIndex, section.AsArray())
+        |> Seq.collect (fun (sectionIndex, pieces) ->
+            pieces
+            |> Seq.mapi (fun pieceIndex piece -> sectionIndex, pieceIndex, piece))
+        |> Seq.find (fun (_, _, piece) ->
+            let serializedType = piece["Type"]
+
+            not (isNull serializedType)
+            && serializedType.GetValue<string>() = "modified")
+        |> fun (sectionIndex, pieceIndex, piece) -> $"ReturnValue.FileDiffs[0].SideBySideNew[{sectionIndex}][{pieceIndex}]", piece.AsObject()
 
     /// Walks the serialized Diff response through one export's DiffReturnValue schema.
     let walkDiffResponse (exportFileName: string) (json: string) =
@@ -342,7 +417,78 @@ type OpenApiDiffStructureTests() =
         let result = walkDiffResponse exportFileName json
 
         Assert.That(result.Structural, Is.Empty, String.Join(Environment.NewLine, result.Structural))
-        Assert.That(result.Values, Is.EqualTo(inheritedValueMismatches), String.Join(Environment.NewLine, result.Values))
+
+        let unexpected, unreported = unexplainedValueMismatches result.Values
+        Assert.That(result.Values, Is.Not.Empty, "The walk reported none of the inherited value mismatches")
+
+        Assert.That(
+            unexpected,
+            Is.Empty,
+            "Not inherited from main:"
+            + Environment.NewLine
+            + String.Join(Environment.NewLine, unexpected)
+        )
+
+        Assert.That(
+            unreported,
+            Is.Empty,
+            "Inherited but not reported:"
+            + Environment.NewLine
+            + String.Join(Environment.NewLine, unreported)
+        )
+
+    /// Checks that a modified piece losing Text is reported on its own, even though Imaginary pieces already omit Text.
+    [<Test>]
+    member _.``a modified DiffPiece that omits Text is not absorbed by the inherited Imaginary omission``() =
+        let payload = JsonNode.Parse(serializedDiffResponse ())
+        let path, piece = firstModifiedSideBySideNewPiece payload
+        Assert.That(piece.Remove("Text"), Is.True)
+
+        let result = walkDiffResponse "Grace.OpenAPI.yaml" (payload.ToJsonString())
+        let unexpected, unreported = unexplainedValueMismatches result.Values
+
+        Assert.That(result.Structural, Is.Empty, String.Join(Environment.NewLine, result.Structural))
+
+        Assert.That(
+            unexpected,
+            Is.EqualTo(
+                [
+                    $"{path}: omits required property 'Text' of schema DiffPiece"
+                ]
+            )
+        )
+
+        Assert.That(unreported, Is.Empty, String.Join(Environment.NewLine, unreported))
+
+    /// Checks that a non-Unchanged piece losing Type is reported on its own, even though Unchanged pieces already omit Type.
+    [<Test>]
+    member _.``a modified DiffPiece that omits Type is not absorbed by the inherited Unchanged omission``() =
+        let payload = JsonNode.Parse(serializedDiffResponse ())
+        let path, piece = firstModifiedSideBySideNewPiece payload
+        Assert.That(piece.Remove("Type"), Is.True)
+
+        let result = walkDiffResponse "Grace.OpenAPI.yaml" (payload.ToJsonString())
+        let unexpected, unreported = unexplainedValueMismatches result.Values
+
+        Assert.That(result.Structural, Is.Empty, String.Join(Environment.NewLine, result.Structural))
+
+        Assert.That(
+            unexpected,
+            Is.EqualTo(
+                [
+                    $"{path}: omits required property 'Type' of schema DiffPiece"
+                ]
+            )
+        )
+
+        Assert.That(
+            unreported,
+            Is.EqualTo(
+                [
+                    $"{path}.Type: sends string \"modified\", but schema ChangeType has type integer"
+                ]
+            )
+        )
 
     /// Checks that each shared Diff reference names its intended component, and that the component exists.
     [<TestCase("Grace.OpenAPI.yaml")>]
