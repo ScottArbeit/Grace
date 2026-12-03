@@ -101,7 +101,16 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                 context.Request.Path.ToUriComponent()
                 + context.Request.QueryString.ToUriComponent()
 
-            use request = new HttpRequestMessage(HttpMethod(context.Request.Method), Uri(upstream, relative))
+            // The path goes upstream exactly as it arrived. Resolving it against the upstream instead would read a path
+            // like `//owner/Get` as a host name.
+            use request =
+                new HttpRequestMessage(
+                    HttpMethod(context.Request.Method),
+                    Uri(
+                        upstream.GetLeftPart(UriPartial.Authority)
+                        + relative
+                    )
+                )
 
             if context.Request.Method <> "GET"
                && context.Request.Method <> "HEAD" then
@@ -649,11 +658,11 @@ type CacheServerIntegrationTests() =
                                     "--repository-id"
                                     string repositoryId
                                     "--server-address"
-                                    string cliServer.BaseAddress
+                                    cliServer.Authority
                                 |]
                                 cacheArguments
 
-                        let! elapsed = requireGrace token (string cliServer.BaseAddress) workingDirectory arguments
+                        let! elapsed = requireGrace token cliServer.Authority workingDirectory arguments
                         let cliZipDownloads, cliZipBytes = zipReads cliObjectStorage
                         let cacheZipDownloads, cacheZipBytes = zipReads cacheObjectStorage
 
