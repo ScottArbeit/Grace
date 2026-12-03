@@ -207,19 +207,26 @@ type PhysicalDeletionTestKind<'TEvent> =
         ReminderState: CorrelationId -> ReminderState
     }
 
-/// Covers #1162's failed-write case through the real Owner, Organization and Repository actors. A logical delete
-/// schedules its reminder before writing LogicalDeleted. If that write fails, the activation still holds the unwritten
-/// event in memory, and a reminder that reached that activation would see a matching deletion and erase the record.
-/// Orleans sends a message to a new activation, which loads storage, once the current one has asked to deactivate, so
-/// the tests deliver the reminder the same way: to the same activation unless it retired, otherwise to a new one.
-[<NonParallelizable>]
-type PhysicalDeletionFailedWriteTests() =
+/// Runs #1162's failed-write cases through the real Owner, Organization and Repository actors, inside a child process of
+/// this test assembly (see Program.fs). Building those actors loads Grace.Actors' process-wide context, which reads
+/// Grace.Shared's Azure settings once per process, so it must not happen in the process that runs the other tests.
+module PhysicalDeletionActorChild =
 
-    let mutable originalLoggerFactory: Microsoft.Extensions.Logging.ILoggerFactory = null
+    /// The first argument that sends Program.main here.
+    [<Literal>]
+    let Command = "physical-deletion-actor"
 
-    let metadata correlationId = EventMetadata.New correlationId "test"
+    /// The scenario where the delete's LogicalDeleted write fails.
+    [<Literal>]
+    let FailedDeleteWrite = "failed-delete-write"
 
-    let owner: PhysicalDeletionTestKind<Owner.OwnerEvent> =
+    /// The scenario where the deletion is stored and current.
+    [<Literal>]
+    let StoredDelete = "stored-delete"
+
+    let private metadata correlationId = EventMetadata.New correlationId "test"
+
+    let private owner: PhysicalDeletionTestKind<Owner.OwnerEvent> =
         {
             Name = "owner"
             Create = fun state -> Grace.Actors.Owner.OwnerActor(state) :> Grain
@@ -228,7 +235,7 @@ type PhysicalDeletionFailedWriteTests() =
             ReminderState = fun correlationId -> ReminderState.OwnerPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
         }
 
-    let organization: PhysicalDeletionTestKind<Organization.OrganizationEvent> =
+    let private organization: PhysicalDeletionTestKind<Organization.OrganizationEvent> =
         {
             Name = "organization"
             Create = fun state -> Grace.Actors.Organization.OrganizationActor(state) :> Grain
@@ -237,7 +244,7 @@ type PhysicalDeletionFailedWriteTests() =
             ReminderState = fun correlationId -> ReminderState.OrganizationPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
         }
 
-    let repository: PhysicalDeletionTestKind<Repository.RepositoryEvent> =
+    let private repository: PhysicalDeletionTestKind<Repository.RepositoryEvent> =
         {
             Name = "repository"
             Create = fun state -> Grace.Actors.Repository.RepositoryActor(state, null) :> Grain
@@ -247,7 +254,7 @@ type PhysicalDeletionFailedWriteTests() =
         }
 
     /// Builds the actor over `state` with a real grain identity, and returns what records its deactivation requests.
-    let activate (kind: PhysicalDeletionTestKind<'TEvent>) (state: PhysicalDeletionTestState<'TEvent>) =
+    let private activate (kind: PhysicalDeletionTestKind<'TEvent>) (state: PhysicalDeletionTestState<'TEvent>) =
         let actor = kind.Create state
         let deactivations = PhysicalDeletionTestDeactivations()
         let grainId = GrainId.Create(GrainType.Create("grace-test"), GrainIdKeyExtensions.CreateGuidKey(Guid.NewGuid()))
@@ -276,7 +283,7 @@ type PhysicalDeletionFailedWriteTests() =
 
     /// Applies one event through the actor's own ApplyEvent, the step every command ends with. It is private to the
     /// actor, so the test reaches it by reflection instead of rebuilding the command path's Cosmos and Orleans calls.
-    let applyEventAsync (actor: Grain) (event: 'TEvent) =
+    let private applyEventAsync (actor: Grain) (event: 'TEvent) =
         let applyEvent =
             actor
                 .GetType()
@@ -289,8 +296,8 @@ type PhysicalDeletionFailedWriteTests() =
 
         applyEvent.Invoke(actor, [| box event |]) :?> Task
 
-    /// Delivers a physical-deletion reminder to the actor and requires it to answer Ok.
-    let deliverAsync (kind: PhysicalDeletionTestKind<'TEvent>) (actor: Grain) (deleteCorrelationId: CorrelationId) =
+    /// Delivers a physical-deletion reminder to the actor, and fails if the actor doesn't answer Ok.
+    let private deliverAsync (kind: PhysicalDeletionTestKind<'TEvent>) (actor: Grain) (deleteCorrelationId: CorrelationId) =
         task {
             let reminder =
                 { ReminderDto.Default with
@@ -300,17 +307,17 @@ type PhysicalDeletionFailedWriteTests() =
                     State = kind.ReminderState deleteCorrelationId
                 }
 
-            let! result =
-                (box actor :?> IGraceReminderWithGuidKey)
-                    .ReceiveReminderAsync reminder
-
-            match result with
+            match! (box actor :?> IGraceReminderWithGuidKey)
+                .ReceiveReminderAsync reminder
+                with
             | Ok () -> ()
-            | Error error -> Assert.Fail($"{kind.Name}: the reminder failed: {error.Error}")
+            | Error error -> failwith $"{kind.Name}: the reminder failed: {error.Error}"
         }
 
-    /// A delete whose LogicalDeleted write fails, then its reminder: nothing is erased, and storage is unchanged.
-    let assertFailedDeleteWriteErasesNothingAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
+    /// A delete whose LogicalDeleted write fails, then its reminder. Orleans sends a message to a new activation, which
+    /// loads storage, once the current one has asked to deactivate, so the reminder goes to the same activation unless
+    /// it retired, otherwise to a new one. Returns whether it retired, the clears, and whether storage kept its event.
+    let private failedDeleteWriteAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
         task {
             let state = PhysicalDeletionTestState<'TEvent>([ kind.Stored ], true)
             let actor, deactivations = activate kind state
@@ -318,19 +325,16 @@ type PhysicalDeletionFailedWriteTests() =
             do! applyEventAsync actor (kind.LogicalDeleted "delete")
 
             let retired = deactivations.Requests > 0
-
-            // Orleans delivers the next message to a new activation once this one has asked to deactivate.
             let receivingState = if retired then state.Reactivated() else state
             let receiver = if retired then fst (activate kind receivingState) else actor
 
             do! deliverAsync kind receiver "delete"
 
-            Assert.That(receivingState.ClearCount, Is.EqualTo 0, $"{kind.Name}: a deletion that was never stored must not erase. Retired: {retired}.")
-            Assert.That(receivingState.DurableEvents, Is.EqualTo [ kind.Stored ], $"{kind.Name}: storage keeps what it held.")
+            return retired, receivingState.ClearCount, (List.ofSeq receivingState.DurableEvents = [ kind.Stored ])
         }
 
-    /// A stored deletion's reminder still erases, so the failed-write tests can't pass because nothing ever erases.
-    let assertStoredDeleteErasesAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
+    /// A stored, current deletion's reminder, delivered to the live activation.
+    let private storedDeleteAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
         task {
             let state =
                 PhysicalDeletionTestState<'TEvent>(
@@ -341,73 +345,130 @@ type PhysicalDeletionFailedWriteTests() =
                     false
                 )
 
-            let actor, _ = activate kind state
+            let actor, deactivations = activate kind state
 
             do! deliverAsync kind actor "delete"
 
-            Assert.That(state.ClearCount, Is.EqualTo 1, $"{kind.Name}: a stored, current deletion's reminder erases.")
+            return deactivations.Requests > 0, state.ClearCount, state.DurableEvents.Count > 0
         }
 
-    /// Gives the actors a logger; Grace.Actors' context reads it when an actor is built.
-    [<OneTimeSetUp>]
-    member _.SetUp() =
-        originalLoggerFactory <- Grace.Actors.Context.loggerFactory
-        Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
+    /// Runs one scenario for one actor kind and prints its outcome on one line. Returns the process exit code.
+    let run (kindName: string) (scenario: string) =
+        try
+            Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
 
-    /// Restores the logger the setup replaced.
-    [<OneTimeTearDown>]
-    member _.TearDown() = Grace.Actors.Context.setLoggerFactory originalLoggerFactory
+            let pick (kind: PhysicalDeletionTestKind<'TEvent>) =
+                match scenario with
+                | FailedDeleteWrite -> failedDeleteWriteAsync kind
+                | StoredDelete -> storedDeleteAsync kind
+                | other -> failwith $"Unknown scenario {other}."
+
+            let outcome =
+                match kindName with
+                | "owner" -> pick owner
+                | "organization" -> pick organization
+                | "repository" -> pick repository
+                | other -> failwith $"Unknown actor kind {other}."
+
+            let retired, clears, durableKept = outcome.GetAwaiter().GetResult()
+            Console.WriteLine($"OUTCOME retired={retired} clears={clears} durableKept={durableKept}")
+            0
+        with
+        | ex ->
+            Console.WriteLine($"ERROR {ex}")
+            2
+
+/// Covers #1162's failed-write case through the real Owner, Organization and Repository actors. A logical delete
+/// schedules its reminder before writing LogicalDeleted. If that write fails, the activation still holds the unwritten
+/// event in memory, and a reminder that reached that activation would see a matching deletion and erase the record.
+/// Each case runs in its own child process with explicit local settings (PhysicalDeletionActorChild), so building the
+/// actors never fixes Grace.Shared's once-per-process Azure settings for the tests in this process.
+[<NonParallelizable>]
+type PhysicalDeletionFailedWriteTests() =
+
+    /// Runs one case in a child process of this test assembly and returns (retired, clears, durableKept).
+    let runChild (kind: string) (scenario: string) =
+        let startInfo = Diagnostics.ProcessStartInfo("dotnet")
+        startInfo.UseShellExecute <- false
+        startInfo.CreateNoWindow <- true
+        startInfo.RedirectStandardOutput <- true
+        startInfo.RedirectStandardError <- true
+
+        startInfo.ArgumentList.Add(
+            typeof<PhysicalDeletionFailedWriteTests>
+                .Assembly
+                .Location
+        )
+
+        startInfo.ArgumentList.Add(PhysicalDeletionActorChild.Command)
+        startInfo.ArgumentList.Add(kind)
+        startInfo.ArgumentList.Add(scenario)
+        // Explicit local settings: Grace.Actors' context builds a Blob client from them and never connects.
+        // UseDevelopmentStorage=true is Azurite's public value.
+        startInfo.Environment[
+            Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment
+        ] <- "Local"
+
+        startInfo.Environment[
+            Grace.Shared.Constants.EnvironmentVariables.AzureStorageConnectionString
+        ] <- "UseDevelopmentStorage=true"
+
+        use child = Diagnostics.Process.Start(startInfo)
+        let standardOutput = child.StandardOutput.ReadToEndAsync()
+        let standardError = child.StandardError.ReadToEndAsync()
+
+        if not (child.WaitForExit(TimeSpan.FromMinutes(2.0))) then
+            child.Kill(true)
+            Assert.Fail($"{kind} {scenario}: the child process did not finish.")
+
+        let output = standardOutput.Result
+        let errors = standardError.Result
+        Assert.That(child.ExitCode, Is.EqualTo 0, $"{kind} {scenario}: child exit code. Output: {output} Errors: {errors}")
+
+        let line =
+            output.Split('\n')
+            |> Array.map (fun line -> line.Trim())
+            |> Array.tryFind (fun line -> line.StartsWith("OUTCOME ", StringComparison.Ordinal))
+
+        match line with
+        | None ->
+            Assert.Fail($"{kind} {scenario}: no outcome. Output: {output}")
+            false, -1, false
+        | Some line ->
+            let values =
+                line.Substring("OUTCOME ".Length).Split(' ')
+                |> Array.map (fun pair ->
+                    let parts = pair.Split('=')
+                    parts[0], parts[1])
+                |> dict
+
+            Boolean.Parse values["retired"], Int32.Parse values["clears"], Boolean.Parse values["durableKept"]
+
+    /// A delete whose LogicalDeleted write fails, then its reminder: nothing is erased, and storage is unchanged.
+    let assertFailedDeleteWriteErasesNothing kind =
+        let retired, clears, durableKept = runChild kind PhysicalDeletionActorChild.FailedDeleteWrite
+        Assert.That(clears, Is.EqualTo 0, $"{kind}: a deletion that was never stored must not erase. Retired: {retired}.")
+        Assert.That(durableKept, Is.True, $"{kind}: storage keeps what it held.")
+
+    /// A stored deletion's reminder still erases, so the failed-write cases can't pass because nothing ever erases.
+    let assertStoredDeleteErases kind =
+        let _, clears, _ = runChild kind PhysicalDeletionActorChild.StoredDelete
+        Assert.That(clears, Is.EqualTo 1, $"{kind}: a stored, current deletion's reminder erases.")
 
     [<Test>]
-    member _.``an owner whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothingAsync owner
+    member _.``an owner whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "owner"
 
     [<Test>]
-    member _.``an organization whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothingAsync organization
+    member _.``an organization whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "organization"
 
     [<Test>]
-    member _.``a repository whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothingAsync repository
+    member _.``a repository whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "repository"
 
     [<Test>]
-    member _.``an owner's stored deletion is still erased by its reminder``() = assertStoredDeleteErasesAsync owner
+    member _.``an owner's stored deletion is still erased by its reminder``() = assertStoredDeleteErases "owner"
 
     [<Test>]
-    member _.``an organization's stored deletion is still erased by its reminder``() = assertStoredDeleteErasesAsync organization
+    member _.``an organization's stored deletion is still erased by its reminder``() = assertStoredDeleteErases "organization"
 
     [<Test>]
-    member _.``a repository's stored deletion is still erased by its reminder``() = assertStoredDeleteErasesAsync repository
-
-namespace global
-
-open Grace.Shared
-open NUnit.Framework
-open System
-
-/// Lets Grace.Actors' process-wide context load in this test process, whichever test reaches it first. The context
-/// builds a Blob client from Grace.Shared's Azure settings, which are read once per process, so they are supplied before
-/// any test runs: local debug mode and Azurite's public development-storage value, each only when the variable is unset.
-/// No test connects to storage. The physical-deletion actor tests (#1162) are the first unit tests to build Owner,
-/// Organization and Repository actors.
-[<SetUpFixture>]
-type GraceServerUnitTestsActorContextSetup() =
-
-    let settings =
-        [
-            Constants.EnvironmentVariables.DebugEnvironment, "Local"
-            Constants.EnvironmentVariables.AzureStorageConnectionString, "UseDevelopmentStorage=true"
-        ]
-
-    let mutable supplied: string list = []
-
-    /// Supplies each unset setting before any test in the assembly runs.
-    [<OneTimeSetUp>]
-    member _.SupplyActorContextSettings() =
-        for name, value in settings do
-            if String.IsNullOrEmpty(Environment.GetEnvironmentVariable name) then
-                Environment.SetEnvironmentVariable(name, value)
-                supplied <- name :: supplied
-
-    /// Removes only the settings this setup supplied.
-    [<OneTimeTearDown>]
-    member _.RemoveSuppliedSettings() =
-        for name in supplied do
-            Environment.SetEnvironmentVariable(name, null)
+    member _.``a repository's stored deletion is still erased by its reminder``() = assertStoredDeleteErases "repository"
