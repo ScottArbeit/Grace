@@ -7979,8 +7979,8 @@ components:
         - Class
         - ReferenceType
         - Manifest
-    DirectoryVersionApiDto:
-      description: Public directory version DTO returned by directory query endpoints.
+    BranchContentsDirectoryVersion:
+      description: One directory version returned by /branch/listContents, with the same fields as DirectoryVersionApiDto. DeletedAt is null while the directory version is active and an Instant string once it is logically deleted, which is what Grace serializes.
       type: object
       properties:
         DirectoryVersion:
@@ -7990,8 +7990,11 @@ components:
           format: int64
           example: 4096
         DeletedAt:
-          $ref: '#/components/schemas/Instant'
-          nullable: true
+          type:
+            - string
+            - 'null'
+          format: date-time
+          example: null
         DeleteReason:
           type: string
           example: ''
@@ -8005,7 +8008,7 @@ components:
         ReturnValue:
           type: array
           items:
-            $ref: '#/components/schemas/DirectoryVersionApiDto'
+            $ref: '#/components/schemas/BranchContentsDirectoryVersion'
         EventTime:
           $ref: '#/components/schemas/Instant'
         CorrelationId:
@@ -8180,6 +8183,25 @@ components:
         Properties:
           Path: /directory/saveDirectoryVersions
           RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+    DirectoryVersionApiDto:
+      description: Public directory version DTO returned by directory query endpoints.
+      type: object
+      properties:
+        DirectoryVersion:
+          $ref: '#/components/schemas/DirectoryVersion'
+        RecursiveSize:
+          type: integer
+          format: int64
+          example: 4096
+        DeletedAt:
+          $ref: '#/components/schemas/Instant'
+          nullable: true
+        DeleteReason:
+          type: string
+          example: ''
+        HashesValidated:
+          type: boolean
+          example: true
     DirectoryVersionReturnValue:
       description: Grace response envelope whose ReturnValue contains a directory version DTO.
       type: object

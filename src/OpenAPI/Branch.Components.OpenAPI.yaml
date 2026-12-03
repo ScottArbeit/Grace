@@ -1069,6 +1069,29 @@
           'parameter:IncludeDeleted': false
           BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
           Path: /branch/getVersion
+    BranchContentsDirectoryVersion:
+      description: >-
+        One directory version returned by /branch/listContents, with the same fields as DirectoryVersionApiDto. DeletedAt
+        is null while the directory version is active and an Instant string once it is logically deleted, which is what
+        Grace serializes.
+      type: object
+      properties:
+        DirectoryVersion:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryVersion'
+        RecursiveSize:
+          type: integer
+          format: int64
+          example: 4096
+        DeletedAt:
+          type: [string, 'null']
+          format: date-time
+          example: null
+        DeleteReason:
+          type: string
+          example: ''
+        HashesValidated:
+          type: boolean
+          example: true
     BranchContentsReturnValue:
       description: >-
         Grace response envelope whose ReturnValue lists the selected root directory version and every descendant
@@ -1078,7 +1101,7 @@
         ReturnValue:
           type: array
           items:
-            $ref: 'Directory.Components.OpenAPI.yaml#/DirectoryVersionApiDto'
+            $ref: '#/BranchContentsDirectoryVersion'
         EventTime:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         CorrelationId:

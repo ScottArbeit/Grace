@@ -231,8 +231,46 @@ type OpenApiRouteCoverageTests() =
             | None -> invalidOp $"Bundled OpenAPI is missing components.schemas.{schemaName}."
             | Some body -> schemaBodyPropertyNames lines body 6 (visited.Add schemaName)
 
-    /// Resolves the top-level JSON request properties a bundled path accepts, including inline request schemas.
-    let bundledPathRequestPropertyNames (lines: string array) (path: string) =
+    /// Follows a requestBody $ref chain through local components.requestBodies entries. A non-local pointer, an unresolved
+    /// entry, or a cycle throws, so a test never silently skips a request body.
+    let resolveRequestBody (lines: string array) (location: string) (body: string array) (bodyIndent: int) =
+        let pointerRegex = Regex(@"^(?<indent> *)\$ref: ['""]?(?<pointer>[^'""]+)['""]?\s*$")
+        let prefix = "#/components/requestBodies/"
+
+        let rec follow (current: string array) (currentIndent: int) (visited: Set<string>) =
+            let pointer =
+                current
+                |> Array.tryPick (fun line ->
+                    let matchItem = pointerRegex.Match(line)
+
+                    if matchItem.Success
+                       && matchItem.Groups["indent"].Value.Length = currentIndent then
+                        Some matchItem.Groups["pointer"].Value
+                    else
+                        None)
+
+            match pointer with
+            | None -> current
+            | Some pointer when not (pointer.StartsWith(prefix, StringComparison.Ordinal)) ->
+                invalidOp $"{location} requestBody $ref '{pointer}' is not a local components.requestBodies pointer."
+            | Some pointer ->
+                let name =
+                    pointer
+                        .Substring(prefix.Length)
+                        .Replace("~1", "/")
+                        .Replace("~0", "~")
+
+                if visited.Contains name then
+                    invalidOp $"{location} requestBody $ref chain has a cycle through '{name}'."
+
+                match bundledComponent lines "requestBodies" name with
+                | None -> invalidOp $"{location} requestBody $ref '{pointer}' does not resolve to a components.requestBodies entry."
+                | Some resolved -> follow resolved 6 (visited.Add name)
+
+        follow body bodyIndent Set.empty
+
+    /// Returns each resolved JSON request body a bundled path's operations declare.
+    let bundledPathRequestBodies (lines: string array) (path: string) =
         lines
         |> Array.tryFindIndex (fun line -> yamlKey line = Some(path, 2))
         |> Option.map (fun pathIndex ->
@@ -241,9 +279,15 @@ type OpenApiRouteCoverageTests() =
             pathLines
             |> Array.indexed
             |> Array.filter (fun (_, line) -> line.Trim() = "requestBody:")
-            |> Array.collect (fun (requestIndex, _) ->
-                let requestLines = childLines pathLines requestIndex
+            |> Array.map (fun (requestIndex, requestLine) ->
+                resolveRequestBody lines $"Bundled {path}" (childLines pathLines requestIndex) (indentOf requestLine + 2)))
 
+    /// Resolves the top-level JSON request properties a bundled path accepts, including inline and referenced request bodies.
+    let bundledPathRequestPropertyNames (lines: string array) (path: string) =
+        bundledPathRequestBodies lines path
+        |> Option.map (fun requestBodies ->
+            requestBodies
+            |> Array.collect (fun requestLines ->
                 requestLines
                 |> Array.indexed
                 |> Array.filter (fun (_, line) -> line.Trim() = "schema:")
@@ -357,6 +401,114 @@ type OpenApiRouteCoverageTests() =
         | JsonValueKind.Object -> types.Contains "object"
         | _ -> false
 
+    /// Reads a schema body's required property names (flow or block list).
+    let schemaRequired (body: string array) (baseIndent: int) =
+        body
+        |> Array.tryFindIndex (fun line -> yamlKey line = Some("required", baseIndent))
+        |> Option.map (fun index ->
+            let inlineValue =
+                body[index]
+                    .Trim()
+                    .Substring("required:".Length)
+                    .Trim()
+
+            if inlineValue = String.Empty then
+                childLines body index
+                |> Array.map (fun line -> line.Trim().TrimStart('-').Trim().Trim('\'', '"'))
+            else
+                inlineValue.Trim('[', ']').Split(',')
+                |> Array.map (fun value -> value.Trim().Trim('\'', '"')))
+        |> Option.defaultValue Array.empty
+
+    /// Returns each branch of an anyOf/oneOf/allOf list as its own schema body and indent.
+    let compositionBranches (body: string array) (keyword: string) (baseIndent: int) =
+        match childKeyBody body keyword baseIndent with
+        | None -> None
+        | Some (listLines, _) ->
+            listLines
+            |> Array.indexed
+            |> Array.filter (fun (_, line) ->
+                line.TrimStart().StartsWith("- ")
+                && indentOf line = baseIndent + 2)
+            |> Array.map (fun (index, line) ->
+                let dash = indentOf line
+
+                let itemLine =
+                    String(' ', dash + 2)
+                    + line.TrimStart().Substring(2)
+
+                Array.append [| itemLine |] (childLines listLines index), dash + 2)
+            |> Some
+
+    /// Lists every way a JSON value breaks a bundled schema body, for the keywords these responses use: $ref, type,
+    /// properties, required, additionalProperties, items, anyOf, oneOf, and allOf. Formats and patterns are not checked.
+    let rec schemaViolations (lines: string array) (body: string array) (baseIndent: int) (location: string) (element: JsonElement) : string list =
+        let resolvedBody, resolvedIndent = resolveSchemaBody lines body baseIndent
+        let types = schemaBodyTypes lines resolvedBody resolvedIndent
+
+        let typeViolations =
+            if types.IsEmpty || jsonValueConforms types element then
+                []
+            else
+                [
+                    $"{location} is {element.ValueKind}; the schema allows {types}"
+                ]
+
+        let compositionViolations =
+            [
+                match compositionBranches resolvedBody "allOf" resolvedIndent with
+                | Some branches ->
+                    for branchBody, branchIndent in branches do
+                        yield! schemaViolations lines branchBody branchIndent location element
+                | None -> ()
+
+                for keyword in [ "anyOf"; "oneOf" ] do
+                    match compositionBranches resolvedBody keyword resolvedIndent with
+                    | Some branches when
+                        branches
+                        |> Array.forall (fun (branchBody, branchIndent) -> not (List.isEmpty (schemaViolations lines branchBody branchIndent location element)))
+                        ->
+                        yield $"{location} matches no {keyword} branch"
+                    | _ -> ()
+            ]
+
+        let objectViolations =
+            if element.ValueKind <> JsonValueKind.Object then
+                []
+            else
+                let declared = childKeyBody resolvedBody "properties" resolvedIndent
+                let additional = childKeyBody resolvedBody "additionalProperties" resolvedIndent
+
+                [
+                    for name in schemaRequired resolvedBody resolvedIndent do
+                        if not (fst (element.TryGetProperty name)) then
+                            yield $"{location}.{name} is required but missing"
+
+                    for property in element.EnumerateObject() do
+                        let propertySchema =
+                            declared
+                            |> Option.bind (fun (propertiesBody, nameIndent) -> childKeyBody propertiesBody property.Name nameIndent)
+                            |> Option.orElse additional
+
+                        match propertySchema with
+                        | Some (propertyBody, propertyIndent) ->
+                            yield! schemaViolations lines propertyBody propertyIndent $"{location}.{property.Name}" property.Value
+                        | None -> ()
+                ]
+
+        let arrayViolations =
+            match element.ValueKind, childKeyBody resolvedBody "items" resolvedIndent with
+            | JsonValueKind.Array, Some (itemsBody, itemsIndent) ->
+                element.EnumerateArray()
+                |> Seq.indexed
+                |> Seq.collect (fun (index, item) -> schemaViolations lines itemsBody itemsIndent $"{location}[{index}]" item)
+                |> List.ofSeq
+            | _ -> []
+
+        typeViolations
+        @ compositionViolations
+          @ objectViolations @ arrayViolations
+
     /// Builds the success envelope Branch.Server.fs processQuery returns for a branch query, using Grace's own types,
     /// parameter echo, and serializer options.
     let serializeBranchQueryEnvelope (path: string) (parameters: 'Parameters) (returnValue: 'Result) =
@@ -373,14 +525,15 @@ type OpenApiRouteCoverageTests() =
 
     /// Reads the components.schemas name of the JSON request body a bundled path operation declares.
     let bundledRequestSchemaName (lines: string array) (path: string) =
-        lines
-        |> Array.tryFindIndex (fun line -> yamlKey line = Some(path, 2))
-        |> Option.bind (fun pathIndex ->
-            childLines lines pathIndex
-            |> Array.skipWhile (fun line -> line.Trim() <> "requestBody:")
-            |> Array.tryPick (fun line ->
-                let matchItem = schemaRefRegex.Match(line)
-                if matchItem.Success then Some matchItem.Groups["name"].Value else None))
+        bundledPathRequestBodies lines path
+        |> Option.bind (
+            Array.tryPick (fun requestLines ->
+                requestLines
+                |> Array.skipWhile (fun line -> line.Trim() <> "schema:")
+                |> Array.tryPick (fun line ->
+                    let matchItem = schemaRefRegex.Match(line)
+                    if matchItem.Success then Some matchItem.Groups["name"].Value else None))
+        )
 
     /// Maps each /branch route to the Grace.Shared parameter type Startup.Server.fs binds as its request metadata.
     let startupBranchRequestTypes () =
@@ -715,11 +868,14 @@ type OpenApiRouteCoverageTests() =
 
                     Assert.That(boundPropertyNames boundTypes[path], Does.Not.Contain("Blake3Hash"), $"POST {path} must not bind a BLAKE3 locator.")
 
-    /// Verifies that the exported 200 response of each hash lookup route accepts the envelope Grace serializes for it,
-    /// including the boolean and null parameter echoes in Properties and the numeric recursive size.
+    /// Verifies that the exported 200 response of each hash lookup route accepts, leaf by leaf, the envelope Grace
+    /// serializes for it: boolean and null parameter echoes in Properties, the numeric recursive size, and a non-empty
+    /// listContents result holding an active directory version (DeletedAt null) and a deleted one (DeletedAt Instant).
     [<Test>]
     member _.BranchHashLookupSuccessResponsesAcceptWhatGraceSerializes() =
         let branchId = "de7bf47d-23ae-4599-af68-68a317ea390d"
+        let sha256Hash = "805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243"
+        let blake3Hash = "9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d"
 
         let versionParameters =
             Grace.Shared.Parameters.Branch.GetBranchVersionParameters(
@@ -734,6 +890,42 @@ type OpenApiRouteCoverageTests() =
 
         let sizeParameters = Grace.Shared.Parameters.Branch.ListContentsParameters(BranchId = branchId, Sha256Hash = "805331a98813")
 
+        /// Builds a complete root directory version the way Grace stores one: ids, both hashes, a child, and one file.
+        let directoryVersion (directoryVersionId: string) =
+            let value =
+                Grace.Types.Common.DirectoryVersion(
+                    DirectoryVersionId = Guid.Parse(directoryVersionId),
+                    OwnerId = Guid.Parse("9dd5f81f-dc43-4839-9173-85d09394f30f"),
+                    OrganizationId = Guid.Parse("e35d64a9-b990-44f5-bf02-32ad7d15630c"),
+                    RepositoryId = Guid.Parse("ab6f35ef-6e01-440b-8f9b-c343a5272095"),
+                    RelativePath = Constants.RootDirectoryPath,
+                    Sha256Hash = sha256Hash,
+                    Blake3Hash = blake3Hash,
+                    Size = 12L,
+                    CreatedAt = NodaTime.Instant.FromUtc(2026, 6, 4, 18, 15),
+                    HashesValidated = true
+                )
+
+            value.Directories.Add(Guid.Parse("33a4e36b-828f-4fae-9343-50b6560dc842"))
+            value.Files.Add(Grace.Types.Common.FileVersion.CreateWithHashes "src/App.fs" sha256Hash blake3Hash String.Empty false 12L)
+            value
+
+        let activeItem =
+            { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+                DirectoryVersion = directoryVersion "1686fe2c-954c-4f7d-b630-8db88ffc5982"
+                RecursiveSize = 12L
+                HashesValidated = true
+            }
+
+        let deletedItem =
+            { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+                DirectoryVersion = directoryVersion "5b0c2a1e-7f3d-4f43-9d55-2f0c7a1e9b11"
+                RecursiveSize = 12L
+                DeletedAt = Some(NodaTime.Instant.FromUtc(2026, 6, 5, 9, 30))
+                DeleteReason = "Superseded by a newer save."
+                HashesValidated = true
+            }
+
         let envelopes =
             [
                 "/branch/getVersion",
@@ -745,15 +937,62 @@ type OpenApiRouteCoverageTests() =
                             Guid.Parse("1686fe2c-954c-4f7d-b630-8db88ffc5982")
                         ]
                     ))
-                "/branch/listContents",
-                serializeBranchQueryEnvelope
-                    "/branch/listContents"
-                    contentsParameters
-                    [|
-                        Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
-                    |]
+                "/branch/listContents", serializeBranchQueryEnvelope "/branch/listContents" contentsParameters [| activeItem; deletedItem |]
                 "/branch/getRecursiveSize", serializeBranchQueryEnvelope "/branch/getRecursiveSize" sizeParameters 4096L
             ]
+
+        // The samples must exercise the cases the schema has to accept, or a passing check proves nothing.
+        use version = JsonDocument.Parse(snd envelopes[0])
+        let versionProperties = version.RootElement.GetProperty("Properties")
+
+        Assert.That(
+            versionProperties
+                .GetProperty(
+                    "parameter:IncludeDeleted"
+                )
+                .ValueKind,
+            Is.EqualTo(JsonValueKind.False)
+        )
+
+        Assert.That(
+            versionProperties
+                .GetProperty(
+                    "parameter:Principal"
+                )
+                .ValueKind,
+            Is.EqualTo(JsonValueKind.Null)
+        )
+
+        use contents = JsonDocument.Parse(snd envelopes[1])
+        let items = contents.RootElement.GetProperty("ReturnValue")
+        Assert.That(items.GetArrayLength(), Is.EqualTo(2))
+        Assert.That(items[0].GetProperty("DeletedAt").ValueKind, Is.EqualTo(JsonValueKind.Null), "An active directory version serializes DeletedAt as null.")
+
+        Assert.That(
+            items[1].GetProperty("DeletedAt").ValueKind,
+            Is.EqualTo(JsonValueKind.String),
+            "A deleted directory version serializes DeletedAt as an Instant."
+        )
+
+        Assert.That(
+            items[0]
+                .GetProperty("DirectoryVersion")
+                .GetProperty("Files")
+                .GetArrayLength(),
+            Is.EqualTo(1)
+        )
+
+        use recursiveSize = JsonDocument.Parse(snd envelopes[2])
+
+        Assert.That(
+            recursiveSize
+                .RootElement
+                .GetProperty(
+                    "ReturnValue"
+                )
+                .ValueKind,
+            Is.EqualTo(JsonValueKind.Number)
+        )
 
         for artifactPath in
             [
@@ -771,89 +1010,17 @@ type OpenApiRouteCoverageTests() =
                 | None -> Assert.Fail($"{artifact} must declare a 200 response schema for POST {path}.")
                 | Some schemaBody ->
                     use document = JsonDocument.Parse(json)
-                    let root = document.RootElement
-                    let propertiesBody, fieldIndent = (childKeyBody schemaBody "properties" 6).Value
 
-                    for field in
-                        [
-                            "ReturnValue"
-                            "EventTime"
-                            "CorrelationId"
-                            "Properties"
-                        ] do
-                        match childKeyBody propertiesBody field fieldIndent with
-                        | None -> Assert.Fail($"{artifact} 200 response for POST {path} must declare {field}.")
-                        | Some (fieldBody, valueIndent) ->
-                            let value = root.GetProperty(field)
-                            let types = schemaBodyTypes lines fieldBody valueIndent
+                    // Inherited and outside #395: the shared FileVersion schema requires IsBinary, but Grace's serializer
+                    // omits false values (WhenWritingDefault), so every text file breaks it on every route that returns
+                    // files. It is tolerated here by name only; any other violation fails.
+                    let inheritedFileVersionOmission = Regex(@"\.DirectoryVersion\.Files\[\d+\]\.IsBinary is required but missing$")
 
-                            Assert.That(
-                                jsonValueConforms types value,
-                                Is.True,
-                                $"{artifact} POST {path} {field} is {value.ValueKind}; the schema allows {types}."
-                            )
+                    let violations =
+                        schemaViolations lines schemaBody 6 $"{artifact} POST {path}" document.RootElement
+                        |> List.filter (fun violation -> not (inheritedFileVersionOmission.IsMatch violation))
 
-                            if value.ValueKind = JsonValueKind.Array then
-                                let itemsBody, itemsIndent = (childKeyBody fieldBody "items" valueIndent).Value
-                                let itemTypes = schemaBodyTypes lines itemsBody itemsIndent
-
-                                for item in value.EnumerateArray() do
-                                    Assert.That(
-                                        jsonValueConforms itemTypes item,
-                                        Is.True,
-                                        $"{artifact} POST {path} {field} item is {item.ValueKind}; the schema allows {itemTypes}."
-                                    )
-
-                            if field = "Properties" then
-                                let resolvedBody, resolvedIndent = resolveSchemaBody lines fieldBody valueIndent
-
-                                match childKeyBody resolvedBody "additionalProperties" resolvedIndent with
-                                | None -> Assert.Fail($"{artifact} POST {path} Properties must declare its value types.")
-                                | Some (valuesBody, valuesIndent) ->
-                                    let valueTypes = schemaBodyTypes lines valuesBody valuesIndent
-
-                                    for property in value.EnumerateObject() do
-                                        Assert.That(
-                                            jsonValueConforms valueTypes property.Value,
-                                            Is.True,
-                                            $"{artifact} POST {path} Properties.{property.Name} is {property.Value.ValueKind}; the schema allows {valueTypes}."
-                                        )
-
-                                Assert.That(
-                                    value.EnumerateObject()
-                                    |> Seq.exists (fun property ->
-                                        property.Value.ValueKind = JsonValueKind.True
-                                        || property.Value.ValueKind = JsonValueKind.False),
-                                    Is.True,
-                                    $"POST {path} must echo at least one boolean parameter, or this check proves nothing."
-                                )
-
-            use recursiveSize = JsonDocument.Parse(snd envelopes[2])
-
-            Assert.That(
-                recursiveSize
-                    .RootElement
-                    .GetProperty(
-                        "ReturnValue"
-                    )
-                    .ValueKind,
-                Is.EqualTo(JsonValueKind.Number)
-            )
-
-            use version = JsonDocument.Parse(snd envelopes[0])
-
-            Assert.That(
-                version
-                    .RootElement
-                    .GetProperty(
-                        "Properties"
-                    )
-                    .GetProperty(
-                    "parameter:Principal"
-                )
-                    .ValueKind,
-                Is.EqualTo(JsonValueKind.Null)
-            )
+                    Assert.That(violations, Is.Empty, String.Join(Environment.NewLine, violations))
 
     /// Verifies that OpenAPI info version matches current api contract version.
     [<Test>]

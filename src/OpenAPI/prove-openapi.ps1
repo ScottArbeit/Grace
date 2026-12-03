@@ -1131,6 +1131,69 @@ function Get-BundledSchemaPropertyNames {
     return , ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal))
 }
 
+# Follows a requestBody $ref chain through local components.requestBodies entries. A non-local pointer, an unresolved
+# entry, or a cycle is a proof failure and returns $null, so the caller never silently skips the body.
+function Resolve-BundledRequestBody {
+    param(
+        [string[]] $BundleLines,
+        [string[]] $Body,
+        [int] $BodyIndent,
+        [string] $Location
+    )
+
+    $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $prefix = '#/components/requestBodies/'
+    while ($true) {
+        $pointer = $null
+        foreach ($line in $Body) {
+            $refMatch = [regex]::Match($line, "^(?<indent> *)\`$ref: ['""]?(?<pointer>[^'""]+)['""]?\s*$")
+            if ($refMatch.Success -and $refMatch.Groups['indent'].Value.Length -eq $BodyIndent) {
+                $pointer = $refMatch.Groups['pointer'].Value
+                break
+            }
+        }
+
+        if ($null -eq $pointer) {
+            return , $Body
+        }
+
+        if (-not $pointer.StartsWith($prefix, [StringComparison]::Ordinal)) {
+            Add-Failure "$Location requestBody `$ref '$pointer' is not a local components.requestBodies pointer."
+            return $null
+        }
+
+        $name = $pointer.Substring($prefix.Length).Replace('~1', '/').Replace('~0', '~')
+        if (-not $visited.Add($name)) {
+            Add-Failure "$Location requestBody `$ref chain has a cycle through '$name'."
+            return $null
+        }
+
+        $requestBodiesStart = [Array]::IndexOf($BundleLines, '  requestBodies:')
+        $resolvedIndex = -1
+        if ($requestBodiesStart -ge 0) {
+            for ($i = $requestBodiesStart + 1; $i -lt $BundleLines.Count; $i++) {
+                if ($BundleLines[$i] -match '^  \S|^\S') {
+                    break
+                }
+
+                $key = Get-YamlKey $BundleLines[$i]
+                if ($null -ne $key -and $key.Indent -eq 4 -and $key.Name -eq $name) {
+                    $resolvedIndex = $i
+                    break
+                }
+            }
+        }
+
+        if ($resolvedIndex -lt 0) {
+            Add-Failure "$Location requestBody `$ref '$pointer' does not resolve to a components.requestBodies entry."
+            return $null
+        }
+
+        $Body = Get-YamlChildLines $BundleLines $resolvedIndex
+        $BodyIndent = 6
+    }
+}
+
 # Lists each bundled path matching PathPattern with its operation count and the top-level JSON request properties it accepts.
 function Get-BundledPathRequestProperties {
     param(
@@ -1163,7 +1226,15 @@ function Get-BundledPathRequestProperties {
                 continue
             }
 
-            $requestLines = Get-YamlChildLines $pathLines $j
+            $requestLines = Resolve-BundledRequestBody `
+                $BundleLines `
+                (Get-YamlChildLines $pathLines $j) `
+                ((Get-YamlIndentLength $pathLines[$j]) + 2) `
+                "Bundled $($key.Name)"
+            if ($null -eq $requestLines) {
+                continue
+            }
+
             for ($k = 0; $k -lt $requestLines.Count; $k++) {
                 if ($requestLines[$k] -match '^\s+schema:\s*$') {
                     $schemaLines = Get-YamlChildLines $requestLines $k
@@ -1391,6 +1462,19 @@ function Test-OpenApiBranchHashLookupBundleShapes {
         [string] $propertiesBlock.Text -notmatch "(?m)^\s+additionalProperties:\s*$" -or
         [string] $propertiesBlock.Text -notmatch "(?m)^\s+type:\s*\[string,\s*boolean,\s*'null'\]\s*$") {
         Add-Failure "BranchLookupResponseProperties must allow string, boolean, and null values, which Grace's serializer emits."
+    }
+
+    # listContents items: an active directory version serializes DeletedAt as null, a deleted one as an Instant string.
+    $contentsBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchContentsReturnValue'
+    if ($null -eq $contentsBlock -or [string] $contentsBlock.Text -notmatch "(?s)items:\s*\`$ref:\s*'#/BranchContentsDirectoryVersion'") {
+        Add-Failure 'BranchContentsReturnValue items must use the branch-owned BranchContentsDirectoryVersion.'
+    }
+
+    $deletedAtBlock = Get-OpenApiSchemaPropertyBlock $branchComponentsText 'BranchContentsDirectoryVersion' 'DeletedAt'
+    $deletedAtText = if ($null -eq $deletedAtBlock) { '' } else { $deletedAtBlock.Lines -join "`n" }
+    if ($deletedAtText -notmatch "(?m)^\s+type:\s*\[string,\s*'null'\]\s*$" -or
+        $deletedAtText -match '(?m)^\s+(\$ref|nullable):') {
+        Add-Failure "BranchContentsDirectoryVersion.DeletedAt must be type [string, 'null'] without a `$ref or the nullable keyword."
     }
 
     Assert-TextContains `
