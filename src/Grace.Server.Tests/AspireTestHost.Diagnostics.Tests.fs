@@ -532,7 +532,7 @@ type TestRunIsolationTests() =
     /// Finds a small pool of port pairs below the dynamic port range and outside the hosted-run pool, whose ports no
     /// listener uses and no other process has claimed, so a test can lease from it without meeting a real run's lease.
     let freeTestPool () =
-        let pairCount = 3
+        let pairCount = 4
 
         let isUnused port =
             Program.IsPortFreeToBind port
@@ -556,17 +556,18 @@ type TestRunIsolationTests() =
     /// Reads the pool's pair `pair` as (silo, gateway).
     let pairOf (pool: Program.OrleansPortPool) pair = Some(pool.SiloPortBase + pair, pool.GatewayPortBase + pair)
 
-    /// Starts another process that claims a port number the way another test run's lease does, and returns once it
-    /// holds it.
-    let claimPortInAnotherProcess (port: int) =
+    /// Starts another process that claims port numbers the way another test run's lease does, and returns once it
+    /// holds them.
+    let claimPortsInAnotherProcess (ports: int list) =
         let startInfo = System.Diagnostics.ProcessStartInfo("pwsh")
         startInfo.ArgumentList.Add "-NoProfile"
         startInfo.ArgumentList.Add "-NonInteractive"
         startInfo.ArgumentList.Add "-Command"
 
         startInfo.ArgumentList.Add(
-            "$token = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp'); "
-            + $"$token.Bind([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, {port})); "
+            $"$tokens = foreach ($port in @({String.Join(',', ports)})) {{ "
+            + "$token = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp'); "
+            + "$token.Bind([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $port)); $token }; "
             + "[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null"
         )
 
@@ -1010,12 +1011,16 @@ type TestRunIsolationTests() =
             )
         }
 
-    /// A pair whose port another process has claimed, as another test run's lease does, isn't leased, nor is one this
-    /// process holds, and the pair is free once that process exits, even without releasing it, as when a run crashes.
+    /// A pair whose silo or gateway port another process has claimed, as another test run's lease does, isn't leased,
+    /// nor is one this process holds, and the pairs are free once that process exits, even without releasing them, as
+    /// when a run crashes.
     [<Test>]
     member _.APortPairAnotherProcessHoldsIsSkippedUntilThatProcessExits() =
         let pool = freeTestPool ()
-        let holder = claimPortInAnotherProcess pool.GatewayPortBase
+
+        let holder =
+            claimPortsInAnotherProcess [ pool.SiloPortBase
+                                         pool.GatewayPortBase + 1 ]
 
         try
             let whileHeld = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
@@ -1031,8 +1036,8 @@ type TestRunIsolationTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(heldPorts, Is.EqualTo(pairOf pool 1), "The pair another process holds is skipped.")
-                    Assert.That(besidePorts, Is.EqualTo(pairOf pool 2), "A pair this process holds is skipped too.")
+                    Assert.That(heldPorts, Is.EqualTo(pairOf pool 2), "Pairs with a silo or gateway port another process holds are skipped.")
+                    Assert.That(besidePorts, Is.EqualTo(pairOf pool 3), "A pair this process holds is skipped too.")
                     Assert.That(portsOf afterExit, Is.EqualTo(pairOf pool 0), "The pair is free once the process holding it exits."))
             )
         finally
