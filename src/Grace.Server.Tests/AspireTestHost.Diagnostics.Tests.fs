@@ -531,6 +531,8 @@ type TestRunIsolationTests() =
 
     /// Finds a small pool of port pairs below the dynamic port range and outside the hosted-run pool, whose ports no
     /// listener uses and no other process has claimed, so a test can lease from it without meeting a real run's lease.
+    /// Returns the pool and its guard: a claim on a port no pair uses, which keeps every other test process, such as
+    /// another worktree running these diagnostics at the same time, off the pool until the test disposes it.
     let freeTestPool () =
         let pairCount = 4
 
@@ -543,12 +545,25 @@ type TestRunIsolationTests() =
                     true)
 
         seq { 20000..100..28900 }
-        |> Seq.map (fun siloPortBase -> Program.OrleansPortPool(siloPortBase, siloPortBase + 50, pairCount))
-        |> Seq.find (fun pool ->
-            [ 0 .. pairCount - 1 ]
-            |> List.forall (fun pair ->
-                isUnused (pool.SiloPortBase + pair)
-                && isUnused (pool.GatewayPortBase + pair)))
+        |> Seq.pick (fun siloPortBase ->
+            // Claim the guard first, so no other test process checks or uses this pool until the guard is disposed.
+            match Program.TryClaimPortToken(siloPortBase + 99) with
+            | null -> None
+            | guard ->
+                let pool = Program.OrleansPortPool(siloPortBase, siloPortBase + 50, pairCount)
+
+                if [ 0 .. pairCount - 1 ]
+                   |> List.forall (fun pair ->
+                       isUnused (pool.SiloPortBase + pair)
+                       && isUnused (pool.GatewayPortBase + pair)) then
+                    TestContext.Out.WriteLine(
+                        $"Scratch pool: silo ports from {pool.SiloPortBase}, gateway ports from {pool.GatewayPortBase}, guard port {siloPortBase + 99}."
+                    )
+
+                    Some(pool, guard)
+                else
+                    guard.Dispose()
+                    None)
 
     /// Reads a lease as (silo, gateway), or None when no pair was free.
     let portsOf (lease: Program.OrleansPortLease) = if isNull (box lease) then None else Some(lease.SiloPort, lease.GatewayPort)
@@ -557,7 +572,8 @@ type TestRunIsolationTests() =
     let pairOf (pool: Program.OrleansPortPool) pair = Some(pool.SiloPortBase + pair, pool.GatewayPortBase + pair)
 
     /// Starts another process that claims port numbers the way another test run's lease does, and returns once it
-    /// holds them.
+    /// holds them all. If the process can't claim every port, or doesn't say it holds them within 30 seconds, this
+    /// stops it and fails.
     let claimPortsInAnotherProcess (ports: int list) =
         let startInfo = System.Diagnostics.ProcessStartInfo("pwsh")
         startInfo.ArgumentList.Add "-NoProfile"
@@ -565,17 +581,30 @@ type TestRunIsolationTests() =
         startInfo.ArgumentList.Add "-Command"
 
         startInfo.ArgumentList.Add(
-            $"$tokens = foreach ($port in @({String.Join(',', ports)})) {{ "
+            // A failed bind skips the rest of the try block, so 'held' is written only once every port is bound.
+            $"try {{ $tokens = foreach ($port in @({String.Join(',', ports)})) {{ "
             + "$token = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp'); "
             + "$token.Bind([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $port)); $token }; "
-            + "[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null"
+            + "[Console]::Out.WriteLine('held'); [Console]::Out.Flush() } catch { exit 3 }; "
+            + "[Console]::In.ReadLine() | Out-Null"
         )
 
         startInfo.RedirectStandardInput <- true
         startInfo.RedirectStandardOutput <- true
         startInfo.UseShellExecute <- false
         let holder = System.Diagnostics.Process.Start startInfo
-        Assert.That(holder.StandardOutput.ReadLine(), Is.EqualTo "held", "The other process must hold the port.")
+        let readiness = holder.StandardOutput.ReadLineAsync()
+
+        if
+            not (readiness.Wait(TimeSpan.FromSeconds 30.0))
+            || readiness.Result <> "held"
+        then
+            if not holder.HasExited then holder.Kill()
+            holder.WaitForExit(5000) |> ignore
+            let exitCode = if holder.HasExited then string holder.ExitCode else "none, still running"
+            holder.Dispose()
+            invalidOp $"The other process didn't claim ports %A{ports}; its exit code is {exitCode}."
+
         holder
 
     /// Listens on an IPv4 loopback port with SO_REUSEADDR, as an Orleans silo does.
@@ -1016,7 +1045,8 @@ type TestRunIsolationTests() =
     /// when a run crashes.
     [<Test>]
     member _.APortPairAnotherProcessHoldsIsSkippedUntilThatProcessExits() =
-        let pool = freeTestPool ()
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
 
         let holder =
             claimPortsInAnotherProcess [ pool.SiloPortBase
@@ -1051,7 +1081,8 @@ type TestRunIsolationTests() =
     [<Test>]
     member _.ALeaseSkipsPortsAnotherListenerUsesOrThisMachineWontBind() =
         Assume.That(System.Net.Sockets.Socket.OSSupportsIPv6, Is.True, "This machine has no IPv6.")
-        let pool = freeTestPool ()
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
         let siloSharer = listenWithReuseAddress pool.SiloPortBase
         let gatewaySharer = listenOnIPv6Only (pool.GatewayPortBase + 1)
         let reuseOnly = listenWithReuseAddress 0
@@ -1088,8 +1119,36 @@ type TestRunIsolationTests() =
     /// A port with no listener that this machine lets a process bind is free.
     [<Test>]
     member _.APortWithNoListenerIsFree() =
-        let pool = freeTestPool ()
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
         Assert.That(Program.IsPortFreeToBind pool.SiloPortBase, Is.True)
+
+    /// A scratch pool's guard keeps every other test process off the pool, so two test processes running these
+    /// diagnostics at once, such as two worktrees', never lease from the same pool. A second pool asked for while the
+    /// first is held is a different one.
+    [<Test>]
+    member _.ScratchPoolsHeldAtTheSameTimeAreDifferent() =
+        let first, firstGuard = freeTestPool ()
+        use _firstGuard = firstGuard
+        let second, secondGuard = freeTestPool ()
+        use _secondGuard = secondGuard
+        Assert.That(second.SiloPortBase, Is.Not.EqualTo first.SiloPortBase, "A held scratch pool isn't handed out again.")
+
+    /// Another process that can't claim every port it's asked to doesn't report that it holds them, so a test can't
+    /// mistake it for another run's lease. The first port is free and the second is taken, so the process gets as far
+    /// as one bind before it fails.
+    [<Test>]
+    member _.AnotherProcessThatCannotClaimEveryPortDoesNotReportHoldingThem() =
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+        use taken = Program.TryClaimPortToken pool.SiloPortBase
+        Assert.That(taken, Is.Not.Null, "This test must hold the port first.")
+
+        Assert.Throws<InvalidOperationException> (fun () ->
+            claimPortsInAnotherProcess [ pool.GatewayPortBase
+                                         pool.SiloPortBase ]
+            |> ignore)
+        |> ignore
 
     /// Grace.Server uses the Orleans ports a hosted test run sets, keeps Orleans' defaults when neither is set, and
     /// stops at startup when only one is set or a value isn't a usable port.
@@ -1197,7 +1256,8 @@ type TestRunIsolationTests() =
     member _.ASiloSetUpWithGraceServerPortsStopsWhenAnotherListenerSharesItsPort() =
         task {
             Assume.That(System.Net.Sockets.Socket.OSSupportsIPv6, Is.True, "This machine has no IPv6.")
-            let pool = freeTestPool ()
+            let pool, poolGuard = freeTestPool ()
+            use _poolGuard = poolGuard
 
             /// Starts a silo on the pair's ports with Grace.Server's port setup, then stops it, and returns the
             /// startup failure, if any.
