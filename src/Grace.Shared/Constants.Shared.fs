@@ -387,6 +387,16 @@ module Constants =
         [<Literal>]
         let OrleansServiceId = "grace__orleans__serviceid"
 
+        /// The environment variable that holds the port the Orleans silo listens on for other silos. Hosted test runs
+        /// set it with OrleansGatewayPort; without both, the silo uses Orleans' default.
+        [<Literal>]
+        let OrleansSiloPort = "grace__orleans__siloport"
+
+        /// The environment variable that holds the port the Orleans silo listens on for clients. Hosted test runs set it
+        /// with OrleansSiloPort; without both, the silo uses Orleans' default.
+        [<Literal>]
+        let OrleansGatewayPort = "grace__orleans__gatewayport"
+
         /// The environment variable that contains the Redis host name.
         [<Literal>]
         let RedisHost = "grace__redis__host"
