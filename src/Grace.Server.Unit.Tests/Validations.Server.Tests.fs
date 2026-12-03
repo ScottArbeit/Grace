@@ -424,8 +424,9 @@ type SaveDirectoryVersionsValidationMessage() =
             0L
 
     /// Sends one JSON request to a route path through a real DirectoryVersion handler and returns the status and the
-    /// GraceError's text, correlation ID, and recorded request path.
-    let invoke (scope: GraceIds) (path: string) (handler: Giraffe.Core.HttpHandler) (parameters: obj) =
+    /// GraceError's text, correlation ID, and recorded request path. The correlation ID is placed in HttpContext.Items
+    /// as CorrelationIdMiddleware does for a hosted request.
+    let invoke (scope: GraceIds) (correlationId: string) (path: string) (handler: Giraffe.Core.HttpHandler) (parameters: obj) =
         task {
             // ASP.NET Core sets the current activity in a hosted request; the shared result helpers expect one.
             use activity = new System.Diagnostics.Activity("save-directory-versions-validation-test")
@@ -445,6 +446,7 @@ type SaveDirectoryVersionsValidationMessage() =
                 let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
                 context.RequestServices <- services
                 context.Items[ nameof GraceIds ] <- scope
+                context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
                 context.Request.Method <- "POST"
                 context.Request.Path <- Microsoft.AspNetCore.Http.PathString(path)
                 context.Request.ContentType <- "application/json"
@@ -478,20 +480,25 @@ type SaveDirectoryVersionsValidationMessage() =
         }
 
     /// Sends a SaveDirectoryVersions request holding the given entries, in order.
-    let saveDirectoryVersions (scope: GraceIds) (directoryVersions: DirectoryVersion seq) =
+    let saveDirectoryVersions (scope: GraceIds) (correlationId: string) (directoryVersions: DirectoryVersion seq) =
         let parameters = Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
         parameters.OwnerId <- scope.OwnerIdString
         parameters.OrganizationId <- scope.OrganizationIdString
         parameters.RepositoryId <- scope.RepositoryIdString
-        parameters.CorrelationId <- generateCorrelationId ()
+        parameters.CorrelationId <- correlationId
         parameters.DirectoryVersions.AddRange(directoryVersions)
-        invoke scope "/directory/saveDirectoryVersions" Grace.Server.DirectoryVersion.SaveDirectoryVersions (box parameters)
+        invoke scope correlationId "/directory/saveDirectoryVersions" Grace.Server.DirectoryVersion.SaveDirectoryVersions (box parameters)
 
-    /// Asserts a 400 whose GraceError text is exactly the expected message, with a correlation ID and the request path.
-    let assertRejected (expectedPath: string) (expected: string) (statusCode: int, error: string, correlationId: string, path: string) =
+    /// Asserts a 400 whose GraceError text is exactly the expected message, carrying the request's correlation ID and path.
+    let assertRejected
+        (expectedCorrelationId: string)
+        (expectedPath: string)
+        (expected: string)
+        (statusCode: int, error: string, correlationId: string, path: string)
+        =
         Assert.That(statusCode, Is.EqualTo(400), error)
         Assert.That(error, Is.EqualTo(expected))
-        Assert.That(correlationId, Is.Not.Empty)
+        Assert.That(correlationId, Is.EqualTo(expectedCorrelationId))
         Assert.That(path, Is.EqualTo(expectedPath))
 
     /// Verifies that a rejected save names the first failing entry, by index and field, when a later entry also fails.
@@ -505,9 +512,12 @@ type SaveDirectoryVersionsValidationMessage() =
             let laterInvalidId = validDirectoryVersion scope "docs"
             laterInvalidId.DirectoryVersionId <- DirectoryVersionId.Empty
 
+            let correlationId = generateCorrelationId ()
+
             let! response =
                 saveDirectoryVersions
                     scope
+                    correlationId
                     [
                         valid
                         invalidSha256Hash
@@ -515,6 +525,7 @@ type SaveDirectoryVersionsValidationMessage() =
                     ]
 
             assertRejected
+                correlationId
                 "/directory/saveDirectoryVersions"
                 $"DirectoryVersions[1].Sha256Hash (RelativePath \".\", DirectoryVersionId {invalidSha256Hash.DirectoryVersionId}): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidSha256Hash}"
                 response
@@ -530,9 +541,11 @@ type SaveDirectoryVersionsValidationMessage() =
             entry.DirectoryVersionId <- DirectoryVersionId.Empty
             entry.Sha256Hash <- Sha256Hash "not-a-sha-256-hash"
 
-            let! response = saveDirectoryVersions scope [ entry ]
+            let correlationId = generateCorrelationId ()
+            let! response = saveDirectoryVersions scope correlationId [ entry ]
 
             assertRejected
+                correlationId
                 "/directory/saveDirectoryVersions"
                 $"DirectoryVersions[0].DirectoryVersionId (RelativePath \"docs/\\\"quoted\\\"\\nnext\", DirectoryVersionId {DirectoryVersionId.Empty}): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId}"
                 response
@@ -554,7 +567,11 @@ type SaveDirectoryVersionsValidationMessage() =
             parameters.DirectoryVersion <- directoryVersion
             parameters.CorrelationId <- generateCorrelationId ()
 
-            let! response = invoke scope "/directory/create" Grace.Server.DirectoryVersion.Create (box parameters)
+            let! response = invoke scope parameters.CorrelationId "/directory/create" Grace.Server.DirectoryVersion.Create (box parameters)
 
-            assertRejected "/directory/create" (DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId) response
+            assertRejected
+                parameters.CorrelationId
+                "/directory/create"
+                (DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId)
+                response
         }
