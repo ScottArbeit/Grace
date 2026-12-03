@@ -69,7 +69,7 @@ module ContainedGraceServer =
     type ChildOutcome =
         {
             ChildId: int
-            /// The child's start time as startTokenOf reads it, recorded while the child ran.
+            /// The child's start token in the form its recorder writes, read through the child's own Process.
             ChildStartToken: string
             ExitCode: int option
             /// The child had not exited, or its output streams had not ended, by the deadline.
@@ -81,7 +81,7 @@ module ContainedGraceServer =
             StdErr: string
             /// Both output streams were read to their end.
             StreamsComplete: bool
-            /// Recorded descendants the harness ended after checking their start times.
+            /// Recorded descendants the harness ended after checking their start tokens, each confirmed exited.
             TerminatedDescendants: int list
             /// Anything the harness could not confirm ended: a process, or an output stream still open.
             Residue: string list
@@ -474,30 +474,202 @@ module ContainedGraceServer =
         finally
             Environment.SetEnvironmentVariable("APPDATA", previous)
 
-    /// Reads a running process's start time in the form its own recorder writes: the creation file time on Windows,
-    /// and the start tick from /proc on Linux. It returns None once the process has exited or is not readable, so a
-    /// reused process ID never matches a recorded start time.
+    /// Reads a Linux process's start tick, field 22 of /proc/<id>/stat, which is what the Linux recorder writes.
+    let private linuxStartTick (processId: int) =
+        let stat = File.ReadAllText($"/proc/{processId}/stat")
+
+        (stat
+            .Substring(stat.LastIndexOf(')') + 2)
+            .Split(' '))[19]
+
+    /// One process the harness opened once by its ID and holds as that same OS process until it is released. Its start
+    /// token is read, its end requested, and its exit observed through this one identity, so a process that later
+    /// takes over the ID is never read, ended, or waited on in its place.
+    type OwnedProcess =
+        inherit IDisposable
+
+        /// The process ID the identity was opened from.
+        abstract ProcessId: int
+
+        /// The held process's start token in the form its recorder writes, or None once it has exited.
+        abstract StartToken: unit -> string option
+
+        /// Asks the held process to end. Only WaitForExit confirms that it did.
+        abstract RequestEnd: unit -> unit
+
+        /// Waits at most the given time for the held process to exit, and says whether it did.
+        abstract WaitForExit: TimeSpan -> bool
+
+    /// A Windows process held by the native handle its Process object opened when it was looked up. Once the handle is
+    /// cached, .NET runs HasExited, StartTime, Kill and WaitForExit against it instead of opening the ID again, and
+    /// Windows doesn't reuse a process ID while a handle to that process is open.
+    type private WindowsOwnedProcess(held: Process) =
+        interface OwnedProcess with
+            member _.ProcessId = held.Id
+
+            member _.StartToken() = if held.HasExited then None else Some(string (held.StartTime.ToFileTimeUtc()))
+
+            member _.RequestEnd() = held.Kill()
+            member _.WaitForExit(timeout) = held.WaitForExit(timeout)
+            member _.Dispose() = held.Dispose()
+
+    /// The Linux calls that hold a process by pidfd: pidfd_open(2) and pidfd_send_signal(2) through syscall(2), poll(2)
+    /// to observe the exit, and close(2). .NET's own Process API on Linux addresses a process by its ID only.
+    module private PidFd =
+
+        /// struct pollfd.
+        [<Struct; StructLayout(LayoutKind.Sequential)>]
+        type PollFd = { Fd: int; Events: int16; Revents: int16 }
+
+        [<DllImport("libc.so.6", EntryPoint = "syscall", SetLastError = true)>]
+        extern int64 syscall(int64 number, int64 first, int64 second, int64 third, int64 fourth)
+
+        [<DllImport("libc.so.6", EntryPoint = "poll", SetLastError = true)>]
+        extern int poll([<In; Out>] PollFd [] fds, unativeint count, int timeout)
+
+        [<DllImport("libc.so.6", EntryPoint = "close", SetLastError = true)>]
+        extern int close(int fd)
+
+        /// System call numbers, the same on every Linux architecture since these calls were added.
+        let pidfdOpen = 434L
+        let pidfdSendSignal = 424L
+        let noSuchProcess = 3
+        let interrupted = 4
+        let killSignal = 9L
+        let readable = 0x1s
+        let hungUp = 0x10s
+
+        /// Waits at most the given time for the process behind a pidfd to exit, and says whether it did. A pidfd
+        /// becomes readable when its process exits.
+        let waitForExit (fd: int) (timeout: TimeSpan) =
+            let clock = Stopwatch.StartNew()
+            let mutable exited = None
+
+            while exited.IsNone do
+                let remaining = Math.Max(0.0, (timeout - clock.Elapsed).TotalMilliseconds)
+
+                let fds =
+                    [|
+                        { Fd = fd; Events = readable; Revents = 0s }
+                    |]
+
+                let ready = poll (fds, unativeint 1, int remaining)
+
+                if ready > 0 then
+                    if fds[0].Revents &&& (readable ||| hungUp) <> 0s then
+                        exited <- Some true
+                    else
+                        invalidOp $"poll on pidfd {fd} returned events {fds[0].Revents}."
+                elif ready = 0 then
+                    exited <- Some false
+                else
+                    let error = Marshal.GetLastPInvokeError()
+
+                    if error <> interrupted then
+                        raise (Win32Exception(error, $"poll on pidfd {fd} failed."))
+
+            exited.Value
+
+    /// A Linux process held by a pidfd, which keeps naming the process it was opened for even after that process
+    /// exits and its ID passes to another.
+    type private LinuxOwnedProcess(processId: int, fd: int) =
+        let mutable released = false
+
+        interface OwnedProcess with
+            member _.ProcessId = processId
+
+            member _.StartToken() =
+                if PidFd.waitForExit fd TimeSpan.Zero then
+                    None
+                else
+                    let token =
+                        try
+                            Some(linuxStartTick processId)
+                        with
+                        | :? IOException
+                        | :? UnauthorizedAccessException -> None
+
+                    // /proc names whichever process has the ID now. That was the held process only if it is still
+                    // running after the read, since no other process can take its ID while it runs.
+                    if PidFd.waitForExit fd TimeSpan.Zero then None else token
+
+            member _.RequestEnd() =
+                if PidFd.syscall (PidFd.pidfdSendSignal, int64 fd, PidFd.killSignal, 0L, 0L) < 0L then
+                    let error = Marshal.GetLastPInvokeError()
+
+                    if error <> PidFd.noSuchProcess then
+                        raise (Win32Exception(error, $"pidfd_send_signal for process {processId} failed."))
+
+            member _.WaitForExit(timeout) = PidFd.waitForExit fd timeout
+
+            member _.Dispose() =
+                if not released then
+                    released <- true
+                    PidFd.close fd |> ignore
+
+    /// Opens the process with this ID as one held identity: a native process handle on Windows, a pidfd on Linux. It
+    /// returns None when no process has the ID, or when Windows won't open it for this user, so it isn't one these
+    /// tests started. Other OSes have no such identity here, so this refuses rather than fall back to the bare ID.
+    let openOwnedProcess (processId: int) : OwnedProcess option =
+        if OperatingSystem.IsWindows() then
+            let found =
+                try
+                    Some(Process.GetProcessById(processId))
+                with
+                | :? ArgumentException -> None
+
+            match found with
+            | None -> None
+            | Some held ->
+                try
+                    // Opens and caches the native handle. Every later call on held uses it, not the ID.
+                    held.SafeHandle |> ignore
+                    Some(new WindowsOwnedProcess(held) :> OwnedProcess)
+                with
+                | :? InvalidOperationException
+                | :? Win32Exception ->
+                    held.Dispose()
+                    None
+        elif OperatingSystem.IsLinux() then
+            let fd = PidFd.syscall (PidFd.pidfdOpen, int64 processId, 0L, 0L, 0L)
+
+            if fd >= 0L then
+                Some(new LinuxOwnedProcess(processId, int fd) :> OwnedProcess)
+            else
+                let error = Marshal.GetLastPInvokeError()
+
+                if error = PidFd.noSuchProcess then
+                    None
+                else
+                    raise (Win32Exception(error, $"pidfd_open for process {processId} failed."))
+        else
+            invalidOp "The contained harness can hold a process identity only on Windows and Linux."
+
+    /// Reads a running process's start token through a held identity, or None once it has exited or can't be opened.
+    /// It reads only; it never ends anything.
     let startTokenOf (processId: int) =
         try
-            use proc = Process.GetProcessById(processId)
-
-            if proc.HasExited then
-                None
-            elif OperatingSystem.IsWindows() then
-                Some(string (proc.StartTime.ToFileTimeUtc()))
-            else
-                let stat = File.ReadAllText($"/proc/{processId}/stat")
-
-                Some(
-                    (stat
-                        .Substring(stat.LastIndexOf(')') + 2)
-                        .Split(' '))[19]
-                )
+            match openOwnedProcess processId with
+            | Some opened ->
+                use held = opened
+                held.StartToken()
+            | None -> None
         with
-        | :? ArgumentException
         | :? InvalidOperationException
         | :? IOException
         | :? Win32Exception -> None
+
+    /// Reads the start token of a child this harness started, through the child's own Process: its creation time on
+    /// Windows, its /proc start tick on Linux.
+    let private childStartTokenOf (child: Process) =
+        try
+            if OperatingSystem.IsWindows() then string (child.StartTime.ToFileTimeUtc())
+            elif OperatingSystem.IsLinux() then linuxStartTick child.Id
+            else String.Empty
+        with
+        | :? InvalidOperationException
+        | :? IOException
+        | :? Win32Exception -> String.Empty
 
     /// Reads process records a helper wrote as "<process ID> <start token>", checking each record's path from the
     /// owned root first.
@@ -513,52 +685,57 @@ module ContainedGraceServer =
                     | _ -> ()
         ]
 
-    /// Ends a child that is still running, with the descendants .NET finds by parent process and start time, then
-    /// ends each recorded descendant whose start time still matches its record. It waits for each at most the time
-    /// left, records anything it could not end, and returns the descendants it ended.
-    let private endOwnedProcesses (child: Process) (recorded: (int * string) list) (timeLeft: unit -> TimeSpan) (residue: ResizeArray<string>) =
-        let terminated = ResizeArray<int>()
-
+    /// Ends a child this harness started that is still running. On Windows .NET also ends the descendants it finds by
+    /// parent process and start time, each through a handle it holds; on Linux .NET would find and signal them by ID
+    /// alone, so only the child is ended there. Whether the child exited is checked afterward, with everything else.
+    let private endChild (child: Process) (timeLeft: unit -> TimeSpan) (residue: ResizeArray<string>) =
         try
             if not child.HasExited then
-                child.Kill(entireProcessTree = true)
-
-                child.WaitForExit(int ((timeLeft ()).TotalMilliseconds))
-                |> ignore
+                child.Kill(entireProcessTree = OperatingSystem.IsWindows())
+                child.WaitForExit(timeLeft ()) |> ignore
         with
         | ex -> residue.Add($"Could not end child {child.Id}: {ex.Message}")
 
+    /// Ends each recorded process whose start token still matches its record. Each is opened once, and its token check,
+    /// end request and exit wait all go through that one held identity, which is then released. A process counts as
+    /// ended only once its exit is confirmed within the time left; anything else becomes residue. The runner and the
+    /// test watchdog both end recorded processes through this.
+    let endRecordedProcesses
+        (openOwned: int -> OwnedProcess option)
+        (recorded: (int * string) list)
+        (timeLeft: unit -> TimeSpan)
+        (residue: ResizeArray<string>)
+        =
+        let terminated = ResizeArray<int>()
+
         for processId, token in recorded do
-            match startTokenOf processId with
-            | Some current when current = token ->
-                try
-                    use descendant = Process.GetProcessById(processId)
-                    descendant.Kill(entireProcessTree = true)
+            try
+                match openOwned processId with
+                | None -> ()
+                | Some opened ->
+                    use held = opened
 
-                    descendant.WaitForExit(int ((timeLeft ()).TotalMilliseconds))
-                    |> ignore
+                    if held.StartToken() = Some token then
+                        let requestError =
+                            try
+                                held.RequestEnd()
+                                String.Empty
+                            with
+                            | ex -> $": {ex.Message}"
 
-                    terminated.Add(processId)
-                with
-                | ex -> residue.Add($"Could not end recorded descendant {processId}: {ex.Message}")
-            | _ -> ()
+                        if held.WaitForExit(timeLeft ()) then
+                            terminated.Add(processId)
+                        else
+                            residue.Add($"Recorded descendant {processId} did not exit after the end request{requestError}.")
+            with
+            | ex -> residue.Add($"Could not end recorded descendant {processId}: {ex.Message}")
 
         List.ofSeq terminated
 
-    /// Lists what is still running or open after cleanup, then releases this process's ends of any open output streams
-    /// so a pending read ends on its own instead of holding the caller.
-    let private collectResidue
-        (child: Process)
-        (stdOutTask: Task<string>)
-        (stdErrTask: Task<string>)
-        (recorded: (int * string) list)
-        (residue: ResizeArray<string>)
-        =
+    /// Lists the child if it is still running and each output stream still open, then releases this process's ends of
+    /// any open stream so a pending read ends on its own instead of holding the caller.
+    let private collectResidue (child: Process) (stdOutTask: Task<string>) (stdErrTask: Task<string>) (residue: ResizeArray<string>) =
         if not child.HasExited then residue.Add($"Child {child.Id} is still running.")
-
-        for processId, token in recorded do
-            if startTokenOf processId = Some token then
-                residue.Add($"Recorded descendant {processId} is still running.")
 
         if not stdOutTask.IsCompleted then
             residue.Add("stdout is still open.")
@@ -577,11 +754,18 @@ module ContainedGraceServer =
             | _ -> ()
 
     /// Runs a child process to its end, reading stdout and stderr together, within a deadline plus a cleanup budget.
-    /// The run ends normally once the child has exited and both streams have ended. Otherwise, at the deadline, it ends
-    /// the child's process tree and every descendant the child recorded through readOwnedDescendants whose start time
-    /// still matches, then waits at most the cleanup budget for the streams. Whatever it cannot confirm ended is
-    /// returned as residue; it never waits past deadline plus cleanup budget.
-    let runBounded (startInfo: ProcessStartInfo) (deadline: TimeSpan) (cleanup: TimeSpan) (readOwnedDescendants: unit -> (int * string) list) =
+    /// The run ends normally once the child has exited and both streams have ended. At the deadline it ends the child.
+    /// Either way, it then ends every descendant the child recorded through readOwnedDescendants whose start token
+    /// still matches, through identities from openOwned, and waits at most the rest of the cleanup budget for the
+    /// streams. Whatever it can't confirm ended or closed is returned as residue, whichever wait finished first; it
+    /// never waits past deadline plus cleanup budget.
+    let runBoundedWith
+        (openOwned: int -> OwnedProcess option)
+        (startInfo: ProcessStartInfo)
+        (deadline: TimeSpan)
+        (cleanup: TimeSpan)
+        (readOwnedDescendants: unit -> (int * string) list)
+        =
         task {
             let stopwatch = Stopwatch.StartNew()
             use child = new Process(StartInfo = startInfo)
@@ -589,10 +773,7 @@ module ContainedGraceServer =
             if not (child.Start()) then invalidOp $"'{startInfo.FileName}' did not start."
 
             let childId = child.Id
-
-            let childStartToken =
-                startTokenOf childId
-                |> Option.defaultValue String.Empty
+            let childStartToken = childStartTokenOf child
 
             if startInfo.RedirectStandardInput then child.StandardInput.Close()
 
@@ -613,25 +794,26 @@ module ContainedGraceServer =
             let deadlineReached = not (Object.ReferenceEquals(first, finished))
             let exitedBeforeDeadline = exitTask.IsCompleted
             let residue = ResizeArray<string>()
-            let mutable terminated = []
+            let cleanupClock = Stopwatch.StartNew()
+            let timeLeft () = max TimeSpan.Zero (cleanup - cleanupClock.Elapsed)
 
-            if deadlineReached then
-                let cleanupClock = Stopwatch.StartNew()
-                let timeLeft () = max TimeSpan.Zero (cleanup - cleanupClock.Elapsed)
+            let recorded =
+                try
+                    readOwnedDescendants ()
+                with
+                | ex ->
+                    residue.Add($"Could not read the recorded descendants: {ex.Message}")
+                    []
 
-                let recorded =
-                    try
-                        readOwnedDescendants ()
-                    with
-                    | ex ->
-                        residue.Add($"Could not read the recorded descendants: {ex.Message}")
-                        []
+            if deadlineReached then endChild child timeLeft residue
 
-                terminated <- endOwnedProcesses child recorded timeLeft residue
-                let! second = Task.WhenAny(finished, Task.Delay(timeLeft ()))
+            let terminated = endRecordedProcesses openOwned recorded timeLeft residue
 
-                if not (Object.ReferenceEquals(second, finished)) then
-                    collectResidue child stdOutTask stdErrTask recorded residue
+            if not finished.IsCompleted then
+                do! (Task.WhenAny(finished, Task.Delay(timeLeft ())) :> Task)
+
+            // Checked whichever wait finished first: a stream that closed doesn't show that a process exited.
+            collectResidue child stdOutTask stdErrTask residue
 
             // Observe the tasks a bounded failure leaves behind, so they never surface as unobserved exceptions.
             for pending in
@@ -663,6 +845,10 @@ module ContainedGraceServer =
                     Elapsed = stopwatch.Elapsed
                 }
         }
+
+    /// Runs a child with runBoundedWith, holding recorded descendants through openOwnedProcess.
+    let runBounded (startInfo: ProcessStartInfo) (deadline: TimeSpan) (cleanup: TimeSpan) (readOwnedDescendants: unit -> (int * string) list) =
+        runBoundedWith openOwnedProcess startInfo deadline cleanup readOwnedDescendants
 
     /// Builds a hidden child process with redirected input and output and exactly the given environment.
     let childStartInfo (fileName: string) (arguments: string list) (workingDirectory: string) (environment: (string * string) list) =
@@ -1211,17 +1397,26 @@ module ContainedHarnessHelpers =
     /// Holds a file open with no sharing, so any read of it fails with a sharing error rather than returning bytes.
     let lockExclusively (path: string) = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)
 
-    /// Fails before any helper starts unless the harness can check a helper's start time on this OS: Windows reads a
-    /// process's creation time and Linux its /proc start tick. Elsewhere, macOS included, a helper's ownership could
-    /// not be verified before ending it, so the helper tests fail here instead of starting one.
+    /// Fails before any helper starts unless the harness can hold a helper as one OS process identity, check its start
+    /// token, and end it through that identity on this OS: a process handle on Windows, a pidfd on Linux, which this
+    /// checks by opening one for the test process itself. Elsewhere, macOS included, the helper tests fail here instead
+    /// of starting a helper the harness could not verify and end.
     let requireVerifiableOwnership () =
-        if
-            not
-                (
-                    OperatingSystem.IsWindows()
-                    || OperatingSystem.IsLinux()
-                )
-        then
+        if OperatingSystem.IsLinux() then
+            let held =
+                try
+                    match ContainedGraceServer.openOwnedProcess Environment.ProcessId with
+                    | Some probe ->
+                        probe.Dispose()
+                        Ok()
+                    | None -> Error "pidfd_open found no process for this test process"
+                with
+                | ex -> Error ex.Message
+
+            match held with
+            | Ok () -> ()
+            | Error reason -> invalidOp $"This Linux host can't hold a process by pidfd ({reason}); no helper was started."
+        elif not (OperatingSystem.IsWindows()) then
             invalidOp "The contained harness can verify a helper process's ownership only on Windows and Linux; no helper was started."
 
     /// Writes the synthetic sleeper script. It records its own process ID and start time in the record file named by
@@ -1337,26 +1532,114 @@ module ContainedHarnessHelpers =
         else
             "/bin/sh", [ parent ]
 
-    /// Ends every recorded process whose start time still matches its record, for a test's own cleanup.
+    /// Ends every recorded process whose start token still matches its record, through the same held identities the
+    /// runner uses, within five seconds. It returns what it could not confirm ended.
+    let endRecordedUsing (openOwned: int -> ContainedGraceServer.OwnedProcess option) (recorded: (int * string) list) =
+        let residue = ResizeArray<string>()
+        let budget = TimeSpan.FromSeconds(5.0)
+        let clock = Stopwatch.StartNew()
+
+        ContainedGraceServer.endRecordedProcesses openOwned recorded (fun () -> max TimeSpan.Zero (budget - clock.Elapsed)) residue
+        |> ignore
+
+        List.ofSeq residue
+
+    /// Ends every recorded process whose start token still matches its record, for a test's own cleanup.
     let endRecorded (recorded: (int * string) list) =
-        for processId, token in recorded do
-            if ContainedGraceServer.startTokenOf processId = Some token then
-                try
-                    use owned = Process.GetProcessById(processId)
-                    owned.Kill(entireProcessTree = true)
-                    owned.WaitForExit(5000) |> ignore
-                with
-                | _ -> ()
+        endRecordedUsing ContainedGraceServer.openOwnedProcess recorded
+        |> ignore
 
     /// Awaits a harness run under an independent watchdog, so even a harness that never returns cannot hold the test.
-    /// When the watchdog fires, it ends the recorded processes and gives the run a short time to finish.
-    let awaitWithWatchdog (watchdog: TimeSpan) (readRecorded: unit -> (int * string) list) (run: Task<ContainedGraceServer.ChildOutcome>) =
+    /// When the watchdog fires, it ends the recorded processes through identities from openOwned, gives the run a short
+    /// time to finish, and reports any process it could not confirm ended.
+    let awaitWithWatchdogUsing
+        (openOwned: int -> ContainedGraceServer.OwnedProcess option)
+        (watchdog: TimeSpan)
+        (readRecorded: unit -> (int * string) list)
+        (run: Task<ContainedGraceServer.ChildOutcome>)
+        =
         if run.Wait(watchdog) then
             Ok run.Result
         else
-            endRecorded (readRecorded ())
+            let notEnded = endRecordedUsing openOwned (readRecorded ())
             run.Wait(TimeSpan.FromSeconds(10.0)) |> ignore
-            Error $"The harness did not return within the {watchdog.TotalSeconds:n0}-second watchdog."
+
+            let unconfirmed =
+                if notEnded.IsEmpty then
+                    String.Empty
+                else
+                    " Not confirmed ended: "
+                    + String.Join("; ", notEnded)
+
+            Error $"The harness did not return within the {watchdog.TotalSeconds:n0}-second watchdog.{unconfirmed}"
+
+    /// Awaits a harness run under an independent watchdog that ends recorded processes through openOwnedProcess.
+    let awaitWithWatchdog (watchdog: TimeSpan) (readRecorded: unit -> (int * string) list) (run: Task<ContainedGraceServer.ChildOutcome>) =
+        awaitWithWatchdogUsing ContainedGraceServer.openOwnedProcess watchdog readRecorded run
+
+/// A synthetic process identity for the harness's own regressions. It is never a real process and never reaches the
+/// OS: it reports the start token it was given, counts end requests, and exits on an end request only when told to.
+type internal SyntheticOwnedProcess(processId: int, token: string, exitsWhenEnded: bool, onEnd: unit -> unit) =
+    let mutable endRequests = 0
+    let mutable released = false
+
+    /// How many times the harness asked this identity to end.
+    member _.EndRequests = endRequests
+
+    /// Whether the harness released this identity.
+    member _.Released = released
+
+    interface ContainedGraceServer.OwnedProcess with
+        member _.ProcessId = processId
+
+        member _.StartToken() = if exitsWhenEnded && endRequests > 0 then None else Some token
+
+        member _.RequestEnd() =
+            endRequests <- endRequests + 1
+            onEnd ()
+
+        member _.WaitForExit(_) = exitsWhenEnded && endRequests > 0
+        member _.Dispose() = released <- true
+
+/// Synthetic identities and lookups for the cleanup regressions. None of them opens or ends a real process.
+module internal SyntheticCleanup =
+
+    /// A process ID no Windows or Linux process can have, so nothing here could ever name a real process.
+    let processId = Int32.MaxValue
+
+    /// The start token the synthetic records carry.
+    let recordedToken = "synthetic-recorded-start"
+
+    /// A lookup that hands out the identity it verifies on its first open of the ID, and a replacement with another
+    /// start token on any later open, the way a process that took over a reused ID would look. It records every open.
+    let reusedIdLookup (original: SyntheticOwnedProcess) (replacement: SyntheticOwnedProcess) =
+        let opens = ResizeArray<int>()
+
+        let lookup (requested: int) : ContainedGraceServer.OwnedProcess option =
+            opens.Add(requested)
+
+            if requested <> processId then None
+            elif opens.Count = 1 then Some(original :> ContainedGraceServer.OwnedProcess)
+            else Some(replacement :> ContainedGraceServer.OwnedProcess)
+
+        opens, lookup
+
+    /// The outcome a stalled run reports once the watchdog's cleanup lets it finish.
+    let stalledOutcome: ContainedGraceServer.ChildOutcome =
+        {
+            ChildId = 0
+            ChildStartToken = String.Empty
+            ExitCode = None
+            DeadlineReached = true
+            ExitedBeforeDeadline = false
+            Exited = false
+            StdOut = String.Empty
+            StdErr = String.Empty
+            StreamsComplete = false
+            TerminatedDescendants = []
+            Residue = []
+            Elapsed = TimeSpan.Zero
+        }
 
 /// Regressions for the contained harness itself: it must never read or copy through a link in a build tree, and it
 /// must return within its deadline plus cleanup budget with nothing owned left running, even when a child outlives
@@ -1576,3 +1859,146 @@ type ContainedHarnessTests() =
                     Assert.That(ContainedGraceServer.startTokenOf (fst recorded.Head), Is.Not.EqualTo(Some(snd recorded.Head)), "The descendant is gone.")
             finally
                 ContainedHarnessHelpers.endRecorded (readRecorded ()))
+
+    /// Verifies the runner ends a recorded process through the identity whose start token it checked, and never looks
+    /// the ID up again, so a process that took over the ID after the check is never opened or ended. The child is an
+    /// owned helper that outlives its deadline; the recorded process is synthetic.
+    [<Test>]
+    member _.RunnerEndsOnlyTheProcessIdentityItVerified() =
+        withOwnedRoot (fun root ->
+            let sleeper = ContainedHarnessHelpers.writeSleeper root
+            let record = ContainedGraceServer.under root "child-record.txt"
+            let fileName, arguments = ContainedHarnessHelpers.sleeperCommand sleeper record
+            let readChild = ContainedGraceServer.readRecordedProcesses root [ record ]
+            let original = new SyntheticOwnedProcess(SyntheticCleanup.processId, SyntheticCleanup.recordedToken, true, ignore)
+            let replacement = new SyntheticOwnedProcess(SyntheticCleanup.processId, "synthetic-replacement-start", true, ignore)
+            let opens, lookup = SyntheticCleanup.reusedIdLookup original replacement
+            let deadline = TimeSpan.FromSeconds(3.0)
+            let cleanup = TimeSpan.FromSeconds(10.0)
+
+            let run =
+                ContainedGraceServer.runBoundedWith
+                    lookup
+                    (ContainedGraceServer.childStartInfo fileName arguments root (ContainedHarnessHelpers.helperEnvironment root))
+                    deadline
+                    cleanup
+                    (fun () ->
+                        [
+                            SyntheticCleanup.processId, SyntheticCleanup.recordedToken
+                        ])
+
+            try
+                match ContainedHarnessHelpers.awaitWithWatchdog (TimeSpan.FromSeconds(30.0)) readChild run with
+                | Error problem -> Assert.Fail(problem)
+                | Ok outcome ->
+                    TestContext.Out.WriteLine($"Verified-identity run: {outcome}; opens {List.ofSeq opens}")
+                    Assert.That(replacement.EndRequests, Is.EqualTo(0), "The process that took over the ID was never ended.")
+                    Assert.That(List.ofSeq opens, Is.EqualTo([ SyntheticCleanup.processId ]), "The recorded ID was opened once.")
+                    Assert.That(original.EndRequests, Is.EqualTo(1), "The verified identity was asked to end.")
+                    Assert.That(original.Released, Is.True, "The verified identity was released.")
+                    Assert.That(outcome.TerminatedDescendants, Is.EqualTo([ SyntheticCleanup.processId ]))
+                    Assert.That(outcome.Residue, Is.Empty)
+                    Assert.That(outcome.Exited, Is.True, "The harness ended its own child.")
+                    Assert.That(outcome.StreamsComplete, Is.True)
+                    Assert.That(outcome.Elapsed, Is.LessThan(deadline + cleanup))
+            finally
+                ContainedHarnessHelpers.endRecorded (readChild ()))
+
+    /// Verifies the watchdog's fallback ends a recorded process through the identity whose start token it checked, and
+    /// never looks the ID up again. The stalled run and the recorded process are both synthetic; no process starts.
+    [<Test>]
+    member _.WatchdogEndsOnlyTheProcessIdentityItVerified() =
+        let stalled = TaskCompletionSource<ContainedGraceServer.ChildOutcome>()
+
+        let original =
+            new SyntheticOwnedProcess(
+                SyntheticCleanup.processId,
+                SyntheticCleanup.recordedToken,
+                true,
+                fun () ->
+                    stalled.TrySetResult(SyntheticCleanup.stalledOutcome)
+                    |> ignore
+            )
+
+        let replacement = new SyntheticOwnedProcess(SyntheticCleanup.processId, "synthetic-replacement-start", true, ignore)
+        let opens, lookup = SyntheticCleanup.reusedIdLookup original replacement
+        let clock = Stopwatch.StartNew()
+
+        let result =
+            ContainedHarnessHelpers.awaitWithWatchdogUsing
+                lookup
+                (TimeSpan.FromSeconds(1.0))
+                (fun () ->
+                    [
+                        SyntheticCleanup.processId, SyntheticCleanup.recordedToken
+                    ])
+                stalled.Task
+
+        TestContext.Out.WriteLine($"Watchdog result: {result}; opens {List.ofSeq opens}; elapsed {clock.Elapsed}")
+        Assert.That(replacement.EndRequests, Is.EqualTo(0), "The process that took over the ID was never ended.")
+        Assert.That(List.ofSeq opens, Is.EqualTo([ SyntheticCleanup.processId ]), "The recorded ID was opened once.")
+        Assert.That(original.EndRequests, Is.EqualTo(1), "The verified identity was asked to end.")
+        Assert.That(original.Released, Is.True, "The verified identity was released.")
+
+        match result with
+        | Ok _ -> Assert.Fail("The stalled run returned before the watchdog.")
+        | Error message ->
+            Assert.That(message, Does.StartWith("The harness did not return within the 1-second watchdog."))
+            Assert.That(message, Does.Not.Contain("Not confirmed ended"))
+
+    /// Verifies a recorded process that was asked to end but did not exit is reported as residue and not as ended, even
+    /// when the child exits and both output streams finish within the cleanup budget, and that the run still returns
+    /// within its deadline plus cleanup budget. The child is an owned helper; the recorded process is synthetic.
+    [<Test>]
+    member _.RunnerReportsARecordedProcessThatDidNotExitAfterItsEndRequest() =
+        withOwnedRoot (fun root ->
+            let sleeper = ContainedHarnessHelpers.writeSleeper root
+            let record = ContainedGraceServer.under root "child-record.txt"
+            let fileName, arguments = ContainedHarnessHelpers.sleeperCommand sleeper record
+            let readChild = ContainedGraceServer.readRecordedProcesses root [ record ]
+            let stuck = new SyntheticOwnedProcess(SyntheticCleanup.processId, SyntheticCleanup.recordedToken, false, ignore)
+
+            let lookup (requested: int) =
+                if requested = SyntheticCleanup.processId then
+                    Some(stuck :> ContainedGraceServer.OwnedProcess)
+                else
+                    None
+
+            let deadline = TimeSpan.FromSeconds(3.0)
+            let cleanup = TimeSpan.FromSeconds(10.0)
+
+            let run =
+                ContainedGraceServer.runBoundedWith
+                    lookup
+                    (ContainedGraceServer.childStartInfo fileName arguments root (ContainedHarnessHelpers.helperEnvironment root))
+                    deadline
+                    cleanup
+                    (fun () ->
+                        [
+                            SyntheticCleanup.processId, SyntheticCleanup.recordedToken
+                        ])
+
+            try
+                match ContainedHarnessHelpers.awaitWithWatchdog (TimeSpan.FromSeconds(30.0)) readChild run with
+                | Error problem -> Assert.Fail(problem)
+                | Ok outcome ->
+                    TestContext.Out.WriteLine($"Unconfirmed-exit run: {outcome}")
+                    Assert.That(stuck.EndRequests, Is.EqualTo(1), "The recorded process was asked to end.")
+                    Assert.That(outcome.TerminatedDescendants, Is.Empty, "An end request alone is not a confirmed exit.")
+
+                    Assert.That(
+                        outcome.Residue,
+                        Is.EqualTo(
+                            [
+                                $"Recorded descendant {SyntheticCleanup.processId} did not exit after the end request."
+                            ]
+                        ),
+                        "The recorded process that did not exit is reported."
+                    )
+
+                    Assert.That(outcome.Exited, Is.True, "The harness ended its own child.")
+                    Assert.That(outcome.StreamsComplete, Is.True, "Both output streams finished.")
+                    Assert.That(outcome.DeadlineReached, Is.True)
+                    Assert.That(outcome.Elapsed, Is.LessThan(deadline + cleanup))
+            finally
+                ContainedHarnessHelpers.endRecorded (readChild ()))
