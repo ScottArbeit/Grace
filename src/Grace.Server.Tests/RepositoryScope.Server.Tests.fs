@@ -211,6 +211,28 @@ type RepositoryScopeAspireTests() =
             do! assertRepositoryReadsAsync repositoryId None
         }
 
+    /// Lists the run's live silos from its Orleans membership table as (silo port, gateway port), the address a client
+    /// of the run's cluster connects to.
+    let advertisedOrleansPortsAsync (state: TestHostState) =
+        task {
+            let! connectionString, clusterId, _ = AspireTestHost.getOrleansClientConfigurationAsync state
+
+            let table =
+                Azure
+                    .Data
+                    .Tables
+                    .TableServiceClient(connectionString)
+                    .GetTableClient("OrleansSiloInstances")
+
+            let rows =
+                table.Query<Azure.Data.Tables.TableEntity>(filter = $"PartitionKey eq '{clusterId}'")
+                |> Seq.filter (fun row -> string row["Status"] = "Active")
+                |> Seq.map (fun row -> int (string row["Port"]), int (string row["ProxyPort"]))
+                |> Seq.toList
+
+            return clusterId, rows
+        }
+
     /// Creates the second organization once for every test in this fixture.
     [<OneTimeSetUp>]
     member _.CreateOtherOrganization() =
@@ -358,6 +380,26 @@ type RepositoryScopeAspireTests() =
             use otherAdminClient = new HttpClient(BaseAddress = Client.BaseAddress)
             otherAdminClient.DefaultRequestHeaders.Add("x-grace-user-id", otherAdmin)
             do! assertAnswersLikeMissingAsync otherAdminClient repositoryId "another organization's admin, grain loaded"
+        }
+
+    /// Done when (#1154): the run's silo listens on the silo and gateway ports in Grace.Server's launch settings, which
+    /// a hosted run leases for itself instead of Orleans' defaults that every other local silo uses, and its membership
+    /// row advertises them, so a run that overlaps another reaches only its own silo. A GRACE_TEST_FIXED_PORTS run sets
+    /// no ports, so its silo advertises Orleans' defaults.
+    [<Test>]
+    member _.``the run's silo advertises the Orleans ports in its launch settings``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! launchSettings = Grace.Server.TestDiagnostics.OrleansPortExpectations.graceServerOrleansPortSettingsAsync state.App
+            let expected = Grace.Server.TestDiagnostics.OrleansPortExpectations.expectedOrleansPorts launchSettings
+            let! clusterId, advertised = advertisedOrleansPortsAsync state
+
+            TestContext.Progress.WriteLine(
+                $"""Orleans cluster {clusterId}: launch settings {launchSettings}; expected (silo, gateway) {expected}; advertised [{String.Join(", ", advertised)}]"""
+            )
+
+            Assert.That(advertised, Is.Not.Empty, "The run's silo must have a live membership row.")
+            Assert.That(advertised, Is.All.EqualTo expected, "Every live silo of the run advertises the ports in its launch settings.")
         }
 
     /// Done when: listing an organization's repositories returns exactly that organization's repositories.
