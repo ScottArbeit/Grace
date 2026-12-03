@@ -1392,11 +1392,16 @@ type ManifestContributionAccountingServerTests() =
     /// leaves the head of the due queue, and never waits on a grain that waits on it. The cases cover two reminders for
     /// one DirectoryVersion delivered overlapping in both orders (a leftover successor from the earlier retry chain is
     /// such a reminder), a lost deferral reply, a lost deferral write, a deletion whose reply is lost (on a fresh
-    /// activation or the deleting one), and a batch of one in which an unrelated reminder still runs. After one slot
-    /// drains, the count drops exactly once and nothing is left due.
+    /// activation or the deleting one), and a batch of one in which an unrelated reminder still runs. Reminder storage
+    /// enforces `If-Match` as Cosmos does. A lost deferral reply on the same reminder activation leaves its ETag stale, so
+    /// the activation reloads before its next write or clear; when those reloads fail, it writes and clears nothing until
+    /// one succeeds. After one slot drains, the count drops exactly once, no write or clear used a stale ETag, and nothing
+    /// is left due.
     [<TestCase("overlap-original-first")>]
     [<TestCase("overlap-leftover-first")>]
     [<TestCase("lost-deferral-reply")>]
+    [<TestCase("lost-deferral-reply-to-the-deferring-activation")>]
+    [<TestCase("lost-deferral-reply-and-failed-reloads")>]
     [<TestCase("lost-deferral-write")>]
     [<TestCase("lost-deletion-reply")>]
     [<TestCase("lost-deletion-reply-to-the-deleting-activation")>]
@@ -1537,6 +1542,14 @@ type ManifestContributionAccountingServerTests() =
             let lastWrite = Dictionary<ReminderId, int64>()
             let writeSequence = ref 0L
             let loseDeferral = ref true
+            let reuseReminderActivations = case.StartsWith "lost-deferral-reply-" // Same activation keeps its ETag.
+            let failingReloads = case = "lost-deferral-reply-and-failed-reloads"
+
+            // The deferral whose reply is lost: the first, or the second when the reloads that follow fail.
+            let lostDeferral = if failingReloads then 2 else 1
+            let deferralCommits = ref 0
+            let reloadFailuresLeft = ref 0
+            let failedReloads = ref 0
 
             let isDeferral (wrapper: ReminderWrapper) = wrapper.Reminder.ReminderTime > metadata.Timestamp
 
@@ -1554,6 +1567,16 @@ type ManifestContributionAccountingServerTests() =
                             (fun () -> ReminderWrapper())
                         )
 
+                    // Reminder storage enforces `If-Match` the way Cosmos grain storage does.
+                    document.EnforceEtag <- true
+
+                    document.BeforeRead <-
+                        fun () ->
+                            if reloadFailuresLeft.Value > 0 then
+                                reloadFailuresLeft.Value <- reloadFailuresLeft.Value - 1
+                                failedReloads.Value <- failedReloads.Value + 1
+                                raise (TimeoutException "The reminder reload failed.")
+
                     document.BeforeCommit <-
                         fun wrapper ->
                             if case = "lost-deferral-write"
@@ -1567,11 +1590,15 @@ type ManifestContributionAccountingServerTests() =
                             writeSequence.Value <- writeSequence.Value + 1L
                             lastWrite[reminderId] <- writeSequence.Value
 
-                            if case = "lost-deferral-reply"
-                               && isDeferral wrapper
-                               && loseDeferral.Value then
-                                loseDeferral.Value <- false
-                                raise (TimeoutException "The deferral write committed, but its reply was lost.")
+                            if case.StartsWith "lost-deferral-reply"
+                               && isDeferral wrapper then
+                                deferralCommits.Value <- deferralCommits.Value + 1
+
+                                if deferralCommits.Value = lostDeferral then
+                                    // With failing reloads, the immediate reload, the next deferral's reload, and the
+                                    // deletion's reload all fail before one succeeds.
+                                    if failingReloads then reloadFailuresLeft.Value <- 3
+                                    raise (TimeoutException "The deferral write committed, but its reply was lost.")
 
                     reminderDocuments[reminderId] <- document
                     document
@@ -1622,6 +1649,7 @@ type ManifestContributionAccountingServerTests() =
                     turns
 
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+            let reminderActivations = Dictionary<ReminderId, Grace.Actors.Reminder.ReminderActor>()
             let reuseDirectoryActivation = (case = "lost-deletion-reply-to-the-deleting-activation")
             let directoryActivation: IDirectoryVersionActor option ref = ref None
             let loseDeletionReply = ref (case.StartsWith "lost-deletion-reply")
@@ -1686,17 +1714,24 @@ type ManifestContributionAccountingServerTests() =
 
                         let reminder =
                             ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
-                                let grain = Grace.Actors.Reminder.ReminderActor((reminderDocument reminderId).Activate())
+                                let grain =
+                                    match reminderActivations.TryGetValue reminderId with
+                                    | true, activation when reuseReminderActivations -> activation
+                                    | _ ->
+                                        let grain = Grace.Actors.Reminder.ReminderActor((reminderDocument reminderId).Activate())
 
-                                ActorTestHarness.attachGrain
-                                    grain
-                                    (GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(reminderId)))
-                                    factory.Value
-                                    ignore
+                                        ActorTestHarness.attachGrain
+                                            grain
+                                            (GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(reminderId)))
+                                            factory.Value
+                                            ignore
 
-                                (grain.OnActivateAsync CancellationToken.None)
-                                    .GetAwaiter()
-                                    .GetResult()
+                                        (grain.OnActivateAsync CancellationToken.None)
+                                            .GetAwaiter()
+                                            .GetResult()
+
+                                        reminderActivations[reminderId] <- grain
+                                        grain
 
                                 try
                                     methodInfo.Invoke(grain, arguments)
@@ -1877,7 +1912,35 @@ type ManifestContributionAccountingServerTests() =
                             ()
 
                         Assert.That(storedReminders (), Is.Empty, "No reminder is left stored or due.")
-                        Assert.That(pass, Is.LessThanOrEqualTo(if case.StartsWith "lost-deletion-reply" then 2 else 1))
+
+                        Assert.That(
+                            pass,
+                            Is.LessThanOrEqualTo(
+                                if case.StartsWith "lost-deletion-reply"
+                                   || failingReloads then
+                                    2
+                                else
+                                    1
+                            )
+                        )
+
+                        Assert.That(
+                            reminderDocuments.Values
+                            |> Seq.sumBy (fun document -> document.RejectedWrites + document.RejectedClears),
+                            Is.Zero,
+                            "No reminder write or clear ran on a stale ETag."
+                        )
+
+                        if reuseReminderActivations then
+                            Assert.That(reminderActivations.Count, Is.EqualTo(1), "One reminder activation served every call.")
+
+                        if case.StartsWith "lost-deferral-reply" then
+                            Assert.That(deferralCommits.Value, Is.GreaterThanOrEqualTo(lostDeferral), "The deferral whose reply is lost committed.")
+
+                        if failingReloads then
+                            Assert.That(failedReloads.Value, Is.EqualTo(3), "Each write or clear on uncertain state reloads first.")
+                            Assert.That(reloadFailuresLeft.Value, Is.Zero)
+
                         Assert.That(directoryDocument.Document.IsNone, Is.True, "The DirectoryVersion was deleted.")
                         Assert.That(present.Contains edge, Is.False)
                         Assert.That(emptyRepositoryQueries.Value, Is.Zero, "No query may run with an empty RepositoryId.")

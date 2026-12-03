@@ -42,6 +42,26 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
     /// Runs before each write commits; throwing there models a write that never reached storage.
     member val BeforeCommit: 'T -> unit = ignore with get, set
 
+    /// Runs before each `ReadStateAsync` reload; throwing there models a reload that fails.
+    member val BeforeRead: unit -> unit = ignore with get, set
+
+    /// When true, each activation keeps the ETag it last read or wrote, and a write or clear succeeds only when that ETag
+    /// matches the stored document's, as Cosmos grain storage's `If-Match` does. A write whose reply is lost leaves the
+    /// activation's ETag stale. Off by default, where every write and clear succeeds.
+    member val EnforceEtag = false with get, set
+
+    /// The stored document's version, advanced by each committed write or clear.
+    member val Version = 0L with get, set
+
+    /// How many writes a stale ETag rejected.
+    member val RejectedWrites = 0 with get, set
+
+    /// How many clears a stale ETag rejected.
+    member val RejectedClears = 0 with get, set
+
+    /// The stored document's ETag, or null when nothing is stored.
+    member this.CurrentEtag = if this.Document.IsSome then $"v{this.Version}" else null
+
     /// Starts one activation's view of the stored document.
     member this.Activate() =
         let current =
@@ -51,36 +71,66 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                 |> Option.defaultWith createEmpty
             )
 
+        let etag = ref this.CurrentEtag
+        let recordExists = ref this.Document.IsSome
+
+        let staleEtag () = Orleans.Storage.InconsistentStateException("If-Match failed: the activation's ETag is stale.", this.CurrentEtag, etag.Value)
+
         { new IPersistentState<'T> with
             member _.State
                 with get () = current.Value
                 and set value = current.Value <- value
 
-            member _.Etag = if this.Document.IsSome then "stored" else null
-            member _.RecordExists = this.Document.IsSome
+            member _.Etag =
+                if this.EnforceEtag then etag.Value
+                elif this.Document.IsSome then "stored"
+                else null
+
+            member _.RecordExists = if this.EnforceEtag then recordExists.Value else this.Document.IsSome
 
             member _.ReadStateAsync() =
-                current.Value <-
-                    this.Document
-                    |> Option.map load
-                    |> Option.defaultWith createEmpty
+                try
+                    this.BeforeRead()
 
-                Task.CompletedTask
+                    current.Value <-
+                        this.Document
+                        |> Option.map load
+                        |> Option.defaultWith createEmpty
+
+                    etag.Value <- this.CurrentEtag
+                    recordExists.Value <- this.Document.IsSome
+                    Task.CompletedTask
+                with
+                | ex -> Task.FromException ex
 
             member _.WriteStateAsync() =
                 try
+                    if this.EnforceEtag && etag.Value <> this.CurrentEtag then
+                        this.RejectedWrites <- this.RejectedWrites + 1
+                        raise (staleEtag ())
+
                     this.BeforeCommit current.Value
                     this.Document <- Some(save current.Value)
+                    this.Version <- this.Version + 1L
                     this.Writes <- this.Writes + 1
                     this.AfterCommit current.Value
+                    etag.Value <- this.CurrentEtag
+                    recordExists.Value <- true
                     Task.CompletedTask
                 with
                 | ex -> Task.FromException ex
 
             member _.ClearStateAsync() =
-                this.Document <- None
-                current.Value <- createEmpty ()
-                Task.CompletedTask
+                if this.EnforceEtag && etag.Value <> this.CurrentEtag then
+                    this.RejectedClears <- this.RejectedClears + 1
+                    Task.FromException(staleEtag ())
+                else
+                    this.Document <- None
+                    this.Version <- this.Version + 1L
+                    current.Value <- createEmpty ()
+                    etag.Value <- null
+                    recordExists.Value <- false
+                    Task.CompletedTask
         }
 
 /// Simulates one Orleans grain's turns for in-process tests: calls run one at a time and never reenter, as Grace's
