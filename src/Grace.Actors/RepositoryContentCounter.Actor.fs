@@ -478,8 +478,85 @@ module RepositoryContentCounter =
                 return Ok decision
         }
 
-    /// Resolves Redis replay and bounded persistence for one normal counter command. Redis only accelerates replay: its
-    /// failures never pause or fail a command, because a removal's replay lives in the counter's own pending list.
+    /// Reports a failed advisory recent-result write. A logger that is missing or throws falls back to the console, so
+    /// the failure is always reported and never escapes as an unobserved task exception.
+    let private reportAdvisoryCacheFailure (operationId: string) (failure: exn) =
+        try
+            match loggerFactory with
+            | null -> logToConsole $"Advisory recent-result write for operation {operationId} failed; replay stays durable in the counter: {failure}"
+            | factory ->
+                factory
+                    .CreateLogger("RepositoryContentCounter.Actor")
+                    .LogWarning(
+                        failure,
+                        "{CurrentInstant}: Node: {HostName}; Advisory recent-result write for operation {OperationId} failed; replay stays durable in the counter.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        operationId
+                    )
+        with
+        | loggingFailure ->
+            try
+                logToConsole
+                    $"Advisory recent-result write for operation {operationId} failed ({failure.Message}), and logging that failure also failed: {loggingFailure.Message}"
+            with
+            | _ -> ()
+
+    /// Starts one advisory recent-result write away from the grain's turn. Redis only accelerates replay, so neither a
+    /// slow nor a failed write may hold back a durable answer. The adapter logs its own Redis failures and timeouts;
+    /// anything else, thrown or faulted, is reported here, so the background task always completes successfully.
+    let private cacheRecentResultInBackground (recentResult: IRepositoryCounterRecentResult) repositoryId storagePoolId manifestAddress change =
+        Task.Run<unit>(
+            Func<Task<unit>> (fun () ->
+                task {
+                    try
+                        let! _ = recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, change, CancellationToken.None)
+                        ()
+                    with
+                    | ex -> reportAdvisoryCacheFailure change.OperationId ex
+                })
+        )
+        |> ignore
+
+    /// Applies or replays one removal from the counter's own durable state. Every applied removal stays in the pending
+    /// list until its caller confirms the manifest edge is gone, so the durable answer always comes first: Redis is
+    /// never read here, and its writes run in the background.
+    let private handleDurableRemoval
+        (recentResult: IRepositoryCounterRecentResult)
+        (persistSnapshot: RepositoryContentCounterDto -> Task)
+        expectedPrimaryKey
+        (counter: RepositoryContentCounterDto)
+        command
+        (metadata: EventMetadata)
+        =
+        task {
+            let repositoryId, storagePoolId, manifestAddress = commandTarget command
+            let operationId = operationId command
+
+            match decideCommandForKey expectedPrimaryKey Seq.empty counter command metadata with
+            | Error error -> return Error error
+            | Ok decision when decision.Events.IsEmpty -> return Ok decision
+            | Ok decision ->
+                // Best effort: the previous change is about to leave the counter's one-slot memory, and Redis is the
+                // only replay an untracked add has once it does.
+                match counter.LastCompletedChange with
+                | Some previousChange when previousChange.OperationId <> operationId ->
+                    cacheRecentResultInBackground recentResult repositoryId storagePoolId manifestAddress previousChange
+                | Some _
+                | None -> ()
+
+                do! persistSnapshot decision.Counter
+
+                match decision.Counter.LastCompletedChange with
+                | Some completedChange -> cacheRecentResultInBackground recentResult repositoryId storagePoolId manifestAddress completedChange
+                | None -> ()
+
+                return Ok decision
+        }
+
+    /// Resolves replay and bounded persistence for one normal counter command. A removal answers from the counter's
+    /// durable state alone. An untracked add still consults Redis, its only replay once its change leaves the
+    /// one-slot memory; Redis failures never pause or fail either command.
     let handleWithRecentResult
         (recentResult: IRepositoryCounterRecentResult)
         (persistSnapshot: RepositoryContentCounterDto -> Task)
@@ -492,6 +569,12 @@ module RepositoryContentCounter =
         task {
             match validateCommandTarget expectedPrimaryKey counter command metadata with
             | Some error -> return Error error
+            | None when
+                (match command with
+                 | RepositoryContentCounterCommand.RemoveReference _ -> true
+                 | RepositoryContentCounterCommand.AddReference _ -> false)
+                ->
+                return! handleDurableRemoval recentResult persistSnapshot expectedPrimaryKey counter command metadata
             | None ->
                 let repositoryId, storagePoolId, manifestAddress = commandTarget command
                 let operationId = operationId command
@@ -616,7 +699,7 @@ module RepositoryContentCounter =
     /// Implements the Orleans grain for repository content counter actor.
     type RepositoryContentCounterActor
         (
-            [<PersistentState(StateName.RepositoryContentCounter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryContentCounterDto>,
+            [<PersistentState(StateName.RepositoryContentCounter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryContentCounterState>,
             recentResult: IRepositoryCounterRecentResult
         ) =
         inherit Grain()
@@ -630,7 +713,11 @@ module RepositoryContentCounter =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
-            counter <- if state.RecordExists then state.State else RepositoryContentCounterDto.Default
+            counter <-
+                if state.RecordExists then
+                    state.State.Counter
+                else
+                    RepositoryContentCounterDto.Default
 
             Task.CompletedTask
 
@@ -647,13 +734,14 @@ module RepositoryContentCounter =
                 log
                 (fun next ->
                     task {
-                        state.State <- next
+                        let previousState = state.State
+                        state.State <- RepositoryContentCounterState(next)
 
                         try
                             do! state.WriteStateAsync()
                         with
                         | ex ->
-                            state.State <- previous
+                            state.State <- previousState
                             raise ex
 
                         counter <- next

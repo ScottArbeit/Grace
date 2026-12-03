@@ -1,7 +1,9 @@
 namespace Grace.Server.Unit.Tests
 
 open Grace.Actors
+open Grace.Actors.Interfaces
 open Grace.Server.ManifestContributionAccounting
+open Grace.Server.Tests
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types
@@ -9,8 +11,10 @@ open Grace.Types.Common
 open Grace.Types.DirectoryVersion
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.Reference
+open Grace.Types.Reminder
 open NodaTime
 open NUnit.Framework
+open Orleans.Runtime
 open System
 open System.Collections.Generic
 open System.Threading
@@ -1377,4 +1381,375 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(present, Is.Empty)
             Assert.That(counter.Value.Count, Is.EqualTo(0L))
             Assert.That(counter.Value.PendingRemovals, Has.Length.EqualTo(CounterTypes.MaximumPendingRemovals - 1))
+        }
+
+    /// Review P2: physical deletion through the real Reminder, DirectoryVersion, and counter grains, each call on a
+    /// fresh activation over its stored document, with the reminder service's rule that only an `Ok` deletes a reminder.
+    /// While the counter is full, each delivery schedules exactly one next retry whose id comes from the reminder it
+    /// replaces, so the next retry is never the reminder being deleted. Several deferrals run in a row; the third one's
+    /// schedule commits but its reply is lost, and the stale reminder is then redelivered: while still full, after its
+    /// successor already ran, after the DirectoryVersion was deleted, or to the activation that deleted it. After one
+    /// slot drains, the count drops exactly once, a reminder for the absent DirectoryVersion completes without
+    /// querying, and no reminder stays due.
+    [<TestCase("redelivered-while-full")>]
+    [<TestCase("redelivered-after-successor-ran")>]
+    [<TestCase("redelivered-after-deletion")>]
+    [<TestCase("redelivered-to-the-deleting-activation")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PhysicalDeletionReminderAtCapacityLeavesNoDuplicateOrStrandedReminder(redelivery: string) =
+        task {
+            let correlationId = "physical-deletion-at-capacity"
+            let metadata = EventMetadata.New correlationId "unit-test"
+            let counterKey = CounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(currentDirectoryVersionId))
+            let releaseOperationId = DirectoryVersionActor.manifestReleaseOperationId currentManifestRelationship
+
+            // The counter holds this DirectoryVersion's add, plus 128 other holders already released and unconfirmed.
+            let fullCounter =
+                let withHolders =
+                    [
+                        1 .. CounterTypes.MaximumPendingRemovals
+                    ]
+                    |> List.fold
+                        (fun counter index -> addHolder counter $"holder-{index}")
+                        (addHolder CounterTypes.RepositoryContentCounterDto.Default "own-add")
+
+                [
+                    1 .. CounterTypes.MaximumPendingRemovals
+                ]
+                |> List.fold (fun counter index -> releaseHolder counter $"holder-{index}:remove") withHolders
+
+            let counterDocument = ActorTestHarness.counterDocument ()
+            counterDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (CounterTypes.RepositoryContentCounterState fullCounter)))
+
+            let directoryDocument =
+                StoredGrainDocument<List<DirectoryVersionEvent>>(
+                    (fun events -> box (List<DirectoryVersionEvent>(events))),
+                    (fun stored -> List<DirectoryVersionEvent>(unbox<List<DirectoryVersionEvent>> stored)),
+                    (fun () -> List<DirectoryVersionEvent>())
+                )
+
+            let createdEvent: DirectoryVersionEvent =
+                { Event = DirectoryVersionEventType.Created (currentDirectoryVersionDto ()).DirectoryVersion; Metadata = metadata }
+
+            directoryDocument.Document <- Some(box (List<DirectoryVersionEvent>([ createdEvent ])))
+
+            let edge = ExactRelationship.DirectoryVersionManifest currentManifestRelationship
+            let present = HashSet<ExactRelationship>([ edge ])
+            let emptyRepositoryQueries = ref 0
+            let callsAfterDeletion = ref 0
+
+            let recordCall () =
+                if directoryDocument.Document.IsNone then
+                    callsAfterDeletion.Value <- callsAfterDeletion.Value + 1
+
+            let exactRelationships =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(_, _) = failwith "Physical deletion must not add relationships."
+
+                    member _.EnsureAbsentAsync(relationship, _) =
+                        recordCall ()
+
+                        Task.FromResult(
+                            if present.Remove relationship then
+                                ExactRelationshipWriteOutcome.Changed
+                            else
+                                ExactRelationshipWriteOutcome.AlreadyConverged
+                        )
+
+                    member _.EnumerateAsync(partition, _, _, _) =
+                        recordCall ()
+
+                        // The real store rejects a partition with an empty RepositoryId the same way.
+                        match ExactRelationshipKey.createPartitionKey partition with
+                        | Ok _ -> Task.FromResult { Relationships = Array.empty; ContinuationToken = None }
+                        | Error error ->
+                            emptyRepositoryQueries.Value <- emptyRepositoryQueries.Value + 1
+                            raise (ArgumentException error)
+
+                    member _.VerifyAsync(relationship, _) =
+                        recordCall ()
+
+                        Task.FromResult(
+                            if present.Contains relationship then
+                                ExactRelationshipPresence.Present
+                            else
+                                ExactRelationshipPresence.Absent
+                        )
+                }
+
+            let originalReminder =
+                ReminderDto.Create
+                    Grace.Actors.Constants.ActorName.DirectoryVersion
+                    $"{directoryGrainId}"
+                    ownerId
+                    organizationId
+                    repositoryId
+                    ReminderTypes.PhysicalDeletion
+                    metadata.Timestamp
+                    (ReminderState.DirectoryVersionPhysicalDeletion(
+                        { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                    ))
+                    correlationId
+
+            // Each generation's retry id comes from the reminder it replaces.
+            let generations =
+                Array.replicate 6 ()
+                |> Array.scan (fun previous () -> DirectoryVersionActor.counterCapacityRetryReminderId previous) originalReminder.ReminderId
+
+            Assert.That(generations |> Array.distinct, Has.Length.EqualTo(generations.Length), "Every generation has its own id.")
+
+            // Scheduling generation 3, while generation 2 is delivered, commits and then loses its reply.
+            let lostGeneration = 3
+            let loseNextRetryReply = ref true
+            let reminderDocuments = Dictionary<ReminderId, StoredGrainDocument<ReminderWrapper>>()
+
+            let reminderDocument reminderId =
+                match reminderDocuments.TryGetValue reminderId with
+                | true, document -> document
+                | _ ->
+                    let document =
+                        StoredGrainDocument<ReminderWrapper>(
+                            (fun wrapper -> box wrapper.Reminder),
+                            (fun stored ->
+                                let wrapper = ReminderWrapper()
+                                wrapper.Reminder <- unbox<ReminderDto> stored
+                                wrapper),
+                            (fun () -> ReminderWrapper())
+                        )
+
+                    document.AfterCommit <-
+                        fun wrapper ->
+                            if wrapper.Reminder.ReminderId = generations[lostGeneration]
+                               && loseNextRetryReply.Value then
+                                loseNextRetryReply.Value <- false
+                                raise (TimeoutException "The retry reminder write committed, but its reply was lost.")
+
+                    reminderDocuments[reminderId] <- document
+                    document
+
+            let dueReminders () =
+                reminderDocuments
+                |> Seq.filter (fun stored -> stored.Value.Document.IsSome)
+                |> Seq.map (fun stored -> stored.Key)
+                |> Seq.sort
+                |> Seq.toList
+
+            let workflowStarts = ResizeArray<int64>()
+
+            let workflow =
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (fun methodInfo arguments ->
+                    match methodInfo.Name with
+                    | "Start" ->
+                        workflowStarts.Add(unbox<int64> arguments[6])
+
+                        box (
+                            Task.FromResult<GraceResult<Grace.Types.ManifestContributionWorkflow.ManifestContributionWorkflowDecision>>(
+                                Ok(
+                                    GraceReturnValue.Create
+                                        Unchecked.defaultof<Grace.Types.ManifestContributionWorkflow.ManifestContributionWorkflowDecision>
+                                        correlationId
+                                )
+                            )
+                        )
+                    | name -> failwith $"Unexpected workflow call {name}.")
+
+            let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+            let reuseDirectoryActivation = (redelivery = "redelivered-to-the-deleting-activation")
+            let directoryActivation: IDirectoryVersionActor option ref = ref None
+
+            let activateCounter () = ActorTestHarness.activateCounter counterDocument emptyRecentResults counterKey factory.Value
+
+            factory.Value <-
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<IRepositoryContentCounterActor> then
+                        if unbox<string> key <> counterKey then
+                            failwith "Deletion addressed a different counter."
+
+                        box (activateCounter ())
+                    elif grainInterface = typeof<IManifestContributionWorkflowActor> then
+                        box workflow
+                    elif grainInterface = typeof<IRepositoryStorageMeterActor> then
+                        box (ActorTestHarness.acceptingStorageMeter ())
+                    elif grainInterface = typeof<IDirectoryVersionActor> then
+                        match directoryActivation.Value with
+                        | Some activation when reuseDirectoryActivation -> box activation
+                        | _ ->
+                            let grain = DirectoryVersionActor.DirectoryVersionActor(directoryDocument.Activate(), exactRelationships)
+                            ActorTestHarness.attachGrain grain directoryGrainId factory.Value ignore
+
+                            (grain.OnActivateAsync CancellationToken.None)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            directoryActivation.Value <- Some(grain :> IDirectoryVersionActor)
+                            box (grain :> IDirectoryVersionActor)
+                    elif grainInterface = typeof<IReminderActor> then
+                        let reminderId = unbox<Guid> key
+                        let grain = Grace.Actors.Reminder.ReminderActor((reminderDocument reminderId).Activate())
+
+                        ActorTestHarness.attachGrain
+                            grain
+                            (GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(reminderId)))
+                            factory.Value
+                            ignore
+
+                        (grain.OnActivateAsync CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
+
+                        box (grain :> IReminderActor)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            // Delivers one reminder the way ReminderService.Server.fs does: it is deleted only when its handler answers
+            // Ok; an Error or an exception leaves it due for the next tick.
+            let deliver (reminderId: ReminderId) =
+                task {
+                    let reminder = Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy reminderId correlationId
+
+                    let! outcome =
+                        task {
+                            try
+                                return! reminder.Remind correlationId
+                            with
+                            | ex -> return Error(GraceError.Create ex.Message correlationId)
+                        }
+
+                    match outcome with
+                    | Ok () ->
+                        do! reminder.Delete correlationId
+                        return true
+                    | Error error ->
+                        TestContext.Out.WriteLine($"Reminder {reminderId} stayed due: {error.Error} {error.Properties}")
+                        return false
+                }
+
+            // Another DirectoryVersion's release is confirmed, which frees one slot.
+            let drainOneSlot () =
+                task {
+                    let! confirmed = (activateCounter ()).CompleteRelationshipChange "holder-1:remove" metadata
+                    Assert.That(Result.isOk confirmed, Is.True)
+                }
+
+            do!
+                ActorTestHarness.withActorContext factory.Value (fun () ->
+                    task {
+                        do!
+                            (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy originalReminder.ReminderId correlationId)
+                                .Create
+                                originalReminder
+                                correlationId
+
+                        // Assumes the counter is still full: delivering `generation` schedules the next one and is deleted.
+                        let deferWhileFull (generation: int) =
+                            task {
+                                let! delivered = deliver generations[generation]
+                                Assert.That(delivered, Is.True, $"Generation {generation} was deferred.")
+                                Assert.That(dueReminders (), Is.EquivalentTo([ generations[generation + 1] ]), $"Generation {generation + 1} alone is due.")
+                                Assert.That(counterDocument.Writes, Is.Zero, "A full counter changes nothing.")
+                                Assert.That(present.Contains edge, Is.True, "Deletion stops before removing the edge.")
+                            }
+
+                        do! deferWhileFull 0
+                        do! deferWhileFull 1
+
+                        let stale = generations[lostGeneration - 1]
+                        let! lostReply = deliver stale
+                        Assert.That(lostReply, Is.False, "A lost schedule reply leaves the reminder due.")
+                        Assert.That(dueReminders (), Is.EquivalentTo([ stale; generations[lostGeneration] ]))
+                        Assert.That(counterDocument.Writes, Is.Zero)
+
+                        match redelivery with
+                        | "redelivered-while-full" ->
+                            do! deferWhileFull (lostGeneration - 1)
+                            do! deferWhileFull lostGeneration
+                            do! drainOneSlot ()
+                            let! completed = deliver generations[lostGeneration + 1]
+                            Assert.That(completed, Is.True)
+                            Assert.That(directoryDocument.Document.IsNone, Is.True, "The retry deleted the DirectoryVersion.")
+                            Assert.That(dueReminders (), Is.Empty)
+                        | "redelivered-after-successor-ran" ->
+                            let! successor = deliver generations[lostGeneration]
+                            Assert.That(successor, Is.True)
+
+                            Assert.That(
+                                dueReminders (),
+                                Is.EquivalentTo(
+                                    [
+                                        stale
+                                        generations[lostGeneration + 1]
+                                    ]
+                                )
+                            )
+
+                            // The stale reminder schedules its own successor again; that one finds the next retry
+                            // already scheduled, so the chain merges back into one.
+                            let! redelivered = deliver stale
+                            Assert.That(redelivered, Is.True)
+
+                            Assert.That(
+                                dueReminders (),
+                                Is.EquivalentTo(
+                                    [
+                                        generations[lostGeneration]
+                                        generations[lostGeneration + 1]
+                                    ]
+                                )
+                            )
+
+                            let! merged = deliver generations[lostGeneration]
+                            Assert.That(merged, Is.True)
+                            Assert.That(dueReminders (), Is.EquivalentTo([ generations[lostGeneration + 1] ]), "The chain merged back into one reminder.")
+                            Assert.That(counterDocument.Writes, Is.Zero)
+
+                            do! drainOneSlot ()
+                            let! completed = deliver generations[lostGeneration + 1]
+                            Assert.That(completed, Is.True)
+                            Assert.That(directoryDocument.Document.IsNone, Is.True, "The retry deleted the DirectoryVersion.")
+                            Assert.That(dueReminders (), Is.Empty)
+                        | _ ->
+                            do! drainOneSlot ()
+                            let! completed = deliver generations[lostGeneration]
+                            Assert.That(completed, Is.True)
+                            Assert.That(directoryDocument.Document.IsNone, Is.True, "The retry deleted the DirectoryVersion.")
+                            Assert.That(dueReminders (), Is.EquivalentTo([ stale ]))
+
+                            // The DirectoryVersion is absent now, so the stale reminder completes without querying.
+                            let! redelivered = deliver stale
+                            Assert.That(redelivered, Is.True, "A reminder for an absent DirectoryVersion completes.")
+                            Assert.That(dueReminders (), Is.Empty)
+
+                        // The reminder service keeps delivering whatever is due.
+                        let mutable tick = 0
+
+                        while not (dueReminders ()).IsEmpty && tick < 5 do
+                            tick <- tick + 1
+                            let due = dueReminders () |> List.toArray
+                            let mutable index = 0
+
+                            while index < due.Length do
+                                let! _ = deliver due[index]
+                                index <- index + 1
+
+                        Assert.That(dueReminders (), Is.Empty, "No reminder may stay due forever.")
+                        Assert.That(directoryDocument.Document.IsNone, Is.True)
+                        Assert.That(present.Contains edge, Is.False)
+                        Assert.That(emptyRepositoryQueries.Value, Is.Zero, "No query may run with an empty RepositoryId.")
+                        Assert.That(callsAfterDeletion.Value, Is.Zero, "A reminder for a deleted DirectoryVersion completes without touching storage.")
+
+                        let! counter = (activateCounter ()).Get correlationId
+                        Assert.That(counter.Count, Is.EqualTo(0L), "The DirectoryVersion's contribution is released exactly once.")
+                        Assert.That(counter.PendingRemovals, Has.Length.EqualTo(CounterTypes.MaximumPendingRemovals - 1))
+
+                        Assert.That(
+                            counter.PendingRemovals
+                            |> List.exists (fun pending -> pending.OperationId = releaseOperationId),
+                            Is.False,
+                            "The release was confirmed."
+                        )
+
+                        Assert.That(workflowStarts, Has.Count.EqualTo(1), "The 1-to-0 release workflow starts once.")
+                    }
+                    :> Task)
         }

@@ -295,6 +295,45 @@ module RepositoryContentCounter =
                         |> List.filter (fun pending -> pending.OperationId <> operationId)
                 }
 
+    /// Reads and writes the counter's stored document. Grace's F# JSON options require every record field, so a
+    /// document stored before `PendingRemovals` existed gets that one field as an empty list; every other field stays
+    /// required, and the document written is exactly the `RepositoryContentCounterDto`.
+    type RepositoryContentCounterStateJsonConverter() =
+        inherit System.Text.Json.Serialization.JsonConverter<RepositoryContentCounterState>()
+
+        override _.Read(reader, _, options) =
+            match System.Text.Json.Nodes.JsonNode.Parse(&reader) with
+            | :? System.Text.Json.Nodes.JsonObject as document ->
+                let comparison =
+                    if options.PropertyNameCaseInsensitive then
+                        StringComparison.OrdinalIgnoreCase
+                    else
+                        StringComparison.Ordinal
+
+                let hasPendingRemovals =
+                    document
+                    |> Seq.exists (fun property -> String.Equals(property.Key, "PendingRemovals", comparison))
+
+                if not hasPendingRemovals then
+                    document["PendingRemovals"] <- System.Text.Json.Nodes.JsonArray()
+
+                RepositoryContentCounterState(System.Text.Json.JsonSerializer.Deserialize<RepositoryContentCounterDto>(document, options))
+            | _ -> raise (System.Text.Json.JsonException("A repository content counter document must be a JSON object."))
+
+        override _.Write(writer, value, options) = System.Text.Json.JsonSerializer.Serialize(writer, value.Counter, options)
+
+    /// The counter grain's persisted state: one `RepositoryContentCounterDto`, stored as that document.
+    and [<System.Text.Json.Serialization.JsonConverter(typeof<RepositoryContentCounterStateJsonConverter>)>] RepositoryContentCounterState
+        (
+            counter: RepositoryContentCounterDto
+        ) =
+
+        /// Starts an activation with no stored document at the default counter.
+        new() = RepositoryContentCounterState(RepositoryContentCounterDto.Default)
+
+        /// The stored counter snapshot.
+        member _.Counter = counter
+
     /// Represents repository content counter decision.
     [<GenerateSerializer>]
     type RepositoryContentCounterDecision =

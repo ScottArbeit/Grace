@@ -568,6 +568,32 @@ module DirectoryVersion =
     /// for due reminders once a minute, so a shorter wait would not run any sooner.
     let CounterCapacityRetryDelay = Duration.FromMinutes 1.0
 
+    /// Derives the one retry reminder that a physical-deletion reminder may schedule while a manifest counter is full.
+    /// A redelivered reminder derives the same id, so a lost schedule reply never leaves a second retry behind, and
+    /// each retry's own retry gets a different id from the reminder the service deletes once it succeeds.
+    let counterCapacityRetryReminderId (reminderId: ReminderId) =
+        let seed = $"grace.directory-version-counter-capacity-retry.v1|{reminderId:N}"
+        let hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed))
+        let guidBytes = hash[0..15]
+        guidBytes[7] <- (guidBytes[7] &&& 0x0Fuy) ||| 0x50uy
+        guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
+        ReminderId(guidBytes)
+
+    /// Builds the capacity retry for one physical-deletion reminder from that reminder's own target, scope and state,
+    /// so the retry never depends on what the DirectoryVersion actor holds in memory.
+    let counterCapacityRetryReminder (reminder: ReminderDto) retryAt =
+        ReminderDto.CreateWithId
+            (counterCapacityRetryReminderId reminder.ReminderId)
+            reminder.ActorName
+            reminder.ActorId
+            reminder.OwnerId
+            reminder.OrganizationId
+            reminder.RepositoryId
+            reminder.ReminderType
+            retryAt
+            reminder.State
+            reminder.CorrelationId
+
     /// Supplies exact relationship and manifest-release effects to the restart-safe deletion loop.
     type PhysicalDeletionDependencies =
         {
@@ -1008,35 +1034,49 @@ module DirectoryVersion =
 
                         let metadata = EventMetadata.New reminderState.CorrelationId "DirectoryVersionPhysicalDeletionReminder"
 
-                        match! this.ConvergePhysicalDeletion(metadata, CancellationToken.None) with
-                        | ReadyToClear ->
-                            do! state.ClearStateAsync()
-
+                        if directoryVersionDto.DirectoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt then
+                            // Nothing is stored for this DirectoryVersion: an earlier reminder already deleted it, so
+                            // this one is complete. Converging again would query with an empty RepositoryId and fail
+                            // on every delivery, leaving the reminder due forever.
                             log.LogInformation(
-                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Deleted state for directory version; RepositoryId: {RepositoryId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Physical-deletion reminder {ReminderId} found the directory version already deleted; Actor: {ActorId}.",
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 reminderState.CorrelationId,
-                                directoryVersionDto.DirectoryVersion.RepositoryId,
-                                directoryVersionDto.DirectoryVersion.DirectoryVersionId,
-                                reminderState.DeleteReason
+                                reminder.ReminderId,
+                                reminder.ActorId
                             )
 
-                            this.DeactivateActorOnIdle()
                             return Ok()
-                        | WaitingForManifestCounterCapacity ->
-                            // A full counter is an expected wait, not a failure: schedule the next attempt and finish this
-                            // reminder, so the grain never waits in its turn and the reminder service doesn't log an error.
-                            do!
-                                (this :> IGraceReminderWithGuidKey)
-                                    .ScheduleReminderAsync
-                                    ReminderTypes.PhysicalDeletion
-                                    CounterCapacityRetryDelay
-                                    (ReminderState.DirectoryVersionPhysicalDeletion reminderState)
-                                    reminderState.CorrelationId
+                        else
+                            match! this.ConvergePhysicalDeletion(metadata, CancellationToken.None) with
+                            | ReadyToClear ->
+                                do! state.ClearStateAsync()
 
-                            return Ok()
-                        | disposition -> return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Deleted state for directory version; RepositoryId: {RepositoryId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    reminderState.CorrelationId,
+                                    directoryVersionDto.DirectoryVersion.RepositoryId,
+                                    directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                    reminderState.DeleteReason
+                                )
+
+                                // This activation now reflects the deleted state, so a later reminder here completes too.
+                                directoryVersionDto <- DirectoryVersionDto.Default
+                                this.DeactivateActorOnIdle()
+                                return Ok()
+                            | WaitingForManifestCounterCapacity ->
+                                // A full counter is an expected wait, not a failure: schedule the next attempt and finish
+                                // this reminder, so the grain never waits in its turn and the reminder service doesn't log
+                                // an error. The retry's id comes from this reminder, so a redelivery after a lost reply
+                                // finds the retry it already wrote instead of adding a second one.
+                                let retry = counterCapacityRetryReminder reminder (getFutureInstant CounterCapacityRetryDelay)
+                                let reminderActorProxy = Reminder.CreateActorProxy retry.ReminderId reminderState.CorrelationId
+                                let! _ = reminderActorProxy.GetOrAdd retry reminderState.CorrelationId
+                                return Ok()
+                            | disposition -> return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
                     | reminderType, state ->
                         return
                             Error(
@@ -1701,6 +1741,7 @@ module DirectoryVersion =
                                 let directoryVersionEvent: DirectoryVersionEvent = { Event = PhysicalDeleted; Metadata = metadata }
                                 do! publishGraceEvent (GraceEvent.DirectoryVersionEvent directoryVersionEvent) metadata
                                 do! state.ClearStateAsync()
+                                directoryVersionDto <- DirectoryVersionDto.Default
                                 this.DeactivateActorOnIdle()
 
                                 return
