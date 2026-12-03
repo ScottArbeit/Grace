@@ -554,7 +554,19 @@ module DirectoryVersion =
     type PhysicalDeletionDisposition =
         | BlockedByIncomingRelationship
         | OutgoingRelationshipStillPresent
+        /// A manifest's counter already holds its maximum unconfirmed removals; deletion stopped before releasing it
+        /// and retries later.
+        | WaitingForManifestCounterCapacity
         | ReadyToClear
+
+    /// Reports whether the counter applied a manifest release or refused it because its pending list is full.
+    type ManifestReleaseOutcome =
+        | Released
+        | CounterAtCapacity
+
+    /// How long physical deletion waits before retrying a manifest whose counter was full. The reminder service checks
+    /// for due reminders once a minute, so a shorter wait would not run any sooner.
+    let CounterCapacityRetryDelay = Duration.FromMinutes 1.0
 
     /// Supplies exact relationship and manifest-release effects to the restart-safe deletion loop.
     type PhysicalDeletionDependencies =
@@ -562,8 +574,16 @@ module DirectoryVersion =
             EnumerateIncoming: RepositoryId -> DirectoryVersionId -> CancellationToken -> Task<ExactRelationship array>
             Verify: ExactRelationship -> CancellationToken -> Task<ExactRelationshipPresence>
             EnsureAbsent: ExactRelationship -> CancellationToken -> Task<ExactRelationshipWriteOutcome>
-            ReleaseManifest: DirectoryVersionManifestRelationship -> FileManifest -> EventMetadata -> CancellationToken -> Task
+            ReleaseManifest: DirectoryVersionManifestRelationship -> FileManifest -> EventMetadata -> CancellationToken -> Task<ManifestReleaseOutcome>
+            /// Tells the counter the manifest edge is gone, so it can drop the release's pending entry.
+            ConfirmManifestRelease: DirectoryVersionManifestRelationship -> EventMetadata -> CancellationToken -> Task
         }
+
+    /// Builds the counter operation id for releasing one exact DirectoryVersion-manifest relationship. The release and
+    /// its confirmation use the same id.
+    let manifestReleaseOperationId (relationship: DirectoryVersionManifestRelationship) =
+        RepositoryContentCounterOperationId
+            $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:remove"
 
     /// Caps the physical-deletion incoming probe at the first relationship that blocks deletion.
     let private oneIncomingRelationshipBound =
@@ -628,57 +648,66 @@ module DirectoryVersion =
             else
                 let manifestEvidence, childEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
                 let mutable manifestIndex = 0
+                let mutable counterAtCapacity = false
 
-                while manifestIndex < manifestEvidence.Length do
+                while manifestIndex < manifestEvidence.Length
+                      && not counterAtCapacity do
                     cancellationToken.ThrowIfCancellationRequested()
                     let relationship, manifest = manifestEvidence[manifestIndex]
 
-                    match! dependencies.Verify relationship cancellationToken with
-                    | ExactRelationshipPresence.Absent -> ()
-                    | ExactRelationshipPresence.Present ->
-                        let manifestRelationship =
-                            match relationship with
-                            | ExactRelationship.DirectoryVersionManifest manifestRelationship -> manifestRelationship
-                            | _ -> invalidOp "DirectoryVersion physical deletion expected manifest evidence."
+                    let manifestRelationship =
+                        match relationship with
+                        | ExactRelationship.DirectoryVersionManifest manifestRelationship -> manifestRelationship
+                        | _ -> invalidOp "DirectoryVersion physical deletion expected manifest evidence."
 
-                        do! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken
-                        let! _ = dependencies.EnsureAbsent relationship cancellationToken
-                        ()
+                    match! dependencies.Verify relationship cancellationToken with
+                    | ExactRelationshipPresence.Absent ->
+                        // An earlier attempt may have released and removed the edge, then lost the confirmation.
+                        do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
+                    | ExactRelationshipPresence.Present ->
+                        match! dependencies.ReleaseManifest manifestRelationship manifest metadata cancellationToken with
+                        | CounterAtCapacity -> counterAtCapacity <- true
+                        | Released ->
+                            let! _ = dependencies.EnsureAbsent relationship cancellationToken
+                            do! dependencies.ConfirmManifestRelease manifestRelationship metadata cancellationToken
 
                     manifestIndex <- manifestIndex + 1
 
-                let mutable childIndex = 0
+                if counterAtCapacity then
+                    return WaitingForManifestCounterCapacity
+                else
+                    let mutable childIndex = 0
 
-                while childIndex < childEvidence.Length do
-                    cancellationToken.ThrowIfCancellationRequested()
-                    let! _ = dependencies.EnsureAbsent childEvidence[childIndex] cancellationToken
-                    childIndex <- childIndex + 1
+                    while childIndex < childEvidence.Length do
+                        cancellationToken.ThrowIfCancellationRequested()
+                        let! _ = dependencies.EnsureAbsent childEvidence[childIndex] cancellationToken
+                        childIndex <- childIndex + 1
 
-                let finalManifestEvidence, finalChildEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
-                let mutable allAbsent = true
-                let mutable finalManifestIndex = 0
+                    let finalManifestEvidence, finalChildEvidence = outgoingPhysicalDeletionEvidence directoryVersionDto metadata.CorrelationId
+                    let mutable allAbsent = true
+                    let mutable finalManifestIndex = 0
 
-                while finalManifestIndex < finalManifestEvidence.Length
-                      && allAbsent do
-                    let relationship, _ = finalManifestEvidence[finalManifestIndex]
+                    while finalManifestIndex < finalManifestEvidence.Length
+                          && allAbsent do
+                        let relationship, _ = finalManifestEvidence[finalManifestIndex]
 
-                    match! dependencies.Verify relationship cancellationToken with
-                    | ExactRelationshipPresence.Absent -> ()
-                    | ExactRelationshipPresence.Present -> allAbsent <- false
+                        match! dependencies.Verify relationship cancellationToken with
+                        | ExactRelationshipPresence.Absent -> ()
+                        | ExactRelationshipPresence.Present -> allAbsent <- false
 
-                    finalManifestIndex <- finalManifestIndex + 1
+                        finalManifestIndex <- finalManifestIndex + 1
 
-                let mutable finalChildIndex = 0
+                    let mutable finalChildIndex = 0
 
-                while finalChildIndex < finalChildEvidence.Length
-                      && allAbsent do
-                    match! dependencies.Verify finalChildEvidence[finalChildIndex] cancellationToken with
-                    | ExactRelationshipPresence.Absent -> ()
-                    | ExactRelationshipPresence.Present -> allAbsent <- false
+                    while finalChildIndex < finalChildEvidence.Length
+                          && allAbsent do
+                        match! dependencies.Verify finalChildEvidence[finalChildIndex] cancellationToken with
+                        | ExactRelationshipPresence.Absent -> ()
+                        | ExactRelationshipPresence.Present -> allAbsent <- false
 
-                    finalChildIndex <- finalChildIndex + 1
+                        finalChildIndex <- finalChildIndex + 1
 
-                return if allAbsent then ReadyToClear else OutgoingRelationshipStillPresent
+                    return if allAbsent then ReadyToClear else OutgoingRelationshipStillPresent
         }
 
     /// Implements the Orleans grain for directory version actor.
@@ -708,7 +737,8 @@ module DirectoryVersion =
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
-        /// Releases one direct manifest contribution before removing its exact relationship evidence.
+        /// Releases one direct manifest contribution before removing its exact relationship evidence. The counter keeps
+        /// the release pending until `ConfirmManifestRelease`, and answers `CounterAtCapacity` when its list is full.
         member private this.ReleaseManifestContribution
             (
                 relationship: DirectoryVersionManifestRelationship,
@@ -726,65 +756,93 @@ module DirectoryVersion =
                         manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
                     )
 
-                let operationId =
-                    RepositoryContentCounterOperationId
-                        $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:remove"
-
-                let counterCommand =
-                    RepositoryContentCounterCommand.RemoveReference(
-                        operationId,
-                        relationship.RepositoryId,
-                        relationship.StoragePoolId,
+                match!
+                    counterActor.RemoveTrackedReference
+                        (manifestReleaseOperationId relationship)
+                        relationship.RepositoryId
+                        relationship.StoragePoolId
                         relationship.ManifestAddress
+                        metadata
+                    with
+                | Error graceError -> return invalidOp graceError.Error
+                | Ok removal ->
+                    match removal.ReturnValue with
+                    | RepositoryContentCounterRemoval.AtCapacity _ -> return CounterAtCapacity
+                    | RepositoryContentCounterRemoval.Removed decision ->
+                        do! this.StartManifestReleaseWorkflow(relationship, manifest, decision, metadata)
+                        return Released
+            }
+
+        /// Tells the manifest's counter that this DirectoryVersion's manifest edge is gone, so it drops the pending release.
+        member private this.ConfirmManifestRelease(relationship: DirectoryVersionManifestRelationship, metadata: EventMetadata) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                let counterActor =
+                    grainFactory.GetGrain<IRepositoryContentCounterActor>(
+                        manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
                     )
 
-                match! counterActor.Handle counterCommand metadata with
+                match! counterActor.CompleteRelationshipChange (manifestReleaseOperationId relationship) metadata with
                 | Error graceError -> invalidOp graceError.Error
-                | Ok counterReturnValue ->
-                    let decrementRevision =
-                        counterReturnValue.ReturnValue.Intents
-                        |> List.tryPick (function
-                            | RepositoryContentCounterIntent.DecrementManifestReferenceCount (repositoryId, storagePoolId, manifestAddress, counterRevision) when
-                                repositoryId = relationship.RepositoryId
-                                && storagePoolId = relationship.StoragePoolId
-                                && manifestAddress = relationship.ManifestAddress
-                                ->
-                                Some counterRevision
-                            | _ -> None)
-
-                    match decrementRevision with
-                    | None -> ()
-                    | Some counterRevision ->
-                        let ranges =
-                            manifest.Blocks
-                            |> Seq.distinctBy (fun block -> block.Address)
-                            |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
-                            |> Seq.toArray
-
-                        let workflowActor =
-                            grainFactory.GetGrain<IManifestContributionWorkflowActor>(
-                                manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
-                            )
-
-                        let workflowOperationId =
-                            ManifestContributionWorkflowOperationId
-                                $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:release"
-
-                        match!
-                            workflowActor.Start
-                                workflowOperationId
-                                relationship.RepositoryId
-                                relationship.StoragePoolId
-                                relationship.ManifestAddress
-                                ManifestContributionDirection.Decrement
-                                ranges
-                                counterRevision
-                                metadata
-                            with
-                        | Ok _ -> ()
-                        | Error graceError -> invalidOp graceError.Error
+                | Ok _ -> ()
             }
             :> Task
+
+        /// Starts the content-block release workflow when the counter's decision, applied or replayed, crossed 1 to 0.
+        member private this.StartManifestReleaseWorkflow
+            (
+                relationship: DirectoryVersionManifestRelationship,
+                manifest: FileManifest,
+                decision: RepositoryContentCounterDecision,
+                metadata: EventMetadata
+            ) =
+            let grainFactory = this.GrainFactory
+
+            task {
+                let decrementRevision =
+                    decision.Intents
+                    |> List.tryPick (function
+                        | RepositoryContentCounterIntent.DecrementManifestReferenceCount (repositoryId, storagePoolId, manifestAddress, counterRevision) when
+                            repositoryId = relationship.RepositoryId
+                            && storagePoolId = relationship.StoragePoolId
+                            && manifestAddress = relationship.ManifestAddress
+                            ->
+                            Some counterRevision
+                        | _ -> None)
+
+                match decrementRevision with
+                | None -> ()
+                | Some counterRevision ->
+                    let ranges =
+                        manifest.Blocks
+                        |> Seq.distinctBy (fun block -> block.Address)
+                        |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
+                        |> Seq.toArray
+
+                    let workflowActor =
+                        grainFactory.GetGrain<IManifestContributionWorkflowActor>(
+                            manifestAccountingPrimaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress
+                        )
+
+                    let workflowOperationId =
+                        ManifestContributionWorkflowOperationId
+                            $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:release"
+
+                    match!
+                        workflowActor.Start
+                            workflowOperationId
+                            relationship.RepositoryId
+                            relationship.StoragePoolId
+                            relationship.ManifestAddress
+                            ManifestContributionDirection.Decrement
+                            ranges
+                            counterRevision
+                            metadata
+                        with
+                    | Ok _ -> ()
+                    | Error graceError -> invalidOp graceError.Error
+            }
 
         /// Runs the one-shot incoming check and restart-safe outgoing convergence for physical deletion.
         member private this.ConvergePhysicalDeletion(metadata: EventMetadata, cancellationToken: CancellationToken) =
@@ -808,6 +866,7 @@ module DirectoryVersion =
                     ReleaseManifest =
                         fun relationship manifest metadata cancellationToken ->
                             this.ReleaseManifestContribution(relationship, manifest, metadata, cancellationToken)
+                    ConfirmManifestRelease = fun relationship metadata _ -> this.ConfirmManifestRelease(relationship, metadata)
                 }
 
             convergePhysicalDeletionWith dependencies directoryVersionDto metadata cancellationToken
@@ -818,6 +877,8 @@ module DirectoryVersion =
                 match disposition with
                 | BlockedByIncomingRelationship -> "DirectoryVersion physical deletion is blocked by a current incoming relationship."
                 | OutgoingRelationshipStillPresent -> "DirectoryVersion physical deletion retained state because outgoing exact evidence is still present."
+                | WaitingForManifestCounterCapacity ->
+                    "DirectoryVersion physical deletion is waiting for a manifest counter to confirm earlier removals; retry later."
                 | ReadyToClear -> invalidArg (nameof disposition) "Ready-to-clear physical deletion is not an error."
 
             (GraceError.Create message correlationId)
@@ -962,6 +1023,18 @@ module DirectoryVersion =
                             )
 
                             this.DeactivateActorOnIdle()
+                            return Ok()
+                        | WaitingForManifestCounterCapacity ->
+                            // A full counter is an expected wait, not a failure: schedule the next attempt and finish this
+                            // reminder, so the grain never waits in its turn and the reminder service doesn't log an error.
+                            do!
+                                (this :> IGraceReminderWithGuidKey)
+                                    .ScheduleReminderAsync
+                                    ReminderTypes.PhysicalDeletion
+                                    CounterCapacityRetryDelay
+                                    (ReminderState.DirectoryVersionPhysicalDeletion reminderState)
+                                    reminderState.CorrelationId
+
                             return Ok()
                         | disposition -> return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
                     | reminderType, state ->

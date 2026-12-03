@@ -70,10 +70,26 @@ module RepositoryContentCounter =
         | RepositoryContentCounterCommand.AddReference (_, repositoryId, storagePoolId, manifestAddress, _)
         | RepositoryContentCounterCommand.RemoveReference (_, repositoryId, storagePoolId, manifestAddress) -> repositoryId, storagePoolId, manifestAddress
 
-    /// Attempts to find the bounded completed change for one operation.
+    /// Attempts to find the completed change for one operation: the latest change, or a removal still awaiting its
+    /// caller's confirmation, so a retry replays even after another operation on the manifest.
     let private tryFindCompletedChange (counter: RepositoryContentCounterDto) operationId =
         counter.LastCompletedChange
         |> Option.filter (fun change -> change.OperationId = operationId)
+        |> Option.orElse (
+            counter.PendingRemovals
+            |> List.tryFind (fun change -> change.OperationId = operationId)
+        )
+
+    /// Reports whether this operation would be a new removal that the full pending list cannot hold. Replays of an
+    /// operation the counter already knows are never at capacity.
+    let private removalAtCapacity (counter: RepositoryContentCounterDto) command =
+        match command with
+        | RepositoryContentCounterCommand.RemoveReference (operationId, _, _, _) ->
+            counter.PendingRemovals.Length
+            >= MaximumPendingRemovals
+            && (tryFindCompletedChange counter operationId)
+                .IsNone
+        | RepositoryContentCounterCommand.AddReference _ -> false
 
     /// Returns whether the completed change matches the requested counter direction.
     let private changeMatchesCommand change command =
@@ -209,7 +225,14 @@ module RepositoryContentCounter =
 
                     okDecision counter operationId [ counterEvent ] intents false "Repository content reference added."
                 | RepositoryContentCounterCommand.RemoveReference _ ->
-                    if counter.ReferenceCount = 0L then
+                    if removalAtCapacity counter command then
+                        Error(
+                            (graceError
+                                metadata.CorrelationId
+                                $"RepositoryContentCounter already holds {counter.PendingRemovals.Length} unconfirmed removals; retry after they are confirmed.")
+                                .enhance ("IsRetryable", "true")
+                        )
+                    elif counter.ReferenceCount = 0L then
                         Error(graceError metadata.CorrelationId "RepositoryContentCounter cannot remove a reference when the local count is already zero.")
                     else
                         let counterEvent = { Event = RepositoryContentCounterEventType.ReferenceRemoved operationId; Metadata = metadata }
@@ -421,7 +444,42 @@ module RepositoryContentCounter =
                 return Ok decision
         }
 
-    /// Resolves Redis replay, bounded persistence, and safe removal gating for one normal counter command.
+    /// Decides one removal confirmation. A pending removal is pruned by a completed event; an id that is unknown or
+    /// already confirmed changes nothing and still succeeds, so a retried confirmation is always safe.
+    let decideCompleteRelationshipChangeForKey expectedPrimaryKey (counter: RepositoryContentCounterDto) operationId (metadata: EventMetadata) =
+        if String.IsNullOrWhiteSpace operationId then
+            Error(graceError metadata.CorrelationId "RepositoryContentCounter removal confirmation requires an operation id.")
+        // A counter that was never initialized holds nothing to confirm, so only an initialized one can mismatch its key.
+        elif counter.RepositoryId <> RepositoryId.Empty
+             && expectedPrimaryKeyMismatch expectedPrimaryKey counter.RepositoryId counter.StoragePoolId counter.ManifestAddress then
+            Error(graceError metadata.CorrelationId "RepositoryContentCounter removal confirmation does not match the grain key.")
+        elif counter.PendingRemovals
+             |> List.exists (fun pending -> pending.OperationId = operationId) then
+            okDecision
+                counter
+                operationId
+                [
+                    { Event = RepositoryContentCounterEventType.ReferenceRemovalCompleted operationId; Metadata = metadata }
+                ]
+                []
+                false
+                "Repository content counter removal confirmed."
+        else
+            okDecision counter operationId [] [] true "Repository content counter removal was already confirmed or is unknown."
+
+    /// Persists one removal confirmation only when it prunes a pending removal.
+    let completeRelationshipChange (persistSnapshot: RepositoryContentCounterDto -> Task) expectedPrimaryKey counter operationId metadata =
+        task {
+            match decideCompleteRelationshipChangeForKey expectedPrimaryKey counter operationId metadata with
+            | Error error -> return Error error
+            | Ok decision when decision.Events.IsEmpty -> return Ok decision
+            | Ok decision ->
+                do! persistSnapshot decision.Counter
+                return Ok decision
+        }
+
+    /// Resolves Redis replay and bounded persistence for one normal counter command. Redis only accelerates replay: its
+    /// failures never pause or fail a command, because a removal's replay lives in the counter's own pending list.
     let handleWithRecentResult
         (recentResult: IRepositoryCounterRecentResult)
         (persistSnapshot: RepositoryContentCounterDto -> Task)
@@ -457,44 +515,48 @@ module RepositoryContentCounter =
                     match decideCommandForKey expectedPrimaryKey Seq.empty counter command metadata with
                     | Error error -> return Error error
                     | Ok localDecision ->
-                        let isRemoval =
-                            match command with
-                            | RepositoryContentCounterCommand.RemoveReference _ -> true
-                            | RepositoryContentCounterCommand.AddReference _ -> false
-
-                        let! previousResultCached =
+                        // Best effort: the previous change leaves the counter's one-slot memory here, and Redis is the
+                        // only replay an untracked add has once it does.
+                        let! _ =
                             match counter.LastCompletedChange with
                             | Some previousChange when previousChange.OperationId <> operationId ->
                                 recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, previousChange, cancellationToken)
                             | Some _
                             | None -> Task.FromResult true
 
-                        if isRemoval && not previousResultCached then
-                            return
-                                Error(
-                                    graceError
-                                        metadata.CorrelationId
-                                        "RepositoryContentCounter removal paused because Redis could not preserve the previous completed result."
-                                )
-                        else
-                            if not localDecision.Events.IsEmpty then
-                                do! persistSnapshot localDecision.Counter
+                        if not localDecision.Events.IsEmpty then
+                            do! persistSnapshot localDecision.Counter
 
-                            match localDecision.Counter.LastCompletedChange with
-                            | None -> return Error(graceError metadata.CorrelationId "RepositoryContentCounter completed without a bounded result.")
-                            | Some completedChange ->
-                                let! completedResultCached =
-                                    recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, completedChange, cancellationToken)
+                        match localDecision.Counter.LastCompletedChange with
+                        | None -> return Error(graceError metadata.CorrelationId "RepositoryContentCounter completed without a bounded result.")
+                        | Some completedChange ->
+                            let! _ = recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, completedChange, cancellationToken)
+                            return Ok localDecision
+        }
 
-                                if isRemoval && not completedResultCached then
-                                    return
-                                        Error(
-                                            graceError
-                                                metadata.CorrelationId
-                                                "RepositoryContentCounter removal was retained safely because Redis did not confirm the completed result."
-                                        )
-                                else
-                                    return Ok localDecision
+    /// Applies or replays one removal the counter keeps until its caller confirms the manifest edge is gone. A new
+    /// removal against a full pending list answers `AtCapacity` before any change; replays continue at capacity.
+    let handleTrackedRemoval
+        (recentResult: IRepositoryCounterRecentResult)
+        (persistSnapshot: RepositoryContentCounterDto -> Task)
+        expectedPrimaryKey
+        (counter: RepositoryContentCounterDto)
+        command
+        (metadata: EventMetadata)
+        cancellationToken
+        =
+        task {
+            match command with
+            | RepositoryContentCounterCommand.AddReference _ ->
+                return Error(graceError metadata.CorrelationId "RepositoryContentCounter tracked removal requires a RemoveReference command.")
+            | RepositoryContentCounterCommand.RemoveReference _ ->
+                match validateCommandTarget expectedPrimaryKey counter command metadata with
+                | Some error -> return Error error
+                | None when removalAtCapacity counter command -> return Ok(RepositoryContentCounterRemoval.AtCapacity counter.PendingRemovals.Length)
+                | None ->
+                    match! handleWithRecentResult recentResult persistSnapshot expectedPrimaryKey counter command metadata cancellationToken with
+                    | Ok decision -> return Ok(RepositoryContentCounterRemoval.Removed decision)
+                    | Error error -> return Error error
         }
 
     /// Removes the meter changes the repository's storage meter has applied; unknown revisions are already gone.
@@ -707,6 +769,33 @@ module RepositoryContentCounter =
                     RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, "CompleteTrackedReference")
 
                     match! completeTrackedAdd this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter operationId metadata with
+                    | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
+                    | Error error -> return Error error
+                }
+
+            /// Applies or replays one removal that stays pending until `CompleteRelationshipChange`, or reports that the
+            /// pending list is full without changing anything.
+            member this.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress metadata =
+                task {
+                    this.correlationId <- metadata.CorrelationId
+                    RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, "RemoveTrackedReference")
+
+                    let command = RepositoryContentCounterCommand.RemoveReference(operationId, repositoryId, storagePoolId, manifestAddress)
+
+                    match!
+                        handleTrackedRemoval recentResult this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter command metadata CancellationToken.None
+                        with
+                    | Ok removal -> return Ok(GraceReturnValue.Create removal metadata.CorrelationId)
+                    | Error error -> return Error error
+                }
+
+            /// Drops one confirmed removal's pending entry; an unknown or already confirmed id succeeds unchanged.
+            member this.CompleteRelationshipChange operationId metadata =
+                task {
+                    this.correlationId <- metadata.CorrelationId
+                    RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, "CompleteRelationshipChange")
+
+                    match! completeRelationshipChange this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter operationId metadata with
                     | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
                     | Error error -> return Error error
                 }

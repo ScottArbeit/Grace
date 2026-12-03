@@ -863,6 +863,21 @@ module Interfaces =
         abstract member CompleteTrackedReference:
             operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
+        /// Removes one reference and keeps the change pending until `CompleteRelationshipChange`, so a retry replays it.
+        /// Answers `AtCapacity`, changing nothing, when the counter already holds its maximum unconfirmed removals.
+        abstract member RemoveTrackedReference:
+            operationId: RepositoryContentCounterOperationId ->
+            repositoryId: RepositoryId ->
+            storagePoolId: StoragePoolId ->
+            manifestAddress: ManifestAddress ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<RepositoryContentCounterRemoval>>
+
+        /// Drops a removal's pending entry once its caller has removed the manifest edge. Unknown or already confirmed
+        /// ids succeed and change nothing.
+        abstract member CompleteRelationshipChange:
+            operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
         /// Atomically replaces a proven positive logical count without emitting physical contribution intents.
         abstract member ReconcilePositiveCount:
             command: RepositoryContentCounterRepairCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>

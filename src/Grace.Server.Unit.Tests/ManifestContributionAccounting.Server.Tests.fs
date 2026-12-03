@@ -16,6 +16,10 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
+module CounterTypes = Grace.Types.RepositoryContentCounter
+module CounterActor = Grace.Actors.RepositoryContentCounter
+module DirectoryVersionActor = Grace.Actors.DirectoryVersion
+
 /// Covers the narrow Reference-created manifest contribution tracer without starting Aspire resources.
 [<Parallelizable(ParallelScope.All)>]
 type ManifestContributionAccountingServerTests() =
@@ -133,6 +137,109 @@ type ManifestContributionAccountingServerTests() =
             member _.EnumerateAsync(_, _, _, _) = Task.FromResult { Relationships = Array.empty; ContinuationToken = None }
 
             member _.VerifyAsync(_, _) = Task.FromResult ExactRelationshipPresence.Absent
+        }
+
+    /// Names the exact manifest relationship the current DirectoryVersion holds.
+    let currentManifestRelationship: DirectoryVersionManifestRelationship =
+        { RepositoryId = repositoryId; StoragePoolId = storagePoolId; ManifestAddress = manifestAddress; DirectoryVersionId = currentDirectoryVersionId }
+
+    /// Stands in for Redis after it lost every recent result and refuses new ones.
+    let emptyRecentResults =
+        { new IRepositoryCounterRecentResult with
+            member _.TryGetAsync(_, _, _, _, _) = Task.FromResult None
+            member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
+        }
+
+    /// Applies one counter command the way the save and release paths decide it, returning the next stored state.
+    let applyToCounter (counter: CounterTypes.RepositoryContentCounterDto) command =
+        match CounterActor.decideCommand [] counter command (EventMetadata.New "counter-fixture" "unit-test") with
+        | Ok decision -> decision.Counter
+        | Error error -> failwith error.Error
+
+    /// Adds one holder of the tracer manifest to a stored counter.
+    let addHolder counter operationId =
+        applyToCounter counter (CounterTypes.RepositoryContentCounterCommand.AddReference(operationId, repositoryId, storagePoolId, manifestAddress, 4L))
+
+    /// Releases one holder of the tracer manifest without confirming it.
+    let releaseHolder counter operationId =
+        applyToCounter counter (CounterTypes.RepositoryContentCounterCommand.RemoveReference(operationId, repositoryId, storagePoolId, manifestAddress))
+
+    /// Wires physical deletion to an in-memory counter driven by the real counter functions with no Redis result, and to
+    /// an in-memory edge set. `loseStep` names one step that fails once: "before-remove-write" fails the counter's write,
+    /// and "remove", "edge-removal", or "confirm" commit their effect and then lose the response.
+    let counterBackedDeletion
+        (counter: CounterTypes.RepositoryContentCounterDto ref)
+        (present: HashSet<ExactRelationship>)
+        (loseStep: string)
+        : DirectoryVersionActor.PhysicalDeletionDependencies
+        =
+        let lost = ref false
+
+        let loseOnce step =
+            if step = loseStep && not lost.Value then
+                lost.Value <- true
+                raise (TimeoutException $"{step} response lost")
+
+        let persist (snapshot: CounterTypes.RepositoryContentCounterDto) =
+            loseOnce "before-remove-write"
+            counter.Value <- snapshot
+            Task.CompletedTask
+
+        {
+            EnumerateIncoming = fun _ _ _ -> Task.FromResult Array.empty
+            Verify =
+                fun relationship _ ->
+                    Task.FromResult(
+                        if present.Contains relationship then
+                            ExactRelationshipPresence.Present
+                        else
+                            ExactRelationshipPresence.Absent
+                    )
+            EnsureAbsent =
+                fun relationship _ ->
+                    task {
+                        let changed = present.Remove relationship
+                        loseOnce "edge-removal"
+
+                        return
+                            if changed then
+                                ExactRelationshipWriteOutcome.Changed
+                            else
+                                ExactRelationshipWriteOutcome.AlreadyConverged
+                    }
+            ReleaseManifest =
+                fun relationship _ metadata cancellationToken ->
+                    task {
+                        let command =
+                            CounterTypes.RepositoryContentCounterCommand.RemoveReference(
+                                DirectoryVersionActor.manifestReleaseOperationId relationship,
+                                relationship.RepositoryId,
+                                relationship.StoragePoolId,
+                                relationship.ManifestAddress
+                            )
+
+                        match! CounterActor.handleTrackedRemoval emptyRecentResults persist None counter.Value command metadata cancellationToken with
+                        | Error error -> return failwith error.Error
+                        | Ok (CounterTypes.RepositoryContentCounterRemoval.AtCapacity _) -> return DirectoryVersionActor.CounterAtCapacity
+                        | Ok (CounterTypes.RepositoryContentCounterRemoval.Removed _) ->
+                            loseOnce "remove"
+                            return DirectoryVersionActor.Released
+                    }
+            ConfirmManifestRelease =
+                fun relationship metadata _ ->
+                    task {
+                        match!
+                            CounterActor.completeRelationshipChange
+                                persist
+                                None
+                                counter.Value
+                                (DirectoryVersionActor.manifestReleaseOperationId relationship)
+                                metadata
+                            with
+                        | Error error -> failwith error.Error
+                        | Ok _ -> loseOnce "confirm"
+                    }
+                    :> Task
         }
 
     /// Verifies Cosmos writes carry its required lowercase id and the existing partition-key property.
@@ -967,7 +1074,8 @@ type ManifestContributionAccountingServerTests() =
                     ReleaseManifest =
                         fun _ _ _ _ ->
                             releaseCalls <- releaseCalls + 1
-                            Task.CompletedTask
+                            Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
             let! disposition =
@@ -1042,9 +1150,10 @@ type ManifestContributionAccountingServerTests() =
                             calls.Add($"release:{relationship.ManifestAddress}")
 
                             if releaseAttempts = 1 then
-                                Task.FromException(TimeoutException("counter response lost"))
+                                Task.FromException<Grace.Actors.DirectoryVersion.ManifestReleaseOutcome>(TimeoutException("counter response lost"))
                             else
-                                Task.CompletedTask
+                                Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
             let metadata = EventMetadata.New "directory-delete-restart" "unit-test"
@@ -1080,7 +1189,8 @@ type ManifestContributionAccountingServerTests() =
                             verifyCalls <- verifyCalls + 1
                             Task.FromResult ExactRelationshipPresence.Present
                     EnsureAbsent = fun _ _ -> Task.FromResult ExactRelationshipWriteOutcome.Changed
-                    ReleaseManifest = fun _ _ _ _ -> Task.CompletedTask
+                    ReleaseManifest = fun _ _ _ _ -> Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
             let! disposition =
@@ -1116,7 +1226,8 @@ type ManifestContributionAccountingServerTests() =
                     ReleaseManifest =
                         fun _ _ _ _ ->
                             releaseCalls <- releaseCalls + 1
-                            Task.CompletedTask
+                            Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
             let deletion =
@@ -1158,6 +1269,10 @@ type ManifestContributionAccountingServerTests() =
                     ReleaseManifest =
                         fun _ _ _ _ ->
                             outgoingCalls <- outgoingCalls + 1
+                            Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    ConfirmManifestRelease =
+                        fun _ _ _ ->
+                            outgoingCalls <- outgoingCalls + 1
                             Task.CompletedTask
                 }
 
@@ -1171,4 +1286,95 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(disposition, Is.EqualTo(Grace.Actors.DirectoryVersion.PhysicalDeletionDisposition.ReadyToClear))
             Assert.That(incomingChecks, Is.EqualTo(1))
             Assert.That(outgoingCalls, Is.Zero)
+        }
+
+    /// #1157: a release retried after any step, with a save reaching the same manifest in between and no Redis result,
+    /// lowers the count once and ends with no pending entry. The retry replays the pending removal instead of
+    /// decrementing again, and confirms even when the manifest edge is already gone.
+    [<TestCase("before-remove-write")>]
+    [<TestCase("remove")>]
+    [<TestCase("edge-removal")>]
+    [<TestCase("confirm")>]
+    member _.DirectoryVersionReleaseRetriedAfterAnyStepLowersTheCountOnce(loseStep: string) =
+        task {
+            let dto = currentDirectoryVersionDto ()
+            let manifestEdge = ExactRelationship.DirectoryVersionManifest currentManifestRelationship
+            let present = HashSet<ExactRelationship>([| manifestEdge |])
+
+            // This DirectoryVersion and one retained elsewhere both hold the manifest.
+            let counter = ref (addHolder (addHolder CounterTypes.RepositoryContentCounterDto.Default "holder-current:add") "holder-retained:add")
+
+            let dependencies = counterBackedDeletion counter present loseStep
+            let metadata = EventMetadata.New "directory-delete-retry" "unit-test"
+
+            let first = DirectoryVersionActor.convergePhysicalDeletionWith dependencies dto metadata CancellationToken.None
+            let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> first :> Task))
+
+            // A save reaches the same manifest before the retry, so the counter's latest change is no longer the release.
+            counter.Value <- addHolder counter.Value "holder-new-save:add"
+
+            let! disposition = DirectoryVersionActor.convergePhysicalDeletionWith dependencies dto metadata CancellationToken.None
+
+            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
+            Assert.That(present, Is.Empty)
+            Assert.That(counter.Value.Count, Is.EqualTo(2L), "Two holders plus one new save, minus one release: the count dropped once.")
+            Assert.That(counter.Value.PendingRemovals, Is.Empty, "The retry confirmed the release, so no pending entry is left.")
+        }
+
+    /// #1157: when the manifest's counter is full, physical deletion stops before it changes anything and reports a typed
+    /// wait. Once another caller's confirmation frees a slot, the same deletion completes.
+    [<Test>]
+    member _.DirectoryVersionPhysicalDeletionWaitsWithoutChangesWhileItsCounterIsFull() =
+        let childDirectoryVersionId = Guid.Parse("aaaaaaaa-7290-4000-8000-aaaaaaaaaaaa")
+
+        let mutable full = addHolder CounterTypes.RepositoryContentCounterDto.Default "holder-current:add"
+
+        for holder in 1 .. CounterTypes.MaximumPendingRemovals do
+            full <- addHolder full $"holder-{holder}:add"
+
+        for holder in 1 .. CounterTypes.MaximumPendingRemovals do
+            full <- releaseHolder full $"holder-{holder}:remove"
+
+        let fullCounter = full
+
+        task {
+            let dto = currentDirectoryVersionDto ()
+            dto.DirectoryVersion.Directories.Add(childDirectoryVersionId)
+            let manifestEdge = ExactRelationship.DirectoryVersionManifest currentManifestRelationship
+
+            let childEdge =
+                ExactRelationship.ParentChild
+                    { RepositoryId = repositoryId; ParentDirectoryVersionId = currentDirectoryVersionId; ChildDirectoryVersionId = childDirectoryVersionId }
+
+            let present = HashSet<ExactRelationship>([| manifestEdge; childEdge |])
+            let counter = ref fullCounter
+            let dependencies = counterBackedDeletion counter present "none"
+            let metadata = EventMetadata.New "directory-delete-full-counter" "unit-test"
+
+            Assert.That(fullCounter.PendingRemovals, Has.Length.EqualTo(CounterTypes.MaximumPendingRemovals))
+
+            let! waiting = DirectoryVersionActor.convergePhysicalDeletionWith dependencies dto metadata CancellationToken.None
+
+            Assert.That(waiting, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.WaitingForManifestCounterCapacity))
+            Assert.That(counter.Value, Is.EqualTo(fullCounter), "A full counter refuses before any change.")
+
+            Assert.That(
+                present.Contains manifestEdge
+                && present.Contains childEdge,
+                Is.True,
+                "Deletion stops before removing any edge."
+            )
+
+            // Another DirectoryVersion's release is confirmed, which frees one slot.
+            counter.Value <-
+                match CounterActor.decideCompleteRelationshipChangeForKey None counter.Value "holder-1:remove" metadata with
+                | Ok decision -> decision.Counter
+                | Error error -> failwith error.Error
+
+            let! disposition = DirectoryVersionActor.convergePhysicalDeletionWith dependencies dto metadata CancellationToken.None
+
+            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
+            Assert.That(present, Is.Empty)
+            Assert.That(counter.Value.Count, Is.EqualTo(0L))
+            Assert.That(counter.Value.PendingRemovals, Has.Length.EqualTo(CounterTypes.MaximumPendingRemovals - 1))
         }

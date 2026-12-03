@@ -61,6 +61,19 @@ type RepositoryContentCounterActorTests() =
         events
         |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto event current) dto
 
+    /// Stands in for Redis after it lost every recent result and refuses new ones.
+    let unavailableRedis =
+        { new Grace.Actors.IRepositoryCounterRecentResult with
+            member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
+            member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
+        }
+
+    /// Applies one command to a stored counter and returns the next stored state, failing the test on a rejection.
+    let decideOn counter command =
+        (RepositoryContentCounterActor.decideCommand [] counter command (metadata "corr-fixture")
+         |> expectDecision)
+            .Counter
+
     /// Verifies repeated counter changes retain only the latest bounded completion snapshot.
     [<Test>]
     member _.RepeatedChangesRetainOnlyLatestCompletedSnapshot() =
@@ -364,27 +377,22 @@ type RepositoryContentCounterActorTests() =
                 Assert.That(persisted, Is.False)
         }
 
-    /// Verifies Redis loss pauses a removal before the bounded count is changed.
+    /// #1157: Redis that has lost every result and refuses new ones never pauses or fails a removal; the counter's own
+    /// pending entry carries the replay instead.
     [<Test>]
-    member _.RedisLossPausesRemovalBeforeCountChange() =
+    member _.RedisFailureNeverPausesOrFailsRemoval() =
         task {
             let added =
                 RepositoryContentCounterActor.decideCommand [] RepositoryContentCounterDto.Default (add "op-add") (metadata "corr-add")
                 |> expectDecision
 
-            let recent =
-                { new Grace.Actors.IRepositoryCounterRecentResult with
-                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
-                    member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
-                }
-
-            let mutable persisted = false
+            let mutable persisted = Array.empty<RepositoryContentCounterDto>
 
             let! result =
                 RepositoryContentCounterActor.handleWithRecentResult
-                    recent
-                    (fun _ ->
-                        persisted <- true
+                    unavailableRedis
+                    (fun snapshot ->
+                        persisted <- Array.append persisted [| snapshot |]
                         Task.CompletedTask)
                     None
                     added.Counter
@@ -392,12 +400,17 @@ type RepositoryContentCounterActorTests() =
                     (metadata "corr-remove")
                     CancellationToken.None
 
-            match result with
-            | Ok _ -> Assert.Fail("Expected removal to pause while Redis cannot preserve the previous result.")
-            | Error error -> Assert.That(error.Error, Does.Contain("removal paused"))
+            let decision = expectDecision result
+            Assert.That(decision.WasIdempotentReplay, Is.False)
+            Assert.That(decision.Counter.Count, Is.EqualTo(0L))
+            Assert.That(decision.Intents, Has.Length.EqualTo(1))
+            Assert.That(persisted, Is.EqualTo<RepositoryContentCounterDto array>([| decision.Counter |]))
 
-            Assert.That(persisted, Is.False)
-            Assert.That(added.Counter.Count, Is.EqualTo(1L))
+            Assert.That(
+                decision.Counter.PendingRemovals
+                |> List.map (fun pending -> pending.OperationId),
+                Is.EqualTo([ "op-remove" ])
+            )
         }
 
     /// Verifies a normal add still advances when Redis misses the operation and rejects both bounded-result writes.
@@ -436,64 +449,58 @@ type RepositoryContentCounterActorTests() =
             Assert.That(persisted, Is.EqualTo(decision.Counter))
         }
 
-    /// Verifies a removal whose Redis reply is lost remains recoverable from LastCompletedChange.
+    /// #1157: a removal whose Redis write was lost replays from the counter's pending entry, even after another
+    /// operation on the manifest has moved the counter's latest change on.
     [<Test>]
-    member _.RemovalRecoversAfterCompletedResultWriteReturnsUnknown() =
+    member _.RemovalReplaysFromItsPendingEntryAfterRedisLostItsResult() =
         task {
             let added =
                 RepositoryContentCounterActor.decideCommand [] RepositoryContentCounterDto.Default (add "op-add") (metadata "corr-add")
                 |> expectDecision
 
-            let firstRecent =
-                { new Grace.Actors.IRepositoryCounterRecentResult with
-                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
+            let mutable stored = added.Counter
 
-                    member _.TrySetAsync(_, _, _, change, _) = Task.FromResult(change.Operation = RepositoryContentCounterChangeOperation.Added)
-                }
-
-            let mutable persisted = RepositoryContentCounterDto.Default
+            let persist snapshot =
+                stored <- snapshot
+                Task.CompletedTask
 
             let! first =
                 RepositoryContentCounterActor.handleWithRecentResult
-                    firstRecent
-                    (fun snapshot ->
-                        persisted <- snapshot
-                        Task.CompletedTask)
+                    unavailableRedis
+                    persist
                     None
-                    added.Counter
+                    stored
                     (remove "op-remove")
                     (metadata "corr-remove")
                     CancellationToken.None
 
-            match first with
-            | Ok _ -> Assert.Fail("Expected the unconfirmed completed-result write to withhold removal intent.")
-            | Error error -> Assert.That(error.Error, Does.Contain("retained safely"))
+            let firstDecision = expectDecision first
 
-            Assert.That(persisted.Count, Is.EqualTo(0L))
-            Assert.That(persisted.LastCompletedChange.Value.OperationId, Is.EqualTo("op-remove"))
-
-            let recoveredRecent =
-                { new Grace.Actors.IRepositoryCounterRecentResult with
-                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
-                    member _.TrySetAsync(_, _, _, _, _) = Task.FromResult true
-                }
-
-            let! recovered =
+            let! _ =
                 RepositoryContentCounterActor.handleWithRecentResult
-                    recoveredRecent
-                    (fun _ -> Task.CompletedTask)
+                    unavailableRedis
+                    persist
                     None
-                    persisted
+                    stored
+                    (add "op-add-later")
+                    (metadata "corr-add-later")
+                    CancellationToken.None
+
+            let! retried =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
                     (remove "op-remove")
                     (metadata "corr-remove-retry")
                     CancellationToken.None
 
-            match recovered with
-            | Error error -> Assert.Fail($"Expected removal recovery, got {error.Error}.")
-            | Ok decision ->
-                Assert.That(decision.WasIdempotentReplay, Is.True)
-                Assert.That(decision.Intents.Length, Is.EqualTo(1))
-                Assert.That(decision.Counter.Count, Is.EqualTo(0L))
+            let replay = expectDecision retried
+            Assert.That(replay.WasIdempotentReplay, Is.True)
+            Assert.That(replay.Events, Is.Empty)
+            Assert.That(replay.Intents, Is.EqualTo(firstDecision.Intents), "The retry carries the original 1 to 0 crossing and revision.")
+            Assert.That(stored.Count, Is.EqualTo(1L), "The later add counts; the removal applied once.")
         }
 
     /// Verifies one repair-only command replaces the positive logical count in one snapshot without physical intents.
@@ -652,4 +659,358 @@ type RepositoryContentCounterActorTests() =
             Assert.That(decision.Counter, Is.EqualTo(first.Counter))
             Assert.That(decision.Intents, Is.Empty)
             Assert.That(persisted, Is.False)
+        }
+
+    /// Builds a counter whose pending list is full: `MaximumPendingRemovals` holders released without confirmation, and
+    /// one holder still counted.
+    member private _.FullCounter() =
+        let mutable counter = decideOn RepositoryContentCounterDto.Default (add "op-add-kept")
+
+        for holder in 1..MaximumPendingRemovals do
+            counter <- decideOn counter (add $"op-add-{holder}")
+
+        for holder in 1..MaximumPendingRemovals do
+            counter <- decideOn counter (remove $"op-remove-{holder}")
+
+        counter
+
+    /// #1157: a remove retried after another operation on the same manifest, with no Redis result, replays from its
+    /// pending entry and the count drops only once.
+    [<Test>]
+    member _.RetriedRemovalAfterAnotherOperationReplaysWithoutSecondDecrement() =
+        let twoHolders = decideOn (decideOn RepositoryContentCounterDto.Default (add "op-add-a")) (add "op-add-b")
+        let removed = decideOn twoHolders (remove "op-remove-a")
+        let afterSave = decideOn removed (add "op-add-c")
+
+        Assert.That(afterSave.LastCompletedChange.Value.OperationId, Is.EqualTo("op-add-c"), "Another operation took the latest-change slot.")
+
+        let retry =
+            RepositoryContentCounterActor.decideCommand [] afterSave (remove "op-remove-a") (metadata "corr-remove-retry")
+            |> expectDecision
+
+        Assert.That(retry.WasIdempotentReplay, Is.True)
+        Assert.That(retry.Events, Is.Empty)
+        Assert.That(retry.Intents, Is.Empty, "A 2 to 1 removal crossed nothing, and its replay says so.")
+        Assert.That(retry.Counter, Is.EqualTo(afterSave), "The replay changes nothing.")
+        Assert.That(retry.Counter.Count, Is.EqualTo(2L))
+
+    /// #1157: the last remove, retried after a new save brought the manifest back, replays its original 1 to 0 crossing
+    /// at its original revision, so the release workflow is re-driven, and the count is not lowered again.
+    [<Test>]
+    member _.RetriedLastRemovalReplaysItsOriginalCrossingAfterAnotherOperation() =
+        let oneHolder = decideOn RepositoryContentCounterDto.Default (add "op-add-a")
+
+        let removed =
+            RepositoryContentCounterActor.decideCommand [] oneHolder (remove "op-remove-a") (metadata "corr-remove")
+            |> expectDecision
+
+        let afterSave = decideOn removed.Counter (add "op-add-new-save")
+
+        let retry =
+            RepositoryContentCounterActor.decideCommand [] afterSave (remove "op-remove-a") (metadata "corr-remove-retry")
+            |> expectDecision
+
+        Assert.That(
+            removed.Intents,
+            Is.EqualTo(
+                [
+                    RepositoryContentCounterIntent.DecrementManifestReferenceCount(repositoryId, storagePoolId, manifestAddress, 2L)
+                ]
+            )
+        )
+
+        Assert.That(retry.WasIdempotentReplay, Is.True)
+        Assert.That(retry.Events, Is.Empty)
+        Assert.That(retry.Intents, Is.EqualTo(removed.Intents), "The replay carries the original crossing and revision.")
+        Assert.That(retry.Counter.Count, Is.EqualTo(1L), "The new save still counts.")
+
+    /// #1157: the pending entry rides in the same snapshot write as the decrement and its meter change.
+    [<Test>]
+    member _.RemovalWritesItsPendingEntryInTheSameSnapshotAsTheDecrement() =
+        task {
+            let oneHolder = decideOn RepositoryContentCounterDto.Default (add "op-add")
+            let mutable writes = Array.empty<RepositoryContentCounterDto>
+
+            let! result =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    (fun snapshot ->
+                        writes <- Array.append writes [| snapshot |]
+                        Task.CompletedTask)
+                    None
+                    oneHolder
+                    (remove "op-remove")
+                    (metadata "corr-remove")
+                    CancellationToken.None
+
+            let decision = expectDecision result
+            Assert.That(writes, Has.Length.EqualTo(1))
+            let written = writes[0]
+            Assert.That(written.Count, Is.EqualTo(0L))
+            Assert.That(written.PendingMeterChanges |> List.last, Is.EqualTo(({ Revision = 2L; LogicalBytesDelta = -2765L }: RepositoryStorageMeterChange)))
+
+            Assert.That(
+                written.PendingRemovals,
+                Is.EqualTo(
+                    [
+                        decision.Counter.LastCompletedChange.Value
+                    ]
+                )
+            )
+        }
+
+    /// #1157: a remove whose counter write fails leaves neither the decrement nor a pending entry, and its retry
+    /// lowers the count exactly once.
+    [<Test>]
+    member _.RemovalThatFailsBeforeItsWriteLeavesNothingBehind() =
+        task {
+            let mutable stored = decideOn RepositoryContentCounterDto.Default (add "op-add")
+            let before = stored
+            let mutable failWrite = true
+            let mutable retired = 0
+
+            // Writes through the counter's real commit path, the way its activation does.
+            let persist snapshot =
+                RepositoryContentCounterActor.commitSnapshot
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+                    (fun next ->
+                        if failWrite then raise (TimeoutException "Cosmos write failed")
+
+                        stored <- next
+                        Task.CompletedTask)
+                    (fun () -> retired <- retired + 1)
+                    (fun _ -> Task.CompletedTask)
+                    stored
+                    snapshot
+
+            let failed =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove")
+                    (metadata "corr-remove")
+                    CancellationToken.None
+
+            let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> failed :> Task))
+            Assert.That(stored, Is.EqualTo(before), "No decrement, meter change, or pending entry was stored.")
+            Assert.That(retired, Is.EqualTo(1))
+
+            failWrite <- false
+
+            let! retried =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove")
+                    (metadata "corr-remove-retry")
+                    CancellationToken.None
+
+            Assert.That((expectDecision retried).WasIdempotentReplay, Is.False)
+            Assert.That(stored.Count, Is.EqualTo(0L))
+            Assert.That(stored.PendingRemovals, Has.Length.EqualTo(1))
+        }
+
+    /// #1157: confirming drops only that removal's pending entry and leaves the count, revision, and latest change alone.
+    /// Confirming it again, confirming an unknown id, or confirming on a counter that was never initialized succeeds
+    /// without a write.
+    [<Test>]
+    member _.ConfirmingARemovalDropsOnlyItsPendingEntryAndRepeatsChangeNothing() =
+        task {
+            let twoHolders = decideOn (decideOn RepositoryContentCounterDto.Default (add "op-add-a")) (add "op-add-b")
+            let removed = decideOn (decideOn twoHolders (remove "op-remove-a")) (remove "op-remove-b")
+            let key = Some(RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress)
+            let mutable writes = Array.empty<RepositoryContentCounterDto>
+
+            let persist snapshot =
+                writes <- Array.append writes [| snapshot |]
+                Task.CompletedTask
+
+            let! confirmed = RepositoryContentCounterActor.completeRelationshipChange persist key removed "op-remove-a" (metadata "corr-confirm")
+            let confirmedCounter = (expectDecision confirmed).Counter
+
+            Assert.That(writes, Is.EqualTo<RepositoryContentCounterDto array>([| confirmedCounter |]))
+
+            Assert.That(
+                confirmedCounter.PendingRemovals
+                |> List.map (fun pending -> pending.OperationId),
+                Is.EqualTo([ "op-remove-b" ])
+            )
+
+            Assert.That(confirmedCounter.Count, Is.EqualTo(removed.Count))
+            Assert.That(confirmedCounter.Revision, Is.EqualTo(removed.Revision))
+            Assert.That(confirmedCounter.LastCompletedChange, Is.EqualTo(removed.LastCompletedChange))
+
+            let confirmAgain counter operationId =
+                task {
+                    let! repeated = RepositoryContentCounterActor.completeRelationshipChange persist key counter operationId (metadata "corr-confirm-again")
+                    let decision = expectDecision repeated
+                    Assert.That(decision.WasIdempotentReplay, Is.True)
+                    Assert.That(decision.Counter, Is.EqualTo(counter))
+                }
+
+            do! confirmAgain confirmedCounter "op-remove-a"
+            do! confirmAgain confirmedCounter "op-never-seen"
+            do! confirmAgain RepositoryContentCounterDto.Default "op-never-seen"
+
+            Assert.That(writes, Has.Length.EqualTo(1), "Repeated and unknown confirmations write nothing.")
+        }
+
+    /// #1157: a new removal against a full pending list is refused before any change: the tracked path answers a typed
+    /// `AtCapacity`, and a plain command is rejected as retryable.
+    [<Test>]
+    member this.NewRemovalAtCapacityIsRefusedBeforeAnyChange() =
+        task {
+            let full = this.FullCounter()
+            let mutable persisted = false
+
+            let! tracked =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    (fun _ ->
+                        persisted <- true
+                        Task.CompletedTask)
+                    None
+                    full
+                    (remove "op-remove-kept")
+                    (metadata "corr-remove-full")
+                    CancellationToken.None
+
+            match tracked with
+            | Ok (RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount) -> Assert.That(pendingRemovalCount, Is.EqualTo(MaximumPendingRemovals))
+            | other -> Assert.Fail($"Expected AtCapacity, got {other}.")
+
+            Assert.That(persisted, Is.False)
+
+            match RepositoryContentCounterActor.decideCommand [] full (remove "op-remove-kept") (metadata "corr-remove-full-command") with
+            | Ok _ -> Assert.Fail("Expected a full counter to refuse a new removal.")
+            | Error error ->
+                Assert.That(error.Error, Does.Contain("unconfirmed removals"))
+                Assert.That(error.Properties["IsRetryable"], Is.EqualTo("true"))
+        }
+
+    /// #1157: one slot below the limit, a new removal proceeds and fills the list.
+    [<Test>]
+    member this.RemovalOneBelowCapacityProceeds() =
+        task {
+            let full = this.FullCounter()
+
+            let oneFree =
+                match RepositoryContentCounterActor.decideCompleteRelationshipChangeForKey None full "op-remove-1" (metadata "corr-confirm-one") with
+                | Ok decision -> decision.Counter
+                | Error error -> failwith error.Error
+
+            let! tracked =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    (fun _ -> Task.CompletedTask)
+                    None
+                    oneFree
+                    (remove "op-remove-kept")
+                    (metadata "corr-remove-last-slot")
+                    CancellationToken.None
+
+            match tracked with
+            | Ok (RepositoryContentCounterRemoval.Removed decision) ->
+                Assert.That(decision.WasIdempotentReplay, Is.False)
+                Assert.That(decision.Counter.Count, Is.EqualTo(0L))
+                Assert.That(decision.Counter.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals))
+            | other -> Assert.Fail($"Expected the removal to proceed, got {other}.")
+        }
+
+    /// #1157: at capacity, a pending removal still replays, a confirmation still drains the list, adds still count, and a
+    /// new removal proceeds once a slot is free.
+    [<Test>]
+    member this.ReplaysConfirmationsAndAddsContinueAtCapacity() =
+        task {
+            let full = this.FullCounter()
+            let mutable stored = full
+
+            let persist snapshot =
+                stored <- snapshot
+                Task.CompletedTask
+
+            let! replay =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove-7")
+                    (metadata "corr-replay-full")
+                    CancellationToken.None
+
+            match replay with
+            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.True)
+            | other -> Assert.Fail($"Expected a pending removal to replay at capacity, got {other}.")
+
+            Assert.That(stored, Is.EqualTo(full))
+
+            let! added =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (add "op-add-at-capacity")
+                    (metadata "corr-add-full")
+                    CancellationToken.None
+
+            Assert.That((expectDecision added).Counter.Count, Is.EqualTo(full.Count + 1L))
+            Assert.That(stored.PendingRemovals, Is.EqualTo(full.PendingRemovals), "An add neither needs nor takes a slot.")
+
+            let! confirmed = RepositoryContentCounterActor.completeRelationshipChange persist None stored "op-remove-7" (metadata "corr-confirm-full")
+            expectDecision confirmed |> ignore
+            Assert.That(stored.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals - 1))
+
+            let! drained =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove-kept")
+                    (metadata "corr-remove-after-drain")
+                    CancellationToken.None
+
+            match drained with
+            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.False)
+            | other -> Assert.Fail($"Expected a new removal after the list drained, got {other}.")
+
+            Assert.That(stored.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals))
+        }
+
+    /// #1157: adds are untracked as before, and the Library path's tracked add keeps, replays, and completes its own
+    /// `PendingTrackedAdd` while a removal is pending.
+    [<Test>]
+    member _.AddsAndTrackedAddsLeavePendingRemovalsUnchanged() =
+        task {
+            let withPendingRemoval = decideOn (decideOn (decideOn RepositoryContentCounterDto.Default (add "op-add-a")) (add "op-add-b")) (remove "op-remove-a")
+            let pendingBefore = withPendingRemoval.PendingRemovals
+            let mutable stored = withPendingRemoval
+
+            let persist snapshot =
+                stored <- snapshot
+                Task.CompletedTask
+
+            let afterAdd = decideOn stored (add "op-add-c")
+            Assert.That(afterAdd.PendingRemovals, Is.EqualTo(pendingBefore))
+            Assert.That(afterAdd.PendingTrackedAdd, Is.EqualTo(None))
+
+            let! tracked = RepositoryContentCounterActor.handleTrackedAdd persist None stored (add "op-library-add") (metadata "corr-library")
+            let trackedDecision = expectDecision tracked
+            Assert.That(stored.PendingTrackedAdd.Value.OperationId, Is.EqualTo("op-library-add"))
+            Assert.That(stored.PendingRemovals, Is.EqualTo(pendingBefore))
+
+            let! replayed = RepositoryContentCounterActor.handleTrackedAdd persist None stored (add "op-library-add") (metadata "corr-library-retry")
+            Assert.That((expectDecision replayed).WasIdempotentReplay, Is.True)
+            Assert.That(stored.Count, Is.EqualTo(trackedDecision.Counter.Count))
+
+            let! completed = RepositoryContentCounterActor.completeTrackedAdd persist None stored "op-library-add" (metadata "corr-library-complete")
+            expectDecision completed |> ignore
+            Assert.That(stored.PendingTrackedAdd, Is.EqualTo(None))
+            Assert.That(stored.PendingRemovals, Is.EqualTo(pendingBefore))
         }
