@@ -1000,6 +1000,7 @@ function Test-OpenApiBranchReferenceDiffDetails {
 }
 
 # Reads one YAML mapping key (plain, single-quoted, or double-quoted; a list item's key counts two columns deeper).
+# OpenAPI keywords, path keys, and component names are case-sensitive, so the walker below compares them with -c operators.
 function Get-YamlKey {
     param([string] $Line)
 
@@ -1075,7 +1076,7 @@ function Get-BundledSchemaBodyPropertyNames {
 
         $key = Get-YamlKey $Body[$i]
         # Schema-level properties sit at the base indent; an allOf object item's properties sit two levels deeper.
-        if ($null -eq $key -or $key.Name -ne 'properties' -or ($key.Indent -ne $BaseIndent -and $key.Indent -ne $BaseIndent + 4)) {
+        if ($null -eq $key -or $key.Name -cne 'properties' -or ($key.Indent -ne $BaseIndent -and $key.Indent -ne $BaseIndent + 4)) {
             continue
         }
 
@@ -1122,7 +1123,8 @@ function Get-BundledSchemaPropertyNames {
         }
 
         $key = Get-YamlKey $BundleLines[$i]
-        if ($null -ne $key -and $key.Indent -eq 4 -and $key.Name -eq $SchemaName) {
+        # Component names are case-sensitive JSON pointer segments.
+        if ($null -ne $key -and $key.Indent -eq 4 -and $key.Name -ceq $SchemaName) {
             return , (Get-BundledSchemaBodyPropertyNames $BundleLines (Get-YamlChildLines $BundleLines $i) 6 $Visited)
         }
     }
@@ -1177,7 +1179,8 @@ function Resolve-BundledRequestBody {
                 }
 
                 $key = Get-YamlKey $BundleLines[$i]
-                if ($null -ne $key -and $key.Indent -eq 4 -and $key.Name -eq $name) {
+                # Component names are case-sensitive JSON pointer segments.
+                if ($null -ne $key -and $key.Indent -eq 4 -and $key.Name -ceq $name) {
                     $resolvedIndex = $i
                     break
                 }
@@ -1209,7 +1212,7 @@ function Get-BundledPathRequestProperties {
         }
 
         $key = Get-YamlKey $BundleLines[$i]
-        if ($null -eq $key -or $key.Indent -ne 2 -or $key.Name -notmatch $PathPattern) {
+        if ($null -eq $key -or $key.Indent -ne 2 -or $key.Name -cnotmatch $PathPattern) {
             continue
         }
 
@@ -1217,30 +1220,58 @@ function Get-BundledPathRequestProperties {
         $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $operationCount = 0
         for ($j = 0; $j -lt $pathLines.Count; $j++) {
+            # Only lowercase OpenAPI method keys open an operation; path-level keys such as parameters are skipped, and a
+            # method key in another case is not an operation, so its body is never credited.
             $operationKey = Get-YamlKey $pathLines[$j]
-            if ($null -ne $operationKey -and $operationKey.Indent -eq 4 -and $operationKey.Name -match '^(get|put|post|delete|patch)$') {
-                $operationCount++
-            }
-
-            if ($pathLines[$j] -notmatch '^\s+requestBody:\s*$') {
+            if ($null -eq $operationKey -or $operationKey.Indent -ne 4) {
                 continue
             }
 
-            $requestLines = Resolve-BundledRequestBody `
-                $BundleLines `
-                (Get-YamlChildLines $pathLines $j) `
-                ((Get-YamlIndentLength $pathLines[$j]) + 2) `
-                "Bundled $($key.Name)"
-            if ($null -eq $requestLines) {
+            if ($operationKey.Name -cnotmatch '^(get|put|post|delete|options|head|patch|trace)$') {
+                if ($operationKey.Name -match '^(get|put|post|delete|options|head|patch|trace)$') {
+                    Add-Failure "Bundled $($key.Name) has operation key '$($operationKey.Name)'; OpenAPI method keys are lowercase."
+                }
+
                 continue
             }
 
-            for ($k = 0; $k -lt $requestLines.Count; $k++) {
-                if ($requestLines[$k] -match '^\s+schema:\s*$') {
-                    $schemaLines = Get-YamlChildLines $requestLines $k
-                    $schemaIndent = (Get-YamlIndentLength $requestLines[$k]) + 2
-                    foreach ($name in (Get-BundledSchemaBodyPropertyNames $BundleLines $schemaLines $schemaIndent $null)) {
-                        [void] $names.Add($name)
+            # An operation is a block mapping: nothing after the colon and a nested mapping key at operation-field depth.
+            # A null, scalar, flow, sequence, or empty value is not an operation object, so it withholds proof.
+            $operationLines = Get-YamlChildLines $pathLines $j
+            $firstOperationLine = @($operationLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+            $firstOperationField = if ($firstOperationLine.Count -eq 1) { Get-YamlKey $firstOperationLine[0] } else { $null }
+            $isOperationObject = $pathLines[$j] -cmatch '^\s+[a-z]+:\s*$' -and
+                $null -ne $firstOperationField -and
+                $firstOperationField.Indent -eq 6 -and
+                -not $firstOperationLine[0].TrimStart().StartsWith('- ')
+            if (-not $isOperationObject) {
+                Add-Failure "Bundled $($key.Name) operation '$($operationKey.Name)' is not an operation object; its value must be a mapping."
+                continue
+            }
+
+            $operationCount++
+            for ($r = 0; $r -lt $operationLines.Count; $r++) {
+                $operationField = Get-YamlKey $operationLines[$r]
+                if ($null -eq $operationField -or $operationField.Indent -ne 6 -or $operationField.Name -cne 'requestBody') {
+                    continue
+                }
+
+                $requestLines = Resolve-BundledRequestBody `
+                    $BundleLines `
+                    (Get-YamlChildLines $operationLines $r) `
+                    8 `
+                    "Bundled $($key.Name)"
+                if ($null -eq $requestLines) {
+                    continue
+                }
+
+                for ($k = 0; $k -lt $requestLines.Count; $k++) {
+                    if ($requestLines[$k] -cmatch '^\s+schema:\s*$') {
+                        $schemaLines = Get-YamlChildLines $requestLines $k
+                        $schemaIndent = (Get-YamlIndentLength $requestLines[$k]) + 2
+                        foreach ($name in (Get-BundledSchemaBodyPropertyNames $BundleLines $schemaLines $schemaIndent $null)) {
+                            [void] $names.Add($name)
+                        }
                     }
                 }
             }
@@ -1466,8 +1497,25 @@ function Test-OpenApiBranchHashLookupBundleShapes {
 
     # listContents items: an active directory version serializes DeletedAt as null, a deleted one as an Instant string.
     $contentsBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchContentsReturnValue'
-    if ($null -eq $contentsBlock -or [string] $contentsBlock.Text -notmatch "(?s)items:\s*\`$ref:\s*'#/BranchContentsDirectoryVersion'") {
-        Add-Failure 'BranchContentsReturnValue items must use the branch-owned BranchContentsDirectoryVersion.'
+    if ($null -eq $contentsBlock -or [string] $contentsBlock.Text -notmatch "(?s)items:\s*oneOf:\s*-\s*\`$ref:\s*'#/BranchContentsDirectoryVersion'\s*-\s*\`$ref:\s*'#/BranchContentsMissingDirectoryVersion'") {
+        Add-Failure 'BranchContentsReturnValue items must be oneOf the branch-owned BranchContentsDirectoryVersion and BranchContentsMissingDirectoryVersion.'
+    }
+
+    # The missing-Reference placeholder must match only Grace's serialized default DirectoryVersionDto: closed objects,
+    # empty hashes and path, no children, and -1 sizes, so it cannot admit a real item with invalid fields.
+    $sentinelBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchContentsMissingDirectoryVersion'
+    $sentinelText = if ($null -eq $sentinelBlock) { '' } else { [string] $sentinelBlock.Text }
+    $sentinelRules = @(
+        @{ Pattern = '(?m)^\s+additionalProperties:\s*false\s*$'; Count = 2; Rule = 'close both objects with additionalProperties: false' },
+        @{ Pattern = '(?m)^\s+maxItems:\s*0\s*$'; Count = 2; Rule = 'allow no Directories and no Files' },
+        @{ Pattern = "(?m)^\s+enum:\s*\[''\]\s*$"; Count = 4; Rule = 'pin RelativePath, both hashes, and DeleteReason to empty strings' },
+        @{ Pattern = '(?m)^\s+enum:\s*\[-1\]\s*$'; Count = 2; Rule = 'pin Size and RecursiveSize to -1' }
+    )
+
+    foreach ($rule in $sentinelRules) {
+        if ([regex]::Matches($sentinelText, $rule.Pattern).Count -ne $rule.Count) {
+            Add-Failure "BranchContentsMissingDirectoryVersion must $($rule.Rule)."
+        }
     }
 
     $deletedAtBlock = Get-OpenApiSchemaPropertyBlock $branchComponentsText 'BranchContentsDirectoryVersion' 'DeletedAt'
@@ -1477,6 +1525,110 @@ function Test-OpenApiBranchHashLookupBundleShapes {
         Add-Failure "BranchContentsDirectoryVersion.DeletedAt must be type [string, 'null'] without a `$ref or the nullable keyword."
     }
 
+    # listContents nested leaves: Grace omits class fields that hold their default values and writes enum names in
+    # camelCase, so the branch-owned schemas must not require those fields and must list the wire enum values.
+    $nestedRequirements = @(
+        [pscustomobject]@{ Schema = 'BranchContentsDirectoryVersion'; Ref = 'DirectoryVersion:\s*\$ref:\s*''#/BranchContentsDirectoryVersionDetail'''; NotRequired = @(); MustRequire = @() },
+        [pscustomobject]@{ Schema = 'BranchContentsDirectoryVersionDetail'; Ref = 'Files:\s*type:\s*array\s*items:\s*\$ref:\s*''#/BranchContentsFileVersion'''; NotRequired = @('Size', 'HashesValidated'); MustRequire = @('DirectoryVersionId', 'OwnerId', 'OrganizationId', 'RepositoryId', 'Sha256Hash', 'Blake3Hash') },
+        [pscustomobject]@{ Schema = 'BranchContentsFileVersion'; Ref = 'ContentReference:\s*\$ref:\s*''#/BranchContentsFileContentReference'''; NotRequired = @('IsBinary', 'Size'); MustRequire = @('Sha256Hash', 'Blake3Hash') }
+    )
+
+    foreach ($expected in $nestedRequirements) {
+        $block = Get-OpenApiNamedBlock $branchComponentsText $expected.Schema
+        if ($null -eq $block) {
+            Add-Failure "Branch-owned listContents schema '$($expected.Schema)' is missing."
+            continue
+        }
+
+        if ([string] $block.Text -notmatch "(?s)$($expected.Ref)") {
+            Add-Failure "$($expected.Schema) must nest the branch-owned listContents schema it describes."
+        }
+
+        $requiredMatch = [regex]::Match([string] $block.Text, '(?m)^\s+required:\s*\[(?<names>[^\]]*)\]\s*$')
+        $required = @($requiredMatch.Groups['names'].Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        foreach ($omittedWhenDefault in $expected.NotRequired) {
+            if ($required -ccontains $omittedWhenDefault) {
+                Add-Failure "$($expected.Schema) must not require $omittedWhenDefault; Grace omits it when it holds its default value."
+            }
+        }
+
+        # A real item always carries its ids and hashes, which keeps it distinct from the missing-Reference placeholder.
+        foreach ($alwaysWritten in $expected.MustRequire) {
+            if ($required -cnotcontains $alwaysWritten) {
+                Add-Failure "$($expected.Schema) must require $alwaysWritten; Grace always writes it for a real directory version or file."
+            }
+        }
+    }
+
+    # Every required entry in the branch-owned listContents and lookup schemas must name a property the schema declares,
+    # exactly: JSON Schema property names are case-sensitive, so 'sha256Hash' cannot satisfy 'Sha256Hash'.
+    foreach ($schemaName in @(
+            'BranchContentsDirectoryVersion',
+            'BranchContentsDirectoryVersionDetail',
+            'BranchContentsFileVersion',
+            'BranchContentsFileContentReference',
+            'BranchContentsMissingDirectoryVersion',
+            'BranchVersionReturnValue',
+            'BranchContentsReturnValue',
+            'BranchRecursiveSizeReturnValue'
+        )) {
+        $block = Get-OpenApiNamedBlock $branchComponentsText $schemaName
+        if ($null -eq $block) {
+            Add-Failure "Branch-owned schema '$schemaName' is missing."
+            continue
+        }
+
+        $blockLines = @($block.Lines)
+        $declared = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $requiredNames = [System.Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $blockLines.Count; $i++) {
+            $blockKey = Get-YamlKey $blockLines[$i]
+            if ($null -eq $blockKey -or $blockKey.Indent -ne $block.Indent + 2) {
+                continue
+            }
+
+            if ($blockKey.Name -ceq 'properties') {
+                foreach ($propertyLine in (Get-YamlChildLines $blockLines $i)) {
+                    $propertyKey = Get-YamlKey $propertyLine
+                    if ($null -ne $propertyKey -and $propertyKey.Indent -eq $block.Indent + 4 -and -not $propertyLine.TrimStart().StartsWith('- ')) {
+                        [void] $declared.Add($propertyKey.Name)
+                    }
+                }
+            }
+            elseif ($blockKey.Name -ceq 'required') {
+                $inline = [regex]::Match($blockLines[$i], '\[(?<names>[^\]]*)\]')
+                $entries = if ($inline.Success) {
+                    $inline.Groups['names'].Value.Split(',')
+                }
+                else {
+                    @(Get-YamlChildLines $blockLines $i | ForEach-Object { $_.Trim().TrimStart('-') })
+                }
+
+                foreach ($entry in $entries) {
+                    $name = $entry.Trim().Trim("'", '"')
+                    if ($name) {
+                        $requiredNames.Add($name)
+                    }
+                }
+            }
+        }
+
+        if ($requiredNames.Count -eq 0) {
+            Add-Failure "$schemaName must list its required properties."
+        }
+
+        foreach ($requiredName in $requiredNames) {
+            if (-not $declared.Contains($requiredName)) {
+                Add-Failure "$schemaName requires '$requiredName', which it does not declare; property names are case-sensitive."
+            }
+        }
+    }
+    $contentReferenceBlock = Get-OpenApiSchemaPropertyBlock $branchComponentsText 'BranchContentsFileContentReference' 'ReferenceType'
+    $contentReferenceText = if ($null -eq $contentReferenceBlock) { '' } else { $contentReferenceBlock.Lines -join "`n" }
+    if ($contentReferenceText -cnotmatch '(?m)^\s+enum:\s*\[wholeFileContent,\s*fileManifest\]\s*$') {
+        Add-Failure 'BranchContentsFileContentReference.ReferenceType must list the camelCase wire values wholeFileContent and fileManifest.'
+    }
+
     Assert-TextContains `
         $branchComponentsText `
         "    BranchContentsResponse:`n      description: OK`n      content:`n        application/json:`n          schema:`n            `$ref: '#/BranchContentsReturnValue'" `
@@ -1484,10 +1636,11 @@ function Test-OpenApiBranchHashLookupBundleShapes {
 
     # CAS and Library requests: hash-named top-level request fields are exactly the existing content-hash payload
     # fields. A new inline hash locator fails, and so does losing a content hash (SHA-256 regression).
-    $expectedCasHashFields = @{
-        '/storage/startManifestUploadSession' = @('FileContentHash')
-        '/libraries/content/prepare' = @('Blake3Hash', 'Sha256Hash')
-    }
+    # Path keys and property names are case-sensitive, so the allowlist and the comparison are ordinal. The hash-name
+    # filter stays case-insensitive on purpose: Grace binds request JSON case-insensitively, so any casing is an input.
+    $expectedCasHashFields = [System.Collections.Generic.Dictionary[string, string[]]]::new([StringComparer]::Ordinal)
+    $expectedCasHashFields['/storage/startManifestUploadSession'] = @('FileContentHash')
+    $expectedCasHashFields['/libraries/content/prepare'] = @('Blake3Hash', 'Sha256Hash')
 
     $casPaths = @(Get-BundledPathRequestProperties $bundleLines '^/(storage|cache|libraries)/')
     if ($casPaths.Count -ne 27) {
@@ -1495,10 +1648,20 @@ function Test-OpenApiBranchHashLookupBundleShapes {
     }
 
     foreach ($casPath in $casPaths) {
+        if ($casPath.OperationCount -lt 1) {
+            Add-Failure "CAS path $($casPath.Path) has no lowercase OpenAPI operation, so its request cannot be checked."
+        }
+
         $hashFields = @($casPath.Properties | Where-Object { $_ -match '(?i)sha256|blake3|hash' } | Sort-Object)
-        $expectedFields = @($expectedCasHashFields[$casPath.Path] | Where-Object { $_ } | Sort-Object)
-        if (($hashFields -join ',') -ne ($expectedFields -join ',')) {
+        $expectedFields = if ($expectedCasHashFields.ContainsKey($casPath.Path)) { @($expectedCasHashFields[$casPath.Path] | Sort-Object) } else { @() }
+        if (($hashFields -join ',') -cne ($expectedFields -join ',')) {
             Add-Failure "CAS request $($casPath.Path) must accept exactly the content-hash fields [$($expectedFields -join ', ')], found [$($hashFields -join ', ')]."
+        }
+    }
+
+    foreach ($allowlistedPath in $expectedCasHashFields.Keys) {
+        if (@($casPaths | Where-Object { $_.Path -ceq $allowlistedPath }).Count -ne 1) {
+            Add-Failure "CAS allowlisted path $allowlistedPath must appear exactly once in the bundled export."
         }
     }
 

@@ -420,6 +420,24 @@ type OpenApiRouteCoverageTests() =
                 |> Array.map (fun value -> value.Trim().Trim('\'', '"')))
         |> Option.defaultValue Array.empty
 
+    /// Reads a schema body's string enum values (flow or block list), or None when it declares no enum.
+    let schemaEnum (body: string array) (baseIndent: int) =
+        body
+        |> Array.tryFindIndex (fun line -> yamlKey line = Some("enum", baseIndent))
+        |> Option.map (fun index ->
+            let inlineValue =
+                body[index]
+                    .Trim()
+                    .Substring("enum:".Length)
+                    .Trim()
+
+            if inlineValue = String.Empty then
+                childLines body index
+                |> Array.map (fun line -> line.Trim().TrimStart('-').Trim().Trim('\'', '"'))
+            else
+                inlineValue.Trim('[', ']').Split(',')
+                |> Array.map (fun value -> value.Trim().Trim('\'', '"')))
+
     /// Returns each branch of an anyOf/oneOf/allOf list as its own schema body and indent.
     let compositionBranches (body: string array) (keyword: string) (baseIndent: int) =
         match childKeyBody body keyword baseIndent with
@@ -454,6 +472,34 @@ type OpenApiRouteCoverageTests() =
                     $"{location} is {element.ValueKind}; the schema allows {types}"
                 ]
 
+        let enumViolations =
+            let actual =
+                if element.ValueKind = JsonValueKind.String then
+                    element.GetString()
+                else
+                    element.GetRawText()
+
+            match schemaEnum resolvedBody resolvedIndent with
+            | Some allowed when not (Array.contains actual allowed) ->
+                [
+                    $"""{location} is {element.GetRawText()}; the schema allows only {String.Join(", ", allowed)}"""
+                ]
+            | _ -> []
+
+        let maxItemsViolations =
+            match element.ValueKind,
+                  resolvedBody
+                  |> Array.tryPick (fun line ->
+                      match yamlKey line with
+                      | Some ("maxItems", indent) when indent = resolvedIndent -> Some(int (line.Trim().Substring("maxItems:".Length).Trim()))
+                      | _ -> None)
+                with
+            | JsonValueKind.Array, Some maxItems when element.GetArrayLength() > maxItems ->
+                [
+                    $"{location} has {element.GetArrayLength()} items; the schema allows at most {maxItems}"
+                ]
+            | _ -> []
+
         let compositionViolations =
             [
                 match compositionBranches resolvedBody "allOf" resolvedIndent with
@@ -464,12 +510,17 @@ type OpenApiRouteCoverageTests() =
 
                 for keyword in [ "anyOf"; "oneOf" ] do
                     match compositionBranches resolvedBody keyword resolvedIndent with
-                    | Some branches when
-                        branches
-                        |> Array.forall (fun (branchBody, branchIndent) -> not (List.isEmpty (schemaViolations lines branchBody branchIndent location element)))
-                        ->
-                        yield $"{location} matches no {keyword} branch"
-                    | _ -> ()
+                    | Some branches ->
+                        let matching =
+                            branches
+                            |> Array.filter (fun (branchBody, branchIndent) -> List.isEmpty (schemaViolations lines branchBody branchIndent location element))
+                            |> Array.length
+
+                        if matching = 0 then
+                            yield $"{location} matches no {keyword} branch"
+                        elif keyword = "oneOf" && matching > 1 then
+                            yield $"{location} matches {matching} oneOf branches; it must match exactly one"
+                    | None -> ()
             ]
 
         let objectViolations =
@@ -477,7 +528,18 @@ type OpenApiRouteCoverageTests() =
                 []
             else
                 let declared = childKeyBody resolvedBody "properties" resolvedIndent
-                let additional = childKeyBody resolvedBody "additionalProperties" resolvedIndent
+
+                let closed =
+                    resolvedBody
+                    |> Array.exists (fun line ->
+                        yamlKey line = Some("additionalProperties", resolvedIndent)
+                        && line.Trim() = "additionalProperties: false")
+
+                let additional =
+                    if closed then
+                        None
+                    else
+                        childKeyBody resolvedBody "additionalProperties" resolvedIndent
 
                 [
                     for name in schemaRequired resolvedBody resolvedIndent do
@@ -493,6 +555,7 @@ type OpenApiRouteCoverageTests() =
                         match propertySchema with
                         | Some (propertyBody, propertyIndent) ->
                             yield! schemaViolations lines propertyBody propertyIndent $"{location}.{property.Name}" property.Value
+                        | None when closed -> yield $"{location}.{property.Name} is not allowed; the schema declares additionalProperties: false"
                         | None -> ()
                 ]
 
@@ -506,8 +569,10 @@ type OpenApiRouteCoverageTests() =
             | _ -> []
 
         typeViolations
-        @ compositionViolations
-          @ objectViolations @ arrayViolations
+        @ enumViolations
+          @ maxItemsViolations
+            @ compositionViolations
+              @ objectViolations @ arrayViolations
 
     /// Builds the success envelope Branch.Server.fs processQuery returns for a branch query, using Grace's own types,
     /// parameter echo, and serializer options.
@@ -868,9 +933,10 @@ type OpenApiRouteCoverageTests() =
 
                     Assert.That(boundPropertyNames boundTypes[path], Does.Not.Contain("Blake3Hash"), $"POST {path} must not bind a BLAKE3 locator.")
 
-    /// Verifies that the exported 200 response of each hash lookup route accepts, leaf by leaf, the envelope Grace
-    /// serializes for it: boolean and null parameter echoes in Properties, the numeric recursive size, and a non-empty
-    /// listContents result holding an active directory version (DeletedAt null) and a deleted one (DeletedAt Instant).
+    /// Verifies that the exported 200 response of each hash lookup route accepts, leaf by leaf and with no tolerated
+    /// violation, the envelope Grace serializes for it. The listContents fixtures cover an active and a deleted directory
+    /// version, zero and non-zero Size, false and true HashesValidated, text, binary, empty and root-level files, and both
+    /// content reference kinds, because Grace omits class fields that hold their default values.
     [<Test>]
     member _.BranchHashLookupSuccessResponsesAcceptWhatGraceSerializes() =
         let branchId = "de7bf47d-23ae-4599-af68-68a317ea390d"
@@ -890,8 +956,30 @@ type OpenApiRouteCoverageTests() =
 
         let sizeParameters = Grace.Shared.Parameters.Branch.ListContentsParameters(BranchId = branchId, Sha256Hash = "805331a98813")
 
-        /// Builds a complete root directory version the way Grace stores one: ids, both hashes, a child, and one file.
-        let directoryVersion (directoryVersionId: string) =
+        /// Builds a file the way Grace records one.
+        let file (relativePath: string) (isBinary: bool) (size: int64) =
+            Grace.Types.Common.FileVersion.CreateWithHashes relativePath sha256Hash blake3Hash String.Empty isBinary size
+
+        /// Builds a manifest-backed binary file whose content reference carries a two-block FileManifest.
+        let manifestFile () =
+            let block (offset: int64) (size: int64) = Grace.Types.Common.ContentBlock.Create(String('b', 60) + offset.ToString("x4"), offset, size)
+
+            let manifest =
+                Grace.Types.Common.FileManifest.Create(
+                    String('a', 64),
+                    "fastcdc-v1",
+                    String('c', 64),
+                    3072L,
+                    "pool-west-1",
+                    [ block 0L 2048L; block 2048L 1024L ]
+                )
+
+            let value = file "assets/video.bin" true 3072L
+            value.ContentReference <- Grace.Types.Common.FileContentReference.FileManifest manifest
+            value
+
+        /// Builds a complete directory version the way Grace stores one.
+        let directoryVersion (directoryVersionId: string) (hashesValidated: bool) (size: int64) (files: Grace.Types.Common.FileVersion list) =
             let value =
                 Grace.Types.Common.DirectoryVersion(
                     DirectoryVersionId = Guid.Parse(directoryVersionId),
@@ -901,29 +989,43 @@ type OpenApiRouteCoverageTests() =
                     RelativePath = Constants.RootDirectoryPath,
                     Sha256Hash = sha256Hash,
                     Blake3Hash = blake3Hash,
-                    Size = 12L,
+                    Size = size,
                     CreatedAt = NodaTime.Instant.FromUtc(2026, 6, 4, 18, 15),
-                    HashesValidated = true
+                    HashesValidated = hashesValidated
                 )
 
             value.Directories.Add(Guid.Parse("33a4e36b-828f-4fae-9343-50b6560dc842"))
-            value.Files.Add(Grace.Types.Common.FileVersion.CreateWithHashes "src/App.fs" sha256Hash blake3Hash String.Empty false 12L)
+
+            for fileVersion in files do
+                value.Files.Add(fileVersion)
+
             value
 
         let activeItem =
             { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
-                DirectoryVersion = directoryVersion "1686fe2c-954c-4f7d-b630-8db88ffc5982"
-                RecursiveSize = 12L
+                DirectoryVersion =
+                    directoryVersion
+                        "1686fe2c-954c-4f7d-b630-8db88ffc5982"
+                        true
+                        5132L
+                        [
+                            file "src/App.fs" false 12L
+                            file "assets/logo.png" true 2048L
+                            file "src/.keep" false 0L
+                            file "README.md" false 40L
+                            manifestFile ()
+                        ]
+                RecursiveSize = 5132L
                 HashesValidated = true
             }
 
         let deletedItem =
             { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
-                DirectoryVersion = directoryVersion "5b0c2a1e-7f3d-4f43-9d55-2f0c7a1e9b11"
-                RecursiveSize = 12L
+                DirectoryVersion = directoryVersion "5b0c2a1e-7f3d-4f43-9d55-2f0c7a1e9b11" false 0L []
+                RecursiveSize = 0L
                 DeletedAt = Some(NodaTime.Instant.FromUtc(2026, 6, 5, 9, 30))
                 DeleteReason = "Superseded by a newer save."
-                HashesValidated = true
+                HashesValidated = false
             }
 
         let envelopes =
@@ -939,9 +1041,44 @@ type OpenApiRouteCoverageTests() =
                     ))
                 "/branch/listContents", serializeBranchQueryEnvelope "/branch/listContents" contentsParameters [| activeItem; deletedItem |]
                 "/branch/getRecursiveSize", serializeBranchQueryEnvelope "/branch/getRecursiveSize" sizeParameters 4096L
+                // A ReferenceId that names no Reference reaches the never-created default DirectoryVersionDto when the
+                // storage lookup succeeds (Branch.Server.fs ListContents, DirectoryVersion.Actor.fs
+                // GetRecursiveDirectoryVersions); the schema publishes it as BranchContentsMissingDirectoryVersion.
+                "/branch/listContents",
+                serializeBranchQueryEnvelope
+                    "/branch/listContents"
+                    contentsParameters
+                    [|
+                        Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
+                    |]
             ]
 
-        // The samples must exercise the cases the schema has to accept, or a passing check proves nothing.
+        /// Builds a never-created DirectoryVersionDto that has picked up one non-default field, which neither the real
+        /// item (no ids) nor the missing-Reference placeholder (non-default value) may accept.
+        let corruptedDefault (change: Grace.Types.Common.DirectoryVersion -> unit) =
+            let value = Grace.Types.Common.DirectoryVersion()
+            change value
+
+            serializeBranchQueryEnvelope
+                "/branch/listContents"
+                contentsParameters
+                [|
+                    { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = value }
+                |]
+
+        let invalidContents =
+            [
+                "a never-created directory version with a real hash", corruptedDefault (fun value -> value.Sha256Hash <- sha256Hash)
+                "a never-created directory version with a file", corruptedDefault (fun value -> value.Files.Add(file "src/App.fs" false 12L))
+                "a real-looking directory version missing its ids",
+                corruptedDefault (fun value ->
+                    value.RelativePath <- Constants.RootDirectoryPath
+                    value.Sha256Hash <- sha256Hash
+                    value.Blake3Hash <- blake3Hash
+                    value.Size <- 12L
+                    value.HashesValidated <- true)
+            ]
+        // The fixtures must reach every case the schema has to accept, or a passing check proves nothing.
         use version = JsonDocument.Parse(snd envelopes[0])
         let versionProperties = version.RootElement.GetProperty("Properties")
 
@@ -965,21 +1102,76 @@ type OpenApiRouteCoverageTests() =
 
         use contents = JsonDocument.Parse(snd envelopes[1])
         let items = contents.RootElement.GetProperty("ReturnValue")
-        Assert.That(items.GetArrayLength(), Is.EqualTo(2))
-        Assert.That(items[0].GetProperty("DeletedAt").ValueKind, Is.EqualTo(JsonValueKind.Null), "An active directory version serializes DeletedAt as null.")
+        let active = items[0]
+        let deleted = items[1]
+        let has (element: JsonElement) (name: string) = fst (element.TryGetProperty name)
+        Assert.That(active.GetProperty("DeletedAt").ValueKind, Is.EqualTo(JsonValueKind.Null), "An active directory version serializes DeletedAt as null.")
 
         Assert.That(
-            items[1].GetProperty("DeletedAt").ValueKind,
+            deleted.GetProperty("DeletedAt").ValueKind,
             Is.EqualTo(JsonValueKind.String),
             "A deleted directory version serializes DeletedAt as an Instant."
         )
 
         Assert.That(
-            items[0]
+            deleted.GetProperty("HashesValidated").ValueKind,
+            Is.EqualTo(JsonValueKind.False),
+            "The item record writes HashesValidated even when false."
+        )
+
+        Assert.That(has (deleted.GetProperty("DirectoryVersion")) "Size", Is.False, "A directory version with Size 0 omits Size.")
+        Assert.That(has (deleted.GetProperty("DirectoryVersion")) "HashesValidated", Is.False, "An unvalidated directory version omits HashesValidated.")
+
+        Assert.That(
+            active.GetProperty("DirectoryVersion").GetProperty(
+                "HashesValidated"
+            )
+                .ValueKind,
+            Is.EqualTo(JsonValueKind.True)
+        )
+
+        let files =
+            active
                 .GetProperty("DirectoryVersion")
                 .GetProperty("Files")
-                .GetArrayLength(),
-            Is.EqualTo(1)
+
+        Assert.That(has (files[0]) "IsBinary", Is.False, "A text file omits IsBinary.")
+        Assert.That(files[1].GetProperty("IsBinary").ValueKind, Is.EqualTo(JsonValueKind.True), "A binary file writes IsBinary.")
+        Assert.That(has (files[2]) "Size", Is.False, "An empty file omits Size.")
+
+        Assert.That(
+            files[3]
+                .GetProperty("RelativeDirectory")
+                .GetString(),
+            Is.EqualTo("."),
+            "A root-level file has RelativeDirectory \".\"."
+        )
+
+        Assert.That(
+            files[0]
+                .GetProperty("ContentReference")
+                .GetProperty("ReferenceType")
+                .GetString(),
+            Is.EqualTo("wholeFileContent")
+        )
+
+        Assert.That(
+            files[4]
+                .GetProperty("ContentReference")
+                .GetProperty("ReferenceType")
+                .GetString(),
+            Is.EqualTo("fileManifest")
+        )
+
+        Assert.That(
+            files[4].GetProperty(
+                "ContentReference"
+            )
+                .GetProperty(
+                "Manifest"
+            )
+                .ValueKind,
+            Is.EqualTo(JsonValueKind.Object)
         )
 
         use recursiveSize = JsonDocument.Parse(snd envelopes[2])
@@ -992,6 +1184,18 @@ type OpenApiRouteCoverageTests() =
                 )
                 .ValueKind,
             Is.EqualTo(JsonValueKind.Number)
+        )
+
+        use missing = JsonDocument.Parse(snd envelopes[3])
+        let missingItems = missing.RootElement.GetProperty("ReturnValue")
+        let missingDirectoryVersion = missingItems[ 0 ].GetProperty("DirectoryVersion")
+        Assert.That(fst (missingDirectoryVersion.TryGetProperty("DirectoryVersionId")), Is.False, "The never-created DirectoryVersion omits its empty id.")
+
+        Assert.That(
+            missingDirectoryVersion
+                .GetProperty("Sha256Hash")
+                .GetString(),
+            Is.EqualTo(String.Empty)
         )
 
         for artifactPath in
@@ -1010,17 +1214,26 @@ type OpenApiRouteCoverageTests() =
                 | None -> Assert.Fail($"{artifact} must declare a 200 response schema for POST {path}.")
                 | Some schemaBody ->
                     use document = JsonDocument.Parse(json)
-
-                    // Inherited and outside #395: the shared FileVersion schema requires IsBinary, but Grace's serializer
-                    // omits false values (WhenWritingDefault), so every text file breaks it on every route that returns
-                    // files. It is tolerated here by name only; any other violation fails.
-                    let inheritedFileVersionOmission = Regex(@"\.DirectoryVersion\.Files\[\d+\]\.IsBinary is required but missing$")
-
-                    let violations =
-                        schemaViolations lines schemaBody 6 $"{artifact} POST {path}" document.RootElement
-                        |> List.filter (fun violation -> not (inheritedFileVersionOmission.IsMatch violation))
-
+                    let violations = schemaViolations lines schemaBody 6 $"{artifact} POST {path}" document.RootElement
                     Assert.That(violations, Is.Empty, String.Join(Environment.NewLine, violations))
+
+            // The missing-Reference placeholder must not admit a directory version with invalid fields.
+            match
+                bundledSuccessResponseSchemaName lines "/branch/listContents"
+                |> Option.bind (bundledComponent lines "schemas")
+                with
+            | None -> Assert.Fail($"{artifact} must declare a 200 response schema for POST /branch/listContents.")
+            | Some schemaBody ->
+                for description, json in invalidContents do
+                    use document = JsonDocument.Parse(json)
+                    let violations = schemaViolations lines schemaBody 6 $"{artifact} POST /branch/listContents" document.RootElement
+
+                    Assert.That(
+                        violations
+                        |> List.exists (fun violation -> violation.Contains("matches no oneOf branch")),
+                        Is.True,
+                        $"{artifact} must reject {description}, but reported: {String.Join(Environment.NewLine, violations)}"
+                    )
 
     /// Verifies that OpenAPI info version matches current api contract version.
     [<Test>]
