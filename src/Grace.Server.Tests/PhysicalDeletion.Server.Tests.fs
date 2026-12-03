@@ -358,7 +358,7 @@ type PhysicalDeletionAspireTests() =
             writeReceipt
                 "undeleted-survives"
                 kind
-                "created 200; deleted 200; undeleted 200; one scheduled reminder found; one stored Created-event document before; reminder delivered Ok; stored event count unchanged after deactivation request; get 200 same id DeletedAt null"
+                "created 200; deleted 200; undeleted 200; one scheduled reminder found; one stored Created-event document before; reminder delivered Ok; stored event count unchanged after deactivation request; get 200 same id DeletedAt null or absent"
         }
 
     /// Done when: delete, undelete, delete again, then deliver the first deletion's reminder. Nothing is erased; the
