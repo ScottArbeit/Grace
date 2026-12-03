@@ -64,7 +64,7 @@ module Organization =
                 try
                     state.State.Add(organizationEvent)
 
-                    do! state.WriteStateAsync()
+                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
 
                     // Update the Dto based on the current event.
                     organizationDto <-

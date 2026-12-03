@@ -72,7 +72,7 @@ module Owner =
                         ownerDto.OwnerId
                     )
 
-                    do! state.WriteStateAsync()
+                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
 
                     log.LogInformation(
                         "{CurrentInstant}: Owner.Actor state write completed. CorrelationId: {CorrelationId}; OwnerId: {OwnerId}.",

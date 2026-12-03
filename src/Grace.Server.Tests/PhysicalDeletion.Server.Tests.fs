@@ -12,6 +12,7 @@ open Orleans.Core.Internal
 open System
 open System.Net
 open System.Net.Http
+open System.Text.Json
 open System.Threading.Tasks
 
 /// One kind of resource that has public delete and undelete routes, with what a test needs to drive and inspect it.
@@ -23,6 +24,8 @@ type internal DeletableResource =
         StateName: string
         /// The field of its Created event that holds its ID.
         CreatedIdField: string
+        /// The property of its DTO that holds its ID.
+        DtoIdField: string
         /// The actor name its physical-deletion reminder carries.
         ActorName: string
         /// Creates a new resource and returns its ID.
@@ -75,6 +78,7 @@ type PhysicalDeletionAspireTests() =
             Kind = "owner"
             StateName = StateName.Owner
             CreatedIdField = "ownerId"
+            DtoIdField = "OwnerId"
             ActorName = ActorName.Owner
             Create =
                 fun () ->
@@ -116,6 +120,7 @@ type PhysicalDeletionAspireTests() =
             Kind = "organization"
             StateName = StateName.Organization
             CreatedIdField = "organizationId"
+            DtoIdField = "OrganizationId"
             ActorName = ActorName.Organization
             Create =
                 fun () ->
@@ -161,6 +166,7 @@ type PhysicalDeletionAspireTests() =
             Kind = "repository"
             StateName = StateName.Repository
             CreatedIdField = "repositoryId"
+            DtoIdField = "RepositoryId"
             ActorName = ActorName.Repository
             Create =
                 fun () ->
@@ -301,6 +307,22 @@ type PhysicalDeletionAspireTests() =
             Assert.That(after, Is.Empty, $"{resource.Kind}: {situation}")
         }
 
+    /// Reads the resource through its `/get` route and requires the same resource, not deleted.
+    let assertReadsUndeletedAsync (resource: DeletableResource) (id: string) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! status, body = postAsync $"/{resource.Kind}/get" (withCorrelationId (resource.GetParameters id) correlationId) correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{resource.Kind}: get after the reminder. Body: {body}")
+            use document = JsonDocument.Parse body
+            let dto = document.RootElement.GetProperty("ReturnValue")
+
+            Assert.That(dto.GetProperty(resource.DtoIdField).GetString(), Is.EqualTo(id).IgnoreCase, $"{resource.Kind}: the same resource. Body: {body}")
+
+            match dto.TryGetProperty("DeletedAt") with
+            | true, deletedAt -> Assert.That(deletedAt.ValueKind, Is.EqualTo JsonValueKind.Null, $"{resource.Kind}: still undeleted. Body: {body}")
+            | _ -> ()
+        }
+
     /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all
     /// its events and still reads.
     [<TestCase("repository")>]
@@ -320,8 +342,7 @@ type PhysicalDeletionAspireTests() =
             do! deliverReminderAsync state reminderId
 
             do! assertKeptAsync state resource id before "an undeleted resource keeps its events after its old reminder."
-            let! _ = postOkAsync $"/{kind}/get" (withCorrelationId (resource.GetParameters id))
-            ()
+            do! assertReadsUndeletedAsync resource id
         }
 
     /// Done when: delete, undelete, delete again, then deliver the first deletion's reminder. Nothing is erased; the
@@ -360,6 +381,9 @@ type PhysicalDeletionAspireTests() =
             let! id = resource.Create()
             let! deleteCorrelationId = deleteAsync resource id
             let! reminderId = findReminderAsync state resource deleteCorrelationId
+            let! before = eventCountsAsync state resource id
+            Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminder, so an erase is visible.")
+            Assert.That(before.Head, Is.GreaterThan 0, $"{kind}: the stored record holds events before the reminder.")
 
             do! deliverReminderAsync state reminderId
 

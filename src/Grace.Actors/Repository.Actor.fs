@@ -141,7 +141,7 @@ module Repository =
                     if not matchingCreatedRetry then
                         // Add the new event to the list of events, and write the state to storage.
                         state.State.Add repositoryEvent
-                        do! state.WriteStateAsync()
+                        do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
 
                         // Update the repositoryDto with the new event.
                         repositoryDto <-

@@ -5,9 +5,12 @@ open Grace.Types.Common
 open Grace.Shared.Utilities
 open NodaTime
 open Orleans
+open Orleans.Runtime
 open System
 open System.Runtime.Serialization
 open System.Runtime.CompilerServices
+open System.Runtime.ExceptionServices
+open System.Threading.Tasks
 
 /// Groups Orleans actor helpers for types keys, proxies, state, or workflow transitions.
 module Types =
@@ -37,6 +40,27 @@ module Types =
 
         /// Captures the timing flag, actor state name, and timestamp for a timing entry.
         static member Create (flag: TimingFlag) actorStateName = { Time = getCurrentInstant (); ActorStateName = actorStateName; Flag = flag }
+
+    /// Writes an event-sourced actor's state after it appended an event (#1162). If the write fails, the activation
+    /// retires before the failure propagates, so the next message reloads durable history instead of deciding from an
+    /// event that may never have been stored. Same approach as RepositoryStorageMeter's RetireActivation.
+    let writeStateOrRetireActivation (state: IPersistentState<'TState>) (retireActivation: unit -> unit) : Task =
+        task {
+            let! writeError =
+                task {
+                    try
+                        do! state.WriteStateAsync()
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            match writeError with
+            | Some ex ->
+                retireActivation ()
+                ExceptionDispatchInfo.Throw ex
+            | None -> ()
+        }
 
     /// A delete-related event, as the physical-deletion guard sees it (#1162).
     type DeletionEvent =
