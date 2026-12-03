@@ -356,7 +356,7 @@ module ApplicationContext =
                 setCosmosContainer cosmosContainer
                 setTimings timings
 
-                loadPubSubSettings () |> setPubSubSettings
+                configurePubSubSettings () |> setPubSubSettings
 
                 logToConsole "Grace Server is ready."
             with

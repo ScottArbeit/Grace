@@ -44,16 +44,17 @@ type PubSubStartupTests() =
             previous
             |> Array.iter (fun (key, value) -> Environment.SetEnvironmentVariable(key, value))
 
-    /// Marks every secret part of the synthetic connection string; startup output must never contain it.
+    /// Marks every secret part of the synthetic connection string; the pub-sub startup step must never write it.
     let syntheticMarker = "SYNTHETIC-1199-MARKER"
 
     /// A synthetic Service Bus connection string whose key name and key both carry the marker.
     let syntheticConnectionString =
         $"Endpoint=sb://grace-1199-synthetic.servicebus.windows.net/;SharedAccessKeyName={syntheticMarker}-NAME;SharedAccessKey={syntheticMarker}-KEY"
 
-    /// Runs Grace Server's configuration and pub-sub startup steps, returning everything they wrote to the console and
-    /// the settings startup installs, then restores the previous configuration.
-    let captureStartupOutput () =
+    /// Runs Grace Server's configuration and pub-sub startup steps on their own, returning what they wrote to the
+    /// console and the settings they return, then restores the previous configuration. Grace.Server.Tests runs these
+    /// steps through Grace.Server's real startup in a child process.
+    let captureStartupStepOutput () =
         let previousOut = Console.Out
         let previousConfiguration = ApplicationContext.Configuration()
         use writer = new StringWriter()
@@ -73,10 +74,10 @@ type PubSubStartupTests() =
             Console.SetOut previousOut
             ApplicationContext.setConfiguration previousConfiguration
 
-    /// Verifies the DebugLocal startup output summarizes Service Bus by its operational fields and never shows the
-    /// connection string, while the settings startup installs for clients keep it unchanged.
+    /// Verifies the pub-sub startup step, with DebugLocal Service Bus settings, writes a summary of the operational
+    /// fields and never the connection string, while the settings it returns for clients keep it unchanged.
     [<Test>]
-    member _.DebugLocalStartupOutputSummarizesServiceBusWithoutTheConnectionString() =
+    member _.PubSubStartupStepSummarizesServiceBusWithoutTheConnectionString() =
         withServiceBusSettings
             [
                 Constants.EnvironmentVariables.GracePubSubSystem, nameof GracePubSubSystem.AzureServiceBus
@@ -87,7 +88,7 @@ type PubSubStartupTests() =
                 Constants.EnvironmentVariables.AzureServiceBusSubscription, "grace-server"
             ]
             (fun () ->
-                let output, settings = captureStartupOutput ()
+                let output, settings = captureStartupStepOutput ()
                 let serviceBus = settings.AzureServiceBus.Value
 
                 let authentication =
@@ -96,8 +97,9 @@ type PubSubStartupTests() =
                     else
                         "connection string"
 
-                Assert.That(output, Does.Not.Contain(syntheticMarker))
-                Assert.That(output, Does.Not.Contain("SharedAccessKey"))
+                // Booleans, so a failure never prints the synthetic connection string.
+                Assert.That(output.Contains(syntheticMarker), Is.False, "The startup step wrote the marker.")
+                Assert.That(output.Contains("SharedAccessKey"), Is.False, "The startup step wrote a connection-string key.")
 
                 Assert.That(
                     output,
@@ -122,6 +124,9 @@ type PubSubStartupTests() =
             }
 
         let describe serviceBus = ApplicationContext.describePubSubSettings { System = GracePubSubSystem.AzureServiceBus; AzureServiceBus = Some serviceBus }
+
+        // Checked first, so a failing equality below never prints the synthetic connection string.
+        Assert.That((describe serviceBus).Contains(syntheticMarker), Is.False, "The summary shows the marker.")
 
         Assert.That(
             describe serviceBus,
