@@ -299,10 +299,10 @@ Grace is evolving quickly. Strap in....
 ### Grace Cache for CI/CD and in-office scenarios
 
 - A separate service you run near your CI agents or in your office, not a `grace` command
-- Read-through: `grace connect` asks the Cache first, and the Cache fetches from object storage only when it doesn't already have the files, to save time and bandwidth
+- Saves time and bandwidth: `grace connect` gets a repository's files from the Cache instead of downloading them from object storage again
 - Grace Server still decides who may read; the Cache serves only callers who hold a grant signed by Server
-- Today: an early version works when the Cache runs on the same machine as the CLI (`grace connect --cache-required`)
-- Next: one Cache shared by CI agents on a network
+- Today: an early version works when the Cache runs on the same machine as the CLI. Run `grace connect --cache-required` with `--cache-uri` or `GRACE_CACHE_URI`; when the Cache doesn't have the files yet, the CLI asks it to fetch them
+- Next: one Cache shared by CI agents on a network, which fetches from object storage by itself when it doesn't have the files (read-through)
 - Later: pre-fetch the branches and versions you want by listening to repository events using SignalR, and per-file caching for in-office users
 
 ### Improved database backpressure handling
