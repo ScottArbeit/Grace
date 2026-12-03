@@ -279,6 +279,14 @@ counter/workflow snapshots remain responsible for correctness.
   second silo on a port another listener holds starts without an error. When these are set, `Grace.Server` stops at
   startup if another listener shares either port.
 
+### Grace Cache
+
+- `Cache__DatabasePath` and `Cache__ManagedRoot`: where `Grace.Cache` keeps its database file and the ZIPs it stores.
+  `Grace.Cache` exits at startup without both. A DebugLocal run and the `Grace.Cache` launch profile default them to
+  `cache.db` and `managed` under a `Grace/Cache` folder in your local application data; set either one to override it.
+  Hosted test runs don't host `Grace.Cache`; each test that needs one starts its own with paths it owns.
+- `GRACE_CACHE_MAX_CONCURRENT_FILLS`: how many different ZIPs `Grace.Cache` fills at once (default `4`).
+
 ### Pub/Sub Routing
 
 - `grace__pubsub__system`: Pub/sub provider selector (for example, `AzureServiceBus`).

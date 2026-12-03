@@ -300,8 +300,19 @@ public partial class Program
                         .WithEnvironment("ASPNETCORE_URLS", cacheUrl)
                         .WithHttpEndpoint(targetPort: cacheTargetPort, name: "http");
                     var forwardedCacheKeys = new List<string>();
-                    AddOptionalEnvironment(graceCache, configuration, "Cache__DatabasePath", forwardedCacheKeys);
-                    AddOptionalEnvironment(graceCache, configuration, "Cache__ManagedRoot", forwardedCacheKeys);
+                    // A local run with no Cache settings keeps its cache under the user's local application data.
+                    var localCacheRoot = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Grace", "Cache");
+                    AddOptionalEnvironment(
+                        graceCache,
+                        "Cache__DatabasePath",
+                        ResolveSetting(configuration, "Cache__DatabasePath") ?? Path.Combine(localCacheRoot, "cache.db"),
+                        forwardedCacheKeys);
+                    AddOptionalEnvironment(
+                        graceCache,
+                        "Cache__ManagedRoot",
+                        ResolveSetting(configuration, "Cache__ManagedRoot") ?? Path.Combine(localCacheRoot, "managed"),
+                        forwardedCacheKeys);
                     AddOptionalEnvironment(graceCache, configuration, "GRACE_CACHE_MAX_CONCURRENT_FILLS", forwardedCacheKeys);
                     LogForwardedSettings("Grace.Cache local settings", forwardedCacheKeys);
                 }

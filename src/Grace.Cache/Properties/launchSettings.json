@@ -4,9 +4,11 @@
       "commandName": "Project",
       "launchBrowser": true,
       "environmentVariables": {
-        "ASPNETCORE_ENVIRONMENT": "Development"
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "Cache__DatabasePath": "%LOCALAPPDATA%\\Grace\\Cache\\cache.db",
+        "Cache__ManagedRoot": "%LOCALAPPDATA%\\Grace\\Cache\\managed"
       },
-      "applicationUrl": "https://localhost:61880;http://localhost:61881"
+      "applicationUrl": "http://localhost:61881"
     }
   }
 }
