@@ -19,6 +19,7 @@
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionDeadLetterMeasurement.fs" Link="ManifestContributionDeadLetterMeasurement.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionGroupedMeasurement.fs" Link="ManifestContributionGroupedMeasurement.fs" />
     <Compile Include="AspireTestHost.Diagnostics.Tests.fs" />
+    <Compile Include="StartupSummary.Diagnostics.Tests.fs" />
     <Compile Include="AppHost.Wiring.Tests.fs" />
     <Compile Include="General.Server.Tests.fs" />
     <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
