@@ -1800,6 +1800,179 @@ type BranchServer() =
             Assert.That(blake3Size, Is.Not.EqualTo(Constants.InitialDirectorySize))
         }
 
+    /// Verifies that the checked-in contract publishes the three branch hash lookup operations with paired locators, then
+    /// resolves one known root through the real F# SDK with a SHA-256 prefix only, a BLAKE3 prefix only, and both.
+    [<Test>]
+    member _.PublishedBranchHashLookupOperationsResolveKnownRootThroughSdk() =
+        task {
+            let openApiRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI"))
+
+            let published =
+                [
+                    "/branch/getVersion", "GetBranchVersion", "GetBranchVersionParameters"
+                    "/branch/listContents", "ListBranchContents", "ListContentsParameters"
+                    "/branch/getRecursiveSize", "GetBranchRecursiveSize", "GetBranchRecursiveSizeParameters"
+                ]
+
+            /// Returns the lines nested under an exact header line, using indentation to find where its block ends.
+            let blockUnder (lines: string array) (header: string) (indent: int) =
+                match lines
+                      |> Array.tryFindIndex (fun line -> line = header)
+                    with
+                | None -> Array.empty
+                | Some index ->
+                    lines
+                    |> Array.skip (index + 1)
+                    |> Array.takeWhile (fun line ->
+                        String.IsNullOrWhiteSpace line
+                        || line.Length - line.TrimStart().Length > indent)
+
+            /// Checks whether a block holds a line whose trimmed text is exactly the expected text.
+            let hasLine (block: string array) (text: string) =
+                block
+                |> Array.exists (fun line -> line.Trim() = text)
+
+            for exportName in
+                [
+                    "Grace.OpenAPI.yaml"
+                    "Grace.OpenAPI.3.1.2.yaml"
+                ] do
+                let lines = File.ReadAllLines(Path.Combine(openApiRoot, exportName))
+
+                for path, operationId, requestSchema in published do
+                    let pathBlock = blockUnder lines $"  {path}:" 2
+                    Assert.That(hasLine pathBlock $"operationId: {operationId}", Is.True, $"{exportName} must publish {path} as {operationId}.")
+
+                    Assert.That(hasLine pathBlock $"$ref: '#/components/schemas/{requestSchema}'", Is.True, $"{exportName} {path} must take {requestSchema}.")
+
+                    let schemaBlock = blockUnder lines $"    {requestSchema}:" 4
+
+                    Assert.That(
+                        hasLine schemaBlock "- $ref: '#/components/schemas/BranchHashQueryParameters'",
+                        Is.True,
+                        $"{exportName} {requestSchema} must inherit the paired hash locators."
+                    )
+
+                let hashBlock = blockUnder lines "    BranchHashQueryParameters:" 4
+                Assert.That(hasLine hashBlock "Blake3Hash:", Is.True, $"{exportName} BranchHashQueryParameters must declare Blake3Hash.")
+
+                Assert.That(
+                    hasLine hashBlock "- $ref: '#/components/schemas/BranchQueryParameters'",
+                    Is.True,
+                    $"{exportName} BranchHashQueryParameters must inherit BranchQueryParameters."
+                )
+
+                let queryBlock = blockUnder lines "    BranchQueryParameters:" 4
+                Assert.That(hasLine queryBlock "Sha256Hash:", Is.True, $"{exportName} BranchQueryParameters must declare Sha256Hash.")
+
+            use routeClassification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(openApiRoot, "RouteClassification.json")))
+
+            let classifiedRoutes =
+                routeClassification
+                    .RootElement
+                    .GetProperty("classifications")
+                    .EnumerateArray()
+                |> Seq.collect (fun entry ->
+                    entry.GetProperty("routes").EnumerateArray()
+                    |> Seq.map (fun route ->
+                        route.GetProperty("method").GetString(), route.GetProperty("path").GetString(), entry.GetProperty("classification").GetString()))
+                |> Seq.toArray
+
+            for path, _, _ in published do
+                let classifications =
+                    classifiedRoutes
+                    |> Array.filter (fun (method, routePath, _) -> method = "POST" && routePath = path)
+
+                Assert.That(classifications, Is.Empty, $"{path} is a public contract route, so RouteClassification.json must not classify it.")
+
+            let repositoryId = repositoryIds[0]
+            let branchId = repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            let payload = Encoding.UTF8.GetBytes($"sdk-hash-lookup-{Guid.NewGuid():N}")
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath $"sdk-hash-lookup-{Guid.NewGuid():N}.txt")
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+
+            let shaPrefix = root.Sha256Hash.Substring(0, 16)
+            let blake3Prefix = root.Blake3Hash.Substring(0, 16)
+
+            /// Fills the scope and locator fields that every branch hash lookup request carries.
+            let fill (parameters: #Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- branchIdValue
+                parameters.Sha256Hash <- sha256Hash
+                parameters.Blake3Hash <- blake3Hash
+                parameters.CorrelationId <- generateCorrelationId ()
+
+            /// Calls all three SDK lookups with one locator shape and checks the known root, its file, and its size.
+            let assertLocatorAsync (name: string) (sha256Hash: string) (blake3Hash: string) =
+                task {
+                    let versionParameters = Parameters.Branch.GetBranchVersionParameters()
+                    fill versionParameters $"{branch.BranchId}" sha256Hash blake3Hash
+
+                    match! Grace.SDK.Branch.GetVersion versionParameters with
+                    | Ok returnValue -> Assert.That(returnValue.ReturnValue, Does.Contain(root.DirectoryVersionId), $"GetVersion {name}")
+                    | Error error -> Assert.Fail($"GetVersion {name} failed: {error.Error}")
+
+                    let contentsParameters = Parameters.Branch.ListContentsParameters()
+                    fill contentsParameters $"{branch.BranchId}" sha256Hash blake3Hash
+
+                    match! Grace.SDK.Branch.ListContents contentsParameters with
+                    | Ok returnValue ->
+                        let directoryVersions = returnValue.ReturnValue |> Seq.toArray
+                        Assert.That(directoryVersions, Is.Not.Empty, $"ListContents {name}")
+
+                        let rootDirectoryVersion =
+                            directoryVersions
+                            |> Array.tryFind (fun dto -> dto.DirectoryVersion.DirectoryVersionId = root.DirectoryVersionId)
+
+                        Assert.That(rootDirectoryVersion.IsSome, Is.True, $"ListContents {name} must include the known root.")
+
+                        Assert.That(
+                            rootDirectoryVersion.Value.DirectoryVersion.Files
+                            |> Seq.exists (fun file -> file.RelativePath = fileVersion.RelativePath),
+                            Is.True,
+                            $"ListContents {name} must include the known file."
+                        )
+                    | Error error -> Assert.Fail($"ListContents {name} failed: {error.Error}")
+
+                    let sizeParameters = Parameters.Branch.ListContentsParameters()
+                    fill sizeParameters $"{branch.BranchId}" sha256Hash blake3Hash
+
+                    match! Grace.SDK.Branch.GetRecursiveSize sizeParameters with
+                    | Ok returnValue -> Assert.That(returnValue.ReturnValue, Is.EqualTo(fileVersion.Size), $"GetRecursiveSize {name}")
+                    | Error error -> Assert.Fail($"GetRecursiveSize {name} failed: {error.Error}")
+                }
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
+                        do! assertLocatorAsync "SHA-256 only" shaPrefix String.Empty
+                        do! assertLocatorAsync "BLAKE3 only" String.Empty blake3Prefix
+                        do! assertLocatorAsync "both" shaPrefix blake3Prefix
+
+                        let rejectedParameters = Parameters.Branch.GetBranchVersionParameters()
+                        fill rejectedParameters String.Empty shaPrefix blake3Prefix
+
+                        match! Grace.SDK.Branch.GetVersion rejectedParameters with
+                        | Ok _ -> Assert.Fail("GetVersion without BranchId or BranchName must be rejected.")
+                        | Error error -> Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
+                    })
+        }
+
     /// Verifies the hash read queries reject inconsistent SHA and BLAKE3 root evidence scenario.
     [<Test>]
     member _.HashReadQueriesRejectInconsistentShaAndBlake3RootEvidence() =
