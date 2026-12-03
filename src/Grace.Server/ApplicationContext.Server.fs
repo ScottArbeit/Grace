@@ -302,6 +302,27 @@ module ApplicationContext =
 
         { System = system; AzureServiceBus = azureServiceBusSettings }
 
+    /// Describes Grace pub-sub for startup output from a fixed list of operational fields: provider, namespace, topic,
+    /// subscription, and authentication mode. It never reads the connection string, so the line is safe wherever
+    /// startup output goes, including hosted test logs and their failure tails.
+    let describePubSubSettings (settings: GracePubSubSettings) =
+        match settings.AzureServiceBus with
+        | Some serviceBus ->
+            let authentication =
+                if serviceBus.UseManagedIdentity then
+                    "managed identity"
+                else
+                    "connection string"
+
+            $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}; namespace {serviceBus.FullyQualifiedNamespace}; topic {serviceBus.TopicName}; subscription {serviceBus.SubscriptionName}; authentication {authentication}."
+        | None -> $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}."
+
+    /// Reads Grace pub-sub settings and writes their startup summary. The caller installs the settings unchanged.
+    let loadPubSubSettings () =
+        let settings = configurePubSubSettings ()
+        logToConsole (describePubSubSettings settings)
+        settings
+
     /// Handles the Grace Server set request.
     let Set () =
         task {
@@ -335,9 +356,7 @@ module ApplicationContext =
                 setCosmosContainer cosmosContainer
                 setTimings timings
 
-                configurePubSubSettings () |> setPubSubSettings
-
-                logToConsole $"Grace pub-sub configured as:{Environment.NewLine}{serialize pubSubSettings}"
+                loadPubSubSettings () |> setPubSubSettings
 
                 logToConsole "Grace Server is ready."
             with
