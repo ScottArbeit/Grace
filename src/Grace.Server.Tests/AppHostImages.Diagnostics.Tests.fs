@@ -81,6 +81,15 @@ type RedisServerVersionTests() =
             Is.True
         )
 
+    /// A parsed version that differs from the server's report only in its patch number fails.
+    [<Test>]
+    member _.PatchOnlyMismatchFails() =
+        Assert.That(
+            (RedisServerVersion.check (Version(8, 12, 0)) (infoServer "8.12.1"))
+                .IsError,
+            Is.True
+        )
+
     /// A reply with no `redis_version`, or one that doesn't parse, fails.
     [<TestCase("")>]
     [<TestCase("# Server\r\nredis_mode:standalone\r\n")>]
@@ -195,19 +204,23 @@ type AppHostImageTests() =
 [<NonParallelizable>]
 type AppHostRedisResourceTests() =
 
-    /// Runs the Docker CLI and returns its exit code and trimmed standard output.
+    /// Runs the Docker CLI and returns its trimmed standard output, failing the test with Docker's exit code and
+    /// standard error when it doesn't exit 0, so a failed inspection can never pass as an empty answer.
     let docker (arguments: string list) =
         let startInfo = ProcessStartInfo("docker", RedirectStandardOutput = true, RedirectStandardError = true)
         arguments |> List.iter startInfo.ArgumentList.Add
         use docker = Process.Start startInfo
+        let error = docker.StandardError.ReadToEndAsync()
         let output = docker.StandardOutput.ReadToEnd()
-        docker.StandardError.ReadToEnd() |> ignore
         docker.WaitForExit()
-        docker.ExitCode, output.Trim()
+
+        Assert.That(docker.ExitCode, Is.EqualTo(0), $"docker {String.Join(' ', arguments)} exited {docker.ExitCode}: {error.Result.Trim()}")
+
+        output.Trim()
 
     /// Lists the names of every container, running or not, whose name contains the run id.
     let containersForRun (runId: string) =
-        let _, names =
+        let names =
             docker [ "ps"
                      "-a"
                      "--filter"
@@ -271,19 +284,19 @@ type AppHostRedisResourceTests() =
                     let server = connection.GetServers() |> Seq.exactlyOne
                     let! infoServer = server.InfoRawAsync("server")
 
-                    let _, configuredImage =
+                    let configuredImage =
                         docker [ "inspect"
                                  "--format"
                                  "{{.Config.Image}}"
                                  redisContainer ]
 
-                    let _, runningImageId =
+                    let runningImageId =
                         docker [ "inspect"
                                  "--format"
                                  "{{.Image}}"
                                  redisContainer ]
 
-                    let _, latestImageId =
+                    let latestImageId =
                         docker [ "image"
                                  "inspect"
                                  "--format"
@@ -304,6 +317,8 @@ type AppHostRedisResourceTests() =
                     Assert.Multiple(
                         Action (fun () ->
                             Assert.That(configuredImage, Is.AnyOf("redis:latest", "docker.io/library/redis:latest"))
+                            Assert.That(runningImageId, Is.Not.Empty, "Docker must report the running container's image id.")
+                            Assert.That(latestImageId, Is.Not.Empty, "Docker must report the local redis:latest image id.")
                             Assert.That(runningImageId, Is.EqualTo(latestImageId), "Aspire must run the locally pulled redis:latest image.")
                             Assert.That(roundTrip, Is.GreaterThan(TimeSpan.Zero))
                             Assert.That(runContainers, Is.EqualTo(Set.singleton redisContainer), "Only the redis resource may start."))
