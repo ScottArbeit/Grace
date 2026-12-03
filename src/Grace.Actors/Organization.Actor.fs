@@ -177,22 +177,42 @@ module Organization =
                     | ReminderTypes.PhysicalDeletion, ReminderState.OrganizationPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        do! state.ClearStateAsync()
+                        let deletionIsCurrent =
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.organizationDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for organization; OrganizationId: {organizationId}; OrganizationName: {organizationName}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            organizationDto.OrganizationId,
-                            organizationDto.OrganizationName,
-                            organizationDto.OwnerId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        if not deletionIsCurrent then
+                            // The deletion that scheduled this reminder is no longer current: the organization was undeleted, or deleted again
+                            // with its own reminder. Answer Ok so the reminder is not retried, and keep the state.
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for organization; its deletion is no longer current; OrganizationId: {organizationId}; DeletedAt: {deletedAt}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                organizationDto.OrganizationId,
+                                organizationDto.DeletedAt
+                            )
 
-                        // Deactivate the actor after the PhysicalDeletion reminder is processed.
-                        this.DeactivateActorOnIdle()
-                        return Ok()
+                            return Ok()
+                        else
+                            do! state.ClearStateAsync()
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for organization; OrganizationId: {organizationId}; OrganizationName: {organizationName}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                organizationDto.OrganizationId,
+                                organizationDto.OrganizationName,
+                                organizationDto.OwnerId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
+
+                            // Deactivate the actor after the PhysicalDeletion reminder is processed.
+                            this.DeactivateActorOnIdle()
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(

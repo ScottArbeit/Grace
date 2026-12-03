@@ -1,0 +1,367 @@
+namespace Grace.Server.Tests
+
+open Grace.Actors.Constants
+open Grace.Actors.Interfaces
+open Grace.Server.Tests.Services
+open Grace.Shared
+open Grace.Shared.Utilities
+open Microsoft.Azure.Cosmos
+open NUnit.Framework
+open Orleans
+open Orleans.Core.Internal
+open System
+open System.Net
+open System.Net.Http
+open System.Threading.Tasks
+
+/// One kind of resource that has public delete and undelete routes, with what a test needs to drive and inspect it.
+type internal DeletableResource =
+    {
+        /// The route prefix, such as "owner".
+        Kind: string
+        /// The Orleans storage state name of its event record.
+        StateName: string
+        /// The field of its Created event that holds its ID.
+        CreatedIdField: string
+        /// The actor name its physical-deletion reminder carries.
+        ActorName: string
+        /// Creates a new resource and returns its ID.
+        Create: unit -> Task<string>
+        /// Builds the delete parameters for the resource.
+        DeleteParameters: string -> obj
+        /// Builds the undelete parameters for the resource.
+        UndeleteParameters: string -> obj
+        /// Builds the get parameters for the resource.
+        GetParameters: string -> obj
+        /// Asks the resource's grain to deactivate, so the next request loads it from storage.
+        Deactivate: IClusterClient -> string -> Task
+    }
+
+/// Proves #1162: a physical-deletion reminder erases an owner, organization, or repository only while the deletion
+/// that scheduled it is still the current one. Each test delivers the reminder the delete really scheduled, through a
+/// real Orleans client and the Reminder actor's own entry point, instead of waiting out the retention period.
+[<NonParallelizable>]
+type PhysicalDeletionAspireTests() =
+
+    /// Sends a JSON POST with an explicit correlation ID, so the test knows the ID the delete's events and reminder carry.
+    let postAsync (path: string) (parameters: obj) (correlationId: string) =
+        task {
+            use request = new HttpRequestMessage(HttpMethod.Post, path)
+            request.Content <- createJsonContent parameters
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            use! response = Client.SendAsync request
+            let! body = response.Content.ReadAsStringAsync()
+            return response.StatusCode, body
+        }
+
+    /// Posts and requires 200, and returns the correlation ID the request used.
+    let postOkAsync (path: string) (setCorrelationId: string -> obj) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! status, body = postAsync path (setCorrelationId correlationId) correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{path}: {body}")
+            return correlationId
+        }
+
+    /// Marks a grain's activation for deactivation; Orleans delivers the next call to a new activation.
+    let deactivate (grain: Runtime.IAddressable) =
+        grain
+            .AsReference<IGrainManagementExtension>()
+            .DeactivateOnIdle()
+            .AsTask()
+
+    let owner =
+        {
+            Kind = "owner"
+            StateName = StateName.Owner
+            CreatedIdField = "ownerId"
+            ActorName = ActorName.Owner
+            Create =
+                fun () ->
+                    task {
+                        let id = $"{Guid.NewGuid()}"
+
+                        let! _ =
+                            postOkAsync "/owner/create" (fun correlationId ->
+                                let parameters = Parameters.Owner.CreateOwnerParameters()
+                                parameters.OwnerId <- id
+                                parameters.OwnerName <- $"DeletionOwner{Guid.NewGuid():N}"
+                                parameters.CorrelationId <- correlationId
+                                parameters)
+
+                        return id
+                    }
+            DeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Owner.DeleteOwnerParameters()
+                    parameters.OwnerId <- id
+                    parameters.Force <- true
+                    parameters.DeleteReason <- "#1162 physical-deletion test"
+                    parameters
+            UndeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Owner.UndeleteOwnerParameters()
+                    parameters.OwnerId <- id
+                    parameters
+            GetParameters =
+                fun id ->
+                    let parameters = Parameters.Owner.GetOwnerParameters()
+                    parameters.OwnerId <- id
+                    parameters
+            Deactivate = fun client id -> deactivate (client.GetGrain<IOwnerActor>(Guid.Parse id))
+        }
+
+    let organization =
+        {
+            Kind = "organization"
+            StateName = StateName.Organization
+            CreatedIdField = "organizationId"
+            ActorName = ActorName.Organization
+            Create =
+                fun () ->
+                    task {
+                        let id = $"{Guid.NewGuid()}"
+
+                        let! _ =
+                            postOkAsync "/organization/create" (fun correlationId ->
+                                let parameters = Parameters.Organization.CreateOrganizationParameters()
+                                parameters.OwnerId <- ownerId
+                                parameters.OrganizationId <- id
+                                parameters.OrganizationName <- $"DeletionOrganization{Guid.NewGuid():N}"
+                                parameters.CorrelationId <- correlationId
+                                parameters)
+
+                        return id
+                    }
+            DeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Organization.DeleteOrganizationParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- id
+                    parameters.Force <- true
+                    parameters.DeleteReason <- "#1162 physical-deletion test"
+                    parameters
+            UndeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Organization.UndeleteOrganizationParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- id
+                    parameters
+            GetParameters =
+                fun id ->
+                    let parameters = Parameters.Organization.GetOrganizationParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- id
+                    parameters
+            Deactivate = fun client id -> deactivate (client.GetGrain<IOrganizationActor>(Guid.Parse id))
+        }
+
+    let repository =
+        {
+            Kind = "repository"
+            StateName = StateName.Repository
+            CreatedIdField = "repositoryId"
+            ActorName = ActorName.Repository
+            Create =
+                fun () ->
+                    task {
+                        let id = $"{Guid.NewGuid()}"
+
+                        let! _ =
+                            postOkAsync "/repository/create" (fun correlationId ->
+                                let parameters = Parameters.Repository.CreateRepositoryParameters()
+                                parameters.OwnerId <- ownerId
+                                parameters.OrganizationId <- organizationId
+                                parameters.RepositoryId <- id
+                                parameters.RepositoryName <- $"deletion-{Guid.NewGuid():N}"
+                                parameters.CorrelationId <- correlationId
+                                parameters)
+
+                        return id
+                    }
+            DeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Repository.DeleteRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- id
+                    parameters.Force <- true
+                    parameters.DeleteReason <- "#1162 physical-deletion test"
+                    parameters
+            UndeleteParameters =
+                fun id ->
+                    let parameters = Parameters.Repository.UndeleteRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- id
+                    parameters
+            GetParameters =
+                fun id ->
+                    let parameters = Parameters.Repository.GetRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- id
+                    parameters
+            Deactivate = fun client id -> deactivate (client.GetGrain<IRepositoryActor>(Guid.Parse id))
+        }
+
+    let resourceOf kind =
+        match kind with
+        | "owner" -> owner
+        | "organization" -> organization
+        | "repository" -> repository
+        | other -> failwith $"Unknown resource kind {other}."
+
+    /// Sets the correlation ID on a parameters object built by the resource.
+    let withCorrelationId (parameters: obj) (correlationId: string) =
+        (parameters :?> Parameters.Common.CommonParameters).CorrelationId <- correlationId
+        parameters
+
+    /// Logically deletes the resource with force, and returns the delete's correlation ID.
+    let deleteAsync (resource: DeletableResource) id = postOkAsync $"/{resource.Kind}/delete" (withCorrelationId (resource.DeleteParameters id))
+
+    /// Undeletes the resource.
+    let undeleteAsync (resource: DeletableResource) id =
+        task {
+            let! _ = postOkAsync $"/{resource.Kind}/undelete" (withCorrelationId (resource.UndeleteParameters id))
+            return ()
+        }
+
+    /// Runs a Cosmos query that returns one value per matching document.
+    let queryAsync (state: TestHostState) (query: QueryDefinition) : Task<'T list> =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+            use iterator = container.GetItemQueryIterator<'T>(query)
+            let values = ResizeArray<'T>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+                values.AddRange page
+
+            return List.ofSeq values
+        }
+
+    /// Counts the events in each stored record of the resource. A cleared record has no events, so it isn't listed.
+    let eventCountsAsync (state: TestHostState) (resource: DeletableResource) (id: string) =
+        QueryDefinition(
+            $"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{resource.CreatedIdField} = @id"
+        )
+            .WithParameter("@grainType", resource.StateName)
+            .WithParameter("@id", id)
+        |> fun query -> (queryAsync state query: Task<int list>)
+
+    /// Finds the physical-deletion reminder the delete with `deleteCorrelationId` scheduled.
+    let findReminderAsync (state: TestHostState) (resource: DeletableResource) (deleteCorrelationId: string) =
+        task {
+            let! reminderIds =
+                QueryDefinition(
+                    "SELECT VALUE c.State.Reminder.ReminderId FROM c WHERE c.GrainType = @grainType AND c.State.Reminder.ActorName = @actorName AND c.State.Reminder.CorrelationId = @correlationId"
+                )
+                    .WithParameter("@grainType", StateName.Reminder)
+                    .WithParameter("@actorName", resource.ActorName)
+                    .WithParameter("@correlationId", deleteCorrelationId)
+                |> fun query -> (queryAsync state query: Task<string list>)
+
+            Assert.That(reminderIds, Has.Length.EqualTo 1, $"The {resource.Kind} delete schedules exactly one physical-deletion reminder.")
+            return Guid.Parse reminderIds.Head
+        }
+
+    /// Delivers a reminder through the Reminder actor's entry point, the way the reminder service does when it's due.
+    let deliverReminderAsync (state: TestHostState) (reminderId: Guid) =
+        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+            task {
+                let! result =
+                    client
+                        .GetGrain<IReminderActor>(reminderId)
+                        .Remind(generateCorrelationId ())
+
+                match result with
+                | Ok () -> ()
+                | Error error -> Assert.Fail($"Delivering reminder {reminderId} failed: {error}")
+            })
+
+    /// Deactivates the resource's grain, so what the test reads next is what storage holds.
+    let reloadAsync (state: TestHostState) (resource: DeletableResource) (id: string) =
+        AspireTestHost.OrleansClient.withClientAsync state (fun client -> resource.Deactivate client id)
+
+    /// Requires the resource's stored record to still hold exactly `expected` events.
+    let assertKeptAsync state resource id (expected: int list) situation =
+        task {
+            do! reloadAsync state resource id
+            let! after = eventCountsAsync state resource id
+            Assert.That(after, Is.EqualTo expected, $"{resource.Kind}: {situation}")
+        }
+
+    /// Requires the resource's stored record to be gone.
+    let assertErasedAsync state resource id situation =
+        task {
+            do! reloadAsync state resource id
+            let! after = eventCountsAsync state resource id
+            Assert.That(after, Is.Empty, $"{resource.Kind}: {situation}")
+        }
+
+    /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all
+    /// its events and still reads.
+    [<TestCase("repository")>]
+    [<TestCase("owner")>]
+    [<TestCase("organization")>]
+    member _.``an undeleted resource survives the reminder its earlier delete scheduled``(kind: string) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let resource = resourceOf kind
+            let! id = resource.Create()
+            let! deleteCorrelationId = deleteAsync resource id
+            do! undeleteAsync resource id
+            let! reminderId = findReminderAsync state resource deleteCorrelationId
+            let! before = eventCountsAsync state resource id
+            Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminder.")
+
+            do! deliverReminderAsync state reminderId
+
+            do! assertKeptAsync state resource id before "an undeleted resource keeps its events after its old reminder."
+            let! _ = postOkAsync $"/{kind}/get" (withCorrelationId (resource.GetParameters id))
+            ()
+        }
+
+    /// Done when: delete, undelete, delete again, then deliver the first deletion's reminder. Nothing is erased; the
+    /// second deletion's own reminder still erases it.
+    [<TestCase("repository")>]
+    [<TestCase("owner")>]
+    [<TestCase("organization")>]
+    member _.``a deletion's reminder erases nothing once a later deletion replaces it``(kind: string) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let resource = resourceOf kind
+            let! id = resource.Create()
+            let! firstDelete = deleteAsync resource id
+            do! undeleteAsync resource id
+            let! secondDelete = deleteAsync resource id
+            let! firstReminder = findReminderAsync state resource firstDelete
+            let! secondReminder = findReminderAsync state resource secondDelete
+            let! before = eventCountsAsync state resource id
+            Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminders.")
+
+            do! deliverReminderAsync state firstReminder
+            do! assertKeptAsync state resource id before "the first deletion's reminder erases nothing after a second deletion."
+
+            do! deliverReminderAsync state secondReminder
+            do! assertErasedAsync state resource id "the second deletion's own reminder erases the resource."
+        }
+
+    /// Done when: a reminder for a deletion that is still current still erases the state, as today.
+    [<TestCase("repository")>]
+    [<TestCase("owner")>]
+    [<TestCase("organization")>]
+    member _.``a current deletion's reminder erases the resource``(kind: string) =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let resource = resourceOf kind
+            let! id = resource.Create()
+            let! deleteCorrelationId = deleteAsync resource id
+            let! reminderId = findReminderAsync state resource deleteCorrelationId
+
+            do! deliverReminderAsync state reminderId
+
+            do! assertErasedAsync state resource id "a current deletion's reminder erases the resource."
+        }

@@ -425,22 +425,42 @@ module Repository =
                     | ReminderTypes.PhysicalDeletion, ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        do! state.ClearStateAsync()
+                        let deletionIsCurrent =
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.repositoryDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            repositoryDto.RepositoryId,
-                            repositoryDto.RepositoryName,
-                            repositoryDto.OrganizationId,
-                            repositoryDto.OwnerId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        if not deletionIsCurrent then
+                            // The deletion that scheduled this reminder is no longer current: the repository was undeleted, or deleted again
+                            // with its own reminder. Answer Ok so the reminder is not retried, and keep the state.
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for repository; its deletion is no longer current; RepositoryId: {repositoryId}; DeletedAt: {deletedAt}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                repositoryDto.RepositoryId,
+                                repositoryDto.DeletedAt
+                            )
 
-                        this.DeactivateActorOnIdle()
-                        return Ok()
+                            return Ok()
+                        else
+                            do! state.ClearStateAsync()
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                repositoryDto.RepositoryId,
+                                repositoryDto.RepositoryName,
+                                repositoryDto.OrganizationId,
+                                repositoryDto.OwnerId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
+
+                            this.DeactivateActorOnIdle()
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(

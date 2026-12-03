@@ -205,22 +205,42 @@ module Owner =
                     | ReminderTypes.PhysicalDeletion, ReminderState.OwnerPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        // Delete saved state for this actor.
-                        do! state.ClearStateAsync()
+                        let deletionIsCurrent =
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.ownerDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for owner; OwnerId: {ownerId}; OwnerName: {ownerName}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            ownerDto.OwnerId,
-                            ownerDto.OwnerName,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        if not deletionIsCurrent then
+                            // The deletion that scheduled this reminder is no longer current: the owner was undeleted, or deleted again
+                            // with its own reminder. Answer Ok so the reminder is not retried, and keep the state.
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for owner; its deletion is no longer current; OwnerId: {ownerId}; DeletedAt: {deletedAt}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                ownerDto.OwnerId,
+                                ownerDto.DeletedAt
+                            )
 
-                        // Deactivate the actor after the PhysicalDeletion reminder is processed.
-                        this.DeactivateActorOnIdle()
-                        return Ok()
+                            return Ok()
+                        else
+                            // Delete saved state for this actor.
+                            do! state.ClearStateAsync()
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for owner; OwnerId: {ownerId}; OwnerName: {ownerName}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                ownerDto.OwnerId,
+                                ownerDto.OwnerName,
+                                physicalDeletionReminderState.DeleteReason
+                            )
+
+                            // Deactivate the actor after the PhysicalDeletion reminder is processed.
+                            this.DeactivateActorOnIdle()
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(
