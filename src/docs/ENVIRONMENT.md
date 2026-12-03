@@ -270,6 +270,12 @@ counter/workflow snapshots remain responsible for correctness.
 
 - `grace__orleans__clusterid`: Orleans cluster ID.
 - `grace__orleans__serviceid`: Orleans service ID.
+- `grace__orleans__siloport` and `grace__orleans__gatewayport`: the ports the Orleans silo listens on for other silos
+  and for clients. Set both or neither; without them, the silo uses Orleans' defaults, `11111` and `30000`, as DebugLocal
+  does. Hosted test runs set them to a pair the AppHost leases for the run (silo ports from `11112`, gateway ports from
+  `30001`), so overlapping runs on one machine never share a silo. Orleans listens with `SO_REUSEADDR`, so on Windows a
+  second silo on a port another listener holds starts without an error. When these are set, `Grace.Server` stops at
+  startup if another listener shares either port.
 
 ### Pub/Sub Routing
 

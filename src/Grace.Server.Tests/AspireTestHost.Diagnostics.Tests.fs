@@ -454,6 +454,52 @@ type TestRunIsolationTests() =
                      "cosmos/emulator", Some 8081
                      "cosmos/data-explorer", Some 1234 ]
 
+    /// The Orleans port settings Grace.Server reads.
+    let orleansPortSettings =
+        [
+            Constants.EnvironmentVariables.OrleansSiloPort
+            Constants.EnvironmentVariables.OrleansGatewayPort
+        ]
+
+    /// Reads a launch's Orleans ports as (silo, gateway).
+    let orleansPortsOf (launch: Map<string, string option>) =
+        launch[Constants.EnvironmentVariables.OrleansSiloPort]
+        |> Option.map int,
+        launch[Constants.EnvironmentVariables.OrleansGatewayPort]
+        |> Option.map int
+
+    /// Makes a folder for lock files that no other test or run uses.
+    let newLeasesRoot () =
+        let folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-orleans-leases-{Guid.NewGuid():N}")
+
+        System.IO.Directory.CreateDirectory folder
+        |> ignore
+
+        folder
+
+    /// Reads a lease as (silo, gateway), or None when no pair was free.
+    let portsOf (lease: Program.OrleansPortLease) = if isNull (box lease) then None else Some(lease.SiloPort, lease.GatewayPort)
+
+    /// Starts another process that holds a pair's lock file open, the way another test run's lease does, and returns
+    /// once it holds it.
+    let holdLockFileInAnotherProcess (lockFile: string) =
+        let startInfo = System.Diagnostics.ProcessStartInfo("pwsh")
+        startInfo.ArgumentList.Add "-NoProfile"
+        startInfo.ArgumentList.Add "-NonInteractive"
+        startInfo.ArgumentList.Add "-Command"
+
+        startInfo.ArgumentList.Add(
+            $"$held = [System.IO.File]::Open('{lockFile}', 'OpenOrCreate', 'ReadWrite', 'None'); "
+            + "[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null"
+        )
+
+        startInfo.RedirectStandardInput <- true
+        startInfo.RedirectStandardOutput <- true
+        startInfo.UseShellExecute <- false
+        let holder = System.Diagnostics.Process.Start startInfo
+        Assert.That(holder.StandardOutput.ReadLine(), Is.EqualTo "held", "The other process must hold the lock file.")
+        holder
+
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
     member _.TeardownRemovesOnlyTheRunsOwnContainers() =
@@ -771,6 +817,247 @@ type TestRunIsolationTests() =
         finally
             if System.IO.Directory.Exists folder then
                 System.IO.Directory.Delete(folder, true)
+
+    /// Two hosted test runs get different Orleans silo and gateway ports from the run pools, and a run that launches
+    /// Grace.Server again, as a restart does, gets the same ports, so its membership row keeps the run's address.
+    [<Test>]
+    member _.HostedTestRunsGetTheirOwnOrleansPortsAndKeepThemAcrossLaunches() =
+        task {
+            let hostedRun runId =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let! firstLaunch = graceServerLaunchEnvironmentAsync (hostedRun liveRunId) orleansPortSettings
+            let! restart = graceServerLaunchEnvironmentAsync (hostedRun liveRunId) orleansPortSettings
+            let! otherRun = graceServerLaunchEnvironmentAsync (hostedRun exitedRunId) orleansPortSettings
+
+            let siloPort, gatewayPort = orleansPortsOf firstLaunch
+            let otherSiloPort, otherGatewayPort = orleansPortsOf otherRun
+
+            let inPool first port =
+                port
+                |> Option.exists (fun port ->
+                    port >= first
+                    && port < first + Program.OrleansTestPortPairCount)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(inPool Program.OrleansTestSiloPortBase siloPort, Is.True, $"silo port {siloPort}")
+                    Assert.That(inPool Program.OrleansTestGatewayPortBase gatewayPort, Is.True, $"gateway port {gatewayPort}")
+                    Assert.That(restart, Is.EqualTo firstLaunch, "A second launch of the run keeps its ports.")
+                    Assert.That(otherSiloPort, Is.Not.EqualTo siloPort, "Another run gets another silo port.")
+                    Assert.That(otherGatewayPort, Is.Not.EqualTo gatewayPort, "Another run gets another gateway port.")
+                    Assert.That(inPool Program.OrleansTestSiloPortBase otherSiloPort, Is.True, $"other silo port {otherSiloPort}")
+                    Assert.That(inPool Program.OrleansTestGatewayPortBase otherGatewayPort, Is.True, $"other gateway port {otherGatewayPort}"))
+            )
+        }
+
+    /// DebugLocal and a GRACE_TEST_FIXED_PORTS test run set no Orleans ports, so their silo keeps Orleans' defaults.
+    [<Test>]
+    member _.DebugLocalAndFixedPortTestRunsKeepOrleansDefaultPorts() =
+        task {
+            let! debugLocal = graceServerLaunchEnvironmentAsync debugLocalProfile orleansPortSettings
+
+            let! fixedPortRun =
+                graceServerLaunchEnvironmentAsync
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
+                    orleansPortSettings
+
+            let noPorts: int option * int option = None, None
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(orleansPortsOf debugLocal, Is.EqualTo noPorts)
+                    Assert.That(orleansPortsOf fixedPortRun, Is.EqualTo noPorts))
+            )
+        }
+
+    /// A pair whose lock file another process holds, as another test run's lease does, isn't leased again, and the pair
+    /// is free once that process exits, even without releasing it, as when a run crashes.
+    [<Test>]
+    member _.APortPairAnotherProcessHoldsIsSkippedUntilThatProcessExits() =
+        let leasesRoot = newLeasesRoot ()
+        let holder = holdLockFileInAnotherProcess (System.IO.Path.Combine(leasesRoot, "pair-0.lock"))
+
+        try
+            let whileHeld = Program.TryLeaseOrleansPorts(leasesRoot, (fun _ -> true))
+            let besideIt = Program.TryLeaseOrleansPorts(leasesRoot, (fun _ -> true))
+            let heldPorts = portsOf whileHeld
+            let besidePorts = portsOf besideIt
+            whileHeld.Dispose()
+            besideIt.Dispose()
+
+            holder.Kill()
+            holder.WaitForExit()
+            use afterExit = Program.TryLeaseOrleansPorts(leasesRoot, (fun _ -> true))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        heldPorts,
+                        Is.EqualTo(Some(Program.OrleansTestSiloPortBase + 1, Program.OrleansTestGatewayPortBase + 1)),
+                        "The held pair is skipped."
+                    )
+
+                    Assert.That(
+                        besidePorts,
+                        Is.EqualTo(Some(Program.OrleansTestSiloPortBase + 2, Program.OrleansTestGatewayPortBase + 2)),
+                        "A lease this process holds is skipped too."
+                    )
+
+                    Assert.That(
+                        portsOf afterExit,
+                        Is.EqualTo(Some(Program.OrleansTestSiloPortBase, Program.OrleansTestGatewayPortBase)),
+                        "The pair is free once the process holding it exits."
+                    ))
+            )
+        finally
+            if not holder.HasExited then holder.Kill()
+            holder.Dispose()
+            System.IO.Directory.Delete(leasesRoot, true)
+
+    /// A lease skips a pair with a port this machine won't let a process bind, such as one the OS reserves or another
+    /// program listens on, and finds no pair when none can be bound.
+    [<Test>]
+    member _.ALeaseSkipsPortsThisMachineWontBind() =
+        let leasesRoot = newLeasesRoot ()
+        let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Any, 0)
+
+        try
+            listener.Start()
+
+            let listening =
+                (listener.LocalEndpoint :?> System.Net.IPEndPoint)
+                    .Port
+
+            let whileListening = Program.IsPortFreeToBind listening
+            listener.Stop()
+            let afterStop = Program.IsPortFreeToBind listening
+
+            use skipping = Program.TryLeaseOrleansPorts(leasesRoot, (fun port -> port <> Program.OrleansTestGatewayPortBase))
+
+            let none = Program.TryLeaseOrleansPorts(leasesRoot, (fun _ -> false))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(whileListening, Is.False, "A port another listener holds can't be bound.")
+                    Assert.That(afterStop, Is.True, "The port can be bound once nothing listens on it.")
+
+                    Assert.That(portsOf skipping, Is.EqualTo(Some(Program.OrleansTestSiloPortBase + 1, Program.OrleansTestGatewayPortBase + 1)))
+
+                    Assert.That(portsOf none, Is.EqualTo(None: (int * int) option)))
+            )
+        finally
+            listener.Dispose()
+            System.IO.Directory.Delete(leasesRoot, true)
+
+    /// Grace.Server uses the Orleans ports a hosted test run sets, keeps Orleans' defaults when neither is set, and
+    /// stops at startup when only one is set or a value isn't a usable port.
+    [<Test>]
+    member _.GraceServerReadsBothOrleansPortsOrNeither() =
+        let configuration (settings: (string * string) list) =
+            Microsoft
+                .Extensions
+                .Configuration
+                .MemoryConfigurationBuilderExtensions
+                .AddInMemoryCollection(
+                    Microsoft.Extensions.Configuration.ConfigurationBuilder(),
+                    settings
+                    |> List.map (fun (name, value) -> KeyValuePair<string, string>(Utilities.getConfigKey name, value))
+                )
+                .Build()
+            :> Microsoft.Extensions.Configuration.IConfiguration
+
+        let read settings = Grace.Server.Program.tryGetOrleansPorts (configuration settings)
+        let silo = Constants.EnvironmentVariables.OrleansSiloPort
+        let gateway = Constants.EnvironmentVariables.OrleansGatewayPort
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(read [ silo, "11112"; gateway, "30001" ], Is.EqualTo(Some(11112, 30001)))
+                Assert.That(read [], Is.EqualTo(None: (int * int) option))
+
+                for settings in
+                    [
+                        [ silo, "11112" ]
+                        [ gateway, "30001" ]
+                        [ silo, "eleven"; gateway, "30001" ]
+                        [ silo, "0"; gateway, "30001" ]
+                        [ silo, "11112"; gateway, "65536" ]
+                        [ silo, "30001"; gateway, "30001" ]
+                    ] do
+                    Assert.Throws<InvalidOperationException>((fun () -> read settings |> ignore), $"%A{settings}")
+                    |> ignore)
+        )
+
+    /// Grace.Server finds an Orleans port that another listener on this machine also holds, which is how a second silo
+    /// on the same port looks once Orleans has bound it, and finds nothing when each port has one listener.
+    [<Test>]
+    member _.GraceServerFindsAnOrleansPortAnotherListenerShares() =
+        let advertised = System.Net.IPAddress.Parse "100.64.0.1"
+        let endpoint (address: System.Net.IPAddress) (port: int) = System.Net.IPEndPoint(address, port)
+        let other = endpoint (System.Net.IPAddress.Parse "127.0.0.1") 5000
+
+        let alone =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint advertised 30001
+                    other
+                ]
+                11112
+                30001
+
+        let sharedGateway =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint advertised 30001
+                    endpoint advertised 30001
+                ]
+                11112
+                30001
+
+        let sharedOnAnotherAddress =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint System.Net.IPAddress.IPv6Any 11112
+                    endpoint advertised 30001
+                ]
+                11112
+                30001
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(alone, Is.Empty)
+                Assert.That(sharedGateway.Length, Is.EqualTo 1, $"%A{sharedGateway}")
+
+                Assert.That(
+                    sharedGateway
+                    |> List.forall (fun message -> message.Contains "30001"),
+                    Is.True,
+                    $"%A{sharedGateway}"
+                )
+
+                Assert.That(sharedOnAnotherAddress.Length, Is.EqualTo 1, $"%A{sharedOnAnotherAddress}")
+
+                Assert.That(
+                    sharedOnAnotherAddress
+                    |> List.forall (fun message -> message.Contains "11112"),
+                    Is.True,
+                    $"%A{sharedOnAnotherAddress}"
+                ))
+        )
 
     /// The DebugLocal profile reuses one Azurite data folder across launches, so a restart keeps its blobs.
     [<Test>]

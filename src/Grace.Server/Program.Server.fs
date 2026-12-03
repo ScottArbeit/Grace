@@ -167,6 +167,41 @@ module Program =
             logToConsole $"Loading environment variables from {path}."
             DotEnv.Load(DotEnvOptions(envFilePaths = [| path |], ignoreExceptions = true))
 
+    /// Reads the Orleans silo and gateway ports a hosted test run assigns. Without them the silo keeps Orleans' default
+    /// ports, as DebugLocal and deployed servers do. Setting only one, or a value that isn't a port, stops startup.
+    let tryGetOrleansPorts (configuration: IConfiguration) =
+        let read name =
+            match configuration[getConfigKey name] with
+            | value when String.IsNullOrWhiteSpace value -> None
+            | value ->
+                match Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, port when port >= 1 && port <= 65535 -> Some port
+                | _ -> invalidOp $"{name} must be a port number from 1 to 65535, not '{value}'."
+
+        match read EnvironmentVariables.OrleansSiloPort, read EnvironmentVariables.OrleansGatewayPort with
+        | Some siloPort, Some gatewayPort when siloPort = gatewayPort ->
+            invalidOp $"{EnvironmentVariables.OrleansSiloPort} and {EnvironmentVariables.OrleansGatewayPort} must be different ports."
+        | Some siloPort, Some gatewayPort -> Some(siloPort, gatewayPort)
+        | None, None -> None
+        | _ -> invalidOp $"Set both {EnvironmentVariables.OrleansSiloPort} and {EnvironmentVariables.OrleansGatewayPort}, or neither."
+
+    /// Describes each Orleans port that this silo doesn't hold alone. Orleans listens with
+    /// SO_REUSEADDR, so on Windows a second silo starts on a port another silo holds without an error, and the first
+    /// silo gets the connections, including clients of the second silo's cluster. Exactly one listener on a port means
+    /// this silo holds it alone.
+    let describeSharedOrleansPorts (listeners: System.Net.IPEndPoint seq) (siloPort: int) (gatewayPort: int) =
+        [
+            "silo", siloPort
+            "gateway", gatewayPort
+        ]
+        |> List.choose (fun (name, port) ->
+            match listeners
+                  |> Seq.filter (fun listener -> listener.Port = port)
+                  |> Seq.length
+                with
+            | 1 -> None
+            | count -> Some $"Orleans {name} port {port} has {count} listeners on this machine")
+
     /// Configures and builds the generic host for the Grace server application.
     let createHostBuilder (args: string []) (configuration: IConfiguration) =
         let storageEndpoints = AzureEnvironment.storageEndpoints
@@ -191,6 +226,7 @@ module Program =
 
         let orleansClusterId = configuration[getConfigKey EnvironmentVariables.OrleansClusterId]
         let orleansServiceId = configuration[getConfigKey EnvironmentVariables.OrleansServiceId]
+        let orleansPorts = tryGetOrleansPorts configuration
 
         /// Lowers Azure Table retry timeouts during local or Azure debug runs so Orleans startup fails quickly.
         let createTableClientOptions () =
@@ -436,6 +472,34 @@ module Program =
                     .AddActivityPropagation()
 
                 |> ignore
+
+                match orleansPorts with
+                | Some (siloPort, gatewayPort) ->
+                    logToConsole $"Orleans silo port {siloPort} and gateway port {gatewayPort}, set by the hosted test run."
+
+                    siloBuilder
+                        .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
+                            options.SiloPort <- siloPort
+                            options.GatewayPort <- gatewayPort)
+                        // Runs once Orleans has bound both ports, before the host reports it started.
+                        .AddStartupTask(fun _ _ ->
+                            let listeners =
+                                System
+                                    .Net
+                                    .NetworkInformation
+                                    .IPGlobalProperties
+                                    .GetIPGlobalProperties()
+                                    .GetActiveTcpListeners()
+
+                            match describeSharedOrleansPorts listeners siloPort gatewayPort with
+                            | [] -> Task.CompletedTask
+                            | shared ->
+                                invalidOp (
+                                    String.Join("; ", shared)
+                                    + ". Another process shares the port, so clients of this cluster could reach another one. Stop the process listening on it."
+                                ))
+                    |> ignore
+                | None -> ()
 
                 let diffContainerName =
                     let configuredDiffContainerName = configuration[getConfigKey EnvironmentVariables.DiffContainerName]

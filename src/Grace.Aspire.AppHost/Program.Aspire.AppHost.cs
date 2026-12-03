@@ -73,6 +73,108 @@ public partial class Program
         return "http://127.0.0.1:" + port;
     }
 
+    /// <summary>The first Orleans silo port a hosted test run can lease. The pool starts above Orleans' default silo port,
+    /// which DebugLocal keeps, and ends below the OS's dynamic port range, so a run's own outbound connections can't
+    /// take one of its ports.</summary>
+    internal const int OrleansTestSiloPortBase = 11112;
+
+    /// <summary>The first Orleans gateway port a hosted test run can lease, above Orleans' default gateway port.</summary>
+    internal const int OrleansTestGatewayPortBase = 30001;
+
+    /// <summary>How many silo and gateway port pairs the hosted test runs on one machine share.</summary>
+    internal const int OrleansTestPortPairCount = 800;
+
+    /// <summary>Holds one lock file for each Orleans port pair that hosted test runs lease.</summary>
+    internal static string OrleansPortLeasesRoot => Path.Combine(LocalStateRoot, "orleans-port-leases");
+
+    /// <summary>A hosted test run's Orleans silo and gateway ports. While the lease holds its pair's lock file open, no
+    /// other test run leases the pair. The OS closes the file when the process exits, so a run that crashes frees its
+    /// pair.</summary>
+    internal sealed class OrleansPortLease(int siloPort, int gatewayPort, FileStream lockFile) : IDisposable
+    {
+        internal int SiloPort { get; } = siloPort;
+        internal int GatewayPort { get; } = gatewayPort;
+
+        public void Dispose() => lockFile.Dispose();
+    }
+
+    /// <summary>Leases the first port pair whose lock file no other process holds and whose two ports this machine
+    /// lets a process bind, or returns null when there is none.</summary>
+    internal static OrleansPortLease? TryLeaseOrleansPorts(string leasesRoot, Func<int, bool> canBind)
+    {
+        Directory.CreateDirectory(leasesRoot);
+
+        for (var pair = 0; pair < OrleansTestPortPairCount; pair++)
+        {
+            FileStream lockFile;
+            try
+            {
+                lockFile = new FileStream(
+                    Path.Combine(leasesRoot, $"pair-{pair}.lock"),
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+            }
+            catch (IOException)
+            {
+                // Another test run holds this pair.
+                continue;
+            }
+
+            var siloPort = OrleansTestSiloPortBase + pair;
+            var gatewayPort = OrleansTestGatewayPortBase + pair;
+            if (canBind(siloPort) && canBind(gatewayPort))
+            {
+                return new OrleansPortLease(siloPort, gatewayPort, lockFile);
+            }
+
+            lockFile.Dispose();
+        }
+
+        return null;
+    }
+
+    /// <summary>Reports whether this machine lets a process bind the port now, so a lease skips a port the OS reserves
+    /// (Windows excludes some ranges for Hyper-V) or another program listens on. It doesn't claim the port: the lease
+    /// keeps other test runs off it, and Grace.Server stops at startup if it finds another listener on it.</summary>
+    internal static bool IsPortFreeToBind(int port)
+    {
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.Bind(new IPEndPoint(IPAddress.Any, port));
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Each test run's Orleans port lease, by run id, held until the process exits.</summary>
+    private static readonly Dictionary<string, OrleansPortLease> orleansPortLeases = new(StringComparer.Ordinal);
+
+    /// <summary>Returns the run's Orleans port pair, leasing one the first time the run asks. A later launch of the
+    /// run's Grace.Server, such as a restart, gets the same pair, so the address in its membership row stays the
+    /// run's.</summary>
+    internal static OrleansPortLease GetOrleansPortLease(string runId)
+    {
+        lock (orleansPortLeases)
+        {
+            if (!orleansPortLeases.TryGetValue(runId, out var lease))
+            {
+                lease = TryLeaseOrleansPorts(OrleansPortLeasesRoot, IsPortFreeToBind)
+                    ?? throw new InvalidOperationException(
+                        $"No Orleans port pair is free for this test run: other runs hold, or this machine won't bind, "
+                        + $"all {OrleansTestPortPairCount} pairs from silo port {OrleansTestSiloPortBase} and gateway "
+                        + $"port {OrleansTestGatewayPortBase}. Lock files are in {OrleansPortLeasesRoot}.");
+                orleansPortLeases[runId] = lease;
+            }
+
+            return lease;
+        }
+    }
+
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
     private static int Main(string[] args)
@@ -200,6 +302,18 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.GracePubSubSystem, pubSubSystem)
                     .AsHttp2Service()
                     .WithOtlpExporter();
+
+                if (isTestRun && !useFixedTestPorts && runSuffix is not null)
+                {
+                    // Orleans listens with SO_REUSEADDR, so two silos on one port both start and a client can reach
+                    // the other run's silo. Each test run leases its own silo and gateway ports. DebugLocal and
+                    // GRACE_TEST_FIXED_PORTS runs keep Orleans' defaults.
+                    var orleansPorts = GetOrleansPortLease(runSuffix);
+                    graceServer
+                        .WithEnvironment(EnvironmentVariables.OrleansSiloPort, orleansPorts.SiloPort.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        .WithEnvironment(EnvironmentVariables.OrleansGatewayPort, orleansPorts.GatewayPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
+                }
 
                 graceCache?
                     .WithReference(graceServer)
