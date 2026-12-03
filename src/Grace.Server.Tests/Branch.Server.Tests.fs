@@ -1963,8 +1963,15 @@ type BranchServer() =
                 parameters.Blake3Hash <- blake3Hash
                 parameters.CorrelationId <- generateCorrelationId ()
 
-            /// Writes one progress receipt for a fixture case; callers write it only after that case's assertions pass.
-            let writeReceipt (message: string) = TestContext.Progress.WriteLine($"Grace.Server.Tests progress: #395 SDK fixture {message}")
+            /// Writes one progress receipt for a fixture case; callers write it only after that case's assertions pass. Like
+            /// AspireTestHost's logProgress, it also writes to standard error, which default dotnet test console output shows
+            /// for a passing test.
+            let writeReceipt (message: string) =
+                let receipt = $"Grace.Server.Tests progress: #395 SDK fixture {message}"
+                TestContext.Progress.WriteLine(receipt)
+                TestContext.Progress.Flush()
+                Console.Error.WriteLine(receipt)
+                Console.Error.Flush()
 
             /// Calls all three SDK lookups with one locator shape and checks the known root, its file, and its size.
             let assertLocatorAsync (name: string) (sha256Hash: string) (blake3Hash: string) =
