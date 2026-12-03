@@ -59,6 +59,9 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
     /// How many clears a stale ETag rejected.
     member val RejectedClears = 0 with get, set
 
+    /// How many clears were attempted, whether or not they succeeded.
+    member val ClearAttempts = 0 with get, set
+
     /// The stored document's ETag, or null when nothing is stored.
     member this.CurrentEtag = if this.Document.IsSome then $"v{this.Version}" else null
 
@@ -121,6 +124,8 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                 | ex -> Task.FromException ex
 
             member _.ClearStateAsync() =
+                this.ClearAttempts <- this.ClearAttempts + 1
+
                 if this.EnforceEtag && etag.Value <> this.CurrentEtag then
                     this.RejectedClears <- this.RejectedClears + 1
                     Task.FromException(staleEtag ())

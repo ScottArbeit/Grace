@@ -1394,9 +1394,9 @@ type ManifestContributionAccountingServerTests() =
     /// such a reminder), a lost deferral reply, a lost deferral write, a deletion whose reply is lost (on a fresh
     /// activation or the deleting one), and a batch of one in which an unrelated reminder still runs. Reminder storage
     /// enforces `If-Match` as Cosmos does. A lost deferral reply on the same reminder activation leaves its ETag stale, so
-    /// the activation reloads before its next write or clear; when those reloads fail, it writes and clears nothing until
-    /// one succeeds. After one slot drains, the count drops exactly once, no write or clear used a stale ETag, and nothing
-    /// is left due.
+    /// the activation reloads before its next delivery, write or clear; while those reloads fail, no delivery answers `Ok`,
+    /// deleting fails without a clear attempt, and the stored reminder stays due. After one slot drains, the count drops
+    /// exactly once, no write or clear used a stale ETag, each reminder is cleared exactly once, and nothing is left due.
     [<TestCase("overlap-original-first")>]
     [<TestCase("overlap-leftover-first")>]
     [<TestCase("lost-deferral-reply")>]
@@ -1548,7 +1548,7 @@ type ManifestContributionAccountingServerTests() =
             // The deferral whose reply is lost: the first, or the second when the reloads that follow fail.
             let lostDeferral = if failingReloads then 2 else 1
             let deferralCommits = ref 0
-            let reloadFailuresLeft = ref 0
+            let reloadsFail = ref false
             let failedReloads = ref 0
 
             let isDeferral (wrapper: ReminderWrapper) = wrapper.Reminder.ReminderTime > metadata.Timestamp
@@ -1572,8 +1572,7 @@ type ManifestContributionAccountingServerTests() =
 
                     document.BeforeRead <-
                         fun () ->
-                            if reloadFailuresLeft.Value > 0 then
-                                reloadFailuresLeft.Value <- reloadFailuresLeft.Value - 1
+                            if reloadsFail.Value then
                                 failedReloads.Value <- failedReloads.Value + 1
                                 raise (TimeoutException "The reminder reload failed.")
 
@@ -1595,9 +1594,8 @@ type ManifestContributionAccountingServerTests() =
                                 deferralCommits.Value <- deferralCommits.Value + 1
 
                                 if deferralCommits.Value = lostDeferral then
-                                    // With failing reloads, the immediate reload, the next deferral's reload, and the
-                                    // deletion's reload all fail before one succeeds.
-                                    if failingReloads then reloadFailuresLeft.Value <- 3
+                                    // With failing reloads, every reload fails until the test lets one succeed.
+                                    if failingReloads then reloadsFail.Value <- true
                                     raise (TimeoutException "The deferral write committed, but its reply was lost.")
 
                     reminderDocuments[reminderId] <- document
@@ -1902,6 +1900,39 @@ type ManifestContributionAccountingServerTests() =
 
                         do! drainOneSlot ()
 
+                        // While the lost deferral is unresolved and every reload fails, the same activation reports
+                        // failure: its delivery is not `Ok`, deleting it fails without a clear attempt, and the stored
+                        // reminder stays as storage kept it, due for the next pass. Only then does a reload succeed.
+                        if failingReloads then
+                            let reminder = Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy originalReminder.ReminderId correlationId
+                            let document = reminderDocument originalReminder.ReminderId
+                            let storedBefore = stored originalReminder.ReminderId
+                            let! reminded = reminder.Remind correlationId
+                            Assert.That(Result.isOk reminded, Is.False, "A delivery on uncertain state is not acknowledged.")
+                            Assert.That(directoryDocument.Document.IsSome, Is.True, "Nothing was delivered on uncertain state.")
+
+                            let! deleteFailed =
+                                task {
+                                    try
+                                        do! reminder.Delete correlationId
+                                        return false
+                                    with
+                                    | _ -> return true
+                                }
+
+                            Assert.That(deleteFailed, Is.True, "Deleting on uncertain state fails instead of completing.")
+                            Assert.That(document.ClearAttempts, Is.Zero, "No clear is attempted on uncertain state.")
+                            Assert.That(stored originalReminder.ReminderId, Is.EqualTo(storedBefore), "The stored reminder is unchanged.")
+
+                            Assert.That(
+                                storedBefore.Value.ReminderTime,
+                                Is.LessThan(getCurrentInstant () + Duration.FromSeconds 61.0),
+                                "It stays due for the next pass."
+                            )
+
+                            Assert.That(failedReloads.Value, Is.EqualTo(4), "Each call on uncertain state tried a reload.")
+                            reloadsFail.Value <- false
+
                         // Passes until nothing is stored: the deletion completes, a lost deletion reply is redelivered,
                         // and a reminder for the deleted DirectoryVersion completes without querying.
                         let mutable pass = 0
@@ -1913,16 +1944,7 @@ type ManifestContributionAccountingServerTests() =
 
                         Assert.That(storedReminders (), Is.Empty, "No reminder is left stored or due.")
 
-                        Assert.That(
-                            pass,
-                            Is.LessThanOrEqualTo(
-                                if case.StartsWith "lost-deletion-reply"
-                                   || failingReloads then
-                                    2
-                                else
-                                    1
-                            )
-                        )
+                        Assert.That(pass, Is.LessThanOrEqualTo(if case.StartsWith "lost-deletion-reply" then 2 else 1))
 
                         Assert.That(
                             reminderDocuments.Values
@@ -1937,9 +1959,11 @@ type ManifestContributionAccountingServerTests() =
                         if case.StartsWith "lost-deferral-reply" then
                             Assert.That(deferralCommits.Value, Is.GreaterThanOrEqualTo(lostDeferral), "The deferral whose reply is lost committed.")
 
+                        reminderDocuments
+                        |> Seq.iter (fun stored -> Assert.That(stored.Value.ClearAttempts, Is.EqualTo(1), $"Reminder {stored.Key} is cleared exactly once."))
+
                         if failingReloads then
-                            Assert.That(failedReloads.Value, Is.EqualTo(3), "Each write or clear on uncertain state reloads first.")
-                            Assert.That(reloadFailuresLeft.Value, Is.Zero)
+                            Assert.That(failedReloads.Value, Is.EqualTo(4), "No reload failed after reads recovered.")
 
                         Assert.That(directoryDocument.Document.IsNone, Is.True, "The DirectoryVersion was deleted.")
                         Assert.That(present.Contains edge, Is.False)

@@ -78,14 +78,39 @@ module Reminder =
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
-        /// Reloads the persisted reminder and its ETag when a deferral write's outcome is unknown, so no write or clear
-        /// runs on stale metadata. A failed reload keeps the state uncertain and propagates, so the caller writes and
-        /// clears nothing; the stored reminder stays as it is and the next delivery tries the reload again.
-        member private _.EnsurePersistedStateIsCurrentAsync() =
+        /// Reloads the persisted reminder and its ETag when a deferral write's outcome is unknown, so no delivery, write or
+        /// clear runs on stale metadata. A failed reload is logged, keeps the state uncertain, and propagates, so the
+        /// caller reports failure and writes and clears nothing; the stored reminder stays as it is and the next delivery
+        /// tries the reload again.
+        member private this.EnsurePersistedStateIsCurrentAsync() =
             task {
                 if persistedStateIsUncertain then
-                    do! reminderState.ReadStateAsync()
-                    persistedStateIsUncertain <- false
+                    let! reloadFailure =
+                        task {
+                            try
+                                do! reminderState.ReadStateAsync()
+                                return None
+                            with
+                            | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                        }
+
+                    match reloadFailure with
+                    | None -> persistedStateIsUncertain <- false
+                    | Some reloadFailure ->
+                        let reminder = reminderState.State.Reminder
+
+                        log.LogWarning(
+                            reloadFailure.SourceException,
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload reminder {ReminderId} after its deferral's outcome was lost. It answers no delivery and writes and clears nothing until a reload succeeds. Actor {ActorName}||{ActorId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            this.correlationId,
+                            reminder.ReminderId,
+                            reminder.ActorName,
+                            reminder.ActorId
+                        )
+
+                        reloadFailure.Throw()
             }
 
         /// Persists one ReminderActor operation, logging and propagating the original storage failure.
@@ -153,28 +178,16 @@ module Reminder =
                                     persistedStateIsUncertain <- true
                                     reminderState.State.Reminder <- reminder
 
-                                    let! reloadFailure =
+                                    // A failed reload is logged there and leaves the state uncertain; the write's own
+                                    // failure is what this deferral reports.
+                                    let! _ =
                                         task {
                                             try
                                                 do! this.EnsurePersistedStateIsCurrentAsync()
-                                                return None
+                                                return true
                                             with
-                                            | ex -> return Some ex
+                                            | _ -> return false
                                         }
-
-                                    match reloadFailure with
-                                    | None -> ()
-                                    | Some reloadFailure ->
-                                        log.LogWarning(
-                                            reloadFailure,
-                                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload reminder {ReminderId} after its deferral's outcome was lost. It writes and clears nothing until a reload succeeds. Actor {ActorName}||{ActorId}.",
-                                            getCurrentInstantExtended (),
-                                            getMachineName,
-                                            correlationId,
-                                            reminder.ReminderId,
-                                            reminder.ActorName,
-                                            reminder.ActorId
-                                        )
 
                                     writeFailure.Throw()
 
@@ -227,15 +240,15 @@ module Reminder =
                 )
 
             /// Removes or invalidates delete data from the Reminder actor state. After a deferral whose outcome was lost, it
-            /// first reloads the persisted reminder and its ETag; if that reload fails, it clears nothing and the reminder
-            /// stays stored for a later delivery.
+            /// first reloads the persisted reminder and its ETag; if that reload fails, the call fails without clearing, so
+            /// the caller never takes the reminder as deleted and it stays stored for a later delivery.
             member this.Delete(correlationId: CorrelationId) =
                 task {
                     let reminderDto = reminderState.State.Reminder
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
 
                     try
-                        this.correlationId <- correlationId
-                        do! this.EnsurePersistedStateIsCurrentAsync()
                         do! reminderState.ClearStateAsync()
 
                         if not reminderState.RecordExists then
@@ -298,6 +311,10 @@ module Reminder =
 
                     try
                         this.correlationId <- correlationId
+
+                        // While a lost deferral outcome is unresolved, the reminder answers no delivery: a failed reload
+                        // returns the error below, so the reminder service neither deletes it nor takes it as done.
+                        do! this.EnsurePersistedStateIsCurrentAsync()
 
                         // Parse the Guid from the ActorId. Example: "referenceactor/da3926330c394275813d95e390a5c374"
                         let actorId =
