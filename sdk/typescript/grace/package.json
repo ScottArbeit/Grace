@@ -38,13 +38,15 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "smoke": "npm run build && node smoke/import-facade.mjs",
-    "test": "npm run build && node --test test/*.mjs"
+    "test": "npm run build && node --test test/*.mjs",
+    "check:openapi-types": "node scripts/check-openapi-types.mjs"
   },
   "dependencies": {
     "@noble/hashes": "^2.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.19.19",
+    "openapi-typescript": "7.4.4",
     "typescript": "5.8.3"
   },
   "engines": {
