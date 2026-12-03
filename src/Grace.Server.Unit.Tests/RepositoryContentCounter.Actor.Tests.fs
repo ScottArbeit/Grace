@@ -39,6 +39,9 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
     /// Runs after each committed write.
     member val AfterCommit: 'T -> unit = ignore with get, set
 
+    /// Runs before each write commits; throwing there models a write that never reached storage.
+    member val BeforeCommit: 'T -> unit = ignore with get, set
+
     /// Starts one activation's view of the stored document.
     member this.Activate() =
         let current =
@@ -65,10 +68,10 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                 Task.CompletedTask
 
             member _.WriteStateAsync() =
-                this.Document <- Some(save current.Value)
-                this.Writes <- this.Writes + 1
-
                 try
+                    this.BeforeCommit current.Value
+                    this.Document <- Some(save current.Value)
+                    this.Writes <- this.Writes + 1
                     this.AfterCommit current.Value
                     Task.CompletedTask
                 with
@@ -79,6 +82,64 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                 current.Value <- createEmpty ()
                 Task.CompletedTask
         }
+
+/// Simulates one Orleans grain's turns for in-process tests: calls run one at a time and never reenter, as Grace's
+/// grains allow no interleaving, and a call that cannot get its turn within `timeout` fails the way an Orleans response
+/// timeout does. This is simulated scheduling, not the Orleans runtime.
+type SimulatedGrainTurns(name: string, timeout: TimeSpan) =
+    static let currentTurn = AsyncLocal<string>()
+    static let crossTurnCalls = System.Collections.Concurrent.ConcurrentQueue<string * string>()
+    let gate = new SemaphoreSlim(1, 1)
+
+    /// The grain whose turn the current call chain is running in, if any.
+    static member CurrentTurn = currentTurn.Value
+
+    /// Every call made from inside another grain's turn, as (caller, callee).
+    static member CrossTurnCalls = crossTurnCalls
+
+    /// The grain these turns belong to.
+    member _.Name = name
+
+    /// Calls that could not get their turn in time.
+    member val TimedOut = 0 with get, set
+
+    /// Runs when a call arrives while another call holds the turn.
+    member val OnContended: unit -> unit = ignore with get, set
+
+    /// Runs `call` in its own turn, after every earlier call to this grain finished.
+    member this.Run<'R>(call: Func<Task<'R>>) : Task<'R> =
+        task {
+            let caller = currentTurn.Value
+
+            if not (String.IsNullOrEmpty caller) then crossTurnCalls.Enqueue((caller, name))
+
+            if gate.CurrentCount = 0 then this.OnContended()
+
+            let! entered = gate.WaitAsync(timeout)
+
+            if not entered then
+                this.TimedOut <- this.TimedOut + 1
+                raise (TimeoutException $"{name} did not get its turn within {timeout}; the calls are waiting on each other.")
+
+            try
+                currentTurn.Value <- name
+                return! call.Invoke()
+            finally
+                gate.Release() |> ignore
+        }
+
+    /// Runs one boxed grain call that returns `Task<'R>` in its own turn.
+    static member RunBoxed<'R>(turns: SimulatedGrainTurns, invoke: Func<obj>) : Task<'R> = turns.Run<'R>(Func<Task<'R>>(fun () -> invoke.Invoke() :?> Task<'R>))
+
+/// A reminder grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedReminderActor =
+    inherit Grace.Actors.Interfaces.IReminderActor
+    inherit IGrainBase
+
+/// A DirectoryVersion grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedDirectoryVersionActor =
+    inherit Grace.Actors.Interfaces.IDirectoryVersionActor
+    inherit IGrainBase
 
 /// Drives real Grace grains in process: grain identity, a grain factory, grain storage documents, and the Cosmos SDK
 /// serializer that Grace's grain storage uses.
@@ -94,6 +155,45 @@ module ActorTestHarness =
         let instance = DispatchProxy.Create<'T, ActorTestDispatchProxy>()
         (box instance :?> ActorTestDispatchProxy).Handler <- handler
         instance
+
+    /// Wraps a grain reference so every call that returns a task runs in `turns`, one at a time. `'T` is the grain
+    /// interface plus `IGrainBase`, so Orleans helpers can read the grain's identity from it.
+    let turnGated<'T> (turns: SimulatedGrainTurns) (grainId: GrainId) (target: obj) =
+        let context =
+            dispatchProxy<IGrainContext> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "get_GrainId" -> box grainId
+                | name -> failwith $"Unexpected grain context call {name}.")
+
+        dispatchProxy<'T> (fun methodInfo arguments ->
+            let invoke () =
+                try
+                    methodInfo.Invoke(target, arguments)
+                with
+                | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+
+            let returnType = methodInfo.ReturnType
+
+            if methodInfo.Name = "get_GrainContext" then
+                box context
+            elif returnType.IsGenericType
+                 && returnType.GetGenericTypeDefinition() = typedefof<Task<_>> then
+                typeof<SimulatedGrainTurns>
+                    .GetMethod("RunBoxed")
+                    .MakeGenericMethod(returnType.GetGenericArguments()[0])
+                    .Invoke(null, [| box turns; box (Func<obj>(invoke)) |])
+            elif returnType = typeof<Task> then
+                turns.Run<unit>(
+                    Func<Task<unit>> (fun () ->
+                        task {
+                            do! (invoke () :?> Task)
+                            return ()
+                        })
+                )
+                :> Task
+                |> box
+            else
+                invoke ())
 
     /// Gives a grain constructed in a test the identity, grain factory, and idle-deactivation hook of an activation.
     let attachGrain (grain: Grain) (grainId: GrainId) (grainFactory: IGrainFactory) (onDeactivate: unit -> unit) =
@@ -1700,6 +1800,195 @@ type RepositoryContentCounterActorTests() =
                 TaskScheduler.UnobservedTaskException.RemoveHandler onUnobserved
 
             Assert.That(unobserved, Is.Empty, "A failed cache write must never become an unobserved task exception.")
+        }
+
+    /// Review P3: under a cache stall that lasts through 256 removals and their confirmations, this process keeps at
+    /// most `MaximumAdvisoryCacheWritesInFlight` advisory writes in flight and skips the rest without queueing them.
+    /// Every removal and confirmation is durable and answered promptly, saturation is reported once, and retained state
+    /// stays bounded. Releasing the stall, or cancelling through the owner, drains every write; afterwards nothing is in
+    /// flight, nothing faulted unobserved, and new writes start again.
+    [<TestCase("released")>]
+    [<TestCase("cancelled")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.SustainedCacheStallKeepsAdvisoryWritesBoundedAndDrains(cleanup: string) =
+        task {
+            let removals = 256
+            let writes = RepositoryContentCounterActor.advisoryCacheWrites
+            let limit = RepositoryContentCounterActor.MaximumAdvisoryCacheWritesInFlight
+            let stall = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let started = ref 0
+            let completed = ref 0
+            let cancelled = ref 0
+            let reads = ref 0
+
+            let stalledCache =
+                { new Grace.Actors.IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) =
+                        Interlocked.Increment(&reads.contents) |> ignore
+                        Task.FromResult None
+
+                    member _.TrySetAsync(_, _, _, _, cancellationToken) =
+                        Interlocked.Increment(&started.contents) |> ignore
+
+                        task {
+                            try
+                                do! stall.Task.WaitAsync(cancellationToken)
+
+                                Interlocked.Increment(&completed.contents)
+                                |> ignore
+
+                                return true
+                            with
+                            | :? OperationCanceledException ->
+                                Interlocked.Increment(&cancelled.contents)
+                                |> ignore
+
+                                return raise (OperationCanceledException(cancellationToken))
+                        }
+                }
+
+            let saturationWarnings = ref 0
+            let failureReports = ref 0
+
+            let logger =
+                { new Microsoft.Extensions.Logging.ILogger with
+                    member _.BeginScope<'TState>(_: 'TState) = null
+                    member _.IsEnabled _ = true
+
+                    member _.Log<'TState>(_, _, state: 'TState, _, _: Func<'TState, exn, string>) =
+                        let text = $"{state}"
+
+                        if text.Contains "at their limit" then
+                            Interlocked.Increment(&saturationWarnings.contents)
+                            |> ignore
+                        elif text.Contains "Advisory recent-result write for operation" then
+                            Interlocked.Increment(&failureReports.contents)
+                            |> ignore
+                }
+
+            let loggerFactory =
+                { new Microsoft.Extensions.Logging.ILoggerFactory with
+                    member _.CreateLogger _ = logger
+                    member _.AddProvider _ = ()
+                    member _.Dispose() = ()
+                }
+
+            let unobserved = ref 0
+
+            let onUnobserved =
+                EventHandler<UnobservedTaskExceptionEventArgs> (fun _ _ ->
+                    Interlocked.Increment(&unobserved.contents)
+                    |> ignore)
+
+            // One more add than removals, so a last removal after the stall still has a reference to release.
+            let stored =
+                [ 1 .. removals + 1 ]
+                |> List.fold (fun counter index -> decideOn counter (add $"op-seed-{index}")) RepositoryContentCounterDto.Default
+
+            let storedDocument = ActorTestHarness.counterDocument ()
+            storedDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)))
+            let factory = this.CounterGrainFactory()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+
+            let completesPromptly (step: string) (work: Task<'T>) =
+                task {
+                    let! finished = Task.WhenAny(work :> Task, Task.Delay(TimeSpan.FromSeconds 10.0))
+
+                    if not (obj.ReferenceEquals(finished, work)) then
+                        Assert.Fail($"{step} waited on the stalled cache.")
+
+                    return! work
+                }
+
+            TaskScheduler.UnobservedTaskException.AddHandler onUnobserved
+
+            try
+                do!
+                    ActorTestHarness.withActorContextLogging factory loggerFactory (fun () ->
+                        task {
+                            let! settledBefore = writes.DrainAsync(TimeSpan.FromSeconds 10.0)
+                            Assert.That(settledBefore && writes.InFlight = 0, Is.True, "Earlier tests left no write in flight.")
+                            let skippedBefore = writes.Skipped
+                            let counter = ActorTestHarness.activateCounter storedDocument stalledCache key factory
+                            let mutable index = 1
+
+                            while index <= removals do
+                                let operationId = $"op-stall-remove-{index}"
+
+                                let! removed =
+                                    completesPromptly
+                                        $"Removal {index}"
+                                        (counter.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress (metadata $"corr-remove-{index}"))
+
+                                match removed with
+                                | Ok returnValue ->
+                                    match returnValue.ReturnValue with
+                                    | RepositoryContentCounterRemoval.Removed decision -> Assert.That(decision.WasIdempotentReplay, Is.False)
+                                    | other -> Assert.Fail($"Expected removal {index} to apply, got {other}.")
+                                | Error error -> Assert.Fail($"Removal {index} failed: {error.Error}")
+
+                                let! confirmed =
+                                    completesPromptly
+                                        $"Confirmation {index}"
+                                        (counter.CompleteRelationshipChange operationId (metadata $"corr-confirm-{index}"))
+
+                                Assert.That(Result.isOk confirmed, Is.True)
+                                Assert.That(writes.InFlight, Is.LessThanOrEqualTo(limit), "The in-flight limit holds at every step.")
+                                index <- index + 1
+
+                            let! state = counter.Get "corr-stalled-state"
+                            Assert.That(state.Count, Is.EqualTo(1L))
+                            Assert.That(state.PendingRemovals, Is.Empty)
+                            Assert.That(storedDocument.Writes, Is.EqualTo(2 * removals), "Every removal and confirmation is durable.")
+                            Assert.That(reads.Value, Is.Zero, "Removals never read the cache.")
+
+                            let skipped = writes.Skipped - skippedBefore
+                            Assert.That(writes.InFlight, Is.EqualTo(limit))
+                            Assert.That(started.Value, Is.EqualTo(limit), "Only admitted writes ever reach the cache.")
+
+                            Assert.That(
+                                int64 started.Value + skipped,
+                                Is.EqualTo(int64 (2 * removals)),
+                                "Each removal offers two writes; the rest are skipped."
+                            )
+
+                            Assert.That(saturationWarnings.Value, Is.EqualTo(1), "Saturation is reported once per episode.")
+
+                            match cleanup with
+                            | "cancelled" -> writes.Cancel()
+                            | _ -> stall.TrySetResult() |> ignore
+
+                            let! drained = writes.DrainAsync(TimeSpan.FromSeconds 10.0)
+                            Assert.That(drained, Is.True, "The owner drains every write within its bound.")
+                            Assert.That(writes.InFlight, Is.Zero)
+
+                            match cleanup with
+                            | "cancelled" ->
+                                Assert.That(cancelled.Value, Is.EqualTo(limit))
+                                Assert.That(failureReports.Value, Is.EqualTo(limit), "Each cancelled write is reported.")
+                            | _ -> Assert.That(completed.Value, Is.EqualTo(limit))
+
+                            // Writes start again once slots are free, without a new saturation warning.
+                            stall.TrySetResult() |> ignore
+                            let! afterStall = counter.RemoveTrackedReference "op-after-stall" repositoryId storagePoolId manifestAddress (metadata "corr-after")
+                            Assert.That(Result.isOk afterStall, Is.True)
+                            let! drainedAfter = writes.DrainAsync(TimeSpan.FromSeconds 10.0)
+                            Assert.That(drainedAfter && writes.InFlight = 0, Is.True)
+                            Assert.That(started.Value, Is.EqualTo(limit + 2))
+                            Assert.That(saturationWarnings.Value, Is.EqualTo(1))
+
+                            do! Task.Delay(TimeSpan.FromMilliseconds 250.0)
+                            GC.Collect()
+                            GC.WaitForPendingFinalizers()
+                            GC.Collect()
+                            GC.WaitForPendingFinalizers()
+                        }
+                        :> Task)
+            finally
+                stall.TrySetResult() |> ignore
+                TaskScheduler.UnobservedTaskException.RemoveHandler onUnobserved
+
+            Assert.That(unobserved.Value, Is.Zero, "No advisory write faulted unobserved.")
         }
 
 /// Runs the tests that drive real Grace grains in a child test process. `Grace.Actors.Context` and

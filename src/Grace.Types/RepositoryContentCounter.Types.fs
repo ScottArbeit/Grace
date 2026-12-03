@@ -49,6 +49,10 @@ module RepositoryContentCounter =
     [<Literal>]
     let MaximumPendingRemovals = 128
 
+    /// How long a physical deletion that found its manifest counter full waits before its reminder retries. The
+    /// reminder service checks for due reminders once a minute, so a shorter wait would not run any sooner.
+    let CounterCapacityRetryDelay = NodaTime.Duration.FromMinutes 1.0
+
     /// One storage meter change committed with a zero crossing that the repository's storage meter has not released yet.
     /// The revision is the counter revision of the crossing, so (StoragePoolId, ManifestAddress, Revision) names it once.
     [<GenerateSerializer>]

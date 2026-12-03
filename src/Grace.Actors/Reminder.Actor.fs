@@ -51,6 +51,20 @@ module Reminder =
     let internal persistGetOrAddWith recordExists (writeState: unit -> Task) (reminderState: ReminderWrapper) (requestedReminder: ReminderDto) =
         persistReminderWith false recordExists writeState reminderState requestedReminder
 
+    /// Reports whether a DirectoryVersion answered a physical-deletion reminder with its typed retryable error, so the
+    /// reminder should wait `CounterCapacityRetryDelay` before its next attempt.
+    let internal defersPhysicalDeletion (reminder: ReminderDto) (result: Result<unit, GraceError>) =
+        match result with
+        | Error error when
+            reminder.ActorName = ActorName.DirectoryVersion
+            && reminder.ReminderType = ReminderTypes.PhysicalDeletion
+            ->
+            match error.Properties.TryGetValue "IsRetryable" with
+            | true, value -> String.Equals(string value, "true", StringComparison.OrdinalIgnoreCase)
+            | _ -> false
+        | Ok _
+        | Error _ -> false
+
     /// Orleans implementation of the ReminderActor.
     type ReminderActor([<PersistentState(StateName.Reminder, Constants.GraceActorStorage)>] reminderState: IPersistentState<ReminderWrapper>) =
         inherit Grain()
@@ -92,6 +106,35 @@ module Reminder =
 
                     ExceptionDispatchInfo.Capture(ex).Throw()
                     return Unchecked.defaultof<ReminderDto>
+            }
+
+        /// Moves this reminder's own due time forward by `CounterCapacityRetryDelay` and saves it, so the same reminder
+        /// retries later without staying at the head of the reminder service's due queue. A failed save restores the
+        /// previous time and propagates; the reminder then stays due as stored.
+        member private this.DeferAsync(reminder: ReminderDto, correlationId: CorrelationId) =
+            task {
+                let deferred = { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay }
+
+                let! _ =
+                    this.PersistStrictly(
+                        (fun () ->
+                            task {
+                                reminderState.State.Reminder <- deferred
+
+                                try
+                                    do! reminderState.WriteStateAsync()
+                                with
+                                | ex ->
+                                    reminderState.State.Reminder <- reminder
+                                    ExceptionDispatchInfo.Capture(ex).Throw()
+
+                                return deferred
+                            }),
+                        deferred,
+                        correlationId
+                    )
+
+                return ()
             }
 
         override this.OnActivateAsync(ct) =
@@ -218,7 +261,15 @@ module Reminder =
                         | ActorName.DirectoryVersion ->
                             let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy actorId reminderDto.RepositoryId correlationId
 
-                            return! directoryVersionActorProxy.ReceiveReminderAsync reminderDto
+                            let! result = directoryVersionActorProxy.ReceiveReminderAsync reminderDto
+
+                            // A physical deletion that must wait defers this same reminder from its own turn, after the
+                            // DirectoryVersion has answered. The error still goes back, so the reminder service keeps
+                            // the reminder; it is due again only once the saved time passes.
+                            if defersPhysicalDeletion reminderDto result then
+                                do! this.DeferAsync(reminderDto, correlationId)
+
+                            return result
                         | ActorName.Reference ->
                             let referenceActorProxy = Reference.CreateActorProxy actorId reminderDto.RepositoryId correlationId
                             return! referenceActorProxy.ReceiveReminderAsync reminderDto

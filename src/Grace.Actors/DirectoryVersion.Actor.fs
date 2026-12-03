@@ -564,36 +564,6 @@ module DirectoryVersion =
         | Released
         | CounterAtCapacity
 
-    /// How long physical deletion waits before retrying a manifest whose counter was full. The reminder service checks
-    /// for due reminders once a minute, so a shorter wait would not run any sooner.
-    let CounterCapacityRetryDelay = Duration.FromMinutes 1.0
-
-    /// Derives the one retry reminder that a physical-deletion reminder may schedule while a manifest counter is full.
-    /// A redelivered reminder derives the same id, so a lost schedule reply never leaves a second retry behind, and
-    /// each retry's own retry gets a different id from the reminder the service deletes once it succeeds.
-    let counterCapacityRetryReminderId (reminderId: ReminderId) =
-        let seed = $"grace.directory-version-counter-capacity-retry.v1|{reminderId:N}"
-        let hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed))
-        let guidBytes = hash[0..15]
-        guidBytes[7] <- (guidBytes[7] &&& 0x0Fuy) ||| 0x50uy
-        guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
-        ReminderId(guidBytes)
-
-    /// Builds the capacity retry for one physical-deletion reminder from that reminder's own target, scope and state,
-    /// so the retry never depends on what the DirectoryVersion actor holds in memory.
-    let counterCapacityRetryReminder (reminder: ReminderDto) retryAt =
-        ReminderDto.CreateWithId
-            (counterCapacityRetryReminderId reminder.ReminderId)
-            reminder.ActorName
-            reminder.ActorId
-            reminder.OwnerId
-            reminder.OrganizationId
-            reminder.RepositoryId
-            reminder.ReminderType
-            retryAt
-            reminder.State
-            reminder.CorrelationId
-
     /// Supplies exact relationship and manifest-release effects to the restart-safe deletion loop.
     type PhysicalDeletionDependencies =
         {
@@ -1067,16 +1037,12 @@ module DirectoryVersion =
                                 directoryVersionDto <- DirectoryVersionDto.Default
                                 this.DeactivateActorOnIdle()
                                 return Ok()
-                            | WaitingForManifestCounterCapacity ->
-                                // A full counter is an expected wait, not a failure: schedule the next attempt and finish
-                                // this reminder, so the grain never waits in its turn and the reminder service doesn't log
-                                // an error. The retry's id comes from this reminder, so a redelivery after a lost reply
-                                // finds the retry it already wrote instead of adding a second one.
-                                let retry = counterCapacityRetryReminder reminder (getFutureInstant CounterCapacityRetryDelay)
-                                let reminderActorProxy = Reminder.CreateActorProxy retry.ReminderId reminderState.CorrelationId
-                                let! _ = reminderActorProxy.GetOrAdd retry reminderState.CorrelationId
-                                return Ok()
-                            | disposition -> return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
+                            | disposition ->
+                                // Every other disposition, a full manifest counter included, is a retryable wait. This
+                                // grain calls no other reminder from its turn: the delivering reminder itself defers its
+                                // next attempt once this answer reaches it, so a reminder that is waiting on this grain
+                                // can never also be waited on by it.
+                                return Error(this.PhysicalDeletionError(disposition, reminderState.CorrelationId))
                     | reminderType, state ->
                         return
                             Error(

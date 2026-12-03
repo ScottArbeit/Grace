@@ -502,19 +502,113 @@ module RepositoryContentCounter =
             with
             | _ -> ()
 
-    /// Starts one advisory recent-result write away from the grain's turn. Redis only accelerates replay, so neither a
-    /// slow nor a failed write may hold back a durable answer. The adapter logs its own Redis failures and timeouts;
-    /// anything else, thrown or faulted, is reported here, so the background task always completes successfully.
+    /// The most advisory recent-result writes this process keeps in flight. It is an internal resource budget, not a
+    /// delivery promise: a write that finds no free slot is skipped, never queued, and nothing waits for a slot.
+    [<Literal>]
+    let internal MaximumAdvisoryCacheWritesInFlight = 64
+
+    /// Owns this process's advisory recent-result writes: at most `MaximumAdvisoryCacheWritesInFlight` run at once,
+    /// each is tracked until it finishes, and all of them can be cancelled and drained. Retained state is bounded: the
+    /// in-flight writes, a count of skipped writes, and one flag that limits saturation warnings to one per episode.
+    type internal AdvisoryCacheWrites() =
+        let slots = new SemaphoreSlim(MaximumAdvisoryCacheWritesInFlight, MaximumAdvisoryCacheWritesInFlight)
+        let inFlight = System.Collections.Concurrent.ConcurrentDictionary<int64, Task>()
+        let mutable cancellation = new CancellationTokenSource()
+        let mutable nextWrite = 0L
+        let mutable skipped = 0L
+        let mutable saturationReported = 0
+
+        /// Reports the start of a saturation episode once; the episode ends when a write finishes.
+        let reportSaturation () =
+            if Interlocked.Exchange(&saturationReported, 1) = 0 then
+                try
+                    let message =
+                        $"Advisory recent-result writes are at their limit of {MaximumAdvisoryCacheWritesInFlight} in flight; further writes are skipped until one finishes. Counter state stays durable."
+
+                    match loggerFactory with
+                    | null -> logToConsole message
+                    | factory ->
+                        factory
+                            .CreateLogger("RepositoryContentCounter.Actor")
+                            .LogWarning("{CurrentInstant}: Node: {HostName}; {Message}", getCurrentInstantExtended (), getMachineName, message)
+                with
+                | _ -> ()
+
+        /// How many writes are running now.
+        member _.InFlight = inFlight.Count
+
+        /// How many writes were skipped because every slot was taken.
+        member _.Skipped = Interlocked.Read(&skipped)
+
+        /// Starts `write` away from the caller when a slot is free and returns immediately either way. The write gets
+        /// this owner's cancellation token, and every failure goes to `report`, so its task always completes cleanly.
+        member _.TryStart(write: CancellationToken -> Task, report: exn -> unit) =
+            if slots.Wait 0 then
+                let id = Interlocked.Increment(&nextWrite)
+                let token = cancellation.Token
+                let registered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let work =
+                    Task.Run(
+                        Func<Task> (fun () ->
+                            task {
+                                // Starts only once the write is registered, so it is never removed before it is added.
+                                do! registered.Task
+
+                                try
+                                    try
+                                        do! write token
+                                    with
+                                    | ex -> report ex
+                                finally
+                                    inFlight.TryRemove id |> ignore
+                                    Volatile.Write(&saturationReported, 0)
+                                    slots.Release() |> ignore
+                            }
+                            :> Task)
+                    )
+
+                inFlight[id] <- work
+                registered.SetResult()
+                true
+            else
+                Interlocked.Increment(&skipped) |> ignore
+                reportSaturation ()
+                false
+
+        /// Cancels every write in flight; writes started afterward get a fresh token.
+        member _.Cancel() =
+            let previous = Interlocked.Exchange(&cancellation, new CancellationTokenSource())
+            previous.Cancel()
+
+        /// Waits up to `timeout` for every write in flight to finish, and reports whether they all did.
+        member _.DrainAsync(timeout: TimeSpan) =
+            task {
+                let pending = inFlight.Values |> Seq.toArray
+
+                try
+                    do! Task.WhenAll(pending).WaitAsync(timeout)
+                    return true
+                with
+                | :? TimeoutException -> return false
+            }
+
+    /// This process's advisory recent-result writes. A silo hosts counter grains for its whole life, so the process owns
+    /// them; tests and the host can cancel and drain them through it.
+    let internal advisoryCacheWrites = AdvisoryCacheWrites()
+
+    /// Starts one advisory recent-result write away from the grain's turn, when the process has a free slot for it.
+    /// Redis only accelerates replay, so neither a slow nor a failed write may hold back a durable answer. The adapter
+    /// logs its own Redis failures and timeouts; anything else, thrown or faulted, is reported here.
     let private cacheRecentResultInBackground (recentResult: IRepositoryCounterRecentResult) repositoryId storagePoolId manifestAddress change =
-        Task.Run<unit>(
-            Func<Task<unit>> (fun () ->
+        advisoryCacheWrites.TryStart(
+            (fun cancellationToken ->
                 task {
-                    try
-                        let! _ = recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, change, CancellationToken.None)
-                        ()
-                    with
-                    | ex -> reportAdvisoryCacheFailure change.OperationId ex
-                })
+                    let! _ = recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, change, cancellationToken)
+                    ()
+                }
+                :> Task),
+            reportAdvisoryCacheFailure change.OperationId
         )
         |> ignore
 
