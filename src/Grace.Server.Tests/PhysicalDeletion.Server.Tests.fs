@@ -323,6 +323,11 @@ type PhysicalDeletionAspireTests() =
             | _ -> ()
         }
 
+    /// Writes one line naming the checks a case passed. Each test calls it as its last statement, so it is written
+    /// only when every assertion before it held; Validate's console otherwise lists only failed and skipped tests.
+    let writeReceipt (scenario: string) (kind: string) (checks: string) =
+        TestContext.Progress.WriteLine($"Grace.Server.Tests progress: #1162 receipt {scenario} {kind}: {checks}")
+
     /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all
     /// its events and still reads.
     [<TestCase("repository")>]
@@ -343,6 +348,11 @@ type PhysicalDeletionAspireTests() =
 
             do! assertKeptAsync state resource id before "an undeleted resource keeps its events after its old reminder."
             do! assertReadsUndeletedAsync resource id
+
+            writeReceipt
+                "undeleted-survives"
+                kind
+                "created 200; deleted 200; undeleted 200; one reminder found; one stored record before; reminder delivered Ok; stored event count unchanged after reload; get 200 same id not deleted"
         }
 
     /// Done when: delete, undelete, delete again, then deliver the first deletion's reminder. Nothing is erased; the
@@ -368,6 +378,11 @@ type PhysicalDeletionAspireTests() =
 
             do! deliverReminderAsync state secondReminder
             do! assertErasedAsync state resource id "the second deletion's own reminder erases the resource."
+
+            writeReceipt
+                "replaced-deletion"
+                kind
+                "created 200; deleted 200; undeleted 200; deleted again 200; one reminder per deletion found; one stored record before; first reminder delivered Ok; stored event count unchanged after reload; second reminder delivered Ok; record erased after reload"
         }
 
     /// Done when: a reminder for a deletion that is still current still erases the state, as today.
@@ -388,4 +403,9 @@ type PhysicalDeletionAspireTests() =
             do! deliverReminderAsync state reminderId
 
             do! assertErasedAsync state resource id "a current deletion's reminder erases the resource."
+
+            writeReceipt
+                "current-deletion"
+                kind
+                "created 200; deleted 200; one reminder found; one stored record with events before; reminder delivered Ok; record erased after reload"
         }
