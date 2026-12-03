@@ -1963,14 +1963,26 @@ type BranchServer() =
                 parameters.Blake3Hash <- blake3Hash
                 parameters.CorrelationId <- generateCorrelationId ()
 
+            /// Writes one progress receipt for a fixture case; callers write it only after that case's assertions pass.
+            let writeReceipt (message: string) = TestContext.Progress.WriteLine($"Grace.Server.Tests progress: #395 SDK fixture {message}")
+
             /// Calls all three SDK lookups with one locator shape and checks the known root, its file, and its size.
             let assertLocatorAsync (name: string) (sha256Hash: string) (blake3Hash: string) =
                 task {
+                    // The receipt names the selector mode from the locators actually sent.
+                    let mode =
+                        match String.IsNullOrEmpty sha256Hash, String.IsNullOrEmpty blake3Hash with
+                        | false, false -> "paired"
+                        | false, true -> "sha256"
+                        | _ -> "blake3"
+
                     let versionParameters = Parameters.Branch.GetBranchVersionParameters()
                     fill versionParameters $"{branch.BranchId}" sha256Hash blake3Hash
 
                     match! Grace.SDK.Branch.GetVersion versionParameters with
-                    | Ok returnValue -> Assert.That(returnValue.ReturnValue, Does.Contain(root.DirectoryVersionId), $"GetVersion {name}")
+                    | Ok returnValue ->
+                        Assert.That(returnValue.ReturnValue, Does.Contain(root.DirectoryVersionId), $"GetVersion {name}")
+                        writeReceipt $"GetVersion {mode} passed: SDK Ok; known root DirectoryVersionId returned."
                     | Error error -> Assert.Fail($"GetVersion {name} failed: {error.Error}")
 
                     let contentsParameters = Parameters.Branch.ListContentsParameters()
@@ -1993,13 +2005,18 @@ type BranchServer() =
                             Is.True,
                             $"ListContents {name} must include the known file."
                         )
+
+                        writeReceipt
+                            $"ListContents {mode} passed: SDK Ok; {directoryVersions.Length} DirectoryVersionDto(s), known root and known file path present."
                     | Error error -> Assert.Fail($"ListContents {name} failed: {error.Error}")
 
                     let sizeParameters = Parameters.Branch.ListContentsParameters()
                     fill sizeParameters $"{branch.BranchId}" sha256Hash blake3Hash
 
                     match! Grace.SDK.Branch.GetRecursiveSize sizeParameters with
-                    | Ok returnValue -> Assert.That(returnValue.ReturnValue, Is.EqualTo(fileVersion.Size), $"GetRecursiveSize {name}")
+                    | Ok returnValue ->
+                        Assert.That(returnValue.ReturnValue, Is.EqualTo(fileVersion.Size), $"GetRecursiveSize {name}")
+                        writeReceipt $"GetRecursiveSize {mode} passed: SDK Ok; byte count {returnValue.ReturnValue} equals the known file size."
                     | Error error -> Assert.Fail($"GetRecursiveSize {name} failed: {error.Error}")
                 }
 
@@ -2027,6 +2044,12 @@ type BranchServer() =
                             Assert.That(statusCode, Is.EqualTo($"{HttpStatusCode.BadRequest}"), error.Error)
                             let serverError = deserialize<GraceError> error.Error
                             Assert.That(serverError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
+
+                            writeReceipt
+                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; inner server error equals EitherBranchIdOrBranchNameRequired."
+
+                        writeReceipt
+                            "fixture matrix completed: GetVersion, ListContents, and GetRecursiveSize passed for sha256, blake3, and paired, and the branch-required rejection passed."
                     })
         }
 
