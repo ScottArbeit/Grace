@@ -323,6 +323,147 @@ module CurrentStateCaptureCliTests =
             | Ok () -> ()
             | Error error -> Assert.Fail($"Updated status must be one complete rooted graph: {error}"))
 
+    /// Builds the directory versions a branch save would upload, through the same scan and merge steps as the save command.
+    let private buildSaveDirectoryVersions (previousStatus: GraceStatus) (savedDirectoryVersions: DirectoryVersion array) =
+        let differences =
+            (scanForDifferences previousStatus)
+                .GetAwaiter()
+                .GetResult()
+
+        let updatedStatus, newDirectoryVersions =
+            (getNewGraceStatusAndDirectoryVersions previousStatus differences)
+                .GetAwaiter()
+                .GetResult()
+
+        let uploadedDirectoryVersions =
+            applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions Array.empty<FileVersion> savedDirectoryVersions newDirectoryVersions
+
+        updatedStatus, uploadedDirectoryVersions
+
+    /// Asserts that every directory version carries the owner, organization, and repository the CLI is configured for.
+    let private assertConfiguredIdentity (configuration: GraceConfiguration) (directoryVersions: DirectoryVersion seq) =
+        for directoryVersion in directoryVersions do
+            Assert.That(directoryVersion.OwnerId, Is.EqualTo(configuration.OwnerId), $"OwnerId of '{directoryVersion.RelativePath}'")
+            Assert.That(directoryVersion.OrganizationId, Is.EqualTo(configuration.OrganizationId), $"OrganizationId of '{directoryVersion.RelativePath}'")
+            Assert.That(directoryVersion.RepositoryId, Is.EqualTo(configuration.RepositoryId), $"RepositoryId of '{directoryVersion.RelativePath}'")
+
+    /// Verifies that the first save in a new repository, with no local status yet, uploads root and nested directory versions for the configured repository.
+    [<Test>]
+    let ``issue1142 first save in a new repository builds every directory version with the configured identity`` () =
+        withTempRepo (fun root configuration ->
+            Directory.CreateDirectory(Path.Combine(root, "docs", "nested"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(root, "first.txt"), "first save")
+            File.WriteAllText(Path.Combine(root, "docs", "nested", "second.txt"), "nested first save")
+
+            let previousStatus = (readGraceStatusFile ()).GetAwaiter().GetResult()
+
+            Assert.That(previousStatus.RootDirectoryId, Is.EqualTo(DirectoryVersionId.Empty), "A new repository has no saved root yet.")
+            Assert.That(previousStatus.Index.Count, Is.EqualTo(0), "A new repository has no local status yet.")
+
+            // With no previous root, the save command asks for no saved directory versions and makes no server call.
+            let savedDirectoryVersions =
+                match (getSavedDirectoryVersionsForRootDirectory previousStatus.RootDirectoryId correlationId)
+                    .GetAwaiter()
+                    .GetResult()
+                    with
+                | Ok saved -> saved
+                | Error error -> failwith $"Expected no saved directory versions for a new repository, got: {error.Error}"
+
+            Assert.That(savedDirectoryVersions, Is.Empty)
+
+            let updatedStatus, uploadedDirectoryVersions = buildSaveDirectoryVersions previousStatus savedDirectoryVersions
+
+            uploadedDirectoryVersions
+            |> Seq.map (fun directoryVersion -> string directoryVersion.RelativePath)
+            |> Seq.sort
+            |> Seq.toArray
+            |> should
+                equal
+                [|
+                    Constants.RootDirectoryPath
+                    "docs"
+                    "docs/nested"
+                |]
+
+            assertConfiguredIdentity configuration uploadedDirectoryVersions
+
+            let uploadedRoot =
+                uploadedDirectoryVersions
+                |> Seq.filter (fun directoryVersion -> directoryVersion.RelativePath = Constants.RootDirectoryPath)
+                |> Seq.exactlyOne
+
+            Assert.That(uploadedRoot.DirectoryVersionId, Is.EqualTo(updatedStatus.RootDirectoryId))
+
+            uploadedRoot.Files
+            |> Seq.map (fun file -> string file.RelativePath)
+            |> Seq.toArray
+            |> should equal [| "first.txt" |]
+
+            uploadedDirectoryVersions
+            |> Seq.filter (fun directoryVersion -> directoryVersion.RelativePath = RelativePath "docs/nested")
+            |> Seq.exactlyOne
+            |> fun nested ->
+                nested.Files
+                |> Seq.map (fun file -> string file.RelativePath)
+                |> Seq.toArray
+            |> should equal [| "docs/nested/second.txt" |]
+
+            for localDirectoryVersion in reachableDirectoryVersions updatedStatus do
+                Assert.That(
+                    localDirectoryVersion.RepositoryId,
+                    Is.EqualTo(configuration.RepositoryId),
+                    $"Local status RepositoryId of '{localDirectoryVersion.RelativePath}'"
+                )
+
+            match LocalStateDb.validateCompleteStatusTree updatedStatus with
+            | Ok () -> ()
+            | Error error -> Assert.Fail($"First-save status must be one complete rooted graph: {error}"))
+
+    /// Verifies that a save in an already-initialized repository keeps the configured identity on new and rebuilt directory versions.
+    [<Test>]
+    let ``issue1142 save in an initialized repository keeps the configured identity on new and rebuilt directories`` () =
+        withTempRepo (fun root configuration ->
+            File.WriteAllText(Path.Combine(root, "existing.txt"), "already saved")
+
+            let initializedStatus =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Assert.That(initializedStatus.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
+
+            for localDirectoryVersion in initializedStatus.Index.Values do
+                Assert.That(localDirectoryVersion.RepositoryId, Is.EqualTo(configuration.RepositoryId))
+
+            Directory.CreateDirectory(Path.Combine(root, "added"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(root, "added", "new.txt"), "added after initialization")
+
+            // The root holds no unchanged child directories, so the save needs no saved directory versions from the server.
+            let updatedStatus, uploadedDirectoryVersions = buildSaveDirectoryVersions initializedStatus Array.empty
+
+            uploadedDirectoryVersions
+            |> Seq.map (fun directoryVersion -> string directoryVersion.RelativePath)
+            |> Seq.sort
+            |> Seq.toArray
+            |> should
+                equal
+                [|
+                    Constants.RootDirectoryPath
+                    "added"
+                |]
+
+            assertConfiguredIdentity configuration uploadedDirectoryVersions
+
+            Assert.That(updatedStatus.RootDirectoryId, Is.Not.EqualTo(initializedStatus.RootDirectoryId), "Adding a directory rebuilds the root.")
+
+            match LocalStateDb.validateCompleteStatusTree updatedStatus with
+            | Ok () -> ()
+            | Error error -> Assert.Fail($"Updated status must be one complete rooted graph: {error}"))
+
     /// Verifies that directory delete removes subtree reference from nearest surviving parent.
     [<Test>]
     let ``directory delete removes subtree reference from nearest surviving parent`` () =

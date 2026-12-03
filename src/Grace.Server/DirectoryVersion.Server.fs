@@ -56,10 +56,11 @@ module DirectoryVersion =
                 )
                 .Length
 
-    /// Coordinates process command processing for Grace Server.
-    let processCommand<'T when 'T :> DirectoryVersionParameters>
+    /// Coordinates command processing for Grace Server, with a route-supplied message for the first failed validation.
+    let private processCommandWithValidationMessage<'T when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
         (validations: Validations<'T>)
+        (getValidationErrorMessage: 'T -> ValueTask<Result<unit, DirectoryVersionError>> array -> Task<string>)
         (command: 'T -> HttpContext -> Task<GraceResult<string>>)
         =
         task {
@@ -76,9 +77,9 @@ module DirectoryVersion =
                     | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
                     | Error graceError -> return! context |> result400BadRequest graceError
                 else
-                    let! error = validationResults |> getFirstError
+                    let! errorMessage = getValidationErrorMessage parameters validationResults
 
-                    let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) (getCorrelationId context)
+                    let graceError = GraceError.Create errorMessage (getCorrelationId context)
 
                     graceError.Properties.Add("Path", context.Request.Path.Value)
                     return! context |> result400BadRequest graceError
@@ -89,6 +90,22 @@ module DirectoryVersion =
                 graceError.Properties.Add("Path", context.Request.Path.Value)
                 return! context |> result500ServerError graceError
         }
+
+    /// Coordinates process command processing for Grace Server.
+    let processCommand<'T when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (validations: Validations<'T>)
+        (command: 'T -> HttpContext -> Task<GraceResult<string>>)
+        =
+        processCommandWithValidationMessage
+            context
+            validations
+            (fun (_: 'T) validationResults ->
+                task {
+                    let! error = validationResults |> getFirstError
+                    return DirectoryVersionError.getErrorMessage error
+                })
+            command
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
@@ -485,31 +502,72 @@ module DirectoryVersion =
                 let graceIds = getGraceIds context
                 let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
 
+                /// Pairs each validation of one DirectoryVersions entry with the field it checks, in the order the route runs them.
+                let directoryVersionValidations (parameters: SaveDirectoryVersionsParameters) (directoryVersion: DirectoryVersion) =
+                    [|
+                        nameof directoryVersion.DirectoryVersionId,
+                        (fun () -> String.isNotEmpty $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId)
+                        nameof directoryVersion.DirectoryVersionId,
+                        (fun () -> Guid.isValidAndNotEmptyGuid $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId)
+                        nameof directoryVersion.RepositoryId,
+                        (fun () -> String.isNotEmpty $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId)
+                        nameof directoryVersion.RepositoryId,
+                        (fun () -> Guid.isValidAndNotEmptyGuid $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId)
+                        nameof directoryVersion.Sha256Hash,
+                        (fun () -> String.isNotEmpty $"{directoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired)
+                        nameof directoryVersion.Sha256Hash,
+                        (fun () -> String.isValidSha256Hash $"{directoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash)
+                        nameof directoryVersion.RelativePath,
+                        (fun () -> String.isNotEmpty $"{directoryVersion.RelativePath}" DirectoryVersionError.RelativePathMustNotBeEmpty)
+                        nameof directoryVersion.RepositoryId,
+                        (fun () ->
+                            Repository.repositoryIdExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{directoryVersion.RepositoryId}"
+                                parameters.CorrelationId
+                                DirectoryVersionError.RepositoryDoesNotExist)
+                    |]
+
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: SaveDirectoryVersionsParameters) =
-                    let mutable allValidations: ValueTask<Result<unit, DirectoryVersionError>> array = Array.Empty()
+                    parameters.DirectoryVersions
+                    |> Seq.collect (fun directoryVersion ->
+                        directoryVersionValidations parameters directoryVersion
+                        |> Seq.map (fun (_, validate) -> validate ()))
+                    |> Seq.toArray
 
-                    for directoryVersion in parameters.DirectoryVersions do
-                        let validations =
-                            [|
-                                String.isNotEmpty $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                                Guid.isValidAndNotEmptyGuid $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                                String.isNotEmpty $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                                Guid.isValidAndNotEmptyGuid $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                                String.isNotEmpty $"{directoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
-                                String.isValidSha256Hash $"{directoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
-                                String.isNotEmpty $"{directoryVersion.RelativePath}" DirectoryVersionError.RelativePathMustNotBeEmpty
-                                Repository.repositoryIdExists
-                                    graceIds.OwnerId
-                                    graceIds.OrganizationId
-                                    $"{directoryVersion.RepositoryId}"
-                                    parameters.CorrelationId
-                                    DirectoryVersionError.RepositoryDoesNotExist
-                            |]
+                /// Names the DirectoryVersions entry and field behind the first failed validation, so a rejected save says what was wrong and where.
+                let validationErrorMessage
+                    (parameters: SaveDirectoryVersionsParameters)
+                    (validationResults: ValueTask<Result<unit, DirectoryVersionError>> array)
+                    =
+                    task {
+                        let origins =
+                            parameters.DirectoryVersions
+                            |> Seq.mapi (fun index directoryVersion ->
+                                directoryVersionValidations parameters directoryVersion
+                                |> Seq.map (fun (field, _) ->
+                                    $"DirectoryVersions[{index}].{field} (RelativePath '{directoryVersion.RelativePath}', DirectoryVersionId '{directoryVersion.DirectoryVersionId}')"))
+                            |> Seq.concat
+                            |> Seq.toArray
 
-                        allValidations <- Array.append allValidations validations
+                        let mutable message = None
+                        let mutable i = 0
 
-                    allValidations
+                        while i < validationResults.Length && message.IsNone do
+                            let! result = validationResults[i]
+
+                            match result with
+                            | Error error -> message <- Some $"{origins[i]}: {DirectoryVersionError.getErrorMessage error}"
+                            | Ok () -> ()
+
+                            i <- i + 1
+
+                        return
+                            message
+                            |> Option.defaultWith (fun () -> DirectoryVersionError.getErrorMessage (None: DirectoryVersionError option))
+                    }
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SaveDirectoryVersionsParameters) (context: HttpContext) =
@@ -606,7 +664,7 @@ module DirectoryVersion =
                                 stringBuilderPool.Return(sb)
                     }
 
-                return! processCommand context validations command
+                return! processCommandWithValidationMessage context validations validationErrorMessage command
             }
 
     /// Binds a completed declaration count to the requested repository and its non-atomic read window.

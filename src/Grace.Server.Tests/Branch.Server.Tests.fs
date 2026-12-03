@@ -2287,6 +2287,131 @@ type BranchServer() =
             do! runInitialization "Silent" false
         }
 
+    /// Issue 1142: in a new repository with no saves and no local status, `grace branch save` is the first save and its files are visible in the branch.
+    [<Test; NonParallelizable>]
+    member _.ProductionFirstBranchSaveInNewRepositorySucceedsWithoutRepositoryInit() =
+        task {
+            let runFirstSave outputMode =
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
+                        let! publicCliToken = BranchServerTestHelpers.createPublicCliTokenAsync ()
+                        let previousGraceToken = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken)
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, publicCliToken)
+
+                        try
+                            let initialConfiguration = Current()
+                            initialConfiguration.OwnerId <- Guid.Parse(ownerId)
+                            initialConfiguration.OrganizationId <- Guid.Parse(organizationId)
+                            initialConfiguration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+
+                            let configPath = Path.Combine(initialConfiguration.RootDirectory, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+
+                            saveConfigFile configPath initialConfiguration
+                            let newRepositoryId = Guid.NewGuid()
+
+                            let createExitCode =
+                                Grace.CLI.GraceCommand.main [| "repository"
+                                                               "create"
+                                                               "--repository-name"
+                                                               $"FirstSave{Guid.NewGuid():N}"
+                                                               "--repository-id"
+                                                               string newRepositoryId
+                                                               "--owner-id"
+                                                               ownerId
+                                                               "--organization-id"
+                                                               organizationId
+                                                               "--output"
+                                                               "Json" |]
+
+                            Assert.That(createExitCode, Is.EqualTo(0))
+                            resetConfiguration ()
+                            let repositoryConfiguration = Current()
+                            Assert.That(repositoryConfiguration.RepositoryId, Is.EqualTo(newRepositoryId))
+                            Assert.That(File.Exists(repositoryConfiguration.GraceStatusFile), Is.False, "A new repository has no local status yet.")
+
+                            let enableSaveExitCode, enableSaveOutput =
+                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
+                                                                                             "enable-save"
+                                                                                             "--enabled"
+                                                                                             "true"
+                                                                                             "--output"
+                                                                                             "Json" |]
+
+                            Assert.That(enableSaveExitCode, Is.EqualTo(0), enableSaveOutput)
+
+                            let rootFilePath = Path.Combine(repositoryConfiguration.RootDirectory, "first.txt")
+                            let nestedRelativePath = RelativePath "docs/nested/second.txt"
+                            let nestedFilePath = Path.Combine(repositoryConfiguration.RootDirectory, "docs", "nested", "second.txt")
+
+                            Directory.CreateDirectory(Path.GetDirectoryName(nestedFilePath))
+                            |> ignore
+
+                            File.WriteAllText(rootFilePath, "first save")
+                            File.WriteAllText(nestedFilePath, "nested first save")
+
+                            let saveExitCode, saveOutput =
+                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"
+                                                                                             "save"
+                                                                                             "--message"
+                                                                                             "first save"
+                                                                                             "--output"
+                                                                                             outputMode |]
+
+                            Assert.That(saveExitCode, Is.EqualTo(0), saveOutput)
+                            Assert.That(saveOutput, Does.Not.Contain(DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidRepositoryId))
+
+                            let! savedStatus = Grace.CLI.Services.readGraceStatusFile ()
+                            Assert.That(savedStatus.RootDirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
+
+                            let! branch = BranchServerTestHelpers.getBranchAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
+                            Assert.That(branch.SaveEnabled, Is.True)
+                            Assert.That(branch.LatestSave.ReferenceType, Is.EqualTo(ReferenceType.Save))
+                            Assert.That(branch.LatestSave.DirectoryId, Is.EqualTo(savedStatus.RootDirectoryId))
+
+                            let! contentsResponse =
+                                BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync
+                                    (string newRepositoryId)
+                                    branch
+                                    savedStatus.RootDirectorySha256Hash
+                                    savedStatus.RootDirectoryBlake3Hash
+
+                            let! contentsBody = contentsResponse.Content.ReadAsStringAsync()
+                            Assert.That(contentsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), contentsBody)
+
+                            let contents =
+                                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> contentsBody)
+                                    .ReturnValue
+
+                            for directoryVersionDto in contents do
+                                let directoryVersion = directoryVersionDto.DirectoryVersion
+                                Assert.That(directoryVersion.OwnerId, Is.EqualTo(Guid.Parse(ownerId)), $"OwnerId of '{directoryVersion.RelativePath}'")
+
+                                Assert.That(
+                                    directoryVersion.OrganizationId,
+                                    Is.EqualTo(Guid.Parse(organizationId)),
+                                    $"OrganizationId of '{directoryVersion.RelativePath}'"
+                                )
+
+                                Assert.That(directoryVersion.RepositoryId, Is.EqualTo(newRepositoryId), $"RepositoryId of '{directoryVersion.RelativePath}'")
+
+                            let savedFiles =
+                                contents
+                                |> Seq.collect (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Files)
+                                |> Seq.map (fun fileVersion -> string fileVersion.RelativePath)
+                                |> Set.ofSeq
+
+                            Assert.That(savedFiles, Does.Contain("first.txt"))
+                            Assert.That(savedFiles, Does.Contain(string nestedRelativePath))
+                        finally
+                            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
+                    })
+
+            // Normal output runs the save command's progress path, which the issue's reproduction uses; Json runs its quiet path.
+            do! runFirstSave "Normal"
+            do! runFirstSave "Json"
+        }
+
     /// Explicit Doctor repair restores exact nested identities, then ordinary Save and one-time remote replay remain healthy.
     [<Test; NonParallelizable>]
     member _.ProductionDoctorRepairRestoresExactStateThenSaveAndReplaySucceed() =

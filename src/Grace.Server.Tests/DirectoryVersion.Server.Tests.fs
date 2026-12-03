@@ -391,3 +391,37 @@ type DirectoryVersionServer() =
             let! fetchedChild = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId childId
             DirectoryVersionServerTestHelpers.assertDirectoryVersionDto child fetchedChild
         }
+
+    /// Verifies a rejected save names the DirectoryVersions entry and field that failed, and saves nothing from the request.
+    [<Test>]
+    member _.SaveDirectoryVersionsNamesTheEntryAndFieldOfAnEmptyRepositoryId() =
+        task {
+            let repositoryId = repositoryIds[2]
+            let childId = Guid.NewGuid()
+            let rootId = Guid.NewGuid()
+
+            let child = DirectoryVersionServerTestHelpers.createDirectoryVersion childId repositoryId "src" []
+
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "." [ child ]
+            root.RepositoryId <- RepositoryId.Empty
+
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ child; root ])
+                )
+
+            let invalidRepositoryId = DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidRepositoryId
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    $"DirectoryVersions[1].RepositoryId (RelativePath '.', DirectoryVersionId '{rootId}'): {invalidRepositoryId}"
+                    saveResponse
+
+            let! childResponse = Client.PostAsync("/directory/get", createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId childId))
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
+                    childResponse
+        }
