@@ -2609,9 +2609,50 @@ module LibrarySynchronizationWindowsServerTests =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                 |> Array.filter (fun operation -> operation.Direction = "local")
 
-            // B captured its one save once.
-            Assert.That(localOnB.Length, Is.EqualTo(1))
-            let conflict = Validation.Library.conflictName "notes.txt" localOnB[0].OperationId 0
+            /// Names each local operation's path and base item, so a failure shows what B captured.
+            let described =
+                String.Join(
+                    "; ",
+                    localOnB
+                    |> Array.map (fun operation ->
+                        let baseItem =
+                            operation.MaterializedBase
+                            |> Option.map (fun item -> if item.ItemId = other.ItemId then "the arriving file" else string item.ItemId)
+                            |> Option.defaultValue "none"
+
+                        $"{operation.SourcePath} (base: {baseItem})")
+                )
+
+            // The bug's signature: B captured its kept save again, as an edit of the arriving file. These are checked
+            // together with the bytes on both copies, so a red run shows every effect of the bug in one report.
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        localOnB
+                        |> Array.exists (fun operation ->
+                            operation.MaterializedBase
+                            |> Option.exists (fun item -> item.ItemId = other.ItemId)),
+                        Is.False,
+                        $"#1164: B captured its kept save as an edit of the arriving file. B's local operations: {described}"
+                    )
+
+                    Assert.That(localOnB.Length, Is.EqualTo(1), $"#1164: B captured its one save more than once. B's local operations: {described}")
+
+                    for copy in [ copyA; copyB ] do
+                        Assert.That(
+                            File.ReadAllText(Path.Combine(copy, "Library", folderName, "notes.txt")),
+                            Is.EqualTo("the file A put at notes.txt"),
+                            $"#1164: the arriving file's bytes were replaced on {copy}."
+                        ))
+            )
+
+            let save =
+                localOnB
+                |> Array.find (fun operation ->
+                    operation.MaterializedBase
+                    |> Option.exists (fun item -> item.ItemId = notes.ItemId))
+
+            let conflict = Validation.Library.conflictName "notes.txt" save.OperationId 0
 
             for copy in [ copyA; copyB ] do
                 let current = Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
