@@ -349,6 +349,22 @@ type CacheServerIntegrationTests() =
 
         path
 
+    /// Stops a process the test started, if it's still running, and waits until it has exited.
+    let stopProcess (started: Process) =
+        if not (isNull started) then
+            if not started.HasExited then started.Kill(entireProcessTree = true)
+
+            if not (started.WaitForExit(TimeSpan.FromSeconds(30.0))) then
+                failwith $"Process {started.Id} did not exit within 30 seconds after it was stopped."
+
+    /// Deletes a temporary folder the test created, leaving it only if something still holds a file in it.
+    let deleteTree (path: string) =
+        try
+            if Directory.Exists path then Directory.Delete(path, true)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
     /// Runs one real `grace` CLI process in a working directory with a PAT and Server address, and returns its exit
     /// code, output, and wall-clock time.
     let runGrace (token: string) (serverUri: string) workingDirectory (arguments: string array) =
@@ -386,7 +402,7 @@ type CacheServerIntegrationTests() =
                 do! cli.WaitForExitAsync(timeout.Token)
             with
             | :? OperationCanceledException ->
-                cli.Kill(entireProcessTree = true)
+                stopProcess cli
                 failwith $"""grace {String.Join(' ', arguments)} did not finish within three minutes."""
 
             stopwatch.Stop()
@@ -501,104 +517,105 @@ type CacheServerIntegrationTests() =
             let root = Path.Combine(Path.GetTempPath(), "grace-cache-connect-tracer", Guid.NewGuid().ToString("N"))
             let source = Path.Combine(root, "source")
             let cacheRoot = Path.Combine(root, "cache")
-            Directory.CreateDirectory(source) |> ignore
-            Directory.CreateDirectory(cacheRoot) |> ignore
-
-            let state =
-                HostState
-                |> Option.defaultWith (fun () -> failwith "Aspire host state is unavailable.")
-
-            let! token = createTokenAsync ()
-
-            // The repository is created, initialized and saved by the CLI itself, then promoted, as a user would.
-            let configuration = GraceConfiguration()
-            configuration.OwnerId <- Guid.Parse ownerId
-            configuration.OrganizationId <- Guid.Parse organizationId
-            configuration.ServerUri <- graceServerBaseAddress
-            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-
-            let configurationDirectory = Directory.CreateDirectory(Path.Combine(source, Constants.GraceConfigDirectory))
-
-            saveConfigFile (Path.Combine(configurationDirectory.FullName, Constants.GraceConfigFileName)) configuration
-            let repositorySize = writeTracerFiles source
-            let sourceHashes = workingDirectoryHashes source
-            let repositoryId = Guid.NewGuid()
-
-            let! _ =
-                requireGrace
-                    token
-                    graceServerBaseAddress
-                    source
-                    [|
-                        "repository"
-                        "create"
-                        "--repository-name"
-                        $"CacheConnectTracer{repositoryId:N}"
-                        "--repository-id"
-                        string repositoryId
-                        "--owner-id"
-                        ownerId
-                        "--organization-id"
-                        organizationId
-                    |]
-
-            let! _ =
-                requireGrace
-                    token
-                    graceServerBaseAddress
-                    source
-                    [|
-                        "repository"
-                        "init"
-                        "--directory"
-                        source
-                    |]
-
-            let branchParameters = BranchServerTestHelpers.getBranchParameters (string repositoryId) ""
-            branchParameters.BranchName <- "main"
-            use! branchResponse = Client.PostAsync("/branch/get", createJsonContent branchParameters)
-            Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchResponse.Content.ReadAsStringAsync().Result)
-            let! branchEnvelope = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchResponse
-            Assert.That(branchEnvelope.ReturnValue.LatestSave.DirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
-            let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync (string repositoryId) branchEnvelope.ReturnValue
-            let rootDirectoryId = promoted.LatestPromotion.DirectoryId
-            Assert.That(rootDirectoryId, Is.EqualTo(branchEnvelope.ReturnValue.LatestSave.DirectoryId))
-
-            // Server builds the root ZIP before anything is measured, so no mode's numbers include building it.
-            let zipParameters = Parameters.DirectoryVersion.GetZipFileParameters()
-            zipParameters.OwnerId <- ownerId
-            zipParameters.OrganizationId <- organizationId
-            zipParameters.RepositoryId <- string repositoryId
-            zipParameters.DirectoryVersionId <- string rootDirectoryId
-            zipParameters.CorrelationId <- generateCorrelationId ()
-            use! zipResponse = Client.PostAsync("/directory/getZipFile", createJsonContent zipParameters)
-            Assert.That(zipResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), zipResponse.Content.ReadAsStringAsync().Result)
-
-            // Object-storage URIs that Server hands out are rewritten to two counting proxies, one for the URIs the CLI
-            // gets and one for those the Cache gets, so each ZIP read is counted against the process that made it.
-            let! container = AspireTestHost.getAzureStorageContainerClientAsync state (string repositoryId)
-            let objectStorage = Uri(container.Uri.GetLeftPart(UriPartial.Authority))
-            let objectStoragePort = objectStorage.Port
-
-            let throughProxy (proxy: CountingProxy) (body: string) =
-                body
-                    .Replace($"http://127.0.0.1:{objectStoragePort}", proxy.Authority)
-                    .Replace($"http://localhost:{objectStoragePort}", proxy.Authority)
-
-            use cliObjectStorage = new CountingProxy(objectStorage, id)
-            use cacheObjectStorage = new CountingProxy(objectStorage, id)
-            do! cliObjectStorage.StartAsync()
-            do! cacheObjectStorage.StartAsync()
-            use cliServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cliObjectStorage)
-            use cacheServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cacheObjectStorage)
-            do! cliServer.StartAsync()
-            do! cacheServer.StartAsync()
-
-            use cache = startCacheFor (string cacheServer.BaseAddress) cacheRoot
-            use cacheClient = new HttpClient()
+            let cacheProcess: Process ref = ref null
 
             try
-                do! useRecordedCacheAddress cacheRoot cache cacheClient
+                Directory.CreateDirectory(source) |> ignore
+                Directory.CreateDirectory(cacheRoot) |> ignore
+
+                let state =
+                    HostState
+                    |> Option.defaultWith (fun () -> failwith "Aspire host state is unavailable.")
+
+                let! token = createTokenAsync ()
+
+                // The repository is created, initialized and saved by the CLI itself, then promoted, as a user would.
+                let configuration = GraceConfiguration()
+                configuration.OwnerId <- Guid.Parse ownerId
+                configuration.OrganizationId <- Guid.Parse organizationId
+                configuration.ServerUri <- graceServerBaseAddress
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+
+                let configurationDirectory = Directory.CreateDirectory(Path.Combine(source, Constants.GraceConfigDirectory))
+
+                saveConfigFile (Path.Combine(configurationDirectory.FullName, Constants.GraceConfigFileName)) configuration
+                let repositorySize = writeTracerFiles source
+                let sourceHashes = workingDirectoryHashes source
+                let repositoryId = Guid.NewGuid()
+
+                let! _ =
+                    requireGrace
+                        token
+                        graceServerBaseAddress
+                        source
+                        [|
+                            "repository"
+                            "create"
+                            "--repository-name"
+                            $"CacheConnectTracer{repositoryId:N}"
+                            "--repository-id"
+                            string repositoryId
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                        |]
+
+                let! _ =
+                    requireGrace
+                        token
+                        graceServerBaseAddress
+                        source
+                        [|
+                            "repository"
+                            "init"
+                            "--directory"
+                            source
+                        |]
+
+                let branchParameters = BranchServerTestHelpers.getBranchParameters (string repositoryId) ""
+                branchParameters.BranchName <- "main"
+                use! branchResponse = Client.PostAsync("/branch/get", createJsonContent branchParameters)
+                Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchResponse.Content.ReadAsStringAsync().Result)
+                let! branchEnvelope = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> branchResponse
+                Assert.That(branchEnvelope.ReturnValue.LatestSave.DirectoryId, Is.Not.EqualTo(DirectoryVersionId.Empty))
+                let! promoted = BranchServerTestHelpers.promoteLatestSaveAsync (string repositoryId) branchEnvelope.ReturnValue
+                let rootDirectoryId = promoted.LatestPromotion.DirectoryId
+                Assert.That(rootDirectoryId, Is.EqualTo(branchEnvelope.ReturnValue.LatestSave.DirectoryId))
+
+                // Server builds the root ZIP before anything is measured, so no mode's numbers include building it.
+                let zipParameters = Parameters.DirectoryVersion.GetZipFileParameters()
+                zipParameters.OwnerId <- ownerId
+                zipParameters.OrganizationId <- organizationId
+                zipParameters.RepositoryId <- string repositoryId
+                zipParameters.DirectoryVersionId <- string rootDirectoryId
+                zipParameters.CorrelationId <- generateCorrelationId ()
+                use! zipResponse = Client.PostAsync("/directory/getZipFile", createJsonContent zipParameters)
+                Assert.That(zipResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), zipResponse.Content.ReadAsStringAsync().Result)
+
+                // Object-storage URIs that Server hands out are rewritten to two counting proxies, one for the URIs the CLI
+                // gets and one for those the Cache gets, so each ZIP read is counted against the process that made it.
+                let! container = AspireTestHost.getAzureStorageContainerClientAsync state (string repositoryId)
+                let objectStorage = Uri(container.Uri.GetLeftPart(UriPartial.Authority))
+                let objectStoragePort = objectStorage.Port
+
+                let throughProxy (proxy: CountingProxy) (body: string) =
+                    body
+                        .Replace($"http://127.0.0.1:{objectStoragePort}", proxy.Authority)
+                        .Replace($"http://localhost:{objectStoragePort}", proxy.Authority)
+
+                use cliObjectStorage = new CountingProxy(objectStorage, id)
+                use cacheObjectStorage = new CountingProxy(objectStorage, id)
+                do! cliObjectStorage.StartAsync()
+                do! cacheObjectStorage.StartAsync()
+                use cliServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cliObjectStorage)
+                use cacheServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cacheObjectStorage)
+                do! cliServer.StartAsync()
+                do! cacheServer.StartAsync()
+
+                cacheProcess.Value <- startCacheFor (string cacheServer.BaseAddress) cacheRoot
+                use cacheClient = new HttpClient()
+                do! useRecordedCacheAddress cacheRoot cacheProcess.Value cacheClient
                 do! waitForCache cacheClient
                 use cliCache = new CountingProxy(cacheClient.BaseAddress, id)
                 do! cliCache.StartAsync()
@@ -671,9 +688,28 @@ type CacheServerIntegrationTests() =
                 let! warm, warmFiles = connect "warm" cacheArguments
 
                 let row (measurement: ConnectMeasurement) =
-                    $"| {measurement.Mode} | {measurement.ElapsedMilliseconds} | {measurement.CliServerRequests} | {measurement.CliCacheRequests} | {measurement.CacheServerRequests} | {measurement.CliZipDownloads
-                                                                                                                                                                                         + measurement.CacheZipDownloads} | {measurement.CliZipBytes
-                                                                                                                                                                                                                             + measurement.CacheZipBytes} | {measurement.ObjectStorageRequests} |"
+                    let downloads =
+                        measurement.CliZipDownloads
+                        + measurement.CacheZipDownloads
+
+                    let zipBytes =
+                        measurement.CliZipBytes
+                        + measurement.CacheZipBytes
+
+                    String.Join(
+                        " | ",
+                        [
+                            measurement.Mode
+                            string measurement.ElapsedMilliseconds
+                            string measurement.CliServerRequests
+                            string measurement.CliCacheRequests
+                            string measurement.CacheServerRequests
+                            string downloads
+                            string zipBytes
+                            string measurement.ObjectStorageRequests
+                        ]
+                    )
+                    |> sprintf "| %s |"
 
                 TestContext.Progress.WriteLine(
                     String.Join(
@@ -723,15 +759,8 @@ type CacheServerIntegrationTests() =
                         Assert.That(warm.CliCacheRequests, Is.GreaterThan(0), "Warm: the CLI gets the ZIP from the Cache."))
                 )
             finally
-                if not cache.HasExited then cache.Kill(true)
-
-                cache.WaitForExit()
-
-                try
-                    Directory.Delete(root, true)
-                with
-                | :? IOException
-                | :? UnauthorizedAccessException -> ()
+                stopProcess cacheProcess.Value
+                deleteTree root
         }
 
     /// Confirms the live validation-key route returns the response envelope modeled for generated clients.

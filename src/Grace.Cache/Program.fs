@@ -38,6 +38,38 @@ module Host =
     /// Creates one redacted typed problem response for the Cache loopback contract.
     let private problem status code detail = Results.Json({ Code = code; Detail = detail }, statusCode = Nullable status)
 
+    /// The launch profile in Grace.Cache's launchSettings.json. `dotnet run` names it in DOTNET_LAUNCH_PROFILE.
+    [<Literal>]
+    let LocalLaunchProfile = "Grace.Cache"
+
+    /// Resolves the Cache database path and managed root. A configured value wins. A launch from Grace.Cache's own
+    /// launch profile defaults a missing one to a Grace/Cache folder under local application data, so
+    /// `dotnet run --project src/Grace.Cache` starts with no settings; every other launch must configure both.
+    let resolveStoragePaths (configured: string -> string) (launchProfile: string) (localApplicationData: string) =
+        let isLocalLaunch = String.Equals(launchProfile, LocalLaunchProfile, StringComparison.Ordinal)
+
+        let defaultRoot =
+            if isLocalLaunch
+               && not (String.IsNullOrWhiteSpace localApplicationData)
+               && IO.Path.IsPathFullyQualified localApplicationData then
+                Some(IO.Path.Combine(localApplicationData, "Grace", "Cache"))
+            else
+                None
+
+        let resolve key settingName leafName =
+            match configured key with
+            | value when not (String.IsNullOrWhiteSpace value) -> Ok value
+            | _ ->
+                match defaultRoot with
+                | Some root -> Ok(IO.Path.Combine(root, leafName))
+                | None when isLocalLaunch -> Error $"{settingName} is required: the local application data folder is unavailable, so there is no default."
+                | None -> Error $"{settingName} is required."
+
+        match resolve "Cache:DatabasePath" "Cache__DatabasePath" "cache.db", resolve "Cache:ManagedRoot" "Cache__ManagedRoot" "managed" with
+        | Ok databasePath, Ok managedRoot -> Ok(databasePath, managedRoot)
+        | Error message, _
+        | _, Error message -> Error message
+
     /// Starts the localhost-only HTTP boundary for verified Grace Cache artifacts.
     [<EntryPoint>]
     let main args =
@@ -68,15 +100,15 @@ module Host =
         builder.Services.AddSingleton<HttpClient>(fun _ -> new HttpClient())
         |> ignore
 
-        let databasePath =
-            match builder.Configuration["Cache:DatabasePath"] with
-            | null -> invalidOp "Cache__DatabasePath is required."
-            | value -> value
-
-        let managedRoot =
-            match builder.Configuration["Cache:ManagedRoot"] with
-            | null -> invalidOp "Cache__ManagedRoot is required."
-            | value -> value
+        let databasePath, managedRoot =
+            match
+                resolveStoragePaths
+                    (fun key -> builder.Configuration[key])
+                    (Environment.GetEnvironmentVariable("DOTNET_LAUNCH_PROFILE"))
+                    (Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify))
+                with
+            | Ok paths -> paths
+            | Error message -> invalidOp message
 
         let maxConcurrentFills =
             match builder.Configuration["GRACE_CACHE_MAX_CONCURRENT_FILLS"] with

@@ -282,9 +282,11 @@ counter/workflow snapshots remain responsible for correctness.
 ### Grace Cache
 
 - `Cache__DatabasePath` and `Cache__ManagedRoot`: where `Grace.Cache` keeps its database file and the ZIPs it stores.
-  `Grace.Cache` exits at startup without both. A DebugLocal run and the `Grace.Cache` launch profile default them to
-  `cache.db` and `managed` under a `Grace/Cache` folder in your local application data; set either one to override it.
-  Hosted test runs don't host `Grace.Cache`; each test that needs one starts its own with paths it owns.
+  A DebugLocal run, and `dotnet run --project src/Grace.Cache` with its launch profile, default a missing one to
+  `cache.db` or `managed` under a `Grace/Cache` folder in your local application data; set either one to override it.
+  Any other launch of `Grace.Cache` exits at startup unless both are set. A `GRACE_TEST_FIXED_PORTS` test run keeps
+  them in its own run folder. Other hosted test runs don't host `Grace.Cache`; each test that needs one starts its own
+  with paths it owns.
 - `GRACE_CACHE_MAX_CONCURRENT_FILLS`: how many different ZIPs `Grace.Cache` fills at once (default `4`).
 
 ### Pub/Sub Routing

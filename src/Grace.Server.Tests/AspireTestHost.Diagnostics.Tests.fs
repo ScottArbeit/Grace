@@ -950,7 +950,12 @@ type TestRunIsolationTests() =
                    || not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine)))) then
                 Assert.Ignore("This machine sets a Cache path outside the process, so the default can't be observed.")
 
-            let localCacheRoot = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Grace", "Cache")
+            let localCacheRoot =
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
+                    "Grace",
+                    "Cache"
+                )
 
             // The AppHost also reads its user secrets, which may set the Cache paths on a developer's machine. An empty
             // APPDATA hides them from this model read on Windows, so the default is what's observed.
@@ -1004,6 +1009,62 @@ type TestRunIsolationTests() =
             finally
                 System.IO.Directory.Delete(emptyAppData, true)
         }
+
+    /// A GRACE_TEST_FIXED_PORTS run hosts Grace.Cache with its storage in the run's own state folder, so it never uses
+    /// DebugLocal's cache or another run's, even when Cache paths are configured.
+    [<Test>]
+    member _.FixedTestPortsKeepGraceCacheStorageInTheRunFolder() =
+        task {
+            let names =
+                [
+                    "Cache__DatabasePath"
+                    "Cache__ManagedRoot"
+                ]
+
+            let configuredDatabase = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured", "cache.db")
+
+            let! launch =
+                resourceLaunchEnvironmentAsync
+                    "grace-cache"
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                        "Cache__DatabasePath", configuredDatabase
+                        "Cache__ManagedRoot", null
+                    ]
+                    names
+
+            let runCacheRoot = System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "cache")
+
+            Assert.That(
+                launch,
+                Is.EqualTo(
+                    Map.ofList [ "Cache__DatabasePath", Some(System.IO.Path.Combine(runCacheRoot, "cache.db"))
+                                 "Cache__ManagedRoot", Some(System.IO.Path.Combine(runCacheRoot, "managed")) ]
+                ),
+                "A fixed-port test run keeps grace-cache's storage in its own run folder."
+            )
+        }
+
+    /// DebugLocal's default Cache paths are absolute: with no usable local application data folder, the AppHost stops
+    /// with a clear reason instead of handing Grace.Cache a path relative to wherever it starts.
+    [<TestCase("")>]
+    [<TestCase("relative-folder")>]
+    member _.DebugLocalCacheDefaultNeedsAnAbsoluteLocalApplicationDataFolder(localApplicationData: string) =
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                Program.GetGraceCacheStoragePaths(null, null, null, localApplicationData)
+                |> ignore)
+
+        Assert.That(failure.Message, Does.Contain("local application data folder is unavailable"))
+
+    /// Configured DebugLocal Cache paths are used as given, without needing local application data.
+    [<Test>]
+    member _.DebugLocalConfiguredCachePathsNeedNoDefault() =
+        let configured = Program.GetGraceCacheStoragePaths(null, "db-path", "managed-path", "")
+        Assert.That(configured.ToTuple(), Is.EqualTo(("db-path", "managed-path")))
 
     /// A test run's Grace.Server asks for port 0 until it records the port it bound, and then asks for that port again,
     /// so a restart keeps the address the test host uses.
