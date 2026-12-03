@@ -382,23 +382,24 @@ type RepositoryScopeAspireTests() =
             do! assertAnswersLikeMissingAsync otherAdminClient repositoryId "another organization's admin, grain loaded"
         }
 
-    /// Done when (#1154): the run's silo listens on the silo and gateway ports leased for this run, not Orleans'
-    /// defaults that every other local silo uses, and its membership row advertises them, so a run that overlaps
-    /// another reaches only its own silo.
+    /// Done when (#1154): the run's silo listens on the silo and gateway ports in Grace.Server's launch settings, which
+    /// a hosted run leases for itself instead of Orleans' defaults that every other local silo uses, and its membership
+    /// row advertises them, so a run that overlaps another reaches only its own silo. A GRACE_TEST_FIXED_PORTS run sets
+    /// no ports, so its silo advertises Orleans' defaults.
     [<Test>]
-    member _.``the run's silo advertises the Orleans ports leased for this run``() =
+    member _.``the run's silo advertises the Orleans ports in its launch settings``() =
         task {
             let! state = AspireTestHost.startAsync testUserId
-            let runId = Environment.GetEnvironmentVariable "GRACE_TEST_RUN_ID"
-            let lease = Program.GetOrleansPortLease runId
+            let! launchSettings = Grace.Server.TestDiagnostics.OrleansPortExpectations.graceServerOrleansPortSettingsAsync state.App
+            let expected = Grace.Server.TestDiagnostics.OrleansPortExpectations.expectedOrleansPorts launchSettings
             let! clusterId, advertised = advertisedOrleansPortsAsync state
 
             TestContext.Progress.WriteLine(
-                $"""Orleans cluster {clusterId}: leased silo port {lease.SiloPort}, gateway port {lease.GatewayPort}; advertised (silo, gateway): [{String.Join(", ", advertised)}]"""
+                $"""Orleans cluster {clusterId}: launch settings {launchSettings}; expected (silo, gateway) {expected}; advertised [{String.Join(", ", advertised)}]"""
             )
 
             Assert.That(advertised, Is.Not.Empty, "The run's silo must have a live membership row.")
-            Assert.That(advertised, Is.All.EqualTo((lease.SiloPort, lease.GatewayPort)), "Every live silo of the run advertises the run's ports.")
+            Assert.That(advertised, Is.All.EqualTo expected, "Every live silo of the run advertises the ports in its launch settings.")
         }
 
     /// Done when: listing an organization's repositories returns exactly that organization's repositories.

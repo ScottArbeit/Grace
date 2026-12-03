@@ -73,72 +73,102 @@ public partial class Program
         return "http://127.0.0.1:" + port;
     }
 
-    /// <summary>The first Orleans silo port a hosted test run can lease. The pool starts above Orleans' default silo port,
-    /// which DebugLocal keeps, and ends below the OS's dynamic port range, so a run's own outbound connections can't
-    /// take one of its ports.</summary>
-    internal const int OrleansTestSiloPortBase = 11112;
+    /// <summary>A range of Orleans silo and gateway port pairs: pair i is silo port SiloPortBase + i and gateway port
+    /// GatewayPortBase + i.</summary>
+    internal sealed record OrleansPortPool(int SiloPortBase, int GatewayPortBase, int PairCount);
 
-    /// <summary>The first Orleans gateway port a hosted test run can lease, above Orleans' default gateway port.</summary>
-    internal const int OrleansTestGatewayPortBase = 30001;
+    /// <summary>The port pairs hosted test runs lease. The silo ports start above Orleans' default silo port and the
+    /// gateway ports above its default gateway port, which DebugLocal keeps, and both end below the OS's dynamic port
+    /// range, so a run's own outbound connections can't take one of its ports.</summary>
+    internal static readonly OrleansPortPool OrleansTestPortPool = new(11112, 30001, 800);
 
-    /// <summary>How many silo and gateway port pairs the hosted test runs on one machine share.</summary>
-    internal const int OrleansTestPortPairCount = 800;
-
-    /// <summary>Holds one lock file for each Orleans port pair that hosted test runs lease.</summary>
-    internal static string OrleansPortLeasesRoot => Path.Combine(LocalStateRoot, "orleans-port-leases");
-
-    /// <summary>A hosted test run's Orleans silo and gateway ports. While the lease holds its pair's lock file open, no
-    /// other test run leases the pair. The OS closes the file when the process exits, so a run that crashes frees its
-    /// pair.</summary>
-    internal sealed class OrleansPortLease(int siloPort, int gatewayPort, FileStream lockFile) : IDisposable
+    /// <summary>A hosted test run's Orleans silo and gateway ports. The lease holds a loopback UDP socket bound to each
+    /// port number. A bound port is exclusive across every process and account on the machine, so no other test run
+    /// leases the pair, and the OS frees it when the process exits, so a run that crashes frees its pair. No datagram
+    /// is ever sent or read, and the TCP ports Orleans binds are separate from these UDP ports.</summary>
+    internal sealed class OrleansPortLease(int siloPort, int gatewayPort, Socket siloToken, Socket gatewayToken) : IDisposable
     {
         internal int SiloPort { get; } = siloPort;
         internal int GatewayPort { get; } = gatewayPort;
 
-        public void Dispose() => lockFile.Dispose();
+        public void Dispose()
+        {
+            siloToken.Dispose();
+            gatewayToken.Dispose();
+        }
     }
 
-    /// <summary>Leases the first port pair whose lock file no other process holds and whose two ports this machine
-    /// lets a process bind, or returns null when there is none.</summary>
-    internal static OrleansPortLease? TryLeaseOrleansPorts(string leasesRoot, Func<int, bool> canBind)
+    /// <summary>Claims a port number for this process by binding a loopback UDP socket to it without sharing, or
+    /// returns null when another socket holds it.</summary>
+    internal static Socket? TryClaimPortToken(int port)
     {
-        Directory.CreateDirectory(leasesRoot);
-
-        for (var pair = 0; pair < OrleansTestPortPairCount; pair++)
+        var token = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        try
         {
-            FileStream lockFile;
-            try
+            if (OperatingSystem.IsWindows())
             {
-                lockFile = new FileStream(
-                    Path.Combine(leasesRoot, $"pair-{pair}.lock"),
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None);
+                // Without this, Windows lets a later socket that sets SO_REUSEADDR bind the same port.
+                token.ExclusiveAddressUse = true;
             }
-            catch (IOException)
+            else
             {
-                // Another test run holds this pair.
+                token.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
+            }
+
+            token.Bind(new IPEndPoint(IPAddress.Loopback, port));
+            return token;
+        }
+        catch (SocketException)
+        {
+            token.Dispose();
+            return null;
+        }
+    }
+
+    /// <summary>Leases the first pair in the pool whose port numbers no other process has claimed and whose two TCP
+    /// ports are free, or returns null when there is none.</summary>
+    internal static OrleansPortLease? TryLeaseOrleansPorts(OrleansPortPool pool, Func<int, bool> isFree)
+    {
+        for (var pair = 0; pair < pool.PairCount; pair++)
+        {
+            var siloPort = pool.SiloPortBase + pair;
+            var gatewayPort = pool.GatewayPortBase + pair;
+
+            // Claim first, then check, so no other test run can take either port between the check and the lease.
+            var siloToken = TryClaimPortToken(siloPort);
+            if (siloToken is null)
+            {
                 continue;
             }
 
-            var siloPort = OrleansTestSiloPortBase + pair;
-            var gatewayPort = OrleansTestGatewayPortBase + pair;
-            if (canBind(siloPort) && canBind(gatewayPort))
+            var gatewayToken = TryClaimPortToken(gatewayPort);
+            if (gatewayToken is not null && isFree(siloPort) && isFree(gatewayPort))
             {
-                return new OrleansPortLease(siloPort, gatewayPort, lockFile);
+                return new OrleansPortLease(siloPort, gatewayPort, siloToken, gatewayToken);
             }
 
-            lockFile.Dispose();
+            gatewayToken?.Dispose();
+            siloToken.Dispose();
         }
 
         return null;
     }
 
-    /// <summary>Reports whether this machine lets a process bind the port now, so a lease skips a port the OS reserves
-    /// (Windows excludes some ranges for Hyper-V) or another program listens on. It doesn't claim the port: the lease
+    /// <summary>Reports whether a silo could hold the TCP port alone now. The port must have no listener on any
+    /// address, which is the rule Grace.Server checks at startup, and this machine must let a process bind it, which
+    /// skips ports the OS reserves (Windows excludes some ranges for Hyper-V). It doesn't claim the port: the lease
     /// keeps other test runs off it, and Grace.Server stops at startup if it finds another listener on it.</summary>
     internal static bool IsPortFreeToBind(int port)
     {
+        var listeners = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+        foreach (var listener in listeners)
+        {
+            if (listener.Port == port)
+            {
+                return false;
+            }
+        }
+
         try
         {
             using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -163,11 +193,11 @@ public partial class Program
         {
             if (!orleansPortLeases.TryGetValue(runId, out var lease))
             {
-                lease = TryLeaseOrleansPorts(OrleansPortLeasesRoot, IsPortFreeToBind)
+                var pool = OrleansTestPortPool;
+                lease = TryLeaseOrleansPorts(pool, IsPortFreeToBind)
                     ?? throw new InvalidOperationException(
-                        $"No Orleans port pair is free for this test run: other runs hold, or this machine won't bind, "
-                        + $"all {OrleansTestPortPairCount} pairs from silo port {OrleansTestSiloPortBase} and gateway "
-                        + $"port {OrleansTestGatewayPortBase}. Lock files are in {OrleansPortLeasesRoot}.");
+                        $"No Orleans port pair is free for this test run: other runs hold, or other listeners use, all "
+                        + $"{pool.PairCount} pairs from silo port {pool.SiloPortBase} and gateway port {pool.GatewayPortBase}.");
                 orleansPortLeases[runId] = lease;
             }
 

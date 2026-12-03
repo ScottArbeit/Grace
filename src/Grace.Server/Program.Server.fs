@@ -202,6 +202,32 @@ module Program =
             | 1 -> None
             | count -> Some $"Orleans {name} port {port} has {count} listeners on this machine")
 
+    /// Has the silo listen on the given silo and gateway ports, and stop its startup once Orleans has bound them if
+    /// another listener on this machine shares either one.
+    let useOrleansPorts (siloBuilder: ISiloBuilder) (siloPort: int) (gatewayPort: int) =
+        siloBuilder
+            .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
+                options.SiloPort <- siloPort
+                options.GatewayPort <- gatewayPort)
+            // Orleans binds both ports before the Active stage, where startup tasks run by default.
+            .AddStartupTask(fun _ _ ->
+                let listeners =
+                    System
+                        .Net
+                        .NetworkInformation
+                        .IPGlobalProperties
+                        .GetIPGlobalProperties()
+                        .GetActiveTcpListeners()
+
+                match describeSharedOrleansPorts listeners siloPort gatewayPort with
+                | [] -> Task.CompletedTask
+                | shared ->
+                    invalidOp (
+                        String.Join("; ", shared)
+                        + ". Another process shares the port, so clients of this cluster could reach another one. Stop the process listening on it."
+                    ))
+        |> ignore
+
     /// Configures and builds the generic host for the Grace server application.
     let createHostBuilder (args: string []) (configuration: IConfiguration) =
         let storageEndpoints = AzureEnvironment.storageEndpoints
@@ -476,29 +502,7 @@ module Program =
                 match orleansPorts with
                 | Some (siloPort, gatewayPort) ->
                     logToConsole $"Orleans silo port {siloPort} and gateway port {gatewayPort}, set by the hosted test run."
-
-                    siloBuilder
-                        .Configure<EndpointOptions>(fun (options: EndpointOptions) ->
-                            options.SiloPort <- siloPort
-                            options.GatewayPort <- gatewayPort)
-                        // Runs once Orleans has bound both ports, before the host reports it started.
-                        .AddStartupTask(fun _ _ ->
-                            let listeners =
-                                System
-                                    .Net
-                                    .NetworkInformation
-                                    .IPGlobalProperties
-                                    .GetIPGlobalProperties()
-                                    .GetActiveTcpListeners()
-
-                            match describeSharedOrleansPorts listeners siloPort gatewayPort with
-                            | [] -> Task.CompletedTask
-                            | shared ->
-                                invalidOp (
-                                    String.Join("; ", shared)
-                                    + ". Another process shares the port, so clients of this cluster could reach another one. Stop the process listening on it."
-                                ))
-                    |> ignore
+                    useOrleansPorts siloBuilder siloPort gatewayPort
                 | None -> ()
 
                 let diffContainerName =
