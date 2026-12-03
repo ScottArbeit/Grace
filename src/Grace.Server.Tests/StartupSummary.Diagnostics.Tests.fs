@@ -8,6 +8,7 @@ open NUnit.Framework
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
+open System.ComponentModel
 open System.Diagnostics
 open System.IO
 open System.Net
@@ -50,12 +51,42 @@ module ContainedGraceServer =
     /// The Service Bus subscription the synthetic settings name.
     let subscription = "grace-server"
 
+    /// How long a contained startup may run before the harness ends it.
+    let startupDeadline = TimeSpan.FromSeconds(40.0)
+
+    /// How long the harness may spend ending a child, its recorded descendants, and its output streams after a
+    /// deadline. With startupDeadline, a contained startup returns within 50 seconds.
+    let cleanupBudget = TimeSpan.FromSeconds(10.0)
+
     /// Which Grace.Server startup a run reproduces.
     type Shape =
         /// A developer's DebugLocal run, with the Service Bus namespace set.
         | DebugLocal
         /// The hosted test run's Grace.Server, which reads the Service Bus namespace from its connection string.
         | Hosted
+
+    /// What one bounded child process run produced.
+    type ChildOutcome =
+        {
+            ChildId: int
+            /// The child's start time as startTokenOf reads it, recorded while the child ran.
+            ChildStartToken: string
+            ExitCode: int option
+            /// The child had not exited, or its output streams had not ended, by the deadline.
+            DeadlineReached: bool
+            /// The child itself exited before the deadline.
+            ExitedBeforeDeadline: bool
+            Exited: bool
+            StdOut: string
+            StdErr: string
+            /// Both output streams were read to their end.
+            StreamsComplete: bool
+            /// Recorded descendants the harness ended after checking their start times.
+            TerminatedDescendants: int list
+            /// Anything the harness could not confirm ended: a process, or an output stream still open.
+            Residue: string list
+            Elapsed: TimeSpan
+        }
 
     /// What one contained startup produced, with the owned paths it used.
     type Run =
@@ -71,23 +102,22 @@ module ContainedGraceServer =
             SecretsDirectory: string
             LogDirectory: string
             ListenAddressFile: string
-            ExitCode: int
-            TimedOut: bool
-            Exited: bool
-            StdOut: string
-            StdErr: string
+            Outcome: ChildOutcome
             ListenerSawConnection: bool
             CopiedFiles: int
             SkippedOptionalAssets: int
             AppDllSha256: string
-            Elapsed: TimeSpan
         }
 
     /// Names a fresh owned scratch root; removal accepts nothing else.
     let private ownedRootPattern = Regex("^grace-1199-contained-[0-9a-f]{32}$")
 
-    /// The longest a contained startup may run before the test kills its process tree.
-    let private deadline = TimeSpan.FromSeconds(45.0)
+    /// Compares paths the way this OS's file system does.
+    let private pathComparison =
+        if OperatingSystem.IsWindows() then
+            StringComparison.OrdinalIgnoreCase
+        else
+            StringComparison.Ordinal
 
     /// Returns the SHA-256 of some bytes as lowercase hex.
     let sha256 (bytes: byte array) =
@@ -96,37 +126,195 @@ module ContainedGraceServer =
             .ToLowerInvariant()
 
     /// Resolves a path inside a root and fails if it escapes the root.
-    let private under (root: string) (relative: string) =
+    let under (root: string) (relative: string) =
         let rootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root))
         let fullPath = Path.GetFullPath(Path.Combine(rootPath, relative))
 
-        if not (fullPath.StartsWith(rootPath + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) then
+        if not (fullPath.StartsWith(rootPath + string Path.DirectorySeparatorChar, pathComparison)) then
             invalidOp $"Path '{relative}' resolves outside '{rootPath}'."
 
         fullPath
 
-    /// Fails if a path is a link, so a copy never follows one out of the build output.
-    let private requireNoLink (path: string) =
-        let info: FileSystemInfo = if Directory.Exists(path) then DirectoryInfo(path) else FileInfo(path)
+    /// Reads one path entry's attributes without following it, or None when nothing is there.
+    let private tryGetAttributes (path: string) =
+        try
+            Some(File.GetAttributes(path))
+        with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> None
+
+    /// Reports whether an existing path entry is a link of any kind: a symbolic link, a junction, or another reparse
+    /// point. It reads the entry itself, never what it points to.
+    let isLink (path: string) =
+        let attributes = File.GetAttributes(path)
+
+        let info: FileSystemInfo =
+            if attributes.HasFlag(FileAttributes.Directory) then
+                DirectoryInfo(path)
+            else
+                FileInfo(path)
+
+        attributes.HasFlag(FileAttributes.ReparsePoint)
+        || not (isNull info.LinkTarget)
+
+    /// Lists an approved anchor and every component below it down to a path, root first, after checking the path is
+    /// lexically inside the anchor.
+    let private chainOf (anchor: string) (path: string) =
+        let anchorPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(anchor))
+        let fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path))
+
+        if String.Equals(fullPath, anchorPath, pathComparison) then
+            [ anchorPath ]
+        elif fullPath.StartsWith(anchorPath + string Path.DirectorySeparatorChar, pathComparison) then
+            fullPath
+                .Substring(anchorPath.Length + 1)
+                .Split(Path.DirectorySeparatorChar)
+            |> Array.scan (fun current part -> Path.Combine(current, part)) anchorPath
+            |> List.ofArray
+        else
+            invalidOp $"'{fullPath}' is not inside '{anchorPath}'."
+
+    /// Checks an approved anchor and each component below it down to a path, root first, without following any of
+    /// them, and fails at the first link. It returns false at the first component that does not exist, so a caller
+    /// reads or copies the path only after every component on the way to it has been checked.
+    let checkUnlinkedChain (anchor: string) (path: string) =
+        let rec check components =
+            match components with
+            | [] -> true
+            | current :: rest ->
+                match tryGetAttributes current with
+                | None -> false
+                | Some _ when isLink current -> invalidOp $"'{current}' is a link; the contained harness never follows one."
+                | Some _ -> check rest
+
+        check (chainOf anchor path)
+
+    /// Fails unless a path exists and no component from the approved anchor down to it is a link.
+    let requireUnlinkedChain (anchor: string) (path: string) =
+        if not (checkUnlinkedChain anchor path) then
+            invalidOp $"'{path}' does not exist."
+
+    /// Creates a directory under an approved anchor one component at a time, checking that each component, existing or
+    /// new, is a real directory before going below it.
+    let ensureUnlinkedDirectory (anchor: string) (path: string) =
+        for current in chainOf anchor path do
+            match tryGetAttributes current with
+            | None -> Directory.CreateDirectory(current) |> ignore
+            | Some _ -> ()
+
+            if isLink current then
+                invalidOp $"'{current}' is a link; the contained harness never follows one."
+
+            if
+                not
+                    (
+                        File
+                            .GetAttributes(current)
+                            .HasFlag(FileAttributes.Directory)
+                    )
+            then
+                invalidOp $"'{current}' is not a directory."
+
+        path
+
+    /// Removes one link itself, never what it points to, after checking it is inside an owned root.
+    let removeLink (root: string) (path: string) =
+        chainOf root path |> ignore
+
+        if not (isLink path) then invalidOp $"'{path}' is not a link."
 
         if
-            info.Attributes.HasFlag(FileAttributes.ReparsePoint)
-            || not (isNull info.LinkTarget)
+            OperatingSystem.IsWindows()
+            && File.GetAttributes(path).HasFlag(FileAttributes.Directory)
         then
-            invalidOp $"'{path}' is a link."
+            Directory.Delete(path, false)
+        else
+            File.Delete(path)
 
-    /// Finds Grace.Server's build output for this test build's configuration and checks it is the build this test
-    /// process loaded, so a run never uses a stale server.
+    /// Lists every file under an owned directory, never following a link; a link inside it fails the listing. The
+    /// excluded directory, when given, is skipped.
+    let listOwnedFiles (directory: string) (excluded: string option) =
+        let files = ResizeArray<string>()
+
+        let rec visit (current: string) =
+            for entry in
+                Directory.GetFileSystemEntries(current)
+                |> Array.sort do
+                if isLink entry then
+                    invalidOp $"'{entry}' is a link inside an owned folder."
+                elif File
+                         .GetAttributes(entry)
+                         .HasFlag(FileAttributes.Directory) then
+                    match excluded with
+                    | Some skipped when String.Equals(Path.GetFullPath(entry), Path.GetFullPath(skipped), pathComparison) -> ()
+                    | _ -> visit entry
+                else
+                    files.Add(entry)
+
+        if isLink directory then invalidOp $"'{directory}' is a link."
+
+        visit directory
+        List.ofSeq files
+
+    /// Creates a fresh owned scratch root directly under the temp directory.
+    let createOwnedRoot () =
+        let root = Path.GetFullPath(Path.Combine(Path.GetTempPath(), $"grace-1199-contained-{Guid.NewGuid():N}"))
+        Directory.CreateDirectory(root) |> ignore
+
+        if isLink root then invalidOp $"'{root}' is a link."
+
+        root
+
+    /// Removes an owned scratch root after checking it is one this module created directly under the temp directory.
+    /// It walks the tree itself: a link is removed as a link, nonrecursively, so nothing outside the root is touched.
+    let removeRoot (root: string) =
+        let fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root))
+        let tempDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()))
+
+        if
+            not (String.Equals(Path.GetDirectoryName(fullRoot), tempDirectory, pathComparison))
+            || not (ownedRootPattern.IsMatch(Path.GetFileName(fullRoot)))
+        then
+            invalidOp $"Refusing to remove '{fullRoot}', which is not an owned scratch root."
+
+        let rec empty (directory: string) =
+            for entry in Directory.GetFileSystemEntries(directory) do
+                let entryPath = Path.GetFullPath(entry)
+                chainOf fullRoot entryPath |> ignore
+
+                if isLink entryPath then
+                    removeLink fullRoot entryPath
+                elif File
+                         .GetAttributes(entryPath)
+                         .HasFlag(FileAttributes.Directory) then
+                    empty entryPath
+                    Directory.Delete(entryPath, false)
+                else
+                    File.SetAttributes(entryPath, FileAttributes.Normal)
+                    File.Delete(entryPath)
+
+        match tryGetAttributes fullRoot with
+        | None -> ()
+        | Some _ when isLink fullRoot -> invalidOp $"Refusing to remove '{fullRoot}', which is a link."
+        | Some _ ->
+            empty fullRoot
+            Directory.Delete(fullRoot, false)
+
+    /// Finds the Grace source folder, the anchor every build-output path is checked from, and Grace.Server's build
+    /// output for this test build's configuration. It checks the output is the build this test process loaded, so a
+    /// run never uses a stale server.
     let private findServerBuildOutput () =
         let testOutput = DirectoryInfo(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory))
         let targetFramework = testOutput.Name
         let configuration = testOutput.Parent.Name
         let sourceRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
         let serverOutput = under sourceRoot (Path.Combine("Grace.Server", "bin", configuration, targetFramework))
-        requireNoLink serverOutput
+        requireUnlinkedChain sourceRoot serverOutput
 
-        let serverDll = Path.Combine(serverOutput, "Grace.Server.dll")
+        let serverDll = under serverOutput "Grace.Server.dll"
         let loadedDll = typeof<Application.Startup>.Assembly.Location
+        requireUnlinkedChain sourceRoot serverDll
+        requireUnlinkedChain sourceRoot loadedDll
 
         if
             sha256 (File.ReadAllBytes(serverDll))
@@ -134,17 +322,20 @@ module ContainedGraceServer =
         then
             invalidOp $"Grace.Server build output '{serverOutput}' differs from the Grace.Server this test loaded; rebuild first."
 
-        serverOutput
+        sourceRoot, serverOutput
 
     /// Lists the files Grace.Server needs to run, from its deps.json: assemblies by file name, satellite resources by
     /// culture, runtime-specific assets by their relative path, and the deps and runtimeconfig metadata. Nothing else
-    /// in the build output is copied: no appsettings, .env, or log file.
-    let private listAppAssets (serverOutput: string) =
+    /// in the build output is copied: no appsettings, .env, or log file. The manifest's whole path from the source
+    /// anchor is checked before it is read.
+    let listAppAssets (sourceAnchor: string) (serverOutput: string) =
         let assets = ResizeArray<string * bool>()
         assets.Add("Grace.Server.deps.json", true)
         assets.Add("Grace.Server.runtimeconfig.json", true)
 
-        use deps = JsonDocument.Parse(File.ReadAllText(Path.Combine(serverOutput, "Grace.Server.deps.json")))
+        let depsPath = under serverOutput "Grace.Server.deps.json"
+        requireUnlinkedChain sourceAnchor depsPath
+        use deps = JsonDocument.Parse(File.ReadAllText(depsPath))
 
         let targetName =
             deps
@@ -181,22 +372,36 @@ module ContainedGraceServer =
         assets |> Seq.distinctBy fst |> Seq.toList
 
     /// Copies Grace.Server's listed assets into the owned app directory and returns how many it copied and how many
-    /// optional assets the build output did not have.
-    let private copyApp (serverOutput: string) (appDirectory: string) =
+    /// optional assets the build output did not have. Each source path is checked from the source anchor, and each
+    /// destination folder from the destination anchor, before anything is read or written there.
+    let copyApp (sourceAnchor: string) (serverOutput: string) (destinationAnchor: string) (appDirectory: string) =
+        requireUnlinkedChain sourceAnchor serverOutput
+
+        ensureUnlinkedDirectory destinationAnchor appDirectory
+        |> ignore
+
         let mutable copied = 0
         let mutable skipped = 0
 
-        for relativePath, required in listAppAssets serverOutput do
+        for relativePath, required in listAppAssets sourceAnchor serverOutput do
             let source = under serverOutput relativePath
 
-            if File.Exists(source) then
-                requireNoLink source
+            if checkUnlinkedChain sourceAnchor source then
+                if File
+                    .GetAttributes(source)
+                       .HasFlag(FileAttributes.Directory) then
+                    invalidOp $"'{source}' is a directory, not a declared file."
+
                 let destination = under appDirectory relativePath
 
-                Directory.CreateDirectory(Path.GetDirectoryName(destination))
+                ensureUnlinkedDirectory destinationAnchor (Path.GetDirectoryName(destination))
                 |> ignore
 
+                if checkUnlinkedChain destinationAnchor destination then
+                    invalidOp $"'{destination}' already exists."
+
                 File.Copy(source, destination)
+                requireUnlinkedChain destinationAnchor destination
                 copied <- copied + 1
             elif required then
                 invalidOp $"Grace.Server build output is missing '{relativePath}'."
@@ -206,8 +411,9 @@ module ContainedGraceServer =
         copied, skipped
 
     /// Reads the tracked Grace.Server launch profile's environment, the values a developer's DebugLocal run uses.
-    let private launchProfileEnvironment () =
-        let launchSettings = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Properties", "launchSettings.json"))
+    let private launchProfileEnvironment (sourceRoot: string) =
+        let launchSettings = under sourceRoot (Path.Combine("Grace.Server", "Properties", "launchSettings.json"))
+        requireUnlinkedChain sourceRoot launchSettings
         use document = JsonDocument.Parse(File.ReadAllText(launchSettings))
 
         let values =
@@ -268,76 +474,227 @@ module ContainedGraceServer =
         finally
             Environment.SetEnvironmentVariable("APPDATA", previous)
 
-    /// Removes an owned scratch root after checking it is one this module created directly under the temp directory.
-    let removeRoot (root: string) =
-        let fullRoot = Path.GetFullPath(root)
-        let tempDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()))
+    /// Reads a running process's start time in the form its own recorder writes: the creation file time on Windows,
+    /// and the start tick from /proc on Linux. It returns None once the process has exited or is not readable, so a
+    /// reused process ID never matches a recorded start time.
+    let startTokenOf (processId: int) =
+        try
+            use proc = Process.GetProcessById(processId)
 
-        if
-            not (String.Equals(Path.GetDirectoryName(fullRoot), tempDirectory, StringComparison.OrdinalIgnoreCase))
-            || not (ownedRootPattern.IsMatch(Path.GetFileName(fullRoot)))
-        then
-            invalidOp $"Refusing to remove '{fullRoot}', which is not an owned scratch root."
+            if proc.HasExited then
+                None
+            elif OperatingSystem.IsWindows() then
+                Some(string (proc.StartTime.ToFileTimeUtc()))
+            else
+                let stat = File.ReadAllText($"/proc/{processId}/stat")
 
-        if Directory.Exists(fullRoot) then
-            requireNoLink fullRoot
-            Directory.Delete(fullRoot, true)
+                Some(
+                    (stat
+                        .Substring(stat.LastIndexOf(')') + 2)
+                        .Split(' '))[19]
+                )
+        with
+        | :? ArgumentException
+        | :? InvalidOperationException
+        | :? IOException
+        | :? Win32Exception -> None
 
-    /// Runs the child, reading stdout and stderr together until it exits, and kills its process tree at the deadline.
-    let private runChild (host: string) (appDll: string) (workingDirectory: string) (environment: (string * string) list) =
-        task {
-            let startInfo = ProcessStartInfo(host)
-            startInfo.ArgumentList.Add(appDll)
-            startInfo.WorkingDirectory <- workingDirectory
-            startInfo.UseShellExecute <- false
-            startInfo.CreateNoWindow <- true
-            startInfo.RedirectStandardInput <- true
-            startInfo.RedirectStandardOutput <- true
-            startInfo.RedirectStandardError <- true
-            startInfo.StandardOutputEncoding <- Encoding.UTF8
-            startInfo.StandardErrorEncoding <- Encoding.UTF8
-            startInfo.Environment.Clear()
+    /// Reads process records a helper wrote as "<process ID> <start token>", checking each record's path from the
+    /// owned root first.
+    let readRecordedProcesses (root: string) (paths: string list) () =
+        [
+            for path in paths do
+                if checkUnlinkedChain root path then
+                    match File.ReadAllText(path).Trim().Split(' ') with
+                    | [| processId; token |] ->
+                        match Int32.TryParse(processId) with
+                        | true, value -> yield value, token
+                        | _ -> ()
+                    | _ -> ()
+        ]
 
-            for name, value in environment do
-                startInfo.Environment[ name ] <- value
+    /// Ends a child that is still running, with the descendants .NET finds by parent process and start time, then
+    /// ends each recorded descendant whose start time still matches its record. It waits for each at most the time
+    /// left, records anything it could not end, and returns the descendants it ended.
+    let private endOwnedProcesses (child: Process) (recorded: (int * string) list) (timeLeft: unit -> TimeSpan) (residue: ResizeArray<string>) =
+        let terminated = ResizeArray<int>()
 
-            use child = new Process(StartInfo = startInfo)
-            let stopwatch = Stopwatch.StartNew()
+        try
+            if not child.HasExited then
+                child.Kill(entireProcessTree = true)
 
-            if not (child.Start()) then
-                invalidOp "The contained Grace.Server did not start."
+                child.WaitForExit(int ((timeLeft ()).TotalMilliseconds))
+                |> ignore
+        with
+        | ex -> residue.Add($"Could not end child {child.Id}: {ex.Message}")
 
-            child.StandardInput.Close()
-            let stdOutTask = child.StandardOutput.ReadToEndAsync()
-            let stdErrTask = child.StandardError.ReadToEndAsync()
-            use deadlineSource = new CancellationTokenSource(deadline)
-            let mutable timedOut = false
+        for processId, token in recorded do
+            match startTokenOf processId with
+            | Some current when current = token ->
+                try
+                    use descendant = Process.GetProcessById(processId)
+                    descendant.Kill(entireProcessTree = true)
+
+                    descendant.WaitForExit(int ((timeLeft ()).TotalMilliseconds))
+                    |> ignore
+
+                    terminated.Add(processId)
+                with
+                | ex -> residue.Add($"Could not end recorded descendant {processId}: {ex.Message}")
+            | _ -> ()
+
+        List.ofSeq terminated
+
+    /// Lists what is still running or open after cleanup, then releases this process's ends of any open output streams
+    /// so a pending read ends on its own instead of holding the caller.
+    let private collectResidue
+        (child: Process)
+        (stdOutTask: Task<string>)
+        (stdErrTask: Task<string>)
+        (recorded: (int * string) list)
+        (residue: ResizeArray<string>)
+        =
+        if not child.HasExited then residue.Add($"Child {child.Id} is still running.")
+
+        for processId, token in recorded do
+            if startTokenOf processId = Some token then
+                residue.Add($"Recorded descendant {processId} is still running.")
+
+        if not stdOutTask.IsCompleted then
+            residue.Add("stdout is still open.")
 
             try
-                do! child.WaitForExitAsync(deadlineSource.Token)
+                child.StandardOutput.Dispose()
             with
-            | :? OperationCanceledException ->
-                timedOut <- true
-                child.Kill(entireProcessTree = true)
-                do! child.WaitForExitAsync()
+            | _ -> ()
 
-            let! stdOut = stdOutTask
-            let! stdErr = stdErrTask
-            return child.ExitCode, timedOut, child.HasExited, stdOut, stdErr, stopwatch.Elapsed
+        if not stdErrTask.IsCompleted then
+            residue.Add("stderr is still open.")
+
+            try
+                child.StandardError.Dispose()
+            with
+            | _ -> ()
+
+    /// Runs a child process to its end, reading stdout and stderr together, within a deadline plus a cleanup budget.
+    /// The run ends normally once the child has exited and both streams have ended. Otherwise, at the deadline, it ends
+    /// the child's process tree and every descendant the child recorded through readOwnedDescendants whose start time
+    /// still matches, then waits at most the cleanup budget for the streams. Whatever it cannot confirm ended is
+    /// returned as residue; it never waits past deadline plus cleanup budget.
+    let runBounded (startInfo: ProcessStartInfo) (deadline: TimeSpan) (cleanup: TimeSpan) (readOwnedDescendants: unit -> (int * string) list) =
+        task {
+            let stopwatch = Stopwatch.StartNew()
+            use child = new Process(StartInfo = startInfo)
+
+            if not (child.Start()) then invalidOp $"'{startInfo.FileName}' did not start."
+
+            let childId = child.Id
+
+            let childStartToken =
+                startTokenOf childId
+                |> Option.defaultValue String.Empty
+
+            if startInfo.RedirectStandardInput then child.StandardInput.Close()
+
+            let stdOutTask = child.StandardOutput.ReadToEndAsync()
+            let stdErrTask = child.StandardError.ReadToEndAsync()
+            let exitTask = child.WaitForExitAsync()
+
+            let finished =
+                Task.WhenAll(
+                    [|
+                        exitTask
+                        stdOutTask :> Task
+                        stdErrTask :> Task
+                    |]
+                )
+
+            let! first = Task.WhenAny(finished, Task.Delay(deadline))
+            let deadlineReached = not (Object.ReferenceEquals(first, finished))
+            let exitedBeforeDeadline = exitTask.IsCompleted
+            let residue = ResizeArray<string>()
+            let mutable terminated = []
+
+            if deadlineReached then
+                let cleanupClock = Stopwatch.StartNew()
+                let timeLeft () = max TimeSpan.Zero (cleanup - cleanupClock.Elapsed)
+
+                let recorded =
+                    try
+                        readOwnedDescendants ()
+                    with
+                    | ex ->
+                        residue.Add($"Could not read the recorded descendants: {ex.Message}")
+                        []
+
+                terminated <- endOwnedProcesses child recorded timeLeft residue
+                let! second = Task.WhenAny(finished, Task.Delay(timeLeft ()))
+
+                if not (Object.ReferenceEquals(second, finished)) then
+                    collectResidue child stdOutTask stdErrTask recorded residue
+
+            // Observe the tasks a bounded failure leaves behind, so they never surface as unobserved exceptions.
+            for pending in
+                [
+                    exitTask
+                    stdOutTask :> Task
+                    stdErrTask :> Task
+                ] do
+                pending.ContinueWith(fun (completed: Task) -> completed.Exception |> ignore)
+                |> ignore
+
+            let read (stream: Task<string>) = if stream.IsCompletedSuccessfully then stream.Result else String.Empty
+
+            return
+                {
+                    ChildId = childId
+                    ChildStartToken = childStartToken
+                    ExitCode = if child.HasExited then Some child.ExitCode else None
+                    DeadlineReached = deadlineReached
+                    ExitedBeforeDeadline = exitedBeforeDeadline
+                    Exited = child.HasExited
+                    StdOut = read stdOutTask
+                    StdErr = read stdErrTask
+                    StreamsComplete =
+                        stdOutTask.IsCompletedSuccessfully
+                        && stdErrTask.IsCompletedSuccessfully
+                    TerminatedDescendants = terminated
+                    Residue = List.ofSeq residue
+                    Elapsed = stopwatch.Elapsed
+                }
         }
+
+    /// Builds a hidden child process with redirected input and output and exactly the given environment.
+    let childStartInfo (fileName: string) (arguments: string list) (workingDirectory: string) (environment: (string * string) list) =
+        let startInfo = ProcessStartInfo(fileName)
+
+        for argument in arguments do
+            startInfo.ArgumentList.Add(argument)
+
+        startInfo.WorkingDirectory <- workingDirectory
+        startInfo.UseShellExecute <- false
+        startInfo.CreateNoWindow <- true
+        startInfo.RedirectStandardInput <- true
+        startInfo.RedirectStandardOutput <- true
+        startInfo.RedirectStandardError <- true
+        startInfo.StandardOutputEncoding <- Encoding.UTF8
+        startInfo.StandardErrorEncoding <- Encoding.UTF8
+        startInfo.Environment.Clear()
+
+        for name, value in environment do
+            startInfo.Environment[ name ] <- value
+
+        startInfo
 
     /// Runs one contained Grace.Server startup and returns what it produced. The scratch root stays until removeRoot.
     let start (shape: Shape) =
-        let root = Path.Combine(Path.GetTempPath(), $"grace-1199-contained-{Guid.NewGuid():N}")
-        Directory.CreateDirectory(root) |> ignore
+        let root = createOwnedRoot ()
 
         try
-            let serverOutput = findServerBuildOutput ()
+            let sourceRoot, serverOutput = findServerBuildOutput ()
 
             // Program probes for .env three and four levels above its base directory; both land in owned folders.
-            let chain = under root (Path.Combine("d1", "d2", "d3", "d4"))
             let appDirectory = under root (Path.Combine("d1", "d2", "d3", "d4", "app"))
-            Directory.CreateDirectory(appDirectory) |> ignore
 
             let envProbePaths =
                 [
@@ -345,10 +702,7 @@ module ContainedGraceServer =
                     under root (Path.Combine("d1", ".env"))
                 ]
 
-            let owned name =
-                let path = under root name
-                Directory.CreateDirectory(path) |> ignore
-                path
+            let owned name = ensureUnlinkedDirectory root (under root name)
 
             let workingDirectory = owned "cwd"
             let appDataDirectory = owned "appdata"
@@ -368,19 +722,16 @@ module ContainedGraceServer =
             verifySecretsPath appDataDirectory secretsId
 
             // An existing empty folder keeps the user-secrets source from falling back to another directory.
-            let secretsDirectory = under appDataDirectory (Path.Combine("Microsoft", "UserSecrets", secretsId))
+            let secretsDirectory = ensureUnlinkedDirectory root (under appDataDirectory (Path.Combine("Microsoft", "UserSecrets", secretsId)))
 
-            Directory.CreateDirectory(secretsDirectory)
-            |> ignore
-
-            let copiedFiles, skippedOptionalAssets = copyApp serverOutput appDirectory
-            requireNoLink chain
+            let copiedFiles, skippedOptionalAssets = copyApp sourceRoot serverOutput root appDirectory
 
             for path in envProbePaths do
-                if File.Exists(path) || Directory.Exists(path) then
+                if checkUnlinkedChain root path then
                     invalidOp $"An .env probe path exists in the owned root: '{path}'."
 
-            let appDll = Path.Combine(appDirectory, "Grace.Server.dll")
+            let appDll = under appDirectory "Grace.Server.dll"
+            requireUnlinkedChain root appDll
             let appDllSha256 = sha256 (File.ReadAllBytes(appDll))
             let dotnetRoot, host = findDotnetHost ()
 
@@ -392,7 +743,7 @@ module ContainedGraceServer =
             try
                 let port = (listener.LocalEndpoint :?> IPEndPoint).Port
                 let loopback = $"127.0.0.1:{port}"
-                let listenAddressFile = Path.Combine(tempDirectory, "listen-address.txt")
+                let listenAddressFile = under tempDirectory "listen-address.txt"
 
                 let graceEnvironment =
                     [
@@ -449,13 +800,14 @@ module ContainedGraceServer =
                         "USERPROFILE", userProfileDirectory
                         "DOTNET_CLI_HOME", dotnetCliHome
                         "DOTNET_CLI_TELEMETRY_OPTOUT", "1"
-                        yield! launchProfileEnvironment ()
+                        yield! launchProfileEnvironment sourceRoot
                         "ASPNETCORE_URLS", "http://127.0.0.1:0"
                         yield! graceEnvironment
                     ]
 
-                let exitCode, timedOut, exited, stdOut, stdErr, elapsed =
-                    (runChild host appDll workingDirectory environment)
+                // Grace.Server starts no processes, so it records no descendants; anything it left running is residue.
+                let outcome =
+                    (runBounded (childStartInfo host [ appDll ] workingDirectory environment) startupDeadline cleanupBudget (fun () -> []))
                         .GetAwaiter()
                         .GetResult()
 
@@ -470,16 +822,11 @@ module ContainedGraceServer =
                     SecretsDirectory = secretsDirectory
                     LogDirectory = logDirectory
                     ListenAddressFile = listenAddressFile
-                    ExitCode = exitCode
-                    TimedOut = timedOut
-                    Exited = exited
-                    StdOut = stdOut
-                    StdErr = stdErr
+                    Outcome = outcome
                     ListenerSawConnection = listener.Pending()
                     CopiedFiles = copiedFiles
                     SkippedOptionalAssets = skippedOptionalAssets
                     AppDllSha256 = appDllSha256
-                    Elapsed = elapsed
                 }
             finally
                 listener.Stop()
@@ -490,6 +837,12 @@ module ContainedGraceServer =
 
     /// The exit code Program.main's -1 becomes on this OS.
     let expectedExitCode = if OperatingSystem.IsWindows() then -1 else 255
+
+    /// Shows a child's exit code, or that it had none.
+    let exitCodeText (outcome: ChildOutcome) =
+        outcome.ExitCode
+        |> Option.map string
+        |> Option.defaultValue "none"
 
     /// The summary a run's synthetic Service Bus settings should produce.
     let expectedSummary (run: Run) =
@@ -505,18 +858,8 @@ module ContainedGraceServer =
 
     /// Lists every file the run wrote under its owned root outside the app copy, with its text.
     let ownedFiles (run: Run) =
-        Directory.EnumerateFiles(run.Root, "*", SearchOption.AllDirectories)
-        |> Seq.filter (fun path ->
-            not (
-                path.StartsWith(
-                    run.AppDirectory
-                    + string Path.DirectorySeparatorChar,
-                    StringComparison.OrdinalIgnoreCase
-                )
-            ))
-        |> Seq.sort
-        |> Seq.map (fun path -> Path.GetRelativePath(run.Root, path), File.ReadAllText(path))
-        |> Seq.toList
+        listOwnedFiles run.Root (Some run.AppDirectory)
+        |> List.map (fun path -> Path.GetRelativePath(run.Root, path), File.ReadAllText(path))
 
     /// Names each place a text shows the marker or an unredacted connection-string key, without quoting it.
     let secretHits (sources: (string * string) list) =
@@ -532,30 +875,31 @@ module ContainedGraceServer =
     /// Lists every captured stream and owned file of a run as named texts.
     let allCaptures (run: Run) =
         [
-            "stdout", run.StdOut
-            "stderr", run.StdErr
+            "stdout", run.Outcome.StdOut
+            "stderr", run.Outcome.StdErr
             yield! ownedFiles run
         ]
 
     /// Describes a run for the test log once it has passed its secret checks, with the owned root shown as <R>.
     let describeEvidence (run: Run) =
+        let outcome = run.Outcome
         let sanitize (text: string) = text.Replace(run.Root, "<R>")
         let builder = StringBuilder()
         let line (text: string) = builder.AppendLine(sanitize text) |> ignore
 
         line
-            $"Contained Grace.Server startup failure, shape {run.Shape}: exit code {run.ExitCode}, timed out {run.TimedOut}, exited {run.Exited}, elapsed {run.Elapsed.TotalSeconds:n1}s."
+            $"Contained Grace.Server startup failure, shape {run.Shape}: exit code {exitCodeText outcome}, deadline reached {outcome.DeadlineReached}, exited {outcome.Exited}, streams complete {outcome.StreamsComplete}, residue {outcome.Residue.Length}, elapsed {outcome.Elapsed.TotalSeconds:n1}s."
 
         line
             $"Copied {run.CopiedFiles} allowlisted build files ({run.SkippedOptionalAssets} optional assets absent); Grace.Server.dll SHA-256 {run.AppDllSha256}."
 
         line
-            $"stdout SHA-256 {sha256 (Encoding.UTF8.GetBytes(run.StdOut))}; stderr SHA-256 {sha256 (Encoding.UTF8.GetBytes(run.StdErr))}; listener saw a connection: {run.ListenerSawConnection}."
+            $"stdout SHA-256 {sha256 (Encoding.UTF8.GetBytes(outcome.StdOut))}; stderr SHA-256 {sha256 (Encoding.UTF8.GetBytes(outcome.StdErr))}; listener saw a connection: {run.ListenerSawConnection}."
 
         line "--- stdout ---"
-        line run.StdOut
+        line outcome.StdOut
         line "--- stderr ---"
-        line run.StdErr
+        line outcome.StdErr
 
         for path, text in ownedFiles run do
             line $"--- owned file {path}: {text.Length} chars, SHA-256 {sha256 (Encoding.UTF8.GetBytes(text))} ---"
@@ -564,15 +908,19 @@ module ContainedGraceServer =
         builder.ToString()
 
     /// Checks one contained run: it stopped at the controlled ConfigureServices error after writing the summary once,
-    /// reached no service, read no .env or user secret, and showed no secret anywhere it wrote.
+    /// ended cleanly within its deadline, reached no service, read no .env or user secret, and showed no secret
+    /// anywhere it wrote.
     let assertControlledStop (run: Run) =
         let summary = expectedSummary run
-        let stdOut = run.StdOut
+        let outcome = run.Outcome
+        let stdOut = outcome.StdOut
 
         Assert.That(secretHits (allCaptures run), Is.Empty, "No captured output or owned file shows a synthetic secret.")
-        Assert.That(run.TimedOut, Is.False, "Startup ended before the deadline.")
-        Assert.That(run.Exited, Is.True, "The contained process exited.")
-        Assert.That(run.ExitCode, Is.EqualTo(expectedExitCode), "Program.main returned its startup-failure code.")
+        Assert.That(outcome.DeadlineReached, Is.False, "Startup and both output streams ended before the deadline.")
+        Assert.That(outcome.Exited, Is.True, "The contained process exited.")
+        Assert.That(outcome.StreamsComplete, Is.True, "Both output streams were read to their end.")
+        Assert.That(outcome.Residue, Is.Empty, "Nothing the run started was left running or open.")
+        Assert.That(outcome.ExitCode, Is.EqualTo(Some expectedExitCode), "Program.main returned its startup-failure code.")
         Assert.That(count libraryTokenStop stdOut, Is.EqualTo(1), "Startup stopped at the missing library token secret.")
         Assert.That(count fatalLine stdOut, Is.EqualTo(1), "Program.main reported the startup failure.")
         Assert.That(count "Grace pub-sub:" stdOut, Is.EqualTo(1), "Startup wrote one pub-sub line.")
@@ -592,20 +940,14 @@ module ContainedGraceServer =
 
         for path in run.EnvProbePaths do
             Assert.That(count $"Checking for .env file at {path}." stdOut, Is.EqualTo(1), "Program probed the owned .env path.")
-            Assert.That(File.Exists(path), Is.False)
+            Assert.That(checkUnlinkedChain run.Root path, Is.False)
 
         Assert.That(count "Loading environment variables from" stdOut, Is.EqualTo(0), "Program loaded no .env file.")
-        Assert.That(Directory.Exists(run.SecretsDirectory), Is.True)
-        Assert.That(Directory.EnumerateFileSystemEntries(run.SecretsDirectory), Is.Empty, "The owned user-secrets folder stayed empty.")
-
-        Assert.That(
-            Directory.EnumerateFiles(run.AppDataDirectory, "*", SearchOption.AllDirectories),
-            Is.Empty,
-            "Nothing was written under the owned AppData folder."
-        )
-
+        requireUnlinkedChain run.Root run.SecretsDirectory
+        Assert.That(Directory.GetFileSystemEntries(run.SecretsDirectory), Is.Empty, "The owned user-secrets folder stayed empty.")
+        Assert.That(listOwnedFiles run.AppDataDirectory None, Is.Empty, "Nothing was written under the owned AppData folder.")
         Assert.That(run.ListenerSawConnection, Is.False, "No synthetic service endpoint was contacted.")
-        Assert.That(File.Exists(run.ListenAddressFile), Is.False, "Grace.Server never bound a listener.")
+        Assert.That(checkUnlinkedChain run.Root run.ListenAddressFile, Is.False, "Grace.Server never bound a listener.")
 
 /// A health endpoint that always answers 503, standing in for a Grace.Server that never becomes ready. It makes no
 /// network call.
@@ -672,9 +1014,9 @@ type StartupSummaryDiagnosticsTests() =
         let output =
             String.Join(Environment.NewLine, fixtureLines)
             + Environment.NewLine
-            + run.StdOut
+            + run.Outcome.StdOut
             + Environment.NewLine
-            + run.StdErr
+            + run.Outcome.StdErr
 
         Assert.That(ContainedGraceServer.secretHits [ "hosted startup output", output ], Is.Empty)
         Assert.That(output, Does.Contain($"ServiceBusEndpoint: sb://127.0.0.1:{run.Port}"))
@@ -688,8 +1030,8 @@ type StartupSummaryDiagnosticsTests() =
         let run = hostedRun.Value
 
         let outputLines =
-            ContainedGraceServer.toLines run.StdOut
-            @ ContainedGraceServer.toLines run.StdErr
+            ContainedGraceServer.toLines run.Outcome.StdOut
+            @ ContainedGraceServer.toLines run.Outcome.StdErr
 
         let failure = AspireTestHost.FixtureDiagnostics.formatStartupFailure "State=Exited; Health=Unhealthy" run.GraceEnvironment outputLines
 
@@ -707,12 +1049,13 @@ type StartupSummaryDiagnosticsTests() =
         let run = hostedRun.Value
 
         let outputLines =
-            ContainedGraceServer.toLines run.StdOut
-            @ ContainedGraceServer.toLines run.StdErr
+            ContainedGraceServer.toLines run.Outcome.StdOut
+            @ ContainedGraceServer.toLines run.Outcome.StdErr
 
         let sources: AspireTestHost.FixtureDiagnostics.HttpReadinessFailureSources =
             {
-                DescribeState = fun () -> $"Contained child capture, not Aspire ingestion: Grace.Server exited with code {run.ExitCode}."
+                DescribeState =
+                    fun () -> $"Contained child capture, not Aspire ingestion: Grace.Server exited with code {ContainedGraceServer.exitCodeText run.Outcome}."
                 GetGraceServerLogsAsync = fun () -> Task.FromResult(outputLines)
                 GetResourceLogSnapshotAsync = fun () -> Task.FromResult("Aspire resource log snapshot: not collected; this test runs no Aspire app.")
                 GetDockerDiagnosticsAsync = fun () -> Task.FromResult("Docker diagnostics: not collected; this test runs no containers.")
@@ -761,3 +1104,458 @@ type StartupSummaryDiagnosticsTests() =
         Assert.That(message, Does.EndWith("Docker diagnostics: not collected; this test runs no containers."))
         Assert.That(ContainedGraceServer.count (ContainedGraceServer.expectedSummary run) message, Is.EqualTo(1))
         Assert.That(handler.Paths, Is.Not.Empty.And.All.EqualTo("/healthz"))
+
+/// Synthetic helpers for the contained harness's own regressions: owned build trees with links in them, and small
+/// owned scripts that outlive a deadline or leave a descendant holding the output pipe. Everything lives under one
+/// fresh owned root.
+module ContainedHarnessHelpers =
+
+    /// The bytes every synthetic outside asset holds; a copy or read of one would carry them.
+    let outsideBytes = Encoding.ASCII.GetBytes("grace-1199 synthetic outside asset")
+
+    /// Writes a synthetic file, creating its folder under the owned root first.
+    let writeFile (root: string) (path: string) (bytes: byte array) =
+        ContainedGraceServer.ensureUnlinkedDirectory root (Path.GetDirectoryName(path))
+        |> ignore
+
+        File.WriteAllBytes(path, bytes)
+        path
+
+    /// The environment every synthetic helper process gets: OS paths and owned per-user folders only.
+    let helperEnvironment (root: string) =
+        let owned name = ContainedGraceServer.ensureUnlinkedDirectory root (ContainedGraceServer.under root name)
+
+        if OperatingSystem.IsWindows() then
+            let systemRoot = Environment.GetEnvironmentVariable("SystemRoot")
+
+            [
+                "SystemRoot", systemRoot
+                "windir", systemRoot
+                "PATH",
+                String.Join(
+                    Path.PathSeparator,
+                    [
+                        Path.Combine(systemRoot, "System32")
+                        systemRoot
+                    ]
+                )
+                "TEMP", owned "tmp"
+                "TMP", owned "tmp"
+                "APPDATA", owned "appdata"
+                "LOCALAPPDATA", owned "localappdata"
+                "USERPROFILE", owned "userprofile"
+            ]
+        else
+            [
+                "PATH", "/usr/bin:/bin"
+                "HOME", owned "home"
+                "TMPDIR", owned "tmp"
+            ]
+
+    /// Runs a synthetic helper within a short deadline and fails unless it exits with code 0.
+    let runHelper (root: string) (fileName: string) (arguments: string list) =
+        let outcome =
+            (ContainedGraceServer.runBounded
+                (ContainedGraceServer.childStartInfo fileName arguments root (helperEnvironment root))
+                (TimeSpan.FromSeconds(10.0))
+                (TimeSpan.FromSeconds(5.0))
+                (fun () -> []))
+                .GetAwaiter()
+                .GetResult()
+
+        if outcome.ExitCode <> Some 0
+           || not outcome.Residue.IsEmpty then
+            invalidOp $"Helper '{Path.GetFileName(fileName)}' failed: exit {ContainedGraceServer.exitCodeText outcome}; {outcome.StdOut}{outcome.StdErr}"
+
+    /// Creates a directory link under the owned root that points to another owned directory: a junction on Windows,
+    /// which needs no privilege, and a symbolic link elsewhere.
+    let createDirectoryLink (root: string) (link: string) (target: string) =
+        ContainedGraceServer.under root (Path.GetRelativePath(root, link))
+        |> ignore
+
+        ContainedGraceServer.requireUnlinkedChain root target
+
+        if OperatingSystem.IsWindows() then
+            let cmd = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "cmd.exe")
+
+            runHelper
+                root
+                cmd
+                [
+                    "/d"
+                    "/c"
+                    "mklink"
+                    "/J"
+                    link
+                    target
+                ]
+        else
+            Directory.CreateSymbolicLink(link, target)
+            |> ignore
+
+        if not (ContainedGraceServer.isLink link) then
+            invalidOp $"'{link}' was not created as a link."
+
+    /// Tries to create a file symbolic link under the owned root. Windows allows this only with a privilege these tests
+    /// never grant, so there it may return the reason it could not.
+    let tryCreateFileLink (root: string) (link: string) (target: string) =
+        ContainedGraceServer.requireUnlinkedChain root target
+
+        try
+            File.CreateSymbolicLink(link, target) |> ignore
+            Ok()
+        with
+        | :? UnauthorizedAccessException as ex -> Error ex.Message
+        | :? IOException as ex when OperatingSystem.IsWindows() -> Error ex.Message
+
+    /// Holds a file open with no sharing, so any read of it fails with a sharing error rather than returning bytes.
+    let lockExclusively (path: string) = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)
+
+    /// Writes the synthetic sleeper script. It records its own process ID and start time in the record file named by
+    /// its first argument, writes one line, then sleeps for two minutes.
+    let writeSleeper (root: string) =
+        if OperatingSystem.IsWindows() then
+            writeFile
+                root
+                (ContainedGraceServer.under root "sleeper.ps1")
+                (Encoding.ASCII.GetBytes(
+                    String.Join(
+                        "\r\n",
+                        [
+                            "$self = [System.Diagnostics.Process]::GetCurrentProcess()"
+                            "$record = '{0} {1}' -f $self.Id, $self.StartTime.ToFileTimeUtc()"
+                            "[System.IO.File]::WriteAllText($args[0] + '.tmp', $record)"
+                            "[System.IO.File]::Move($args[0] + '.tmp', $args[0])"
+                            "[Console]::Out.WriteLine('synthetic helper is holding its output')"
+                            "[Console]::Out.Flush()"
+                            "[System.Threading.Thread]::Sleep(120000)"
+                        ]
+                    )
+                ))
+        else
+            writeFile
+                root
+                (ContainedGraceServer.under root "sleeper.sh")
+                (Encoding.ASCII.GetBytes(
+                    String.Join(
+                        "\n",
+                        [
+                            "echo \"$$ $(cut -d' ' -f22 /proc/$$/stat)\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\""
+                            "echo 'synthetic helper is holding its output'"
+                            "exec sleep 120"
+                            ""
+                        ]
+                    )
+                ))
+
+    /// The command that runs the sleeper with a record file.
+    let sleeperCommand (sleeper: string) (record: string) =
+        if OperatingSystem.IsWindows() then
+            let powerShell = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+            powerShell,
+            [
+                "-NoProfile"
+                "-NonInteractive"
+                "-ExecutionPolicy"
+                "Bypass"
+                "-File"
+                sleeper
+                record
+            ]
+        else
+            "/bin/sh", [ sleeper; record ]
+
+    /// Writes the synthetic parent script. It starts the sleeper in the background, sharing its own output, waits until
+    /// the sleeper has recorded itself, writes one line, and exits.
+    let writeParent (root: string) (sleeper: string) (record: string) =
+        if OperatingSystem.IsWindows() then
+            let powerShell, arguments = sleeperCommand sleeper record
+
+            let quoted =
+                arguments
+                |> List.map (fun argument -> $"\"{argument}\"")
+                |> String.concat " "
+
+            writeFile
+                root
+                (ContainedGraceServer.under root "parent.cmd")
+                (Encoding.ASCII.GetBytes(
+                    String.Join(
+                        "\r\n",
+                        [
+                            "@echo off"
+                            $"start \"\" /b \"{powerShell}\" {quoted}"
+                            ":wait"
+                            $"if exist \"{record}\" goto recorded"
+                            "goto wait"
+                            ":recorded"
+                            "echo synthetic parent recorded its descendant and is exiting"
+                            "exit /b 0"
+                            ""
+                        ]
+                    )
+                ))
+        else
+            writeFile
+                root
+                (ContainedGraceServer.under root "parent.sh")
+                (Encoding.ASCII.GetBytes(
+                    String.Join(
+                        "\n",
+                        [
+                            $"/bin/sh \"{sleeper}\" \"{record}\" &"
+                            $"while [ ! -f \"{record}\" ]; do sleep 0.05; done"
+                            "echo 'synthetic parent recorded its descendant and is exiting'"
+                            "exit 0"
+                            ""
+                        ]
+                    )
+                ))
+
+    /// The command that runs the parent script.
+    let parentCommand (parent: string) =
+        if OperatingSystem.IsWindows() then
+            Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "cmd.exe"), [ "/d"; "/c"; parent ]
+        else
+            "/bin/sh", [ parent ]
+
+    /// Ends every recorded process whose start time still matches its record, for a test's own cleanup.
+    let endRecorded (recorded: (int * string) list) =
+        for processId, token in recorded do
+            if ContainedGraceServer.startTokenOf processId = Some token then
+                try
+                    use owned = Process.GetProcessById(processId)
+                    owned.Kill(entireProcessTree = true)
+                    owned.WaitForExit(5000) |> ignore
+                with
+                | _ -> ()
+
+    /// Awaits a harness run under an independent watchdog, so even a harness that never returns cannot hold the test.
+    /// When the watchdog fires, it ends the recorded processes and gives the run a short time to finish.
+    let awaitWithWatchdog (watchdog: TimeSpan) (readRecorded: unit -> (int * string) list) (run: Task<ContainedGraceServer.ChildOutcome>) =
+        if run.Wait(watchdog) then
+            Ok run.Result
+        else
+            endRecorded (readRecorded ())
+            run.Wait(TimeSpan.FromSeconds(10.0)) |> ignore
+            Error $"The harness did not return within the {watchdog.TotalSeconds:n0}-second watchdog."
+
+/// Regressions for the contained harness itself: it must never read or copy through a link in a build tree, and it
+/// must return within its deadline plus cleanup budget with nothing owned left running, even when a child outlives
+/// its deadline or a descendant keeps the child's output pipe open. Each test builds its own synthetic state under a
+/// fresh owned root.
+[<TestFixture>]
+[<NonParallelizable>]
+type ContainedHarnessTests() =
+
+    /// Runs a test body with a fresh owned root and removes the root afterward.
+    let withOwnedRoot (body: string -> unit) =
+        let root = ContainedGraceServer.createOwnedRoot ()
+
+        try
+            body root
+        finally
+            ContainedGraceServer.removeRoot root
+            Assert.That(Directory.Exists(root), Is.False, "The owned root was removed.")
+
+    /// Calls a harness function that should refuse a link and returns its error, or the unexpected outcome.
+    let refusal (call: unit -> 'T) =
+        try
+            call () |> ignore
+            Error "The harness accepted the path."
+        with
+        | :? InvalidOperationException as ex -> Ok ex.Message
+        | ex -> Error $"The harness failed with {ex.GetType().Name} instead of refusing the link: {ex.Message}"
+
+    /// Verifies copying a build tree copies its ordinary nested assets and refuses an asset reached through a linked
+    /// folder before reading it, so nothing outside the approved build tree is copied.
+    [<Test>]
+    member _.CopyRefusesAnAssetBehindALinkedFolderBeforeReadingIt() =
+        withOwnedRoot (fun root ->
+            let sourceAnchor = ContainedHarnessHelpers.writeFile root (ContainedGraceServer.under root (Path.Combine("src", ".keep"))) [||]
+            let sourceAnchor = Path.GetDirectoryName(sourceAnchor)
+            let buildOutput = ContainedGraceServer.under sourceAnchor (Path.Combine("bin", "out"))
+            let file relative bytes = ContainedHarnessHelpers.writeFile root (ContainedGraceServer.under buildOutput relative) bytes
+
+            let deps =
+                """{"runtimeTarget":{"name":"Synthetic"},"targets":{"Synthetic":{"Synthetic.Normal/1.0.0":{"runtime":{"lib/net11.0/Synthetic.Normal.dll":{}},"resources":{"lib/net11.0/de/Synthetic.resources.dll":{"locale":"de"}},"runtimeTargets":{"nested/real/Synthetic.Nested.dll":{"rid":"any","assetType":"runtime"}}},"Synthetic.Redirected/1.0.0":{"runtimeTargets":{"runtimes/win/lib/Synthetic.Redirected.dll":{"rid":"win","assetType":"runtime"}}}}}}"""
+
+            let normalAssets =
+                [
+                    "Grace.Server.deps.json", Encoding.ASCII.GetBytes(deps)
+                    "Grace.Server.runtimeconfig.json", Encoding.ASCII.GetBytes("{}")
+                    "Synthetic.Normal.dll", Encoding.ASCII.GetBytes("normal")
+                    Path.Combine("de", "Synthetic.resources.dll"), Encoding.ASCII.GetBytes("resources")
+                    Path.Combine("nested", "real", "Synthetic.Nested.dll"), Encoding.ASCII.GetBytes("nested")
+                ]
+
+            for relative, bytes in normalAssets do
+                file relative bytes |> ignore
+
+            let outsideAsset =
+                ContainedHarnessHelpers.writeFile
+                    root
+                    (ContainedGraceServer.under root (Path.Combine("outside", "runtimes", "win", "lib", "Synthetic.Redirected.dll")))
+                    ContainedHarnessHelpers.outsideBytes
+
+            let link = ContainedGraceServer.under buildOutput "runtimes"
+            ContainedHarnessHelpers.createDirectoryLink root link (ContainedGraceServer.under root (Path.Combine("outside", "runtimes")))
+            let destinationAnchor = ContainedGraceServer.ensureUnlinkedDirectory root (ContainedGraceServer.under root "dest")
+            let appDirectory = ContainedGraceServer.under destinationAnchor "app"
+
+            try
+                let result =
+                    use _ = ContainedHarnessHelpers.lockExclusively outsideAsset
+                    refusal (fun () -> ContainedGraceServer.copyApp sourceAnchor buildOutput destinationAnchor appDirectory)
+
+                match result with
+                | Error problem -> Assert.Fail(problem)
+                | Ok message -> Assert.That(message, Does.Contain($"'{link}' is a link"))
+
+                for relative, bytes in normalAssets do
+                    let copied = ContainedGraceServer.under appDirectory relative
+                    ContainedGraceServer.requireUnlinkedChain destinationAnchor copied
+                    Assert.That(File.ReadAllBytes(copied), Is.EqualTo(bytes), $"The ordinary asset '{relative}' was copied.")
+
+                let destinationFiles = ContainedGraceServer.listOwnedFiles destinationAnchor None
+                Assert.That(destinationFiles.Length, Is.EqualTo(normalAssets.Length), "Only the ordinary assets were copied.")
+
+                for path in destinationFiles do
+                    Assert.That(File.ReadAllBytes(path), Is.Not.EqualTo(ContainedHarnessHelpers.outsideBytes))
+            finally
+                ContainedGraceServer.removeLink root link)
+
+    /// Verifies listing and copying refuse a dependency manifest reached through a linked build folder, and a manifest
+    /// that is itself a link where this platform lets an unprivileged test create one, before reading it.
+    [<Test>]
+    member _.ListingRefusesALinkedManifestBeforeReadingIt() =
+        withOwnedRoot (fun root ->
+            let sourceAnchor =
+                Path.GetDirectoryName(ContainedHarnessHelpers.writeFile root (ContainedGraceServer.under root (Path.Combine("src", ".keep"))) [||])
+
+            let outsideManifest =
+                ContainedHarnessHelpers.writeFile
+                    root
+                    (ContainedGraceServer.under root (Path.Combine("outside", "out", "Grace.Server.deps.json")))
+                    ContainedHarnessHelpers.outsideBytes
+
+            let linkedOutput = ContainedGraceServer.under sourceAnchor (Path.Combine("bin", "linked"))
+
+            ContainedGraceServer.ensureUnlinkedDirectory root (Path.GetDirectoryName(linkedOutput))
+            |> ignore
+
+            ContainedHarnessHelpers.createDirectoryLink root linkedOutput (Path.GetDirectoryName(outsideManifest))
+
+            let fileLinkOutput = ContainedGraceServer.ensureUnlinkedDirectory root (ContainedGraceServer.under sourceAnchor (Path.Combine("bin", "filelink")))
+            let fileLink = ContainedGraceServer.under fileLinkOutput "Grace.Server.deps.json"
+            let fileLinkCreated = ContainedHarnessHelpers.tryCreateFileLink root fileLink outsideManifest
+            let destinationAnchor = ContainedGraceServer.ensureUnlinkedDirectory root (ContainedGraceServer.under root "dest")
+
+            try
+                use _ = ContainedHarnessHelpers.lockExclusively outsideManifest
+
+                match refusal (fun () -> ContainedGraceServer.listAppAssets sourceAnchor linkedOutput) with
+                | Error problem -> Assert.Fail(problem)
+                | Ok message -> Assert.That(message, Does.Contain($"'{linkedOutput}' is a link"))
+
+                match
+                    refusal (fun () ->
+                        ContainedGraceServer.copyApp sourceAnchor linkedOutput destinationAnchor (ContainedGraceServer.under destinationAnchor "app"))
+                    with
+                | Error problem -> Assert.Fail(problem)
+                | Ok message -> Assert.That(message, Does.Contain($"'{linkedOutput}' is a link"))
+
+                match fileLinkCreated with
+                | Ok () ->
+                    match refusal (fun () -> ContainedGraceServer.listAppAssets sourceAnchor fileLinkOutput) with
+                    | Error problem -> Assert.Fail(problem)
+                    | Ok message -> Assert.That(message, Does.Contain($"'{fileLink}' is a link"))
+
+                    TestContext.Out.WriteLine("A manifest that is itself a symbolic link was refused before it was read.")
+                | Error reason ->
+                    TestContext.Out.WriteLine(
+                        $"This host does not let an unprivileged test create a file symbolic link ({reason}); the manifest link is covered through the linked build folder."
+                    )
+
+                Assert.That(ContainedGraceServer.listOwnedFiles destinationAnchor None, Is.Empty, "Nothing was copied.")
+            finally
+                ContainedGraceServer.removeLink root linkedOutput
+
+                if fileLinkCreated = Ok() then ContainedGraceServer.removeLink root fileLink)
+
+    /// Verifies a child that outlives its deadline is ended with its process tree, and the run returns within its
+    /// deadline plus cleanup budget with both streams read and nothing left running.
+    [<Test>]
+    member _.RunnerEndsAChildThatOutlivesItsDeadline() =
+        withOwnedRoot (fun root ->
+            let sleeper = ContainedHarnessHelpers.writeSleeper root
+            let record = ContainedGraceServer.under root "child-record.txt"
+            let fileName, arguments = ContainedHarnessHelpers.sleeperCommand sleeper record
+            let readRecorded = ContainedGraceServer.readRecordedProcesses root [ record ]
+            let deadline = TimeSpan.FromSeconds(6.0)
+            let cleanup = TimeSpan.FromSeconds(10.0)
+
+            let run =
+                ContainedGraceServer.runBounded
+                    (ContainedGraceServer.childStartInfo fileName arguments root (ContainedHarnessHelpers.helperEnvironment root))
+                    deadline
+                    cleanup
+                    (fun () -> [])
+
+            match ContainedHarnessHelpers.awaitWithWatchdog (TimeSpan.FromSeconds(30.0)) readRecorded run with
+            | Error problem -> Assert.Fail(problem)
+            | Ok outcome ->
+                let recorded = readRecorded ()
+                TestContext.Out.WriteLine($"Outlived-deadline run: {outcome}")
+                Assert.That(recorded.Length, Is.EqualTo(1), "The child recorded itself before the deadline.")
+                Assert.That(fst recorded.Head, Is.EqualTo(outcome.ChildId))
+                Assert.That(snd recorded.Head, Is.EqualTo(outcome.ChildStartToken), "The record names the child the harness started.")
+                Assert.That(outcome.DeadlineReached, Is.True)
+                Assert.That(outcome.ExitedBeforeDeadline, Is.False)
+                Assert.That(outcome.Exited, Is.True, "The harness ended the child.")
+                Assert.That(outcome.StreamsComplete, Is.True)
+                Assert.That(outcome.Residue, Is.Empty)
+                Assert.That(outcome.StdOut, Does.Contain("synthetic helper is holding its output"))
+                Assert.That(outcome.Elapsed, Is.LessThan(deadline + cleanup))
+                Assert.That(ContainedGraceServer.startTokenOf outcome.ChildId, Is.Not.EqualTo(Some outcome.ChildStartToken), "The child is gone."))
+
+    /// Verifies that when a child exits but a descendant it recorded keeps the inherited output pipe open, the run ends
+    /// that descendant after checking its start time and returns within its deadline plus cleanup budget with both
+    /// streams read and nothing left running.
+    [<Test>]
+    member _.RunnerEndsARecordedDescendantHoldingTheInheritedPipe() =
+        withOwnedRoot (fun root ->
+            let sleeper = ContainedHarnessHelpers.writeSleeper root
+            let record = ContainedGraceServer.under root "descendant-record.txt"
+            let parent = ContainedHarnessHelpers.writeParent root sleeper record
+            let fileName, arguments = ContainedHarnessHelpers.parentCommand parent
+            let readRecorded = ContainedGraceServer.readRecordedProcesses root [ record ]
+            let deadline = TimeSpan.FromSeconds(8.0)
+            let cleanup = TimeSpan.FromSeconds(10.0)
+
+            let run =
+                ContainedGraceServer.runBounded
+                    (ContainedGraceServer.childStartInfo fileName arguments root (ContainedHarnessHelpers.helperEnvironment root))
+                    deadline
+                    cleanup
+                    readRecorded
+
+            try
+                match ContainedHarnessHelpers.awaitWithWatchdog (TimeSpan.FromSeconds(30.0)) readRecorded run with
+                | Error problem -> Assert.Fail(problem)
+                | Ok outcome ->
+                    let recorded = readRecorded ()
+                    TestContext.Out.WriteLine($"Inherited-pipe run: {outcome}; recorded {recorded}")
+                    Assert.That(recorded.Length, Is.EqualTo(1), "The descendant recorded itself before its parent exited.")
+                    Assert.That(outcome.ExitedBeforeDeadline, Is.True, "The parent exited on its own.")
+                    Assert.That(outcome.DeadlineReached, Is.True, "The descendant held the output pipe past the deadline.")
+                    Assert.That(outcome.TerminatedDescendants, Is.EqualTo([ fst recorded.Head ]), "The harness ended the recorded descendant.")
+                    Assert.That(outcome.StreamsComplete, Is.True)
+                    Assert.That(outcome.Residue, Is.Empty)
+                    Assert.That(outcome.StdOut, Does.Contain("synthetic parent recorded its descendant and is exiting"))
+                    Assert.That(outcome.StdOut, Does.Contain("synthetic helper is holding its output"), "The descendant wrote to the inherited pipe.")
+                    Assert.That(outcome.Elapsed, Is.LessThan(deadline + cleanup))
+                    Assert.That(ContainedGraceServer.startTokenOf (fst recorded.Head), Is.Not.EqualTo(Some(snd recorded.Head)), "The descendant is gone.")
+            finally
+                ContainedHarnessHelpers.endRecorded (readRecorded ()))
