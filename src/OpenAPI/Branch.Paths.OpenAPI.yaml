@@ -566,7 +566,8 @@
       summary: Resolve a Connect materialization boundary.
       description: >-
         Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root
-        is selected by DirectoryVersionId, ReferenceId, or ReferenceType; Sha256Hash is accepted but not read.
+        is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the
+        latest Promotion and otherwise falls back to the branch base. Sha256Hash is accepted but not read.
       operationId: GetReferenceMaterializationBoundary
       requestBody:
         required: true

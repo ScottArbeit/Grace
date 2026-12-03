@@ -1267,7 +1267,7 @@ paths:
       tags:
         - Branches
       summary: Resolve a Connect materialization boundary.
-      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, ReferenceId, or ReferenceType; Sha256Hash is accepted but not read.
+      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the latest Promotion and otherwise falls back to the branch base. Sha256Hash is accepted but not read.
       operationId: GetReferenceMaterializationBoundary
       requestBody:
         required: true
@@ -7685,7 +7685,7 @@ components:
       format: uuid
       example: 33a4e36b-828f-4fae-9343-50b6560dc842
     GetReferenceMaterializationBoundaryParameters:
-      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, ReferenceId, or ReferenceType; the inherited Sha256Hash field is accepted for client compatibility but is not read.
+      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the latest Promotion and otherwise falls back to the branch base. The inherited Sha256Hash field is accepted for client compatibility but is not read.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
@@ -7920,6 +7920,14 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/getReferences
+    BranchLookupResponseProperties:
+      description: 'Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route''s bound parameter type, including fields its request schema does not list, under a "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings.'
+      type: object
+      additionalProperties:
+        type:
+          - string
+          - boolean
+          - 'null'
     BranchVersionReturnValue:
       description: Grace response envelope whose ReturnValue lists the DirectoryVersionId of the selected root directory version and every descendant directory version. The list is empty when no version matches.
       type: object
@@ -7933,9 +7941,7 @@ components:
         CorrelationId:
           $ref: '#/components/schemas/CorrelationId'
         Properties:
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/components/schemas/BranchLookupResponseProperties'
       required:
         - ReturnValue
         - EventTime
@@ -7948,6 +7954,9 @@ components:
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
+          parameter:Blake3Hash: 9a35d91b2f63
+          parameter:IncludeDeleted: false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
           Path: /branch/getVersion
     FileContentReference:
       description: Identifies whether a FileVersion refers to whole-file bytes or a FileManifest.
@@ -7989,8 +7998,8 @@ components:
         HashesValidated:
           type: boolean
           example: true
-    DirectoryVersionListReturnValue:
-      description: Grace response envelope whose ReturnValue contains directory version DTOs.
+    BranchContentsReturnValue:
+      description: Grace response envelope whose ReturnValue lists the selected root directory version and every descendant directory version. The list is empty when no version matches.
       type: object
       properties:
         ReturnValue:
@@ -8002,9 +8011,7 @@ components:
         CorrelationId:
           $ref: '#/components/schemas/CorrelationId'
         Properties:
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/components/schemas/BranchLookupResponseProperties'
       required:
         - ReturnValue
         - EventTime
@@ -8023,9 +8030,7 @@ components:
         CorrelationId:
           $ref: '#/components/schemas/CorrelationId'
         Properties:
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/components/schemas/BranchLookupResponseProperties'
       required:
         - ReturnValue
         - EventTime
@@ -8036,6 +8041,8 @@ components:
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
+          parameter:ForceRecompute: false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
           Path: /branch/getRecursiveSize
     DiffPopulateReturnValue:
       description: Grace response envelope returned when the diff actor is populated.
@@ -8179,6 +8186,27 @@ components:
       properties:
         ReturnValue:
           $ref: '#/components/schemas/DirectoryVersionApiDto'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
+    DirectoryVersionListReturnValue:
+      description: Grace response envelope whose ReturnValue contains directory version DTOs.
+      type: object
+      properties:
+        ReturnValue:
+          type: array
+          items:
+            $ref: '#/components/schemas/DirectoryVersionApiDto'
         EventTime:
           $ref: '#/components/schemas/Instant'
         CorrelationId:
@@ -9693,7 +9721,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/DirectoryVersionListReturnValue'
+            $ref: '#/components/schemas/BranchContentsReturnValue'
     BranchRecursiveSizeResponse:
       description: OK
       content:

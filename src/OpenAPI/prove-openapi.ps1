@@ -999,6 +999,188 @@ function Test-OpenApiBranchReferenceDiffDetails {
     }
 }
 
+# Reads one YAML mapping key (plain, single-quoted, or double-quoted; a list item's key counts two columns deeper).
+function Get-YamlKey {
+    param([string] $Line)
+
+    $match = [regex]::Match($Line, "^(?<indent> *)(?<dash>- )?(?:'(?<single>(?:[^']|'')*)'|""(?<double>[^""]*)""|(?<plain>[^\s'""#\-][^:]*?)):(?:\s|$)")
+    if (-not $match.Success) {
+        return $null
+    }
+
+    $name = if ($match.Groups['single'].Success) {
+        $match.Groups['single'].Value.Replace("''", "'")
+    }
+    elseif ($match.Groups['double'].Success) {
+        $match.Groups['double'].Value
+    }
+    else {
+        $match.Groups['plain'].Value
+    }
+
+    $indent = $match.Groups['indent'].Value.Length
+    if ($match.Groups['dash'].Success) {
+        $indent += 2
+    }
+
+    return [pscustomobject]@{ Name = $name; Indent = $indent }
+}
+
+# Returns the lines nested under the line at StartIndex.
+function Get-YamlChildLines {
+    param(
+        [string[]] $Lines,
+        [int] $StartIndex
+    )
+
+    $indent = Get-YamlIndentLength $Lines[$StartIndex]
+    $end = $Lines.Count
+    for ($i = $StartIndex + 1; $i -lt $Lines.Count; $i++) {
+        if (-not [string]::IsNullOrWhiteSpace($Lines[$i]) -and (Get-YamlIndentLength $Lines[$i]) -le $indent) {
+            $end = $i
+            break
+        }
+    }
+
+    if ($end -le $StartIndex + 1) {
+        return , @()
+    }
+
+    return , @($Lines[($StartIndex + 1)..($end - 1)])
+}
+
+# Resolves the top-level property names of a bundled schema body: own properties, allOf members, and a whole-schema $ref.
+function Get-BundledSchemaBodyPropertyNames {
+    param(
+        [string[]] $BundleLines,
+        [string[]] $Body,
+        [int] $BaseIndent,
+        [System.Collections.Generic.HashSet[string]] $Visited
+    )
+
+    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $Body.Count; $i++) {
+        $refMatch = [regex]::Match($Body[$i], "^(?<indent> *)(?<dash>- )?\`$ref: ['""]?#/components/schemas/(?<name>[^'""]+)['""]?\s*$")
+        if ($refMatch.Success) {
+            $isWholeSchemaRef = -not $refMatch.Groups['dash'].Success -and $refMatch.Groups['indent'].Value.Length -eq $BaseIndent
+            $isAllOfItemRef = $refMatch.Groups['dash'].Success -and $refMatch.Groups['indent'].Value.Length -eq $BaseIndent + 2
+            if ($isWholeSchemaRef -or $isAllOfItemRef) {
+                foreach ($name in (Get-BundledSchemaPropertyNames $BundleLines $refMatch.Groups['name'].Value $Visited)) {
+                    [void] $names.Add($name)
+                }
+            }
+
+            continue
+        }
+
+        $key = Get-YamlKey $Body[$i]
+        # Schema-level properties sit at the base indent; an allOf object item's properties sit two levels deeper.
+        if ($null -eq $key -or $key.Name -ne 'properties' -or ($key.Indent -ne $BaseIndent -and $key.Indent -ne $BaseIndent + 4)) {
+            continue
+        }
+
+        $nameIndent = $key.Indent + 2
+        for ($j = $i + 1; $j -lt $Body.Count; $j++) {
+            if ([string]::IsNullOrWhiteSpace($Body[$j])) {
+                continue
+            }
+
+            if ((Get-YamlIndentLength $Body[$j]) -lt $nameIndent) {
+                break
+            }
+
+            $propertyKey = Get-YamlKey $Body[$j]
+            if ($null -ne $propertyKey -and $propertyKey.Indent -eq $nameIndent -and -not $Body[$j].TrimStart().StartsWith('- ')) {
+                [void] $names.Add($propertyKey.Name)
+            }
+        }
+    }
+
+    return , $names
+}
+
+# Resolves the top-level property names of one bundled components.schemas entry.
+function Get-BundledSchemaPropertyNames {
+    param(
+        [string[]] $BundleLines,
+        [string] $SchemaName,
+        [System.Collections.Generic.HashSet[string]] $Visited
+    )
+
+    if ($null -eq $Visited) {
+        $Visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    }
+
+    if (-not $Visited.Add($SchemaName)) {
+        return , ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal))
+    }
+
+    $schemasStart = [Array]::IndexOf($BundleLines, '  schemas:')
+    for ($i = $schemasStart + 1; $i -lt $BundleLines.Count; $i++) {
+        if ($BundleLines[$i] -match '^  \S') {
+            break
+        }
+
+        $key = Get-YamlKey $BundleLines[$i]
+        if ($null -ne $key -and $key.Indent -eq 4 -and $key.Name -eq $SchemaName) {
+            return , (Get-BundledSchemaBodyPropertyNames $BundleLines (Get-YamlChildLines $BundleLines $i) 6 $Visited)
+        }
+    }
+
+    Add-Failure "Bundled Grace.OpenAPI.yaml is missing components.schemas.$SchemaName."
+    return , ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal))
+}
+
+# Lists each bundled path matching PathPattern with its operation count and the top-level JSON request properties it accepts.
+function Get-BundledPathRequestProperties {
+    param(
+        [string[]] $BundleLines,
+        [string] $PathPattern
+    )
+
+    $results = [System.Collections.Generic.List[object]]::new()
+    $pathsStart = [Array]::IndexOf($BundleLines, 'paths:')
+    for ($i = $pathsStart + 1; $i -lt $BundleLines.Count; $i++) {
+        if ($BundleLines[$i] -match '^\S') {
+            break
+        }
+
+        $key = Get-YamlKey $BundleLines[$i]
+        if ($null -eq $key -or $key.Indent -ne 2 -or $key.Name -notmatch $PathPattern) {
+            continue
+        }
+
+        $pathLines = Get-YamlChildLines $BundleLines $i
+        $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $operationCount = 0
+        for ($j = 0; $j -lt $pathLines.Count; $j++) {
+            $operationKey = Get-YamlKey $pathLines[$j]
+            if ($null -ne $operationKey -and $operationKey.Indent -eq 4 -and $operationKey.Name -match '^(get|put|post|delete|patch)$') {
+                $operationCount++
+            }
+
+            if ($pathLines[$j] -notmatch '^\s+requestBody:\s*$') {
+                continue
+            }
+
+            $requestLines = Get-YamlChildLines $pathLines $j
+            for ($k = 0; $k -lt $requestLines.Count; $k++) {
+                if ($requestLines[$k] -match '^\s+schema:\s*$') {
+                    $schemaLines = Get-YamlChildLines $requestLines $k
+                    $schemaIndent = (Get-YamlIndentLength $requestLines[$k]) + 2
+                    foreach ($name in (Get-BundledSchemaBodyPropertyNames $BundleLines $schemaLines $schemaIndent $null)) {
+                        [void] $names.Add($name)
+                    }
+                }
+            }
+        }
+
+        $results.Add([pscustomobject]@{ Path = $key.Name; OperationCount = $operationCount; Properties = $names })
+    }
+
+    return $results.ToArray()
+}
+
 # Issue #395: the branch version lookup routes that really read paired SHA-256/BLAKE3 locators are public, their
 # exported request schemas carry both hashes, ID-only routes gain no hash knobs, and CAS schemas gain no version locators.
 function Test-OpenApiBranchHashLookupContract {
@@ -1140,6 +1322,104 @@ function Test-OpenApiBranchHashLookupContract {
 
     if ($script:Failures.Count -eq $failureCountBefore) {
         Add-Pass 'Branch hash lookup routes export paired SHA-256/BLAKE3 locators; ID-only routes and CAS schemas gain none.'
+    }
+
+    Test-OpenApiBranchHashLookupBundleShapes $OpenApiRoot $Operations
+}
+
+# Issue #395: checks the exported request and response shapes that a generated client actually sees.
+function Test-OpenApiBranchHashLookupBundleShapes {
+    param(
+        [string] $OpenApiRoot,
+        [object[]] $Operations
+    )
+
+    $failureCountBefore = $script:Failures.Count
+    $bundleLines = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Grace.OpenAPI.yaml')
+
+    # ID-only routes: each operation keeps its ID-only request schema, and the resolved request carries the inherited
+    # SHA-256 field but no BLAKE3 locator, however the schema is composed.
+    $idOnlyOperations = @(
+        [pscustomobject]@{ OperationId = 'GetBranch'; Path = '/branch/get'; RequestSchema = 'GetBranchParameters' },
+        [pscustomobject]@{ OperationId = 'GetParentBranch'; Path = '/branch/getParentBranch'; RequestSchema = 'GetBranchParameters' },
+        [pscustomobject]@{ OperationId = 'GetBranchReference'; Path = '/branch/getReference'; RequestSchema = 'GetReferenceParameters' },
+        [pscustomobject]@{ OperationId = 'GetReferenceMaterializationBoundary'; Path = '/branch/getReferenceMaterializationBoundary'; RequestSchema = 'GetReferenceMaterializationBoundaryParameters' }
+    )
+
+    foreach ($expected in $idOnlyOperations) {
+        $operation = Get-RequiredOpenApiOperation $Operations 'Branch.Paths.OpenAPI.yaml' $expected.OperationId
+        Assert-OperationTextMatches `
+            $operation `
+            "(?s)requestBody:\s*.*?schema:\s*\`$ref:\s*'\./Branch\.Components\.OpenAPI\.yaml#/$($expected.RequestSchema)'" `
+            "ID-only operation '$($expected.OperationId)' must keep the '$($expected.RequestSchema)' request schema."
+
+        $bundled = @(Get-BundledPathRequestProperties $bundleLines "^$([regex]::Escape($expected.Path))$")
+        if ($bundled.Count -ne 1) {
+            Add-Failure "Bundled Grace.OpenAPI.yaml must export $($expected.Path) exactly once."
+            continue
+        }
+
+        if ($bundled[0].Properties.Contains('Blake3Hash')) {
+            Add-Failure "Bundled $($expected.Path) request must not accept a BLAKE3 locator its route does not read."
+        }
+
+        if (-not $bundled[0].Properties.Contains('Sha256Hash')) {
+            Add-Failure "Bundled $($expected.Path) request must keep its inherited Sha256Hash for client compatibility."
+        }
+    }
+
+    # Hash lookup routes: the resolved bundled request carries both locators.
+    foreach ($path in @('/branch/getVersion', '/branch/listContents', '/branch/getRecursiveSize')) {
+        $bundled = @(Get-BundledPathRequestProperties $bundleLines "^$([regex]::Escape($path))$")
+        if ($bundled.Count -ne 1 -or -not $bundled[0].Properties.Contains('Sha256Hash') -or -not $bundled[0].Properties.Contains('Blake3Hash')) {
+            Add-Failure "Bundled $path request must accept both Sha256Hash and Blake3Hash."
+        }
+    }
+
+    # Success responses: Grace echoes request parameters into Properties with their JSON types, so the published
+    # Properties values must allow strings, booleans, and null.
+    $branchComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Branch.Components.OpenAPI.yaml') -Raw
+    foreach ($returnValue in @('BranchVersionReturnValue', 'BranchContentsReturnValue', 'BranchRecursiveSizeReturnValue')) {
+        $block = Get-OpenApiNamedBlock $branchComponentsText $returnValue
+        if ($null -eq $block -or [string] $block.Text -notmatch "(?s)Properties:\s*\`$ref:\s*'#/BranchLookupResponseProperties'") {
+            Add-Failure "$returnValue must describe Properties with BranchLookupResponseProperties."
+        }
+    }
+
+    $propertiesBlock = Get-OpenApiNamedBlock $branchComponentsText 'BranchLookupResponseProperties'
+    if ($null -eq $propertiesBlock -or
+        [string] $propertiesBlock.Text -notmatch "(?m)^\s+additionalProperties:\s*$" -or
+        [string] $propertiesBlock.Text -notmatch "(?m)^\s+type:\s*\[string,\s*boolean,\s*'null'\]\s*$") {
+        Add-Failure "BranchLookupResponseProperties must allow string, boolean, and null values, which Grace's serializer emits."
+    }
+
+    Assert-TextContains `
+        $branchComponentsText `
+        "    BranchContentsResponse:`n      description: OK`n      content:`n        application/json:`n          schema:`n            `$ref: '#/BranchContentsReturnValue'" `
+        'BranchContentsResponse must use the branch-owned BranchContentsReturnValue, not the string-only Directory envelope.'
+
+    # CAS and Library requests: hash-named top-level request fields are exactly the existing content-hash payload
+    # fields. A new inline hash locator fails, and so does losing a content hash (SHA-256 regression).
+    $expectedCasHashFields = @{
+        '/storage/startManifestUploadSession' = @('FileContentHash')
+        '/libraries/content/prepare' = @('Blake3Hash', 'Sha256Hash')
+    }
+
+    $casPaths = @(Get-BundledPathRequestProperties $bundleLines '^/(storage|cache|libraries)/')
+    if ($casPaths.Count -ne 27) {
+        Add-Failure "Expected 27 Storage, Cache, and Library paths in the bundled export, found $($casPaths.Count)."
+    }
+
+    foreach ($casPath in $casPaths) {
+        $hashFields = @($casPath.Properties | Where-Object { $_ -match '(?i)sha256|blake3|hash' } | Sort-Object)
+        $expectedFields = @($expectedCasHashFields[$casPath.Path] | Where-Object { $_ } | Sort-Object)
+        if (($hashFields -join ',') -ne ($expectedFields -join ',')) {
+            Add-Failure "CAS request $($casPath.Path) must accept exactly the content-hash fields [$($expectedFields -join ', ')], found [$($hashFields -join ', ')]."
+        }
+    }
+
+    if ($script:Failures.Count -eq $failureCountBefore) {
+        Add-Pass 'Bundled ID-only, hash lookup, CAS request, and branch success response shapes match what the routes bind and emit.'
     }
 }
 

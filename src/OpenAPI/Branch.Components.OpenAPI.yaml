@@ -169,8 +169,9 @@
     GetReferenceMaterializationBoundaryParameters:
       description: >-
         Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by
-        DirectoryVersionId, ReferenceId, or ReferenceType; the inherited Sha256Hash field is accepted for client
-        compatibility but is not read.
+        DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the latest Promotion and
+        otherwise falls back to the branch base. The inherited Sha256Hash field is accepted for client compatibility but
+        is not read.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
@@ -1030,6 +1031,16 @@
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/annotate
+    BranchLookupResponseProperties:
+      description: >-
+        Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes
+        every field of the route's bound parameter type, including fields its request schema does not list, under a
+        "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or
+        parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId,
+        OrganizationId, RepositoryId, BranchId, and the request Path as strings.
+      type: object
+      additionalProperties:
+        type: [string, boolean, 'null']
     BranchVersionReturnValue:
       description: >-
         Grace response envelope whose ReturnValue lists the DirectoryVersionId of the selected root directory version
@@ -1045,9 +1056,7 @@
         CorrelationId:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
         Properties:
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/BranchLookupResponseProperties'
       required: [ReturnValue, EventTime, CorrelationId, Properties]
       example:
         ReturnValue:
@@ -1056,7 +1065,27 @@
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
+          'parameter:Blake3Hash': 9a35d91b2f63
+          'parameter:IncludeDeleted': false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
           Path: /branch/getVersion
+    BranchContentsReturnValue:
+      description: >-
+        Grace response envelope whose ReturnValue lists the selected root directory version and every descendant
+        directory version. The list is empty when no version matches.
+      type: object
+      properties:
+        ReturnValue:
+          type: array
+          items:
+            $ref: 'Directory.Components.OpenAPI.yaml#/DirectoryVersionApiDto'
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          $ref: '#/BranchLookupResponseProperties'
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
     BranchRecursiveSizeReturnValue:
       description: >-
         Grace response envelope whose ReturnValue is the recursive size in bytes of the selected directory version.
@@ -1072,15 +1101,15 @@
         CorrelationId:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
         Properties:
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/BranchLookupResponseProperties'
       required: [ReturnValue, EventTime, CorrelationId, Properties]
       example:
         ReturnValue: 4096
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
+          'parameter:ForceRecompute': false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
           Path: /branch/getRecursiveSize
     BranchCommandResponse:
       description: OK
@@ -1147,7 +1176,7 @@
       content:
         application/json:
           schema:
-            $ref: 'Directory.Components.OpenAPI.yaml#/DirectoryVersionListReturnValue'
+            $ref: '#/BranchContentsReturnValue'
     BranchRecursiveSizeResponse:
       description: OK
       content:

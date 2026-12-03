@@ -117,105 +117,270 @@ type OpenApiRouteCoverageTests() =
         | [||] -> Assert.Fail($"{Path.GetFileName artifactPath} must define {schemaName} under components.schemas.")
         | _ -> Assert.Fail($"{Path.GetFileName artifactPath} must define {schemaName} only once under components.schemas.")
 
-    /// Returns the lines of one bundled block that starts at an exact line and ends before the next line at its indent or less.
-    let bundledBlock (lines: string array) (startLine: string) =
-        let indent = startLine.Length - startLine.TrimStart().Length
+    /// Matches one YAML mapping key: plain, single-quoted, or double-quoted, optionally as a list item.
+    let yamlKeyRegex = Regex(@"^(?<indent> *)(?<dash>- )?(?:'(?<single>(?:[^']|'')*)'|""(?<double>[^""]*)""|(?<plain>[^\s'""#\-][^:]*?)):(?:\s|$)")
 
+    /// Matches a $ref to a bundled components.schemas entry, optionally as a list item.
+    let schemaRefRegex = Regex(@"^(?<indent> *)(?<dash>- )?\$ref: ['""]?#/components/schemas/(?<name>[^'""]+)['""]?\s*$")
+
+    /// Counts a line's leading spaces.
+    let indentOf (line: string) = line.Length - line.TrimStart(' ').Length
+
+    /// Reads a YAML mapping key and the column its value nests under; a list item's key counts two columns deeper.
+    let yamlKey (line: string) =
+        let matchItem = yamlKeyRegex.Match(line)
+
+        if not matchItem.Success then
+            None
+        else
+            let name =
+                if matchItem.Groups["single"].Success then
+                    matchItem
+                        .Groups[ "single" ]
+                        .Value.Replace("''", "'")
+                elif matchItem.Groups["double"].Success then
+                    matchItem.Groups["double"].Value
+                else
+                    matchItem.Groups["plain"].Value
+
+            let dashWidth = if matchItem.Groups["dash"].Success then 2 else 0
+
+            Some(
+                name,
+                matchItem.Groups["indent"].Value.Length
+                + dashWidth
+            )
+
+    /// Returns the lines nested under the line at index.
+    let childLines (lines: string array) index =
+        let indent = indentOf lines[index]
+
+        let bodyEnd =
+            seq { index + 1 .. lines.Length - 1 }
+            |> Seq.tryFind (fun i ->
+                not (String.IsNullOrWhiteSpace lines[i])
+                && indentOf lines[i] <= indent)
+            |> Option.defaultValue lines.Length
+
+        lines[index + 1 .. bodyEnd - 1]
+
+    /// Returns the body of one bundled components.<section> entry, such as a schema or a response.
+    let bundledComponent (lines: string array) (section: string) (name: string) =
         match lines
-              |> Array.tryFindIndex (fun line -> String.Equals(line, startLine, StringComparison.Ordinal))
+              |> Array.tryFindIndex (fun line -> line = $"  {section}:")
             with
         | None -> None
-        | Some startIndex ->
-            let bodyEnd =
-                lines
+        | Some sectionIndex ->
+            seq { sectionIndex + 1 .. lines.Length - 1 }
+            |> Seq.takeWhile (fun i ->
+                String.IsNullOrWhiteSpace lines[i]
+                || indentOf lines[i] > 2)
+            |> Seq.tryFind (fun i -> yamlKey lines[i] = Some(name, 4))
+            |> Option.map (childLines lines)
+
+    /// Resolves the top-level property names a schema body exposes: own properties, allOf members, and a whole-schema $ref.
+    let rec schemaBodyPropertyNames (lines: string array) (body: string array) (baseIndent: int) (visited: Set<string>) : Set<string> =
+        let inherited =
+            body
+            |> Array.choose (fun line ->
+                let matchItem = schemaRefRegex.Match(line)
+                let refIndent = matchItem.Groups["indent"].Value.Length
+                let isListItem = matchItem.Groups["dash"].Success
+
+                if matchItem.Success
+                   && ((not isListItem && refIndent = baseIndent)
+                       || (isListItem && refIndent = baseIndent + 2)) then
+                    Some matchItem.Groups["name"].Value
+                else
+                    None)
+            |> Array.map (fun name -> bundledSchemaPropertyNamesFrom lines name visited)
+            |> Set.unionMany
+
+        // Schema-level properties sit at the base indent; an allOf object item's properties sit two levels deeper.
+        let own =
+            body
+            |> Array.indexed
+            |> Array.filter (fun (_, line) ->
+                yamlKey line = Some("properties", baseIndent)
+                || yamlKey line = Some("properties", baseIndent + 4))
+            |> Array.collect (fun (index, line) ->
+                let nameIndent = snd (yamlKey line).Value + 2
+
+                body[index + 1 ..]
+                |> Array.takeWhile (fun child ->
+                    String.IsNullOrWhiteSpace child
+                    || indentOf child >= nameIndent)
+                |> Array.choose (fun child ->
+                    match yamlKey child with
+                    | Some (name, indent) when
+                        indent = nameIndent
+                        && not (child.TrimStart().StartsWith("- "))
+                        ->
+                        Some name
+                    | _ -> None))
+            |> Set.ofArray
+
+        Set.union inherited own
+
+    /// Resolves the top-level property names of one bundled components.schemas entry.
+    and bundledSchemaPropertyNamesFrom (lines: string array) (schemaName: string) (visited: Set<string>) =
+        if visited.Contains schemaName then
+            Set.empty
+        else
+            match bundledComponent lines "schemas" schemaName with
+            | None -> invalidOp $"Bundled OpenAPI is missing components.schemas.{schemaName}."
+            | Some body -> schemaBodyPropertyNames lines body 6 (visited.Add schemaName)
+
+    /// Resolves the top-level JSON request properties a bundled path accepts, including inline request schemas.
+    let bundledPathRequestPropertyNames (lines: string array) (path: string) =
+        lines
+        |> Array.tryFindIndex (fun line -> yamlKey line = Some(path, 2))
+        |> Option.map (fun pathIndex ->
+            let pathLines = childLines lines pathIndex
+
+            pathLines
+            |> Array.indexed
+            |> Array.filter (fun (_, line) -> line.Trim() = "requestBody:")
+            |> Array.collect (fun (requestIndex, _) ->
+                let requestLines = childLines pathLines requestIndex
+
+                requestLines
                 |> Array.indexed
-                |> Array.skip (startIndex + 1)
-                |> Array.tryFind (fun (_, line) ->
-                    not (String.IsNullOrWhiteSpace line)
-                    && line.Length - line.TrimStart().Length <= indent)
-                |> Option.map fst
-                |> Option.defaultValue lines.Length
-
-            Some lines[startIndex + 1 .. bodyEnd - 1]
-
-    /// Resolves the request property names a bundled components.schemas entry exposes, following its allOf chain.
-    let rec bundledSchemaPropertyNames (lines: string array) (schemaName: string) : Set<string> =
-        match bundledBlock lines $"    {schemaName}:" with
-        | None -> invalidOp $"Bundled OpenAPI is missing components.schemas.{schemaName}."
-        | Some block ->
-            let allOfRefRegex = Regex(@"^        - \$ref: '#/components/schemas/(?<name>[A-Za-z0-9]+)'\s*$")
-            let propertyNameRegex = Regex(@"^(?<indent>\s+)(?<name>[A-Za-z0-9]+):")
-
-            let inherited =
-                block
-                |> Array.choose (fun line ->
-                    let matchItem = allOfRefRegex.Match(line)
-                    if matchItem.Success then Some matchItem.Groups["name"].Value else None)
-                |> Array.map (bundledSchemaPropertyNames lines)
-                |> Set.unionMany
-
-            // Own properties sit under a schema-level "properties:" (indent 6) or an allOf object item's (indent 10).
-            let own =
-                block
-                |> Array.indexed
-                |> Array.filter (fun (_, line) ->
-                    line = "      properties:"
-                    || line = "          properties:")
-                |> Array.collect (fun (index, propertiesLine) ->
-                    let nameIndent =
-                        propertiesLine.Length
-                        - propertiesLine.TrimStart().Length
-                        + 2
-
-                    block[index + 1 ..]
-                    |> Array.takeWhile (fun line ->
-                        String.IsNullOrWhiteSpace line
-                        || line.Length - line.TrimStart().Length
-                           >= nameIndent)
-                    |> Array.choose (fun line ->
-                        let matchItem = propertyNameRegex.Match(line)
-
-                        if matchItem.Success
-                           && matchItem.Groups["indent"].Value.Length = nameIndent then
-                            Some matchItem.Groups["name"].Value
-                        else
-                            None))
-                |> Set.ofArray
-
-            Set.union inherited own
+                |> Array.filter (fun (_, line) -> line.Trim() = "schema:")
+                |> Array.map (fun (schemaIndex, schemaLine) ->
+                    schemaBodyPropertyNames lines (childLines requestLines schemaIndex) (indentOf schemaLine + 2) Set.empty))
+            |> Set.unionMany)
 
     /// Returns the bundled text a schema declares for one of its own properties, or None when it declares none.
     let bundledOwnPropertyText (lines: string array) (schemaName: string) (propertyName: string) =
-        bundledBlock lines $"    {schemaName}:"
+        bundledComponent lines "schemas" schemaName
         |> Option.bind (fun block ->
             block
             |> Array.tryFindIndex (fun line ->
-                line = $"        {propertyName}:"
-                || line = $"            {propertyName}:")
+                yamlKey line = Some(propertyName, 8)
+                || yamlKey line = Some(propertyName, 12))
             |> Option.map (fun index ->
-                let indent =
-                    block[index].Length
-                    - block[index].TrimStart().Length
-
-                block[index + 1 ..]
-                |> Array.takeWhile (fun line ->
-                    String.IsNullOrWhiteSpace line
-                    || line.Length - line.TrimStart().Length > indent)
+                childLines block index
                 |> String.concat " "
                 |> fun text -> Regex.Replace(text, @"\s+", " ")))
 
+    /// Reads the JSON types a schema body allows: its own "type" (scalar, flow list, or block list) or a whole-schema $ref's.
+    let rec schemaBodyTypes (lines: string array) (body: string array) (baseIndent: int) : Set<string> =
+        let typeIndex =
+            body
+            |> Array.tryFindIndex (fun line -> yamlKey line = Some("type", baseIndent))
+
+        match typeIndex with
+        | Some index ->
+            let inlineValue =
+                body[index]
+                    .Trim()
+                    .Substring("type:".Length)
+                    .Trim()
+
+            let values =
+                if inlineValue = String.Empty then
+                    childLines body index
+                    |> Array.map (fun line -> line.Trim().TrimStart('-').Trim())
+                else
+                    inlineValue.Trim('[', ']').Split(',')
+
+            values
+            |> Array.map (fun value -> value.Trim().Trim('\'', '"'))
+            |> Set.ofArray
+        | None ->
+            body
+            |> Array.tryPick (fun line ->
+                let matchItem = schemaRefRegex.Match(line)
+
+                if matchItem.Success
+                   && not matchItem.Groups["dash"].Success
+                   && matchItem.Groups["indent"].Value.Length = baseIndent then
+                    bundledComponent lines "schemas" matchItem.Groups["name"].Value
+                    |> Option.map (fun schemaBody -> schemaBodyTypes lines schemaBody 6)
+                else
+                    None)
+            |> Option.defaultValue Set.empty
+
+    /// Returns the body and value indent of one property or keyword nested directly in a body.
+    let childKeyBody (body: string array) (key: string) (keyIndent: int) =
+        body
+        |> Array.tryFindIndex (fun line -> yamlKey line = Some(key, keyIndent))
+        |> Option.map (fun index -> childLines body index, keyIndent + 2)
+
+    /// Follows a whole-schema $ref, returning the referenced schema's body and indent, or the body itself when it has none.
+    let resolveSchemaBody (lines: string array) (body: string array) (baseIndent: int) =
+        body
+        |> Array.tryPick (fun line ->
+            let matchItem = schemaRefRegex.Match(line)
+
+            if matchItem.Success
+               && not matchItem.Groups["dash"].Success
+               && matchItem.Groups["indent"].Value.Length = baseIndent then
+                bundledComponent lines "schemas" matchItem.Groups["name"].Value
+                |> Option.map (fun schemaBody -> schemaBody, 6)
+            else
+                None)
+        |> Option.defaultValue (body, baseIndent)
+
+    /// Reads the components.schemas name of a bundled path's 200 response body.
+    let bundledSuccessResponseSchemaName (lines: string array) (path: string) =
+        let responseRefRegex = Regex(@"\$ref: ['""]?#/components/responses/(?<name>[^'""]+)['""]?\s*$")
+
+        lines
+        |> Array.tryFindIndex (fun line -> yamlKey line = Some(path, 2))
+        |> Option.bind (fun pathIndex ->
+            childLines lines pathIndex
+            |> Array.skipWhile (fun line -> line.Trim() <> "'200':")
+            |> Array.tryPick (fun line ->
+                let matchItem = responseRefRegex.Match(line)
+                if matchItem.Success then Some matchItem.Groups["name"].Value else None))
+        |> Option.bind (bundledComponent lines "responses")
+        |> Option.bind (
+            Array.tryPick (fun line ->
+                let matchItem = schemaRefRegex.Match(line)
+                if matchItem.Success then Some matchItem.Groups["name"].Value else None)
+        )
+
+    /// Says whether one JSON value is allowed by a set of JSON Schema type names.
+    let jsonValueConforms (types: Set<string>) (element: JsonElement) =
+        match element.ValueKind with
+        | JsonValueKind.String -> types.Contains "string"
+        | JsonValueKind.True
+        | JsonValueKind.False -> types.Contains "boolean"
+        | JsonValueKind.Null -> types.Contains "null"
+        | JsonValueKind.Number ->
+            types.Contains "number"
+            || (types.Contains "integer"
+                && fst (element.TryGetInt64()))
+        | JsonValueKind.Array -> types.Contains "array"
+        | JsonValueKind.Object -> types.Contains "object"
+        | _ -> false
+
+    /// Builds the success envelope Branch.Server.fs processQuery returns for a branch query, using Grace's own types,
+    /// parameter echo, and serializer options.
+    let serializeBranchQueryEnvelope (path: string) (parameters: 'Parameters) (returnValue: 'Result) =
+        let envelope =
+            (Grace.Types.Common.GraceReturnValue.Create returnValue "fixture-395")
+                .enhance(Utilities.getParametersAsDictionary parameters)
+                .enhance("OwnerId", Guid.Parse("9dd5f81f-dc43-4839-9173-85d09394f30f"))
+                .enhance("OrganizationId", Guid.Parse("e35d64a9-b990-44f5-bf02-32ad7d15630c"))
+                .enhance("RepositoryId", Guid.Parse("ab6f35ef-6e01-440b-8f9b-c343a5272095"))
+                .enhance("BranchId", Guid.Parse("de7bf47d-23ae-4599-af68-68a317ea390d"))
+                .enhance ("Path", path)
+
+        JsonSerializer.Serialize(envelope, Constants.JsonSerializerOptions)
+
     /// Reads the components.schemas name of the JSON request body a bundled path operation declares.
     let bundledRequestSchemaName (lines: string array) (path: string) =
-        match bundledBlock lines $"  {path}:" with
-        | None -> None
-        | Some block ->
-            let requestRefRegex = Regex(@"^\s+\$ref: '#/components/schemas/(?<name>[A-Za-z0-9]+)'\s*$")
-
-            block
+        lines
+        |> Array.tryFindIndex (fun line -> yamlKey line = Some(path, 2))
+        |> Option.bind (fun pathIndex ->
+            childLines lines pathIndex
             |> Array.skipWhile (fun line -> line.Trim() <> "requestBody:")
             |> Array.tryPick (fun line ->
-                let matchItem = requestRefRegex.Match(line)
-                if matchItem.Success then Some matchItem.Groups["name"].Value else None)
+                let matchItem = schemaRefRegex.Match(line)
+                if matchItem.Success then Some matchItem.Groups["name"].Value else None))
 
     /// Maps each /branch route to the Grace.Shared parameter type Startup.Server.fs binds as its request metadata.
     let startupBranchRequestTypes () =
@@ -466,11 +631,10 @@ type OpenApiRouteCoverageTests() =
                     |> Seq.map (fun field -> $"{field.Key}: {field.Value}")
                     |> String.concat "; "
 
-                match bundledRequestSchemaName lines path with
-                | None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
-                | Some schemaName ->
-                    let exported = bundledSchemaPropertyNames lines schemaName
-
+                match bundledRequestSchemaName lines path, bundledPathRequestPropertyNames lines path with
+                | None, _
+                | _, None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
+                | Some schemaName, Some exported ->
                     for locator in
                         [
                             "Sha256Hash"
@@ -491,18 +655,11 @@ type OpenApiRouteCoverageTests() =
                         |> Map.keys
                         |> Set.ofSeq
 
-                    let legacy =
-                        lookupRoute.ExportedLegacyUnreadFields
-                        |> Map.keys
-                        |> Set.ofSeq
-
                     Assert.That(
                         bound - exported,
                         Is.EquivalentTo(omitted),
                         $"{artifact} {schemaName} must export every field POST {path} binds except the deliberately omitted unread fields ({describe lookupRoute.OmittedUnreadFields})."
                     )
-
-                    Assert.That(Set.intersect omitted legacy, Is.Empty, $"POST {path} cannot both omit and keep the same unread field.")
 
                     for KeyValue (field, reason) in lookupRoute.ExportedLegacyUnreadFields do
                         Assert.That(bound, Does.Contain(field), $"POST {path} must still bind legacy field {field} ({reason}).")
@@ -533,18 +690,18 @@ type OpenApiRouteCoverageTests() =
             for path in
                 [
                     "/branch/get"
+                    "/branch/getParentBranch"
                     "/branch/getReference"
                     "/branch/getReferenceMaterializationBoundary"
                 ] do
-                match bundledRequestSchemaName lines path with
-                | None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
-                | Some schemaName ->
-                    let exported = bundledSchemaPropertyNames lines schemaName
-
+                match bundledRequestSchemaName lines path, bundledPathRequestPropertyNames lines path with
+                | None, _
+                | _, None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
+                | Some schemaName, Some exported ->
                     Assert.That(exported, Does.Contain("Sha256Hash"), $"{artifact} {schemaName} must keep its inherited Sha256Hash for client compatibility.")
 
                     let schemaText =
-                        bundledBlock lines $"    {schemaName}:"
+                        bundledComponent lines "schemas" schemaName
                         |> Option.map (fun block -> Regex.Replace(String.concat " " block, @"\s+", " "))
                         |> Option.defaultValue String.Empty
 
@@ -557,6 +714,146 @@ type OpenApiRouteCoverageTests() =
                     )
 
                     Assert.That(boundPropertyNames boundTypes[path], Does.Not.Contain("Blake3Hash"), $"POST {path} must not bind a BLAKE3 locator.")
+
+    /// Verifies that the exported 200 response of each hash lookup route accepts the envelope Grace serializes for it,
+    /// including the boolean and null parameter echoes in Properties and the numeric recursive size.
+    [<Test>]
+    member _.BranchHashLookupSuccessResponsesAcceptWhatGraceSerializes() =
+        let branchId = "de7bf47d-23ae-4599-af68-68a317ea390d"
+
+        let versionParameters =
+            Grace.Shared.Parameters.Branch.GetBranchVersionParameters(
+                BranchId = branchId,
+                Sha256Hash = "805331a98813",
+                Blake3Hash = "9a35d91b2f63",
+                IncludeDeleted = false,
+                Principal = null
+            )
+
+        let contentsParameters = Grace.Shared.Parameters.Branch.ListContentsParameters(BranchId = branchId, Blake3Hash = "9a35d91b2f63", ForceRecompute = true)
+
+        let sizeParameters = Grace.Shared.Parameters.Branch.ListContentsParameters(BranchId = branchId, Sha256Hash = "805331a98813")
+
+        let envelopes =
+            [
+                "/branch/getVersion",
+                serializeBranchQueryEnvelope
+                    "/branch/getVersion"
+                    versionParameters
+                    (Collections.Generic.List<Guid>(
+                        [
+                            Guid.Parse("1686fe2c-954c-4f7d-b630-8db88ffc5982")
+                        ]
+                    ))
+                "/branch/listContents",
+                serializeBranchQueryEnvelope
+                    "/branch/listContents"
+                    contentsParameters
+                    [|
+                        Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
+                    |]
+                "/branch/getRecursiveSize", serializeBranchQueryEnvelope "/branch/getRecursiveSize" sizeParameters 4096L
+            ]
+
+        for artifactPath in
+            [
+                openApiBundlePath
+                openApiProjectionPath
+            ] do
+            let lines = File.ReadAllLines(artifactPath)
+            let artifact = Path.GetFileName artifactPath
+
+            for path, json in envelopes do
+                match
+                    bundledSuccessResponseSchemaName lines path
+                    |> Option.bind (bundledComponent lines "schemas")
+                    with
+                | None -> Assert.Fail($"{artifact} must declare a 200 response schema for POST {path}.")
+                | Some schemaBody ->
+                    use document = JsonDocument.Parse(json)
+                    let root = document.RootElement
+                    let propertiesBody, fieldIndent = (childKeyBody schemaBody "properties" 6).Value
+
+                    for field in
+                        [
+                            "ReturnValue"
+                            "EventTime"
+                            "CorrelationId"
+                            "Properties"
+                        ] do
+                        match childKeyBody propertiesBody field fieldIndent with
+                        | None -> Assert.Fail($"{artifact} 200 response for POST {path} must declare {field}.")
+                        | Some (fieldBody, valueIndent) ->
+                            let value = root.GetProperty(field)
+                            let types = schemaBodyTypes lines fieldBody valueIndent
+
+                            Assert.That(
+                                jsonValueConforms types value,
+                                Is.True,
+                                $"{artifact} POST {path} {field} is {value.ValueKind}; the schema allows {types}."
+                            )
+
+                            if value.ValueKind = JsonValueKind.Array then
+                                let itemsBody, itemsIndent = (childKeyBody fieldBody "items" valueIndent).Value
+                                let itemTypes = schemaBodyTypes lines itemsBody itemsIndent
+
+                                for item in value.EnumerateArray() do
+                                    Assert.That(
+                                        jsonValueConforms itemTypes item,
+                                        Is.True,
+                                        $"{artifact} POST {path} {field} item is {item.ValueKind}; the schema allows {itemTypes}."
+                                    )
+
+                            if field = "Properties" then
+                                let resolvedBody, resolvedIndent = resolveSchemaBody lines fieldBody valueIndent
+
+                                match childKeyBody resolvedBody "additionalProperties" resolvedIndent with
+                                | None -> Assert.Fail($"{artifact} POST {path} Properties must declare its value types.")
+                                | Some (valuesBody, valuesIndent) ->
+                                    let valueTypes = schemaBodyTypes lines valuesBody valuesIndent
+
+                                    for property in value.EnumerateObject() do
+                                        Assert.That(
+                                            jsonValueConforms valueTypes property.Value,
+                                            Is.True,
+                                            $"{artifact} POST {path} Properties.{property.Name} is {property.Value.ValueKind}; the schema allows {valueTypes}."
+                                        )
+
+                                Assert.That(
+                                    value.EnumerateObject()
+                                    |> Seq.exists (fun property ->
+                                        property.Value.ValueKind = JsonValueKind.True
+                                        || property.Value.ValueKind = JsonValueKind.False),
+                                    Is.True,
+                                    $"POST {path} must echo at least one boolean parameter, or this check proves nothing."
+                                )
+
+            use recursiveSize = JsonDocument.Parse(snd envelopes[2])
+
+            Assert.That(
+                recursiveSize
+                    .RootElement
+                    .GetProperty(
+                        "ReturnValue"
+                    )
+                    .ValueKind,
+                Is.EqualTo(JsonValueKind.Number)
+            )
+
+            use version = JsonDocument.Parse(snd envelopes[0])
+
+            Assert.That(
+                version
+                    .RootElement
+                    .GetProperty(
+                        "Properties"
+                    )
+                    .GetProperty(
+                    "parameter:Principal"
+                )
+                    .ValueKind,
+                Is.EqualTo(JsonValueKind.Null)
+            )
 
     /// Verifies that OpenAPI info version matches current api contract version.
     [<Test>]
