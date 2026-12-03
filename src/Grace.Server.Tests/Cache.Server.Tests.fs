@@ -592,6 +592,10 @@ type CacheServerIntegrationTests() =
                 let rootDirectoryId = promoted.LatestPromotion.DirectoryId
                 Assert.That(rootDirectoryId, Is.EqualTo(branchEnvelope.ReturnValue.LatestSave.DirectoryId))
 
+                // Every connect selects this Save, whose root is the promoted root. A default connect on `main` has no
+                // ordered boundary until #1191 is fixed; this test doesn't fix or claim to fix default connect.
+                let savedReferenceId = string branchEnvelope.ReturnValue.LatestSave.ReferenceId
+
                 // Server builds the root ZIP before anything is measured, so no mode's numbers include building it.
                 let zipParameters = Parameters.DirectoryVersion.GetZipFileParameters()
                 zipParameters.OwnerId <- ownerId
@@ -659,6 +663,8 @@ type CacheServerIntegrationTests() =
                                     string repositoryId
                                     "--server-address"
                                     cliServer.Authority
+                                    "--reference-id"
+                                    savedReferenceId
                                 |]
                                 cacheArguments
 
