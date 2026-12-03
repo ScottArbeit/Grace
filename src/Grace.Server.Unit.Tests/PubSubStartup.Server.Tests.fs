@@ -82,6 +82,37 @@ type PubSubStartupTests() =
             Assert.That(shown.Contains(syntheticMarker), Is.False, $"Case {index} shows the marker.")
             Assert.That(shown, Is.EqualTo(expected), $"Case {index}.")
 
+    /// The summary's fixed namespace text for connection-string authentication.
+    let namespaceNotShown = "<not shown for connection-string authentication>"
+
+    /// The namespace text the summary shows for settings returned by the startup step: the host for managed identity,
+    /// or the fixed text for connection-string authentication. The process decides the mode once, when Grace's Azure
+    /// environment is first read, so these tests expect whichever mode the step returned.
+    let expectedNamespace (serviceBus: AzureServiceBusPubSubSettings) (host: string) = if serviceBus.UseManagedIdentity then host else namespaceNotShown
+
+    /// Describes Service Bus settings with Grace's pub-sub summary.
+    let describeServiceBus (serviceBus: AzureServiceBusPubSubSettings) =
+        ApplicationContext.describePubSubSettings { System = GracePubSubSystem.AzureServiceBus; AzureServiceBus = Some serviceBus }
+
+    /// Runs a description and returns its text, or the exception's type name only, so a test can assert that nothing
+    /// threw without ever printing an exception message or the value that caused it.
+    let attempt (describe: unit -> string) =
+        try
+            Ok(describe ())
+        with
+        | error -> Error(error.GetType().Name)
+
+    /// Hosts that parse as a URI but that the IDN mapping rejects when the host is read, each carrying the marker:
+    /// U+FF20 FULLWIDTH COMMERCIAL AT, U+FE6B SMALL COMMERCIAL AT, U+FF0F FULLWIDTH SOLIDUS, and U+2100 ACCOUNT OF.
+    let idnRejectedNamespaces =
+        [
+            $"grace1199＠{syntheticMarker}.servicebus.windows.net"
+            $"{syntheticMarker}＠127.0.0.1:5672"
+            $"grace1199﹫{syntheticMarker}.servicebus.windows.net"
+            $"grace1199／{syntheticMarker}.servicebus.windows.net"
+            $"grace1199℀{syntheticMarker}.servicebus.windows.net"
+        ]
+
     /// Verifies the pub-sub startup step, with DebugLocal Service Bus settings, writes a summary of the operational
     /// fields and never the connection string, while the settings it returns for clients keep it unchanged.
     [<Test>]
@@ -109,17 +140,20 @@ type PubSubStartupTests() =
                 Assert.That(output.Contains(syntheticMarker), Is.False, "The startup step wrote the marker.")
                 Assert.That(output.Contains("SharedAccessKey"), Is.False, "The startup step wrote a connection-string key.")
 
+                let shownNamespace = expectedNamespace serviceBus "grace-1199-synthetic.servicebus.windows.net"
+
                 Assert.That(
                     output,
                     Does.Contain(
-                        $"Grace pub-sub: provider AzureServiceBus; namespace grace-1199-synthetic.servicebus.windows.net; topic graceeventstream; subscription grace-server; authentication {authentication}."
+                        $"Grace pub-sub: provider AzureServiceBus; namespace {shownNamespace}; topic graceeventstream; subscription grace-server; authentication {authentication}."
                     )
                 )
 
                 Assert.That(serviceBus.ConnectionString, Is.EqualTo(syntheticConnectionString))
                 Assert.That(serviceBus.FullyQualifiedNamespace, Is.EqualTo("grace-1199-synthetic.servicebus.windows.net")))
 
-    /// Verifies the startup summary names each operational field and the authentication mode, and nothing else.
+    /// Verifies the startup summary names each operational field and the authentication mode, and nothing else. The
+    /// namespace shows its host for managed identity and fixed text for connection-string authentication.
     [<Test>]
     member _.StartupSummaryListsOnlyOperationalFields() =
         let serviceBus =
@@ -131,20 +165,23 @@ type PubSubStartupTests() =
                 UseManagedIdentity = false
             }
 
-        let describe serviceBus = ApplicationContext.describePubSubSettings { System = GracePubSubSystem.AzureServiceBus; AzureServiceBus = Some serviceBus }
-
         // Checked first, so a failing equality below never prints the synthetic connection string.
-        Assert.That((describe serviceBus).Contains(syntheticMarker), Is.False, "The summary shows the marker.")
+        Assert.That(
+            (describeServiceBus serviceBus)
+                .Contains(syntheticMarker),
+            Is.False,
+            "The summary shows the marker."
+        )
 
         Assert.That(
-            describe serviceBus,
+            describeServiceBus serviceBus,
             Is.EqualTo(
-                "Grace pub-sub: provider AzureServiceBus; namespace grace-1199-synthetic.servicebus.windows.net; topic graceeventstream; subscription grace-server; authentication connection string."
+                $"Grace pub-sub: provider AzureServiceBus; namespace {namespaceNotShown}; topic graceeventstream; subscription grace-server; authentication connection string."
             )
         )
 
         Assert.That(
-            describe { serviceBus with ConnectionString = String.Empty; UseManagedIdentity = true },
+            describeServiceBus { serviceBus with ConnectionString = String.Empty; UseManagedIdentity = true },
             Is.EqualTo(
                 "Grace pub-sub: provider AzureServiceBus; namespace grace-1199-synthetic.servicebus.windows.net; topic graceeventstream; subscription grace-server; authentication managed identity."
             )
@@ -291,9 +328,11 @@ type PubSubStartupTests() =
                     else
                         "connection string"
 
+                let shownNamespace = expectedNamespace serviceBus "grace-1199-synthetic.servicebus.windows.net"
+
                 Assert.That(
                     output.Contains(
-                        $"Grace pub-sub: provider AzureServiceBus; namespace grace-1199-synthetic.servicebus.windows.net; topic <not a valid topic name>; subscription <not a valid subscription name>; authentication {authentication}."
+                        $"Grace pub-sub: provider AzureServiceBus; namespace {shownNamespace}; topic <not a valid topic name>; subscription <not a valid subscription name>; authentication {authentication}."
                     ),
                     Is.True,
                     "The startup step wrote the projected summary."
@@ -303,6 +342,164 @@ type PubSubStartupTests() =
                 Assert.That(serviceBus.FullyQualifiedNamespace = rawNamespace, Is.True, "The namespace setting changed.")
                 Assert.That(serviceBus.TopicName = topic, Is.True, "The topic setting changed.")
                 Assert.That(serviceBus.SubscriptionName = subscription, Is.True, "The subscription setting changed."))
+
+    /// Verifies a namespace that parses as a URI but whose host the IDN mapping rejects when it is read shows the fixed
+    /// placeholder without throwing, on its own and in the managed-identity summary, and that the connection-string
+    /// summary never reads it.
+    [<Test>]
+    member _.StartupSummaryShowsThePlaceholderForAHostTheIdnMappingRejectsWithoutThrowing() =
+        let hidden = "<not a host name>"
+
+        for index, value in List.indexed idnRejectedNamespaces do
+            let serviceBus =
+                {
+                    ConnectionString = $"Endpoint=sb://{value}/;SharedAccessKeyName={syntheticMarker}-NAME;SharedAccessKey={syntheticMarker}-KEY"
+                    FullyQualifiedNamespace = value
+                    TopicName = "graceeventstream"
+                    SubscriptionName = "grace-server"
+                    UseManagedIdentity = false
+                }
+
+            let cases =
+                [
+                    "namespace", (fun () -> ApplicationContext.describeServiceBusNamespace value), hidden
+                    "managed identity",
+                    (fun () -> describeServiceBus { serviceBus with ConnectionString = String.Empty; UseManagedIdentity = true }),
+                    $"Grace pub-sub: provider AzureServiceBus; namespace {hidden}; topic graceeventstream; subscription grace-server; authentication managed identity."
+                    "connection string",
+                    (fun () -> describeServiceBus serviceBus),
+                    $"Grace pub-sub: provider AzureServiceBus; namespace {namespaceNotShown}; topic graceeventstream; subscription grace-server; authentication connection string."
+                ]
+
+            for name, describe, expected in cases do
+                match attempt describe with
+                | Error errorType -> Assert.Fail($"Case {index}, {name}: the description threw {errorType}.")
+                | Ok shown ->
+                    Assert.That(shown.Contains(syntheticMarker), Is.False, $"Case {index}, {name}: the description shows the marker.")
+                    Assert.That(shown, Is.EqualTo(expected), $"Case {index}, {name}.")
+
+    /// Verifies the connection-string summary shows the same fixed namespace text whatever the connection string holds,
+    /// including the duplicate, reordered, differently cased, padded, and malformed Endpoint segments the Azure SDK
+    /// resolves or rejects, while the namespace setting carries a DNS name with the marker that a projection would show.
+    [<Test>]
+    member _.ConnectionStringSummaryShowsNoNamespaceWhateverTheConnectionStringHolds() =
+        let m = syntheticMarker
+        let firstHost = $"{m}-first.servicebus.windows.net"
+        let safeHost = "grace-1199-synthetic.servicebus.windows.net"
+        let keys = $"SharedAccessKeyName={m}-NAME;SharedAccessKey={m}-KEY"
+
+        let connectionStrings =
+            [
+                $"Endpoint=sb://{firstHost}/;Endpoint=sb://{safeHost}/;{keys}"
+                $"Endpoint=sb://{safeHost}/;Endpoint=sb://{firstHost}/;{keys}"
+                $"Endpoint=sb://{firstHost}/;{keys};Endpoint=sb://{safeHost}/"
+                $"endpoint=sb://{firstHost}/;ENDPOINT=sb://{safeHost}/;{keys}"
+                $" Endpoint = sb://{firstHost}/ ;Endpoint=sb://{safeHost}/;{keys}"
+                $"Endpoint=sb://{firstHost}/;Endpoint=;{keys}"
+                $"Endpoint=sb://{firstHost}/;Endpoint=sb://{m}\t.example/;{keys}"
+                $"Endpoint=sb://grace1199＠{m}.servicebus.windows.net/;{keys}"
+                $"Endpoint=sb://grace1199:{m}-PASS@{safeHost}/{m}-PATH?{m}-QUERY=1;{keys}"
+                $"Endpoint=sb://{safeHost}/;EntityPath={m}-ENTITY;{keys}"
+                keys
+                $"{m}-GARBAGE"
+                String.Empty
+                null
+            ]
+
+        for index, connectionString in List.indexed connectionStrings do
+            let serviceBus =
+                {
+                    ConnectionString = connectionString
+                    FullyQualifiedNamespace = firstHost
+                    TopicName = "graceeventstream"
+                    SubscriptionName = "grace-server"
+                    UseManagedIdentity = false
+                }
+
+            match attempt (fun () -> describeServiceBus serviceBus) with
+            | Error errorType -> Assert.Fail($"Case {index}: the summary threw {errorType}.")
+            | Ok shown ->
+                Assert.That(
+                    shown.IndexOf(m, StringComparison.OrdinalIgnoreCase)
+                    >= 0,
+                    Is.False,
+                    $"Case {index}: the summary shows the marker."
+                )
+
+                Assert.That(
+                    shown,
+                    Is.EqualTo(
+                        $"Grace pub-sub: provider AzureServiceBus; namespace {namespaceNotShown}; topic graceeventstream; subscription grace-server; authentication connection string."
+                    ),
+                    $"Case {index}."
+                )
+
+    /// Verifies why the connection-string summary shows no namespace: given duplicate Endpoint segments, the Azure SDK
+    /// the clients and the hosted fixture's check use connects to the last one and accepts it, while Grace's namespace
+    /// setting keeps the first. The startup step returns every setting unchanged and its summary shows neither host.
+    [<Test>]
+    member _.ConnectionStringClientsUseTheLastEndpointWhileTheNamespaceSettingKeepsTheFirst() =
+        let m = syntheticMarker
+        let firstHost = $"{m}-first.servicebus.windows.net"
+        let safeHost = "grace-1199-synthetic.servicebus.windows.net"
+
+        let connectionString = $"Endpoint=sb://{firstHost}/;Endpoint=sb://{safeHost}/;SharedAccessKeyName={m}-NAME;SharedAccessKey={m}-KEY"
+
+        // The hosted fixture's check: the SDK's Endpoint host is an Azure Service Bus name and no entity path is set.
+        let properties = Azure.Messaging.ServiceBus.ServiceBusConnectionStringProperties.Parse(connectionString)
+        Assert.That(properties.Endpoint.Host = safeHost, Is.True, "The SDK did not resolve the last Endpoint.")
+        Assert.That(properties.Endpoint.Host.EndsWith(".servicebus.windows.net", StringComparison.OrdinalIgnoreCase), Is.True)
+        Assert.That(String.IsNullOrEmpty(properties.EntityPath), Is.True)
+
+        withServiceBusSettings
+            [
+                Constants.EnvironmentVariables.GracePubSubSystem, nameof GracePubSubSystem.AzureServiceBus
+                Constants.EnvironmentVariables.DebugEnvironment, "Local"
+                Constants.EnvironmentVariables.AzureServiceBusConnectionString, connectionString
+                Constants.EnvironmentVariables.AzureServiceBusTopic, "graceeventstream"
+                Constants.EnvironmentVariables.AzureServiceBusSubscription, "grace-server"
+            ]
+            (fun () ->
+                let output, settings = captureStartupStepOutput ()
+                let serviceBus = settings.AzureServiceBus.Value
+
+                // Booleans, so a failure never prints the synthetic values.
+                Assert.That(serviceBus.ConnectionString = connectionString, Is.True, "The client connection string changed.")
+                Assert.That(serviceBus.FullyQualifiedNamespace = firstHost, Is.True, "The namespace setting no longer keeps the first Endpoint.")
+                Assert.That(serviceBus.TopicName = "graceeventstream", Is.True, "The topic setting changed.")
+                Assert.That(serviceBus.SubscriptionName = "grace-server", Is.True, "The subscription setting changed.")
+
+                // A process started with a Service Bus connection string always authenticates with it. This test process
+                // settled its mode when it first read Grace's Azure environment, so the step's own output is checked
+                // only when it settled on connection-string authentication; the contained startup tests check a fresh
+                // Grace.Server process.
+                let summary = describeServiceBus { serviceBus with UseManagedIdentity = false }
+
+                let texts =
+                    if serviceBus.UseManagedIdentity then
+                        [ "summary", summary ]
+                    else
+                        [
+                            "summary", summary
+                            "startup step output", output
+                        ]
+
+                for name, text in texts do
+                    Assert.That(
+                        text.IndexOf(m, StringComparison.OrdinalIgnoreCase)
+                        >= 0,
+                        Is.False,
+                        $"The {name} shows the marker."
+                    )
+
+                Assert.That(summary.Contains(safeHost), Is.False, "The summary shows the SDK's Endpoint host.")
+
+                Assert.That(
+                    summary,
+                    Is.EqualTo(
+                        $"Grace pub-sub: provider AzureServiceBus; namespace {namespaceNotShown}; topic graceeventstream; subscription grace-server; authentication connection string."
+                    )
+                ))
 
     /// Verifies Grace Server accepts Service Bus with only the Grace event topic and subscription configured.
     [<Test>]

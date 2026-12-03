@@ -305,7 +305,8 @@ module ApplicationContext =
     /// Shows a Service Bus namespace in diagnostics as its host and optional port only. The namespace keeps whatever the
     /// connection string's Endpoint held after its scheme, so user information, path, query, and fragment are dropped.
     /// A value with a control character, one that doesn't parse to a DNS name or IP address with a port from 1 to 65535,
-    /// or a host that isn't plain ASCII of at most 253 characters, shows a fixed placeholder instead of any of its text.
+    /// a host that isn't plain ASCII of at most 253 characters, or a host the URI or IDN rules reject while it is read,
+    /// shows a fixed placeholder instead of any of its text.
     let describeServiceBusNamespace (fullyQualifiedNamespace: string) =
         let placeholder = "<not a host name>"
 
@@ -316,27 +317,35 @@ module ApplicationContext =
         then
             placeholder
         else
-            match Uri.TryCreate($"sb://{fullyQualifiedNamespace}", UriKind.Absolute) with
-            | true, uri when
-                (uri.HostNameType = UriHostNameType.Dns
-                 || uri.HostNameType = UriHostNameType.IPv4
-                 || uri.HostNameType = UriHostNameType.IPv6)
-                && uri.Port <> 0
-                ->
-                // IdnHost spells a DNS name in ASCII; Host spells an IPv6 address in brackets without its zone.
-                let host = if uri.HostNameType = UriHostNameType.IPv6 then uri.Host else uri.IdnHost
+            // A parsed URI can still fail when its host is read: IdnHost throws UriFormatException for a name the IDN
+            // mapping rejects, such as one with U+FF20. Only these URI, IDN, and conversion failures show the
+            // placeholder; their messages are never shown, and any other exception still propagates.
+            try
+                match Uri.TryCreate($"sb://{fullyQualifiedNamespace}", UriKind.Absolute) with
+                | true, uri when
+                    (uri.HostNameType = UriHostNameType.Dns
+                     || uri.HostNameType = UriHostNameType.IPv4
+                     || uri.HostNameType = UriHostNameType.IPv6)
+                    && uri.Port <> 0
+                    ->
+                    // IdnHost spells a DNS name in ASCII; Host spells an IPv6 address in brackets without its zone.
+                    let host = if uri.HostNameType = UriHostNameType.IPv6 then uri.Host else uri.IdnHost
 
-                let plainHost =
-                    host.Length <= 253
-                    && host
-                       |> Seq.forall (fun c ->
-                           Char.IsAsciiLetterOrDigit(c)
-                           || ".-:[]".Contains(c))
+                    let plainHost =
+                        host.Length <= 253
+                        && host
+                           |> Seq.forall (fun c ->
+                               Char.IsAsciiLetterOrDigit(c)
+                               || ".-:[]".Contains(c))
 
-                if not plainHost then placeholder
-                elif uri.Port > 0 then $"{host}:{uri.Port}"
-                else host
-            | _ -> placeholder
+                    if not plainHost then placeholder
+                    elif uri.Port > 0 then $"{host}:{uri.Port}"
+                    else host
+                | _ -> placeholder
+            with
+            | :? FormatException
+            | :? ArgumentException
+            | :? InvalidOperationException -> placeholder
 
     /// Checks a Service Bus entity name against Azure's naming rules: ASCII letters, digits, periods, hyphens, and
     /// underscores, plus slashes where allowed, starting and ending with a letter or digit, up to a maximum length.
@@ -370,19 +379,24 @@ module ApplicationContext =
             "<not a valid subscription name>"
 
     /// Describes Grace pub-sub for startup output from a fixed list of operational fields: the provider's case name, the
-    /// namespace host and port, the topic and subscription when they meet Azure's naming rules, and the authentication
-    /// mode. Every field is projected or replaced by a fixed placeholder, and the connection string is never read, so the
-    /// line is safe wherever startup output goes, including hosted test logs and their failure tails.
+    /// namespace, the topic and subscription when they meet Azure's naming rules, and the authentication mode. Every
+    /// field is projected or replaced by fixed text, so the line is safe wherever startup output goes, including hosted
+    /// test logs and their failure tails.
+    ///
+    /// The namespace shows its host and port only for managed identity, where it is the configured namespace the client
+    /// connects to and no connection string is set. With connection-string authentication the client connects to the
+    /// Endpoint the Azure SDK parses from the connection string, and the namespace setting is derived from that
+    /// credential, so the summary shows fixed text and reads neither the namespace nor the connection string.
     let describePubSubSettings (settings: GracePubSubSettings) =
         match settings.AzureServiceBus with
         | Some serviceBus ->
-            let authentication =
+            let authentication, serviceBusNamespace =
                 if serviceBus.UseManagedIdentity then
-                    "managed identity"
+                    "managed identity", describeServiceBusNamespace serviceBus.FullyQualifiedNamespace
                 else
-                    "connection string"
+                    "connection string", "<not shown for connection-string authentication>"
 
-            $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}; namespace {describeServiceBusNamespace serviceBus.FullyQualifiedNamespace}; topic {describeServiceBusTopic serviceBus.TopicName}; subscription {describeServiceBusSubscription serviceBus.SubscriptionName}; authentication {authentication}."
+            $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}; namespace {serviceBusNamespace}; topic {describeServiceBusTopic serviceBus.TopicName}; subscription {describeServiceBusSubscription serviceBus.SubscriptionName}; authentication {authentication}."
         | None -> $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}."
 
     /// Reads Grace pub-sub settings and writes their startup summary. The caller installs the settings unchanged.

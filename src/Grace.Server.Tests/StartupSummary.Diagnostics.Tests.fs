@@ -61,11 +61,18 @@ module ContainedGraceServer =
     /// startupDeadline, a contained startup returns within 50 seconds.
     let cleanupBudget = TimeSpan.FromSeconds(10.0)
 
-    /// Which Grace.Server startup a run reproduces.
+    /// The summary's namespace text for connection-string authentication, which both shapes use.
+    let namespaceNotShown = "<not shown for connection-string authentication>"
+
+    /// Which Grace.Server startup a run reproduces. Both authenticate to Service Bus with a connection string, so the
+    /// summary must neither show nor read the namespace setting.
     type Shape =
-        /// A developer's DebugLocal run, with the Service Bus namespace set.
+        /// A developer's DebugLocal run, with the Service Bus namespace set. The namespace carries the marker and U+FF20,
+        /// which the IDN mapping rejects when the host is read.
         | DebugLocal
-        /// The hosted test run's Grace.Server, which reads the Service Bus namespace from its connection string.
+        /// The hosted test run's Grace.Server, which reads the Service Bus namespace from its connection string. The
+        /// first of two Endpoint segments is a DNS name carrying the marker, which becomes the namespace setting; the
+        /// Azure SDK connects to the last one.
         | Hosted
 
     /// What one bounded child process run produced.
@@ -576,12 +583,14 @@ module ContainedGraceServer =
             residue.Add($"Could not end child {child.Id}: {ex.Message}")
             false
 
-    /// Lists the child if it is still running and each output stream still open, then releases this process's ends of
-    /// any open stream so a pending read ends on its own instead of holding the caller.
-    let private collectResidue (child: Process) (stdOutTask: Task<string>) (stdErrTask: Task<string>) (residue: ResizeArray<string>) =
+    /// Lists the child if it is still running and each output stream not read to its end, then releases this process's
+    /// ends of those streams so a pending read ends on its own instead of holding the caller. Which streams ended is
+    /// taken by the caller once, before this releases any: a released read can still finish successfully with partial
+    /// text, so checking again afterward could report a stream as both open and complete.
+    let private collectResidue (child: Process) (stdOutEnded: bool) (stdErrEnded: bool) (residue: ResizeArray<string>) =
         if not child.HasExited then residue.Add($"Child {child.Id} is still running.")
 
-        if not stdOutTask.IsCompleted then
+        if not stdOutEnded then
             residue.Add("stdout is still open.")
 
             try
@@ -589,7 +598,7 @@ module ContainedGraceServer =
             with
             | _ -> ()
 
-        if not stdErrTask.IsCompleted then
+        if not stdErrEnded then
             residue.Add("stderr is still open.")
 
             try
@@ -660,8 +669,11 @@ module ContainedGraceServer =
             if not finishedAt.IsCompleted then
                 do! (Task.WhenAny(finishedAt, Task.Delay(cleanup)) :> Task)
 
-            // Checked whichever wait finished first: a stream that closed doesn't show that a process exited.
-            collectResidue child stdOutTask stdErrTask residue
+            // Checked whichever wait finished first: a stream that closed doesn't show that a process exited. Each stream
+            // counts as read to its end only if its read finished successfully before any stream is released.
+            let stdOutEnded = stdOutTask.IsCompletedSuccessfully
+            let stdErrEnded = stdErrTask.IsCompletedSuccessfully
+            collectResidue child stdOutEnded stdErrEnded residue
 
             // Observe the tasks a bounded failure leaves behind, so they never surface as unobserved exceptions.
             for pending in
@@ -685,9 +697,7 @@ module ContainedGraceServer =
                     RunnerSignalledChild = signalled
                     StdOut = read stdOutTask
                     StdErr = read stdErrTask
-                    StreamsComplete =
-                        stdOutTask.IsCompletedSuccessfully
-                        && stdErrTask.IsCompletedSuccessfully
+                    StreamsComplete = stdOutEnded && stdErrEnded
                     Residue = List.ofSeq residue
                     Elapsed = stopwatch.Elapsed
                 }
@@ -770,15 +780,17 @@ module ContainedGraceServer =
                 let loopback = $"127.0.0.1:{port}"
                 let listenAddressFile = under tempDirectory "listen-address.txt"
 
-                // The hosted shape's Endpoint carries synthetic user information, path, and query, which the Azure SDK
-                // accepts and drops from the host it validates, and its subscription carries a connection-string
-                // fragment. Only the host, port, and placeholders may reach startup output. DebugLocal keeps plain
-                // values, names its namespace separately, and shows every field.
-                let serviceBusEndpoint, serviceBusSubscription =
+                // The hosted shape's first Endpoint is a DNS name carrying the marker, which Grace keeps as the namespace
+                // setting. Its last Endpoint, the one the Azure SDK connects to, carries synthetic user information,
+                // path, and query on the loopback host. Its subscription carries a connection-string fragment. DebugLocal
+                // names its namespace separately, with the marker and U+FF20, and keeps a plain Endpoint and
+                // subscription. Startup output may show no namespace and only placeholders for invalid names.
+                let serviceBusEndpoints, serviceBusSubscription =
                     if shape = Hosted then
-                        $"sb://grace1199:{marker}PASS@{loopback}/{marker}PATH?{marker}QUERY=1", hazardousSubscription
+                        $"Endpoint=sb://{marker}first.servicebus.windows.net/;Endpoint=sb://grace1199:{marker}PASS@{loopback}/{marker}PATH?{marker}QUERY=1",
+                        hazardousSubscription
                     else
-                        $"sb://{loopback}/", subscription
+                        $"Endpoint=sb://{loopback}/", subscription
 
                 let graceEnvironment =
                     [
@@ -789,7 +801,7 @@ module ContainedGraceServer =
                         Constants.EnvironmentVariables.OrleansServiceId, "grace-1199-contained"
                         Constants.EnvironmentVariables.GracePubSubSystem, "AzureServiceBus"
                         Constants.EnvironmentVariables.AzureServiceBusConnectionString,
-                        $"Endpoint={serviceBusEndpoint};SharedAccessKeyName={marker}NAME;SharedAccessKey={marker}KEY"
+                        $"{serviceBusEndpoints};SharedAccessKeyName={marker}NAME;SharedAccessKey={marker}KEY"
                         Constants.EnvironmentVariables.AzureServiceBusTopic, topic
                         Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription
                         Constants.EnvironmentVariables.AzureStorageConnectionString,
@@ -798,7 +810,7 @@ module ContainedGraceServer =
                         Constants.EnvironmentVariables.AzureCosmosDBDatabaseName, "grace-1199-contained"
                         Constants.EnvironmentVariables.AzureCosmosDBContainerName, "grace-1199-contained"
                         if shape = DebugLocal then
-                            Constants.EnvironmentVariables.AzureServiceBusNamespace, loopback
+                            Constants.EnvironmentVariables.AzureServiceBusNamespace, $"grace1199＠{marker}.servicebus.windows.net"
                     ]
 
                 let systemEnvironment =
@@ -882,7 +894,7 @@ module ContainedGraceServer =
     /// The summary a run's synthetic Service Bus settings should produce.
     let expectedSummary (run: Run) =
         let shownSubscription = if run.Shape = Hosted then "<not a valid subscription name>" else subscription
-        $"Grace pub-sub: provider AzureServiceBus; namespace 127.0.0.1:{run.Port}; topic {topic}; subscription {shownSubscription}; authentication connection string."
+        $"Grace pub-sub: provider AzureServiceBus; namespace {namespaceNotShown}; topic {topic}; subscription {shownSubscription}; authentication connection string."
 
     /// Splits captured output into lines.
     let toLines (output: string) =
