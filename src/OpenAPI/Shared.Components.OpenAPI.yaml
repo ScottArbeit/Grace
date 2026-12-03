@@ -337,8 +337,8 @@ components:
 
     GraceResult:
       oneOf:
-        - - $ref: '#/components/schemas/GraceReturnValue'
-        - - $ref: '#/components/schemas/GraceError'
+        - $ref: '#/components/schemas/GraceReturnValue'
+        - $ref: '#/components/schemas/GraceError'
 
     FileSystemEntryType:
       type: string
@@ -357,11 +357,11 @@ components:
       type: object
       properties:
         DifferenceType:
-          $ref: #/DifferenceType
+          $ref: '#/components/schemas/DifferenceType'
         FileSystemEntryType:
-          $ref: #/FileSystemEntryType
+          $ref: '#/components/schemas/FileSystemEntryType'
         RelativePath:
-          $ref: #/RelativePath
+          $ref: '#/components/schemas/RelativePath'
       required:
         - DifferenceType
         - FileSystemEntryType
@@ -371,15 +371,15 @@ components:
       type: object
       properties:
         RelativePath:
-          $ref: #/RelativePath
+          $ref: '#/components/schemas/RelativePath'
         FileSha1:
-          $ref: #/Sha256Hash
+          $ref: '#/components/schemas/Sha256Hash'
         CreatedAt1:
-          $ref: #/Instant
+          $ref: '#/components/schemas/Instant'
         FileSha2:
-          $ref: #/Sha256Hash
+          $ref: '#/components/schemas/Sha256Hash'
         CreatedAt2:
-          $ref: #/Instant
+          $ref: '#/components/schemas/Instant'
         IsBinary:
           type: boolean
         InlineDiff:
@@ -387,19 +387,19 @@ components:
           items:
             type: array
             items:
-              $ref: #/DiffPiece
+              $ref: '#/components/schemas/DiffPiece'
         SideBySideOld:
           type: array
           items:
             type: array
             items:
-              $ref: #/DiffPiece
+              $ref: '#/components/schemas/DiffPiece'
         SideBySideNew:
           type: array
           items:
             type: array
             items:
-              $ref: #/DiffPiece
+              $ref: '#/components/schemas/DiffPiece'
       required:
         - RelativePath
         - FileSha1
@@ -420,11 +420,11 @@ components:
         SubPieces:
           type: array
           items:
-            $ref: #/DiffPiece
+            $ref: '#/components/schemas/DiffPiece'
         Text:
           type: string
         Type:
-          $ref: #/ChangeType
+          $ref: '#/components/schemas/ChangeType'
       required:
         - Text
         - Type

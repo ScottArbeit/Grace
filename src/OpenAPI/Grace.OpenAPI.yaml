@@ -6520,8 +6520,8 @@ components:
           Path: /owner/get
     GraceResult:
       oneOf:
-        - - $ref: '#/components/schemas/GraceReturnValue'
-        - - $ref: '#/components/schemas/GraceError'
+        - $ref: '#/components/schemas/GraceReturnValue'
+        - $ref: '#/components/schemas/GraceError'
     FileSystemEntryType:
       type: string
       enum:
@@ -6537,11 +6537,11 @@ components:
       type: object
       properties:
         DifferenceType:
-          $ref: null
+          $ref: '#/components/schemas/DifferenceType'
         FileSystemEntryType:
-          $ref: null
+          $ref: '#/components/schemas/FileSystemEntryType'
         RelativePath:
-          $ref: null
+          $ref: '#/components/schemas/RelativePath'
       required:
         - DifferenceType
         - FileSystemEntryType
@@ -6550,15 +6550,15 @@ components:
       type: object
       properties:
         RelativePath:
-          $ref: null
+          $ref: '#/components/schemas/RelativePath'
         FileSha1:
-          $ref: null
+          $ref: '#/components/schemas/Sha256Hash'
         CreatedAt1:
-          $ref: null
+          $ref: '#/components/schemas/Instant'
         FileSha2:
-          $ref: null
+          $ref: '#/components/schemas/Sha256Hash'
         CreatedAt2:
-          $ref: null
+          $ref: '#/components/schemas/Instant'
         IsBinary:
           type: boolean
         InlineDiff:
@@ -6566,19 +6566,19 @@ components:
           items:
             type: array
             items:
-              $ref: null
+              $ref: '#/components/schemas/DiffPiece'
         SideBySideOld:
           type: array
           items:
             type: array
             items:
-              $ref: null
+              $ref: '#/components/schemas/DiffPiece'
         SideBySideNew:
           type: array
           items:
             type: array
             items:
-              $ref: null
+              $ref: '#/components/schemas/DiffPiece'
       required:
         - RelativePath
         - FileSha1
@@ -6598,11 +6598,11 @@ components:
         SubPieces:
           type: array
           items:
-            $ref: null
+            $ref: '#/components/schemas/DiffPiece'
         Text:
           type: string
         Type:
-          $ref: null
+          $ref: '#/components/schemas/ChangeType'
       required:
         - Text
         - Type
