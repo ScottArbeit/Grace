@@ -1,7 +1,10 @@
 namespace Grace.Server.Unit.Tests
 
 open Grace.Actors
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
+open Grace.Shared.Constants
+open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Common
 open Grace.Types.Reminder
@@ -204,7 +207,12 @@ type PhysicalDeletionTestKind<'TEvent> =
         Create: PhysicalDeletionTestState<'TEvent> -> Grain
         Stored: 'TEvent
         LogicalDeleted: CorrelationId -> 'TEvent
+        Undeleted: CorrelationId -> 'TEvent
         ReminderState: CorrelationId -> ReminderState
+        /// Puts a deleted-state entry for the actor's ID in this process's cache, as a delete or undelete check would.
+        CacheDeletedState: Guid -> string -> unit
+        /// Reads the deleted-state entry for the actor's ID from this process's cache.
+        CachedDeletedState: Guid -> string option
     }
 
 /// Runs #1162's failed-write cases through the real Owner, Organization and Repository actors, inside a child process of
@@ -224,6 +232,10 @@ module PhysicalDeletionActorChild =
     [<Literal>]
     let StoredDelete = "stored-delete"
 
+    /// The scenario where deleted state is cached before each delete, undelete and erase.
+    [<Literal>]
+    let CacheFollowsDeletedState = "cache-follows-deleted-state"
+
     let private metadata correlationId = EventMetadata.New correlationId "test"
 
     let private owner: PhysicalDeletionTestKind<Owner.OwnerEvent> =
@@ -232,6 +244,9 @@ module PhysicalDeletionActorChild =
             Create = fun state -> Grace.Actors.Owner.OwnerActor(state) :> Grain
             Stored = { Event = Owner.OwnerEventType.DescriptionSet "kept"; Metadata = metadata "stored" }
             LogicalDeleted = fun correlationId -> { Event = Owner.OwnerEventType.LogicalDeleted(true, "test"); Metadata = metadata correlationId }
+            Undeleted = fun correlationId -> { Event = Owner.OwnerEventType.Undeleted; Metadata = metadata correlationId }
+            CacheDeletedState = fun id value -> memoryCache.CreateDeletedOwnerIdEntry id value
+            CachedDeletedState = fun id -> memoryCache.GetDeletedOwnerIdEntry id
             ReminderState = fun correlationId -> ReminderState.OwnerPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
         }
 
@@ -241,6 +256,9 @@ module PhysicalDeletionActorChild =
             Create = fun state -> Grace.Actors.Organization.OrganizationActor(state) :> Grain
             Stored = { Event = Organization.OrganizationEventType.DescriptionSet "kept"; Metadata = metadata "stored" }
             LogicalDeleted = fun correlationId -> { Event = Organization.OrganizationEventType.LogicalDeleted(true, "test"); Metadata = metadata correlationId }
+            Undeleted = fun correlationId -> { Event = Organization.OrganizationEventType.Undeleted; Metadata = metadata correlationId }
+            CacheDeletedState = fun id value -> memoryCache.CreateDeletedOrganizationIdEntry id value
+            CachedDeletedState = fun id -> memoryCache.GetDeletedOrganizationIdEntry id
             ReminderState = fun correlationId -> ReminderState.OrganizationPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
         }
 
@@ -250,6 +268,9 @@ module PhysicalDeletionActorChild =
             Create = fun state -> Grace.Actors.Repository.RepositoryActor(state, null) :> Grain
             Stored = { Event = Repository.RepositoryEventType.DescriptionSet "kept"; Metadata = metadata "stored" }
             LogicalDeleted = fun correlationId -> { Event = Repository.RepositoryEventType.LogicalDeleted(true, "test"); Metadata = metadata correlationId }
+            Undeleted = fun correlationId -> { Event = Repository.RepositoryEventType.Undeleted; Metadata = metadata correlationId }
+            CacheDeletedState = fun id value -> memoryCache.CreateDeletedRepositoryIdEntry id value
+            CachedDeletedState = fun id -> memoryCache.GetDeletedRepositoryIdEntry id
             ReminderState = fun correlationId -> ReminderState.RepositoryPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
         }
 
@@ -257,7 +278,8 @@ module PhysicalDeletionActorChild =
     let private activate (kind: PhysicalDeletionTestKind<'TEvent>) (state: PhysicalDeletionTestState<'TEvent>) =
         let actor = kind.Create state
         let deactivations = PhysicalDeletionTestDeactivations()
-        let grainId = GrainId.Create(GrainType.Create("grace-test"), GrainIdKeyExtensions.CreateGuidKey(Guid.NewGuid()))
+        let key = Guid.NewGuid()
+        let grainId = GrainId.Create(GrainType.Create("grace-test"), GrainIdKeyExtensions.CreateGuidKey(key))
 
         let context = DispatchProxy.Create<IGrainContext, PhysicalDeletionTestGrainProxy>()
         (context :?> PhysicalDeletionTestGrainProxy).GrainId <- grainId
@@ -279,7 +301,7 @@ module PhysicalDeletionActorChild =
             .GetField("<Runtime>k__BackingField", flags)
             .SetValue(actor, runtime)
 
-        actor, deactivations
+        actor, deactivations, key
 
     /// Applies one event through the actor's own ApplyEvent, the step every command ends with. It is private to the
     /// actor, so the test reaches it by reflection instead of rebuilding the command path's Cosmos and Orleans calls.
@@ -320,13 +342,19 @@ module PhysicalDeletionActorChild =
     let private failedDeleteWriteAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
         task {
             let state = PhysicalDeletionTestState<'TEvent>([ kind.Stored ], true)
-            let actor, deactivations = activate kind state
+            let actor, deactivations, _ = activate kind state
 
             do! applyEventAsync actor (kind.LogicalDeleted "delete")
 
             let retired = deactivations.Requests > 0
             let receivingState = if retired then state.Reactivated() else state
-            let receiver = if retired then fst (activate kind receivingState) else actor
+
+            let receiver =
+                if retired then
+                    let reactivated, _, _ = activate kind receivingState
+                    reactivated
+                else
+                    actor
 
             do! deliverAsync kind receiver "delete"
 
@@ -345,11 +373,40 @@ module PhysicalDeletionActorChild =
                     false
                 )
 
-            let actor, deactivations = activate kind state
+            let actor, deactivations, _ = activate kind state
 
             do! deliverAsync kind actor "delete"
 
             return deactivations.Requests > 0, state.ClearCount, state.DurableEvents.Count > 0
+        }
+
+    /// Delete, undelete, delete again and erase through the real actor, each with a stale deleted-state entry cached
+    /// first, as the route's own check leaves one. After each applied change the entry must be gone, so the next delete
+    /// or undelete check asks the actor. Returns whether the entry was gone after the delete, undelete and erase.
+    let private cacheFollowsDeletedStateAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
+        task {
+            let state = PhysicalDeletionTestState<'TEvent>([ kind.Stored ], false)
+            let actor, _, key = activate kind state
+
+            // "Not deleted", cached by the delete route's check before the delete runs.
+            kind.CacheDeletedState key MemoryCache.Exists
+            do! applyEventAsync actor (kind.LogicalDeleted "delete")
+            let goneAfterDelete = (kind.CachedDeletedState key).IsNone
+
+            // "Deleted", cached by the undelete route's check before the undelete runs.
+            kind.CacheDeletedState key MemoryCache.DoesNotExist
+            do! applyEventAsync actor (kind.Undeleted "undelete")
+            let goneAfterUndelete = (kind.CachedDeletedState key).IsNone
+
+            do! applyEventAsync actor (kind.LogicalDeleted "delete-again")
+            kind.CacheDeletedState key MemoryCache.DoesNotExist
+            do! deliverAsync kind actor "delete-again"
+
+            let goneAfterErase =
+                state.ClearCount = 1
+                && (kind.CachedDeletedState key).IsNone
+
+            return goneAfterDelete, goneAfterUndelete, goneAfterErase
         }
 
     /// Runs one scenario for one actor kind and prints its outcome on one line. Returns the process exit code.
@@ -357,11 +414,20 @@ module PhysicalDeletionActorChild =
         try
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
 
-            let pick (kind: PhysicalDeletionTestKind<'TEvent>) =
-                match scenario with
-                | FailedDeleteWrite -> failedDeleteWriteAsync kind
-                | StoredDelete -> storedDeleteAsync kind
-                | other -> failwith $"Unknown scenario {other}."
+            let pick (kind: PhysicalDeletionTestKind<'TEvent>) : Task<string> =
+                task {
+                    match scenario with
+                    | FailedDeleteWrite ->
+                        let! retired, clears, durableKept = failedDeleteWriteAsync kind
+                        return $"retired={retired} clears={clears} durableKept={durableKept}"
+                    | StoredDelete ->
+                        let! retired, clears, durableKept = storedDeleteAsync kind
+                        return $"retired={retired} clears={clears} durableKept={durableKept}"
+                    | CacheFollowsDeletedState ->
+                        let! afterDelete, afterUndelete, afterErase = cacheFollowsDeletedStateAsync kind
+                        return $"goneAfterDelete={afterDelete} goneAfterUndelete={afterUndelete} goneAfterErase={afterErase}"
+                    | other -> return failwith $"Unknown scenario {other}."
+                }
 
             let outcome =
                 match kindName with
@@ -370,8 +436,7 @@ module PhysicalDeletionActorChild =
                 | "repository" -> pick repository
                 | other -> failwith $"Unknown actor kind {other}."
 
-            let retired, clears, durableKept = outcome.GetAwaiter().GetResult()
-            Console.WriteLine($"OUTCOME retired={retired} clears={clears} durableKept={durableKept}")
+            Console.WriteLine($"OUTCOME {outcome.GetAwaiter().GetResult()}")
             0
         with
         | ex ->
@@ -386,7 +451,7 @@ module PhysicalDeletionActorChild =
 [<NonParallelizable>]
 type PhysicalDeletionFailedWriteTests() =
 
-    /// Runs one case in a child process of this test assembly and returns (retired, clears, durableKept).
+    /// Runs one case in a child process of this test assembly and returns its outcome values by name.
     let runChild (kind: string) (scenario: string) =
         let startInfo = Diagnostics.ProcessStartInfo("dotnet")
         startInfo.UseShellExecute <- false
@@ -433,27 +498,34 @@ type PhysicalDeletionFailedWriteTests() =
         match line with
         | None ->
             Assert.Fail($"{kind} {scenario}: no outcome. Output: {output}")
-            false, -1, false
+            dict []
         | Some line ->
-            let values =
-                line.Substring("OUTCOME ".Length).Split(' ')
-                |> Array.map (fun pair ->
-                    let parts = pair.Split('=')
-                    parts[0], parts[1])
-                |> dict
-
-            Boolean.Parse values["retired"], Int32.Parse values["clears"], Boolean.Parse values["durableKept"]
+            line.Substring("OUTCOME ".Length).Split(' ')
+            |> Array.map (fun pair ->
+                let parts = pair.Split('=')
+                parts[0], parts[1])
+            |> dict
 
     /// A delete whose LogicalDeleted write fails, then its reminder: nothing is erased, and storage is unchanged.
     let assertFailedDeleteWriteErasesNothing kind =
-        let retired, clears, durableKept = runChild kind PhysicalDeletionActorChild.FailedDeleteWrite
-        Assert.That(clears, Is.EqualTo 0, $"{kind}: a deletion that was never stored must not erase. Retired: {retired}.")
-        Assert.That(durableKept, Is.True, $"{kind}: storage keeps what it held.")
+        let outcome = runChild kind PhysicalDeletionActorChild.FailedDeleteWrite
+        let retired = outcome["retired"]
+        Assert.That(Int32.Parse outcome["clears"], Is.EqualTo 0, $"{kind}: a deletion that was never stored must not erase. Retired: {retired}.")
+        Assert.That(Boolean.Parse outcome["durableKept"], Is.True, $"{kind}: storage keeps what it held.")
 
     /// A stored deletion's reminder still erases, so the failed-write cases can't pass because nothing ever erases.
     let assertStoredDeleteErases kind =
-        let _, clears, _ = runChild kind PhysicalDeletionActorChild.StoredDelete
-        Assert.That(clears, Is.EqualTo 1, $"{kind}: a stored, current deletion's reminder erases.")
+        let outcome = runChild kind PhysicalDeletionActorChild.StoredDelete
+        Assert.That(Int32.Parse outcome["clears"], Is.EqualTo 1, $"{kind}: a stored, current deletion's reminder erases.")
+
+    /// Delete, undelete and erase each drop the cached deleted state, so the next delete or undelete check asks the
+    /// actor instead of a cached answer from before the change. The stale answer made an undelete right after a delete
+    /// fail with "is not deleted".
+    let assertCacheFollowsDeletedState kind =
+        let outcome = runChild kind PhysicalDeletionActorChild.CacheFollowsDeletedState
+        Assert.That(Boolean.Parse outcome["goneAfterDelete"], Is.True, $"{kind}: a delete drops the cached not-deleted answer.")
+        Assert.That(Boolean.Parse outcome["goneAfterUndelete"], Is.True, $"{kind}: an undelete drops the cached deleted answer.")
+        Assert.That(Boolean.Parse outcome["goneAfterErase"], Is.True, $"{kind}: an erase drops the cached answer.")
 
     [<Test>]
     member _.``an owner whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "owner"
@@ -472,3 +544,12 @@ type PhysicalDeletionFailedWriteTests() =
 
     [<Test>]
     member _.``a repository's stored deletion is still erased by its reminder``() = assertStoredDeleteErases "repository"
+
+    [<Test>]
+    member _.``an owner's delete, undelete and erase each drop its cached deleted state``() = assertCacheFollowsDeletedState "owner"
+
+    [<Test>]
+    member _.``an organization's delete, undelete and erase each drop its cached deleted state``() = assertCacheFollowsDeletedState "organization"
+
+    [<Test>]
+    member _.``a repository's delete, undelete and erase each drop its cached deleted state``() = assertCacheFollowsDeletedState "repository"

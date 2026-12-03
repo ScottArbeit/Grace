@@ -47,6 +47,10 @@ module Organization =
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
+        /// Drops this process's cached deleted state for this organization, so the next delete or undelete check asks the actor
+        /// instead of a cached answer from before this organization was deleted, undeleted or erased (#1162).
+        member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedOrganizationIdEntry(this.GetPrimaryKey())
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -65,6 +69,9 @@ module Organization =
                     state.State.Add(organizationEvent)
 
                     do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+
+                    if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
+                        this.ForgetCachedDeletedState()
 
                     // Update the Dto based on the current event.
                     organizationDto <-
@@ -198,6 +205,7 @@ module Organization =
                             return Ok()
                         else
                             do! state.ClearStateAsync()
+                            this.ForgetCachedDeletedState()
 
                             log.LogInformation(
                                 "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for organization; OrganizationId: {organizationId}; OrganizationName: {organizationName}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
@@ -333,6 +341,7 @@ module Organization =
                                     | OrganizationCommand.DeletePhysical ->
                                         // Delete saved state for this actor.
                                         do! state.ClearStateAsync()
+                                        this.ForgetCachedDeletedState()
 
                                         // Deactivate the actor after the PhysicalDeletion is processed.
                                         this.DeactivateActorOnIdle()

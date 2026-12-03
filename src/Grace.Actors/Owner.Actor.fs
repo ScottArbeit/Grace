@@ -48,6 +48,10 @@ module Owner =
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
+        /// Drops this process's cached deleted state for this owner, so the next delete or undelete check asks the actor
+        /// instead of a cached answer from before this owner was deleted, undeleted or erased (#1162).
+        member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedOwnerIdEntry(this.GetPrimaryKey())
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -73,6 +77,9 @@ module Owner =
                     )
 
                     do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+
+                    if Option.isSome (PhysicalDeletionGuard.ownerDeletionEvent ownerEvent) then
+                        this.ForgetCachedDeletedState()
 
                     log.LogInformation(
                         "{CurrentInstant}: Owner.Actor state write completed. CorrelationId: {CorrelationId}; OwnerId: {OwnerId}.",
@@ -227,6 +234,7 @@ module Owner =
                         else
                             // Delete saved state for this actor.
                             do! state.ClearStateAsync()
+                            this.ForgetCachedDeletedState()
 
                             log.LogInformation(
                                 "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for owner; OwnerId: {ownerId}; OwnerName: {ownerName}; deleteReason: {deleteReason}.",
@@ -368,6 +376,7 @@ module Owner =
                                     | OwnerCommand.DeletePhysical ->
                                         // Delete saved state for this actor.
                                         do! state.ClearStateAsync()
+                                        this.ForgetCachedDeletedState()
 
                                         // Deactivate the actor after the PhysicalDeletion is processed.
                                         this.DeactivateActorOnIdle()
