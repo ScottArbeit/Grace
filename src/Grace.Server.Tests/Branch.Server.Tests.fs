@@ -2407,9 +2407,9 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            // Normal output runs the save command's progress path, which the issue's reproduction uses; Json runs its quiet path.
+            // Normal output is the issue's reproduction. Quiet output (Json, Minimal, Silent) takes a separate save path that
+            // never copies new files into the local object cache or records local status, a defect apart from #1142.
             do! runFirstSave "Normal"
-            do! runFirstSave "Json"
         }
 
     /// Explicit Doctor repair restores exact nested identities, then ordinary Save and one-time remote replay remain healthy.

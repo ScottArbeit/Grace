@@ -374,3 +374,183 @@ type Validations() =
                 .Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
+
+namespace Grace.Server.Tests
+
+open Giraffe
+open Grace.Actors.Extensions.MemoryCache
+open Grace.Shared.Utilities
+open Grace.Shared.Validation.Errors
+open Grace.Types.Common
+open Microsoft.Extensions.DependencyInjection
+open NUnit.Framework
+open System
+open System.Threading.Tasks
+
+/// Exercises the real DirectoryVersion handlers' validation rejections without hosting Grace, Orleans, or Aspire.
+///
+/// Each test uses fresh owner, organization, and repository IDs, and records that repository as existing in the
+/// shared memory cache, as the server does after a scope lookup, so validation never needs a Repository grain.
+[<NonParallelizable>]
+type SaveDirectoryVersionsValidationMessage() =
+    let validSha256Hash = Sha256Hash(String.replicate 64 "a")
+    let validBlake3Hash = Blake3Hash(String.replicate 64 "b")
+
+    /// Creates fresh request scope IDs for one test.
+    let newScope () =
+        { GraceIds.Default with OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid(); RepositoryId = Guid.NewGuid() }
+        |> fun ids ->
+            { ids with
+                OwnerIdString = $"{ids.OwnerId}"
+                OrganizationIdString = $"{ids.OrganizationId}"
+                RepositoryIdString = $"{ids.RepositoryId}"
+                HasOwner = true
+                HasOrganization = true
+                HasRepository = true
+            }
+
+    /// Builds a directory version that passes every SaveDirectoryVersions validation in this scope.
+    let validDirectoryVersion (scope: GraceIds) (relativePath: string) =
+        DirectoryVersion.CreateWithHashes
+            (Guid.NewGuid())
+            scope.OwnerId
+            scope.OrganizationId
+            scope.RepositoryId
+            (RelativePath relativePath)
+            validSha256Hash
+            validBlake3Hash
+            (System.Collections.Generic.List<DirectoryVersionId>())
+            (System.Collections.Generic.List<FileVersion>())
+            0L
+
+    /// Sends one JSON request through a real DirectoryVersion handler and returns the status and the GraceError fields.
+    let invoke (scope: GraceIds) (handler: Giraffe.Core.HttpHandler) (parameters: obj) =
+        task {
+            // ASP.NET Core sets the current activity in a hosted request; the shared result helpers expect one.
+            use activity = new System.Diagnostics.Activity("save-directory-versions-validation-test")
+            activity.Start() |> ignore
+
+            let cacheKey = $"{Grace.Actors.Extensions.MemoryCache.repositoryIdPrefix}:{scope.OwnerId}:{scope.OrganizationId}:{scope.RepositoryId}"
+
+            memoryCache.CreateRepositoryIdEntry scope.OwnerId scope.OrganizationId scope.RepositoryId Grace.Shared.Constants.MemoryCache.Exists
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            try
+                let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+                context.RequestServices <- services
+                context.Items[ nameof GraceIds ] <- scope
+                context.Request.ContentType <- "application/json"
+                context.Request.Body <- new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes(serialize parameters))
+                context.Response.Body <- new System.IO.MemoryStream()
+
+                let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+
+                context.Response.Body.Position <- 0L
+                use reader = new System.IO.StreamReader(context.Response.Body)
+                let! body = reader.ReadToEndAsync()
+                use document = System.Text.Json.JsonDocument.Parse body
+
+                return
+                    context.Response.StatusCode,
+                    document
+                        .RootElement
+                        .GetProperty("Error")
+                        .GetString(),
+                    document
+                        .RootElement
+                        .GetProperty("CorrelationId")
+                        .GetString()
+            finally
+                memoryCache.Remove(cacheKey)
+        }
+
+    /// Sends a SaveDirectoryVersions request holding the given entries, in order.
+    let saveDirectoryVersions (scope: GraceIds) (directoryVersions: DirectoryVersion seq) =
+        let parameters = Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters()
+        parameters.OwnerId <- scope.OwnerIdString
+        parameters.OrganizationId <- scope.OrganizationIdString
+        parameters.RepositoryId <- scope.RepositoryIdString
+        parameters.CorrelationId <- generateCorrelationId ()
+        parameters.DirectoryVersions.AddRange(directoryVersions)
+        invoke scope Grace.Server.DirectoryVersion.SaveDirectoryVersions (box parameters)
+
+    /// Asserts a 400 whose GraceError text is exactly the expected message and still carries a correlation ID.
+    let assertRejected (expected: string) (statusCode: int, error: string, correlationId: string) =
+        Assert.That(statusCode, Is.EqualTo(400), error)
+        Assert.That(error, Is.EqualTo(expected))
+        Assert.That(correlationId, Is.Not.Empty)
+
+    /// Verifies that a rejected save names the failing entry's index, field, relative path, and DirectoryVersionId.
+    [<Test>]
+    member _.``rejected save names the failing entry and field``() =
+        task {
+            let scope = newScope ()
+            let child = validDirectoryVersion scope "src"
+            let root = validDirectoryVersion scope "."
+            root.Sha256Hash <- Sha256Hash "not-a-sha-256-hash"
+
+            let! response = saveDirectoryVersions scope [ child; root ]
+
+            assertRejected
+                $"DirectoryVersions[1].Sha256Hash (RelativePath '.', DirectoryVersionId '{root.DirectoryVersionId}'): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidSha256Hash}"
+                response
+        }
+
+    /// Verifies that when several entries fail, the error names the first failing entry in request order.
+    [<Test>]
+    member _.``rejected save names the first failing entry in request order``() =
+        task {
+            let scope = newScope ()
+            let first = validDirectoryVersion scope "first"
+            first.RelativePath <- RelativePath String.Empty
+            let second = validDirectoryVersion scope "second"
+            second.DirectoryVersionId <- DirectoryVersionId.Empty
+
+            let! response = saveDirectoryVersions scope [ first; second ]
+
+            assertRejected
+                $"DirectoryVersions[0].RelativePath (RelativePath '', DirectoryVersionId '{first.DirectoryVersionId}'): {DirectoryVersionError.getErrorMessage DirectoryVersionError.RelativePathMustNotBeEmpty}"
+                response
+        }
+
+    /// Verifies that when one entry has several bad fields, the error names the field the route checks first.
+    [<Test>]
+    member _.``rejected save names the first failing field within an entry``() =
+        task {
+            let scope = newScope ()
+            let entry = validDirectoryVersion scope "docs"
+            entry.DirectoryVersionId <- DirectoryVersionId.Empty
+            entry.Sha256Hash <- Sha256Hash "not-a-sha-256-hash"
+
+            let! response = saveDirectoryVersions scope [ entry ]
+
+            assertRejected
+                $"DirectoryVersions[0].DirectoryVersionId (RelativePath 'docs', DirectoryVersionId '{DirectoryVersionId.Empty}'): {DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId}"
+                response
+        }
+
+    /// Verifies that other DirectoryVersion routes keep the plain validation message.
+    [<Test>]
+    member _.``directory version create keeps the plain validation message``() =
+        task {
+            let scope = newScope ()
+            let directoryVersion = validDirectoryVersion scope "."
+            directoryVersion.DirectoryVersionId <- DirectoryVersionId.Empty
+
+            let parameters = Grace.Shared.Parameters.DirectoryVersion.CreateParameters()
+            parameters.OwnerId <- scope.OwnerIdString
+            parameters.OrganizationId <- scope.OrganizationIdString
+            parameters.RepositoryId <- scope.RepositoryIdString
+            parameters.DirectoryVersionId <- $"{directoryVersion.DirectoryVersionId}"
+            parameters.DirectoryVersion <- directoryVersion
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = invoke scope Grace.Server.DirectoryVersion.Create (box parameters)
+
+            assertRejected (DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId) response
+        }
