@@ -484,21 +484,80 @@ module ContainedGraceServer =
         finally
             Environment.SetEnvironmentVariable("APPDATA", previous)
 
+    /// The GNU coreutils timeout(1) binaries the harness accepts on Linux, each with the dpkg package that installs it,
+    /// in the order they are tried. Ubuntu 26.04's gnu-coreutils installs GNU timeout as /usr/bin/gnutimeout, while
+    /// /usr/bin/timeout there belongs to coreutils-from-uutils or coreutils-from-gnu. Ubuntu 24.04's coreutils installs
+    /// GNU timeout as /usr/bin/timeout. Both packages are Multi-Arch: foreign, so dpkg lists their files in
+    /// <package>.list.
+    let gnuTimeoutCandidates =
+        [
+            "/usr/bin/gnutimeout", "gnu-coreutils"
+            "/usr/bin/timeout", "coreutils"
+        ]
+
+    /// Finds GNU timeout(1) under a system root, "/" for this host: the first candidate that is a regular file, not a
+    /// link, which dpkg's file list for its package, itself a regular file and not a link, names exactly. It never
+    /// searches PATH, and a candidate or file list that is itself a link is refused, so a timeout(1) from another
+    /// implementation is refused, not trusted. A refusal names each candidate and why it was refused, in fixed words.
+    let resolveGnuTimeout (systemRoot: string) =
+        let onRoot (absolutePath: string) = Path.Combine(systemRoot, absolutePath.TrimStart('/'))
+
+        // Why an entry is not a regular file that isn't a link, or None when it is one.
+        let notARegularFile (path: string) =
+            match tryGetAttributes path with
+            | None -> Some "missing"
+            | Some _ when isLink path -> Some "a link"
+            | Some attributes when attributes.HasFlag(FileAttributes.Directory) -> Some "a directory"
+            | Some _ -> None
+
+        let check (binary: string, package: string) =
+            let listPath = onRoot $"/var/lib/dpkg/info/{package}.list"
+
+            match notARegularFile (onRoot binary) with
+            | Some reason -> Error $"{binary} is {reason}"
+            | None ->
+                match notARegularFile listPath with
+                | Some reason -> Error $"{binary} has no usable {package} file list: it is {reason}"
+                | None when File.ReadLines(listPath) |> Seq.contains binary -> Ok(onRoot binary)
+                | None -> Error $"{binary} is not listed by {package}"
+
+        let results = gnuTimeoutCandidates |> List.map check
+
+        match results
+              |> List.tryPick (function
+                  | Ok path -> Some path
+                  | Error _ -> None)
+            with
+        | Some path -> Ok path
+        | None ->
+            let reasons =
+                results
+                |> List.choose (function
+                    | Error reason -> Some reason
+                    | Ok _ -> None)
+
+            Error
+                $"""The contained harness bounds Linux children with GNU timeout, and found none it trusts ({String.Join("; ", reasons)}); it started nothing."""
+
     /// The OS a contained run starts on, which decides how the runner may end a child that outlives its deadline.
     type Platform =
         | Windows
-        | Linux
+        /// Linux, with the GNU timeout(1) that bounds its children.
+        | Linux of gnuTimeout: string
         /// Any other OS, named in the refusal.
         | Other of string
 
-    /// Names the OS this test process runs on.
+    /// Names the OS this test process runs on. On Linux it first finds GNU timeout(1) and fails, before anything
+    /// starts, if it finds none it trusts.
     let currentPlatform () =
-        if OperatingSystem.IsWindows() then Windows
-        elif OperatingSystem.IsLinux() then Linux
-        else Other RuntimeInformation.OSDescription
-
-    /// The coreutils timeout(1) that bounds every Linux child.
-    let linuxTimeout = "/usr/bin/timeout"
+        if OperatingSystem.IsWindows() then
+            Windows
+        elif OperatingSystem.IsLinux() then
+            match resolveGnuTimeout "/" with
+            | Ok gnuTimeout -> Linux gnuTimeout
+            | Error reason -> invalidOp reason
+        else
+            Other RuntimeInformation.OSDescription
 
     /// How the runner starts one child, and whether it may end that child itself at the deadline.
     type LaunchPlan =
@@ -513,17 +572,17 @@ module ContainedGraceServer =
 
     /// Plans how to start a command so the runner never signals a process it would have to find by ID. On Windows the
     /// runner ends an overdue child through the handle Process.Start holds, which names that one process even after it
-    /// exits. On Linux .NET signals a child only by its ID, so the runner never signals: the command runs under
+    /// exits. On Linux .NET signals a child only by its ID, so the runner never signals: the command runs under GNU
     /// timeout(1), whose timer runs for the deadline rounded up to whole seconds from after the child starts. When it
-    /// expires, timeout kills its own unreaped child and its own process group; otherwise it exits with the command's
-    /// status. Elsewhere the runner starts nothing.
+    /// expires, timeout kills its own unreaped child and its own process group and exits 137; otherwise it exits with
+    /// the command's status. Elsewhere the runner starts nothing.
     let launchPlan (platform: Platform) (fileName: string) (arguments: string list) (deadline: TimeSpan) =
         match platform with
         | Windows -> Ok { FileName = fileName; Arguments = arguments; EndsChildAtDeadline = true }
-        | Linux ->
+        | Linux gnuTimeout ->
             Ok
                 {
-                    FileName = linuxTimeout
+                    FileName = gnuTimeout
                     Arguments =
                         [
                             "-s"
@@ -535,16 +594,6 @@ module ContainedGraceServer =
                     EndsChildAtDeadline = false
                 }
         | Other name -> Error $"The contained harness can bound and end a child only on Windows and Linux, not on {name}; it started nothing."
-
-    /// Fails before a Linux child starts unless timeout(1) is a regular file at /usr/bin/timeout, not a link. This shows
-    /// only that the binary the plan names is there; that it kills its child and process group at the deadline is GNU
-    /// coreutils behavior, which the CI image ships. A link may lead to another implementation, so it is refused.
-    let private requireLinuxTimeout () =
-        if
-            not (File.Exists(linuxTimeout))
-            || isLink linuxTimeout
-        then
-            invalidOp $"The contained harness bounds Linux children with '{linuxTimeout}', which is missing or a link; it started nothing."
 
     /// Builds a hidden child process with redirected input and output and exactly the given environment.
     let childStartInfo (fileName: string) (arguments: string list) (workingDirectory: string) (environment: (string * string) list) =
@@ -703,8 +752,8 @@ module ContainedGraceServer =
                 }
         }
 
-    /// Runs a command under this OS's launch plan. On an OS with no plan, or a Linux host without timeout(1), it fails
-    /// before starting anything.
+    /// Runs a command under this OS's launch plan. On an OS with no plan, or a Linux host without a GNU timeout(1) it
+    /// trusts, it fails before starting anything.
     let runBounded
         (fileName: string)
         (arguments: string list)
@@ -713,13 +762,9 @@ module ContainedGraceServer =
         (deadline: TimeSpan)
         (cleanup: TimeSpan)
         =
-        let platform = currentPlatform ()
-
-        match launchPlan platform fileName arguments deadline with
+        match launchPlan (currentPlatform ()) fileName arguments deadline with
         | Error reason -> invalidOp reason
-        | Ok plan ->
-            if platform = Linux then requireLinuxTimeout ()
-            runPlanned plan workingDirectory environment deadline cleanup
+        | Ok plan -> runPlanned plan workingDirectory environment deadline cleanup
 
     /// Runs one contained Grace.Server startup and returns what it produced. The scratch root stays until removeRoot.
     let start (shape: Shape) =
@@ -1558,11 +1603,11 @@ type ContainedHarnessTests() =
         )
 
         Assert.That(
-            planFor ContainedGraceServer.Linux "/usr/share/dotnet/dotnet",
+            planFor (ContainedGraceServer.Linux "/usr/bin/gnutimeout") "/usr/share/dotnet/dotnet",
             Is.EqualTo(
                 Some(
                     {
-                        FileName = "/usr/bin/timeout"
+                        FileName = "/usr/bin/gnutimeout"
                         Arguments =
                             [
                                 "-s"
@@ -1582,6 +1627,146 @@ type ContainedHarnessTests() =
         match ContainedGraceServer.launchPlan (ContainedGraceServer.Other "Darwin 25.0.0") "host" arguments deadline with
         | Ok plan -> Assert.Fail($"Another OS got a launch plan: {plan}")
         | Error reason -> Assert.That(reason, Does.Contain("not on Darwin 25.0.0; it started nothing"))
+
+    /// Verifies the harness finds GNU timeout(1) on Linux only at a fixed path its dpkg package lists: gnutimeout from
+    /// gnu-coreutils, as on Ubuntu 26.04 where /usr/bin/timeout belongs to another package, or /usr/bin/timeout from
+    /// coreutils, as on Ubuntu 24.04. A candidate that is missing, a directory, or a link, or that its package's file
+    /// list doesn't name exactly, or whose list is missing or a link, is refused with its reason, and nothing starts.
+    /// Each case is a synthetic system root under the owned root; no process starts.
+    [<Test>]
+    member _.LinuxRunsFindGnuTimeoutOnlyWhereItsPackageListsIt() =
+        withOwnedRoot (fun root ->
+            // Lays out one synthetic system root: each entry is a path below it and the file's lines.
+            let systemRoot (name: string) (files: (string * string list) list) =
+                let caseRoot = ContainedGraceServer.ensureUnlinkedDirectory root (ContainedGraceServer.under root name)
+
+                for path, lines in files do
+                    ContainedHarnessHelpers.writeFile root (ContainedGraceServer.under caseRoot path) (Encoding.UTF8.GetBytes(String.Join("\n", lines) + "\n"))
+                    |> ignore
+
+                caseRoot
+
+            let binary = [ "synthetic binary" ]
+            let gnuList = "var/lib/dpkg/info/gnu-coreutils.list"
+            let coreutilsList = "var/lib/dpkg/info/coreutils.list"
+            let uutilsList = "var/lib/dpkg/info/coreutils-from-uutils.list"
+            let listing (paths: string list) = [ "/."; "/usr"; "/usr/bin" ] @ paths
+
+            let found (caseRoot: string) (path: string) = Ok(Path.Combine(caseRoot, path))
+
+            let cases =
+                [
+                    "noble",
+                    [
+                        "usr/bin/timeout", binary
+                        coreutilsList, listing [ "/usr/bin/timeout" ]
+                    ],
+                    (fun caseRoot -> found caseRoot "usr/bin/timeout")
+                    "resolute",
+                    [
+                        "usr/bin/gnutimeout", binary
+                        gnuList, listing [ "/usr/bin/gnutimeout" ]
+                        "usr/bin/timeout", binary
+                        uutilsList, listing [ "/usr/bin/timeout" ]
+                    ],
+                    (fun caseRoot -> found caseRoot "usr/bin/gnutimeout")
+                    "resolute-without-timeout",
+                    [
+                        "usr/bin/gnutimeout", binary
+                        gnuList, listing [ "/usr/bin/gnutimeout" ]
+                    ],
+                    (fun caseRoot -> found caseRoot "usr/bin/gnutimeout")
+                    "other-implementation-only",
+                    [
+                        "usr/bin/timeout", binary
+                        uutilsList, listing [ "/usr/bin/timeout" ]
+                    ],
+                    (fun _ -> Error "/usr/bin/gnutimeout is missing; /usr/bin/timeout has no usable coreutils file list: it is missing")
+                    "unlisted",
+                    [
+                        "usr/bin/gnutimeout", binary
+                        gnuList,
+                        listing [ "/usr/bin/gnutimeout.old"
+                                  "/usr/bin/gnutimeout/" ]
+                        "usr/bin/timeout", binary
+                        coreutilsList,
+                        listing [ "/bin/timeout"
+                                  " /usr/bin/timeout" ]
+                    ],
+                    (fun _ -> Error "/usr/bin/gnutimeout is not listed by gnu-coreutils; /usr/bin/timeout is not listed by coreutils")
+                    "no-list",
+                    [ "usr/bin/gnutimeout", binary ],
+                    (fun _ -> Error "/usr/bin/gnutimeout has no usable gnu-coreutils file list: it is missing; /usr/bin/timeout is missing")
+                    "directories",
+                    [
+                        "usr/bin/gnutimeout/.keep", []
+                        gnuList, listing [ "/usr/bin/gnutimeout" ]
+                        "usr/bin/timeout", binary
+                        $"{coreutilsList}/.keep", []
+                    ],
+                    (fun _ -> Error "/usr/bin/gnutimeout is a directory; /usr/bin/timeout has no usable coreutils file list: it is a directory")
+                    "empty", [], (fun _ -> Error "/usr/bin/gnutimeout is missing; /usr/bin/timeout is missing")
+                ]
+
+            let refusal (reasons: string) =
+                $"The contained harness bounds Linux children with GNU timeout, and found none it trusts ({reasons}); it started nothing."
+
+            for name, files, expected in cases do
+                let caseRoot = systemRoot name files
+
+                let expected =
+                    match expected caseRoot with
+                    | Ok path -> Ok path
+                    | Error reasons -> Error(refusal reasons)
+
+                Assert.That(ContainedGraceServer.resolveGnuTimeout caseRoot, Is.EqualTo(expected), $"Case {name}.")
+
+            // Links, where this host lets an unprivileged test create a file symbolic link: a listed candidate that is a
+            // link, and a candidate whose package list is a link, are each refused.
+            let linkRoot =
+                systemRoot
+                    "links"
+                    [
+                        "real/gnutimeout", binary
+                        "real/coreutils.list", listing [ "/usr/bin/timeout" ]
+                        gnuList, listing [ "/usr/bin/gnutimeout" ]
+                        "usr/bin/timeout", binary
+                    ]
+
+            let gnuLink = ContainedGraceServer.under linkRoot "usr/bin/gnutimeout"
+            let listLink = ContainedGraceServer.under linkRoot coreutilsList
+
+            let created =
+                [
+                    gnuLink, ContainedHarnessHelpers.tryCreateFileLink root gnuLink (ContainedGraceServer.under linkRoot "real/gnutimeout")
+                    listLink, ContainedHarnessHelpers.tryCreateFileLink root listLink (ContainedGraceServer.under linkRoot "real/coreutils.list")
+                ]
+
+            try
+                match created |> List.map snd with
+                | [ Ok (); Ok () ] ->
+                    Assert.That(
+                        ContainedGraceServer.resolveGnuTimeout linkRoot,
+                        Is.EqualTo(
+                            (Error(refusal "/usr/bin/gnutimeout is a link; /usr/bin/timeout has no usable coreutils file list: it is a link"): Result<string, string>)
+                        ),
+                        "Case links."
+                    )
+
+                    TestContext.Out.WriteLine("A candidate that is a link, and a package list that is a link, were refused.")
+                | results ->
+                    let reason =
+                        results
+                        |> List.tryPick (function
+                            | Error reason -> Some reason
+                            | Ok () -> None)
+
+                    TestContext.Out.WriteLine(
+                        $"This host does not let an unprivileged test create a file symbolic link ({reason}); the link cases run where it does, as on Linux CI."
+                    )
+            finally
+                for link, result in created do
+                    if result = Ok() then ContainedGraceServer.removeLink root link)
 
     /// Verifies the runner's deadline fields come from when it saw each finish on its own clock, not from which timer
     /// woke first: only a finish seen strictly before the deadline counts as before it, so an end forced at the deadline
