@@ -1211,9 +1211,24 @@ module ContainedHarnessHelpers =
     /// Holds a file open with no sharing, so any read of it fails with a sharing error rather than returning bytes.
     let lockExclusively (path: string) = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)
 
+    /// Fails before any helper starts unless the harness can check a helper's start time on this OS: Windows reads a
+    /// process's creation time and Linux its /proc start tick. Elsewhere, macOS included, a helper's ownership could
+    /// not be verified before ending it, so the helper tests fail here instead of starting one.
+    let requireVerifiableOwnership () =
+        if
+            not
+                (
+                    OperatingSystem.IsWindows()
+                    || OperatingSystem.IsLinux()
+                )
+        then
+            invalidOp "The contained harness can verify a helper process's ownership only on Windows and Linux; no helper was started."
+
     /// Writes the synthetic sleeper script. It records its own process ID and start time in the record file named by
     /// its first argument, writes one line, then sleeps for two minutes.
     let writeSleeper (root: string) =
+        requireVerifiableOwnership ()
+
         if OperatingSystem.IsWindows() then
             writeFile
                 root
@@ -1248,8 +1263,10 @@ module ContainedHarnessHelpers =
                     )
                 ))
 
-    /// The command that runs the sleeper with a record file.
+    /// The command that runs the sleeper with a record file, under the host's existing script policy.
     let sleeperCommand (sleeper: string) (record: string) =
+        requireVerifiableOwnership ()
+
         if OperatingSystem.IsWindows() then
             let powerShell = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 
@@ -1257,8 +1274,6 @@ module ContainedHarnessHelpers =
             [
                 "-NoProfile"
                 "-NonInteractive"
-                "-ExecutionPolicy"
-                "Bypass"
                 "-File"
                 sleeper
                 record
@@ -1315,6 +1330,8 @@ module ContainedHarnessHelpers =
 
     /// The command that runs the parent script.
     let parentCommand (parent: string) =
+        requireVerifiableOwnership ()
+
         if OperatingSystem.IsWindows() then
             Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "System32", "cmd.exe"), [ "/d"; "/c"; parent ]
         else
