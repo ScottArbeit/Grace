@@ -296,12 +296,14 @@ Grace is evolving quickly. Strap in....
 - Ensure that Grace is not locked into just one hashing algorithm
 - Preserve the boundary between BLAKE3 content-addressable storage identities and version graph hashes
 
-### `grace cache` for CI/CD and in-office scenarios
+### Grace Cache for CI/CD and in-office scenarios
 
-- Built-in feature of Grace CLI
-- Like a Git mirror, plus full authentication and authorization
-- Pre-fetch by listening to repository events using SignalR and downloading the branches and versions you want
-- Transparent read-through cache for CI workers and in-office users to save time and bandwidth
+- A separate service you run near your CI agents or in your office, not a `grace` command
+- Read-through: `grace connect` asks the Cache first, and the Cache fetches from object storage only when it doesn't already have the files, to save time and bandwidth
+- Grace Server still decides who may read; the Cache serves only callers who hold a grant signed by Server
+- Today: an early version works when the Cache runs on the same machine as the CLI (`grace connect --cache-required`)
+- Next: one Cache shared by CI agents on a network
+- Later: pre-fetch the branches and versions you want by listening to repository events using SignalR, and per-file caching for in-office users
 
 ### Improved database backpressure handling
 
