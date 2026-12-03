@@ -50,6 +50,10 @@ module ContainedGraceServer =
     /// The Service Bus subscription the synthetic settings name.
     let subscription = "grace-server"
 
+    /// The hosted shape's subscription, which carries a connection-string fragment and a control character. It meets no
+    /// Azure naming rule, so startup output may show only its placeholder.
+    let hazardousSubscription = $"grace-server;SharedAccessKey={marker}SUB\t"
+
     /// How long a contained startup may run before the harness ends it.
     let startupDeadline = TimeSpan.FromSeconds(40.0)
 
@@ -766,6 +770,16 @@ module ContainedGraceServer =
                 let loopback = $"127.0.0.1:{port}"
                 let listenAddressFile = under tempDirectory "listen-address.txt"
 
+                // The hosted shape's Endpoint carries synthetic user information, path, and query, which the Azure SDK
+                // accepts and drops from the host it validates, and its subscription carries a connection-string
+                // fragment. Only the host, port, and placeholders may reach startup output. DebugLocal keeps plain
+                // values, names its namespace separately, and shows every field.
+                let serviceBusEndpoint, serviceBusSubscription =
+                    if shape = Hosted then
+                        $"sb://grace1199:{marker}PASS@{loopback}/{marker}PATH?{marker}QUERY=1", hazardousSubscription
+                    else
+                        $"sb://{loopback}/", subscription
+
                 let graceEnvironment =
                     [
                         Constants.EnvironmentVariables.DebugEnvironment, "Local"
@@ -775,9 +789,9 @@ module ContainedGraceServer =
                         Constants.EnvironmentVariables.OrleansServiceId, "grace-1199-contained"
                         Constants.EnvironmentVariables.GracePubSubSystem, "AzureServiceBus"
                         Constants.EnvironmentVariables.AzureServiceBusConnectionString,
-                        $"Endpoint=sb://{loopback}/;SharedAccessKeyName={marker}NAME;SharedAccessKey={marker}KEY"
+                        $"Endpoint={serviceBusEndpoint};SharedAccessKeyName={marker}NAME;SharedAccessKey={marker}KEY"
                         Constants.EnvironmentVariables.AzureServiceBusTopic, topic
-                        Constants.EnvironmentVariables.AzureServiceBusSubscription, subscription
+                        Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription
                         Constants.EnvironmentVariables.AzureStorageConnectionString,
                         $"DefaultEndpointsProtocol=http;AccountName=gracesynthetic1199;AccountKey={marker}STORAGEKEY000;BlobEndpoint=http://{loopback}/gracesynthetic1199;QueueEndpoint=http://{loopback}/gracesynthetic1199;TableEndpoint=http://{loopback}/gracesynthetic1199;"
                         Constants.EnvironmentVariables.AzureCosmosDBConnectionString, $"AccountEndpoint=http://{loopback}/;AccountKey={marker}COSMOSKEY0000;"
@@ -867,7 +881,8 @@ module ContainedGraceServer =
 
     /// The summary a run's synthetic Service Bus settings should produce.
     let expectedSummary (run: Run) =
-        $"Grace pub-sub: provider AzureServiceBus; namespace 127.0.0.1:{run.Port}; topic {topic}; subscription {subscription}; authentication connection string."
+        let shownSubscription = if run.Shape = Hosted then "<not a valid subscription name>" else subscription
+        $"Grace pub-sub: provider AzureServiceBus; namespace 127.0.0.1:{run.Port}; topic {topic}; subscription {shownSubscription}; authentication connection string."
 
     /// Splits captured output into lines.
     let toLines (output: string) =
@@ -937,6 +952,14 @@ module ContainedGraceServer =
         let stdOut = outcome.StdOut
 
         Assert.That(secretHits (allCaptures run), Is.Empty, "No captured output or owned file shows a synthetic secret.")
+
+        Assert.That(
+            allCaptures run
+            |> List.exists (fun (_, text) -> text.Contains("grace1199:")),
+            Is.False,
+            "No captured output or owned file shows the Endpoint's user information."
+        )
+
         Assert.That(outcome.DeadlineReached, Is.False, "Startup and both output streams ended before the deadline.")
         Assert.That(outcome.Exited, Is.True, "The contained process exited.")
         Assert.That(outcome.StreamsComplete, Is.True, "Both output streams were read to their end.")
@@ -1381,16 +1404,11 @@ type ContainedHarnessTests() =
         | :? InvalidOperationException as ex -> Ok ex.Message
         | ex -> Error $"The harness failed with {ex.GetType().Name} instead of refusing the link: {ex.Message}"
 
-    /// Runs an owned helper command under a launch plan and awaits it under the watchdog.
-    let runOwned (root: string) (plan: ContainedGraceServer.LaunchPlan) (deadline: TimeSpan) (cleanup: TimeSpan) =
-        ContainedGraceServer.runPlanned plan root (ContainedHarnessHelpers.helperEnvironment root) deadline cleanup
+    /// Runs an owned helper command through the production runner, this OS's launch plan and its preflight included,
+    /// and awaits it under the watchdog.
+    let runOwned (root: string) (fileName: string, arguments: string list) (deadline: TimeSpan) (cleanup: TimeSpan) =
+        ContainedGraceServer.runBounded fileName arguments root (ContainedHarnessHelpers.helperEnvironment root) deadline cleanup
         |> ContainedHarnessHelpers.awaitWithWatchdog
-
-    /// This OS's launch plan for an owned helper command.
-    let platformPlan (fileName: string, arguments: string list) (deadline: TimeSpan) =
-        match ContainedGraceServer.launchPlan (ContainedGraceServer.currentPlatform ()) fileName arguments deadline with
-        | Ok plan -> plan
-        | Error reason -> invalidOp reason
 
     /// Verifies copying a build tree copies its ordinary nested assets and refuses an asset reached through a linked
     /// folder before reading it, so nothing outside the approved build tree is copied.
@@ -1571,21 +1589,25 @@ type ContainedHarnessTests() =
         for seenAt, expected in cases do
             Assert.That(ContainedGraceServer.reachedDeadline deadline seenAt, Is.EqualTo(expected), $"Seen at {seenAt}.")
 
-    /// Verifies a child that outlives its deadline is ended through this OS's plan, and the run returns within its
-    /// deadline plus cleanup budget with the child's exit seen and both streams read. Windows ends it through its launch
-    /// handle; on Linux timeout(1) ends it and the runner sends nothing.
+    /// Verifies a child that outlives its deadline is ended through the production runner and this OS's plan, and the
+    /// run returns within its deadline plus cleanup budget with the child's forced exit seen and both streams read. The
+    /// helper would sleep past the whole budget, and the exit code shows which end it got: Windows ends it through its
+    /// launch handle with TerminateProcess's -1. On Linux the runner sends nothing, and only GNU timeout's KILL gives
+    /// 137; a natural exit gives 0 and timeout's default TERM gives 124.
     [<Test>]
     member _.RunnerEndsAChildThatOutlivesItsDeadline() =
         withOwnedRoot (fun root ->
             let sleeper = ContainedHarnessHelpers.writeSleeper root
             let deadline = TimeSpan.FromSeconds(6.0)
             let cleanup = TimeSpan.FromSeconds(10.0)
-            let plan = platformPlan (ContainedHarnessHelpers.sleeperCommand sleeper overdueSeconds None) deadline
+            let pastTheBudget = int (deadline + cleanup).TotalSeconds + 4
+            let forcedExitCode = if OperatingSystem.IsWindows() then -1 else 137
 
-            match runOwned root plan deadline cleanup with
+            match runOwned root (ContainedHarnessHelpers.sleeperCommand sleeper pastTheBudget None) deadline cleanup with
             | Error problem -> Assert.Fail(problem)
             | Ok outcome ->
                 TestContext.Out.WriteLine($"Outlived-deadline run: {outcome}")
+                Assert.That(outcome.ExitCode, Is.EqualTo(Some forcedExitCode), "The child got this OS's forced end.")
                 Assert.That(outcome.DeadlineReached, Is.True)
                 Assert.That(outcome.ExitedBeforeDeadline, Is.False)
                 Assert.That(outcome.RunnerSignalledChild, Is.EqualTo(OperatingSystem.IsWindows()), "Only Windows signals, through the launch handle.")
@@ -1609,7 +1631,10 @@ type ContainedHarnessTests() =
 
             let plan: ContainedGraceServer.LaunchPlan = { FileName = fileName; Arguments = arguments; EndsChildAtDeadline = false }
 
-            match runOwned root plan deadline cleanup with
+            // A raw plan on purpose: this fixture drives the runner's report-only path directly, on every OS.
+            match ContainedGraceServer.runPlanned plan root (ContainedHarnessHelpers.helperEnvironment root) deadline cleanup
+                  |> ContainedHarnessHelpers.awaitWithWatchdog
+                with
             | Error problem -> Assert.Fail(problem)
             | Ok outcome ->
                 TestContext.Out.WriteLine($"Unended-child run: {outcome}")
@@ -1644,9 +1669,8 @@ type ContainedHarnessTests() =
             let endedFile = ContainedGraceServer.under root "descendant-ended.txt"
             let deadline = TimeSpan.FromSeconds(3.0)
             let cleanup = TimeSpan.FromSeconds(2.0)
-            let plan = platformPlan (ContainedHarnessHelpers.parentCommand root sleeper overdueSeconds endedFile) deadline
 
-            match runOwned root plan deadline cleanup with
+            match runOwned root (ContainedHarnessHelpers.parentCommand root sleeper overdueSeconds endedFile) deadline cleanup with
             | Error problem -> Assert.Fail(problem)
             | Ok outcome ->
                 TestContext.Out.WriteLine($"Inherited-pipe run: {outcome}")

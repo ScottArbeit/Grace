@@ -302,9 +302,77 @@ module ApplicationContext =
 
         { System = system; AzureServiceBus = azureServiceBusSettings }
 
-    /// Describes Grace pub-sub for startup output from a fixed list of operational fields: provider, namespace, topic,
-    /// subscription, and authentication mode. It never reads the connection string, so the line is safe wherever
-    /// startup output goes, including hosted test logs and their failure tails.
+    /// Shows a Service Bus namespace in diagnostics as its host and optional port only. The namespace keeps whatever the
+    /// connection string's Endpoint held after its scheme, so user information, path, query, and fragment are dropped.
+    /// A value with a control character, one that doesn't parse to a DNS name or IP address with a port from 1 to 65535,
+    /// or a host that isn't plain ASCII of at most 253 characters, shows a fixed placeholder instead of any of its text.
+    let describeServiceBusNamespace (fullyQualifiedNamespace: string) =
+        let placeholder = "<not a host name>"
+
+        if
+            String.IsNullOrEmpty(fullyQualifiedNamespace)
+            || fullyQualifiedNamespace
+               |> Seq.exists Char.IsControl
+        then
+            placeholder
+        else
+            match Uri.TryCreate($"sb://{fullyQualifiedNamespace}", UriKind.Absolute) with
+            | true, uri when
+                (uri.HostNameType = UriHostNameType.Dns
+                 || uri.HostNameType = UriHostNameType.IPv4
+                 || uri.HostNameType = UriHostNameType.IPv6)
+                && uri.Port <> 0
+                ->
+                // IdnHost spells a DNS name in ASCII; Host spells an IPv6 address in brackets without its zone.
+                let host = if uri.HostNameType = UriHostNameType.IPv6 then uri.Host else uri.IdnHost
+
+                let plainHost =
+                    host.Length <= 253
+                    && host
+                       |> Seq.forall (fun c ->
+                           Char.IsAsciiLetterOrDigit(c)
+                           || ".-:[]".Contains(c))
+
+                if not plainHost then placeholder
+                elif uri.Port > 0 then $"{host}:{uri.Port}"
+                else host
+            | _ -> placeholder
+
+    /// Checks a Service Bus entity name against Azure's naming rules: ASCII letters, digits, periods, hyphens, and
+    /// underscores, plus slashes where allowed, starting and ending with a letter or digit, up to a maximum length.
+    let private isServiceBusEntityName (maxLength: int) (allowSlash: bool) (name: string) =
+        not (String.IsNullOrEmpty(name))
+        && name.Length <= maxLength
+        && Char.IsAsciiLetterOrDigit(name[0])
+        && Char.IsAsciiLetterOrDigit(name[name.Length - 1])
+        && name
+           |> Seq.forall (fun c ->
+               Char.IsAsciiLetterOrDigit(c)
+               || c = '.'
+               || c = '-'
+               || c = '_'
+               || (allowSlash && c = '/'))
+
+    /// Shows a Service Bus topic name in diagnostics when it meets Azure's topic naming rule (1 to 260 characters, slashes
+    /// allowed), or a fixed placeholder instead of any of its text.
+    let describeServiceBusTopic (topic: string) =
+        if isServiceBusEntityName 260 true topic then
+            topic
+        else
+            "<not a valid topic name>"
+
+    /// Shows a Service Bus subscription name in diagnostics when it meets Azure's subscription naming rule (1 to 50
+    /// characters, no slashes), or a fixed placeholder instead of any of its text.
+    let describeServiceBusSubscription (subscription: string) =
+        if isServiceBusEntityName 50 false subscription then
+            subscription
+        else
+            "<not a valid subscription name>"
+
+    /// Describes Grace pub-sub for startup output from a fixed list of operational fields: the provider's case name, the
+    /// namespace host and port, the topic and subscription when they meet Azure's naming rules, and the authentication
+    /// mode. Every field is projected or replaced by a fixed placeholder, and the connection string is never read, so the
+    /// line is safe wherever startup output goes, including hosted test logs and their failure tails.
     let describePubSubSettings (settings: GracePubSubSettings) =
         match settings.AzureServiceBus with
         | Some serviceBus ->
@@ -314,7 +382,7 @@ module ApplicationContext =
                 else
                     "connection string"
 
-            $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}; namespace {serviceBus.FullyQualifiedNamespace}; topic {serviceBus.TopicName}; subscription {serviceBus.SubscriptionName}; authentication {authentication}."
+            $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}; namespace {describeServiceBusNamespace serviceBus.FullyQualifiedNamespace}; topic {describeServiceBusTopic serviceBus.TopicName}; subscription {describeServiceBusSubscription serviceBus.SubscriptionName}; authentication {authentication}."
         | None -> $"Grace pub-sub: provider {getDiscriminatedUnionCaseName settings.System}."
 
     /// Reads Grace pub-sub settings and writes their startup summary. The caller installs the settings unchanged.
