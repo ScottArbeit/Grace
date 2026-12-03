@@ -10,6 +10,67 @@ open System.Collections.Generic
 open System.Linq
 open System.Threading.Tasks
 
+/// What a hosted test run's silo should advertise, read from Grace.Server's launch settings the way Grace.Server reads
+/// them.
+module OrleansPortExpectations =
+
+    /// Returns the (silo, gateway) ports Grace.Server listens on under these launch settings: the ones a hosted test run
+    /// sets, or Orleans' default ports when neither is set.
+    let expectedOrleansPorts (launchSettings: (string * string) seq) =
+        let configuration =
+            Microsoft
+                .Extensions
+                .Configuration
+                .MemoryConfigurationBuilderExtensions
+                .AddInMemoryCollection(
+                    Microsoft.Extensions.Configuration.ConfigurationBuilder(),
+                    launchSettings
+                    |> Seq.map (fun (name, value) -> KeyValuePair<string, string>(Utilities.getConfigKey name, value))
+                )
+                .Build()
+
+        Grace.Server.Program.tryGetOrleansPorts configuration
+        |> Option.defaultValue (Orleans.Configuration.EndpointOptions.DEFAULT_SILO_PORT, Orleans.Configuration.EndpointOptions.DEFAULT_GATEWAY_PORT)
+
+    /// Reads the Orleans port settings the AppHost gave a running application's Grace.Server, and nothing else from
+    /// its launch settings, so a test never leases ports of its own to learn what the silo should use.
+    let graceServerOrleansPortSettingsAsync (app: Aspire.Hosting.DistributedApplication) =
+        task {
+            let model = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<DistributedApplicationModel>(app.Services)
+
+            let resource =
+                model.Resources
+                |> Seq.find (fun resource -> resource.Name = "grace-server")
+
+            let logger =
+                Microsoft
+                    .Extensions
+                    .DependencyInjection
+                    .ServiceProviderServiceExtensions
+                    .GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>(app.Services)
+                    .CreateLogger("OrleansPortExpectations")
+
+            let! configuration =
+                ExecutionConfigurationBuilder
+                    .Create(resource)
+                    .WithEnvironmentVariablesConfig()
+                    .BuildAsync(
+                        Aspire.Hosting.DistributedApplicationExecutionContext(Aspire.Hosting.DistributedApplicationOperation.Run),
+                        logger,
+                        Threading.CancellationToken.None
+                    )
+
+            if not (isNull configuration.Exception) then raise configuration.Exception
+
+            return
+                configuration.EnvironmentVariables
+                |> Seq.filter (fun setting ->
+                    setting.Key = Constants.EnvironmentVariables.OrleansSiloPort
+                    || setting.Key = Constants.EnvironmentVariables.OrleansGatewayPort)
+                |> Seq.map (fun setting -> setting.Key, string setting.Value)
+                |> Seq.toList
+        }
+
 /// Covers aspire test host diagnostics scenarios.
 [<TestFixture>]
 type AspireTestHostDiagnosticsTests() =
@@ -454,6 +515,137 @@ type TestRunIsolationTests() =
                      "cosmos/emulator", Some 8081
                      "cosmos/data-explorer", Some 1234 ]
 
+    /// The Orleans port settings Grace.Server reads.
+    let orleansPortSettings =
+        [
+            Constants.EnvironmentVariables.OrleansSiloPort
+            Constants.EnvironmentVariables.OrleansGatewayPort
+        ]
+
+    /// Reads a launch's Orleans ports as (silo, gateway).
+    let orleansPortsOf (launch: Map<string, string option>) =
+        launch[Constants.EnvironmentVariables.OrleansSiloPort]
+        |> Option.map int,
+        launch[Constants.EnvironmentVariables.OrleansGatewayPort]
+        |> Option.map int
+
+    /// Finds a small pool of port pairs below the dynamic port range and outside the hosted-run pool, whose ports no
+    /// listener uses and no other process has claimed, so a test can lease from it without meeting a real run's lease.
+    /// Returns the pool and its guard: a claim on a port no pair uses, which keeps every other test process, such as
+    /// another worktree running these diagnostics at the same time, off the pool until the test disposes it.
+    let freeTestPool () =
+        let pairCount = 4
+
+        let isUnused port =
+            Program.IsPortFreeToBind port
+            && (match Program.TryClaimPortToken port with
+                | null -> false
+                | token ->
+                    token.Dispose()
+                    true)
+
+        seq { 20000..100..28900 }
+        |> Seq.pick (fun siloPortBase ->
+            // Claim the guard first, so no other test process checks or uses this pool until the guard is disposed.
+            match Program.TryClaimPortToken(siloPortBase + 99) with
+            | null -> None
+            | guard ->
+                let pool = Program.OrleansPortPool(siloPortBase, siloPortBase + 50, pairCount)
+
+                if [ 0 .. pairCount - 1 ]
+                   |> List.forall (fun pair ->
+                       isUnused (pool.SiloPortBase + pair)
+                       && isUnused (pool.GatewayPortBase + pair)) then
+                    TestContext.Out.WriteLine(
+                        $"Scratch pool: silo ports from {pool.SiloPortBase}, gateway ports from {pool.GatewayPortBase}, guard port {siloPortBase + 99}."
+                    )
+
+                    Some(pool, guard)
+                else
+                    guard.Dispose()
+                    None)
+
+    /// Reads a lease as (silo, gateway), or None when no pair was free.
+    let portsOf (lease: Program.OrleansPortLease) = if isNull (box lease) then None else Some(lease.SiloPort, lease.GatewayPort)
+
+    /// Reads the pool's pair `pair` as (silo, gateway).
+    let pairOf (pool: Program.OrleansPortPool) pair = Some(pool.SiloPortBase + pair, pool.GatewayPortBase + pair)
+
+    /// Starts another process that claims port numbers the way another test run's lease does, and returns once it
+    /// holds them all. If the process can't claim every port, or doesn't say it holds them within 30 seconds, this
+    /// stops it and fails.
+    let claimPortsInAnotherProcess (ports: int list) =
+        let startInfo = System.Diagnostics.ProcessStartInfo("pwsh")
+        startInfo.ArgumentList.Add "-NoProfile"
+        startInfo.ArgumentList.Add "-NonInteractive"
+        startInfo.ArgumentList.Add "-Command"
+
+        startInfo.ArgumentList.Add(
+            // A failed bind skips the rest of the try block, so 'held' is written only once every port is bound.
+            $"try {{ $tokens = foreach ($port in @({String.Join(',', ports)})) {{ "
+            + "$token = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp'); "
+            + "$token.Bind([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $port)); $token }; "
+            + "[Console]::Out.WriteLine('held'); [Console]::Out.Flush() } catch { exit 3 }; "
+            + "[Console]::In.ReadLine() | Out-Null"
+        )
+
+        startInfo.RedirectStandardInput <- true
+        startInfo.RedirectStandardOutput <- true
+        startInfo.UseShellExecute <- false
+        let holder = System.Diagnostics.Process.Start startInfo
+        let readiness = holder.StandardOutput.ReadLineAsync()
+
+        if
+            not (readiness.Wait(TimeSpan.FromSeconds 30.0))
+            || readiness.Result <> "held"
+        then
+            if not holder.HasExited then holder.Kill()
+            holder.WaitForExit(5000) |> ignore
+            let exitCode = if holder.HasExited then string holder.ExitCode else "none, still running"
+            holder.Dispose()
+            invalidOp $"The other process didn't claim ports %A{ports}; its exit code is {exitCode}."
+
+        holder
+
+    /// Listens on an IPv4 loopback port with SO_REUSEADDR, as an Orleans silo does.
+    let listenWithReuseAddress (port: int) =
+        let socket =
+            new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetwork,
+                System.Net.Sockets.SocketType.Stream,
+                System.Net.Sockets.ProtocolType.Tcp
+            )
+
+        socket.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, true)
+        socket.Bind(System.Net.IPEndPoint(System.Net.IPAddress.Loopback, port))
+        socket.Listen()
+        socket
+
+    /// Listens on the IPv6 loopback port only, which doesn't stop a process from binding the same IPv4 port.
+    let listenOnIPv6Only (port: int) =
+        let socket =
+            new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetworkV6,
+                System.Net.Sockets.SocketType.Stream,
+                System.Net.Sockets.ProtocolType.Tcp
+            )
+
+        socket.DualMode <- false
+        socket.Bind(System.Net.IPEndPoint(System.Net.IPAddress.IPv6Loopback, port))
+        socket.Listen()
+        socket
+
+    /// Returns the port of a socket bound to port 0.
+    let boundPort (socket: System.Net.Sockets.Socket) =
+        (socket.LocalEndPoint :?> System.Net.IPEndPoint)
+            .Port
+
+    /// Reads a launch's set values as (name, value) launch settings.
+    let launchSettingsOf (launch: Map<string, string option>) =
+        launch
+        |> Map.toSeq
+        |> Seq.choose (fun (name, value) -> value |> Option.map (fun value -> name, value))
+
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
     member _.TeardownRemovesOnlyTheRunsOwnContainers() =
@@ -771,6 +963,373 @@ type TestRunIsolationTests() =
         finally
             if System.IO.Directory.Exists folder then
                 System.IO.Directory.Delete(folder, true)
+
+    /// Two hosted test runs get different Orleans silo and gateway ports from the run pool, and a run that launches
+    /// Grace.Server again, as a restart does, gets the same ports, so its membership row keeps the run's address. The
+    /// ports a hosted test expects the silo to advertise come from those launch settings.
+    [<Test>]
+    member _.HostedTestRunsGetTheirOwnOrleansPortsAndKeepThemAcrossLaunches() =
+        task {
+            let hostedRun runId =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let! firstLaunch = graceServerLaunchEnvironmentAsync (hostedRun liveRunId) orleansPortSettings
+            let! restart = graceServerLaunchEnvironmentAsync (hostedRun liveRunId) orleansPortSettings
+            let! otherRun = graceServerLaunchEnvironmentAsync (hostedRun exitedRunId) orleansPortSettings
+
+            let siloPort, gatewayPort = orleansPortsOf firstLaunch
+            let otherSiloPort, otherGatewayPort = orleansPortsOf otherRun
+            let pool = Program.OrleansTestPortPool
+
+            let inPool first port =
+                port
+                |> Option.exists (fun port -> port >= first && port < first + pool.PairCount)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(inPool pool.SiloPortBase siloPort, Is.True, $"silo port {siloPort}")
+                    Assert.That(inPool pool.GatewayPortBase gatewayPort, Is.True, $"gateway port {gatewayPort}")
+                    Assert.That(restart, Is.EqualTo firstLaunch, "A second launch of the run keeps its ports.")
+                    Assert.That(otherSiloPort, Is.Not.EqualTo siloPort, "Another run gets another silo port.")
+                    Assert.That(otherGatewayPort, Is.Not.EqualTo gatewayPort, "Another run gets another gateway port.")
+                    Assert.That(inPool pool.SiloPortBase otherSiloPort, Is.True, $"other silo port {otherSiloPort}")
+                    Assert.That(inPool pool.GatewayPortBase otherGatewayPort, Is.True, $"other gateway port {otherGatewayPort}")
+
+                    Assert.That(
+                        OrleansPortExpectations.expectedOrleansPorts (launchSettingsOf firstLaunch),
+                        Is.EqualTo((Option.get siloPort, Option.get gatewayPort)),
+                        "A hosted test expects the ports in the run's launch settings."
+                    ))
+            )
+        }
+
+    /// DebugLocal and a GRACE_TEST_FIXED_PORTS test run set no Orleans ports, so their silo keeps Orleans' defaults,
+    /// and a hosted test of a fixed-port run expects those defaults.
+    [<Test>]
+    member _.DebugLocalAndFixedPortTestRunsKeepOrleansDefaultPorts() =
+        task {
+            let! debugLocal = graceServerLaunchEnvironmentAsync debugLocalProfile orleansPortSettings
+
+            let! fixedPortRun =
+                graceServerLaunchEnvironmentAsync
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
+                    orleansPortSettings
+
+            let noPorts: int option * int option = None, None
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(orleansPortsOf debugLocal, Is.EqualTo noPorts)
+                    Assert.That(orleansPortsOf fixedPortRun, Is.EqualTo noPorts)
+
+                    Assert.That(
+                        OrleansPortExpectations.expectedOrleansPorts (launchSettingsOf fixedPortRun),
+                        Is.EqualTo((11111, 30000)),
+                        "A hosted test of a fixed-port run expects Orleans' default ports."
+                    ))
+            )
+        }
+
+    /// A pair whose silo or gateway port another process has claimed, as another test run's lease does, isn't leased,
+    /// nor is one this process holds, and the pairs are free once that process exits, even without releasing them, as
+    /// when a run crashes.
+    [<Test>]
+    member _.APortPairAnotherProcessHoldsIsSkippedUntilThatProcessExits() =
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+
+        let holder =
+            claimPortsInAnotherProcess [ pool.SiloPortBase
+                                         pool.GatewayPortBase + 1 ]
+
+        try
+            let whileHeld = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
+            let besideIt = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
+            let heldPorts = portsOf whileHeld
+            let besidePorts = portsOf besideIt
+            whileHeld.Dispose()
+            besideIt.Dispose()
+
+            holder.Kill()
+            holder.WaitForExit()
+            use afterExit = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(heldPorts, Is.EqualTo(pairOf pool 2), "Pairs with a silo or gateway port another process holds are skipped.")
+                    Assert.That(besidePorts, Is.EqualTo(pairOf pool 3), "A pair this process holds is skipped too.")
+                    Assert.That(portsOf afterExit, Is.EqualTo(pairOf pool 0), "The pair is free once the process holding it exits."))
+            )
+        finally
+            if not holder.HasExited then holder.Kill()
+            holder.Dispose()
+
+    /// A port with a listener on any address isn't free, which is the rule Grace.Server checks at startup: an IPv4
+    /// listener with SO_REUSEADDR, as an Orleans silo has, and an IPv6-only listener, neither of which stops a plain
+    /// IPv4 bind. A lease skips pairs with such a port, and a pair with a port this machine won't bind, and finds no
+    /// pair when no port is free.
+    [<Test>]
+    member _.ALeaseSkipsPortsAnotherListenerUsesOrThisMachineWontBind() =
+        Assume.That(System.Net.Sockets.Socket.OSSupportsIPv6, Is.True, "This machine has no IPv6.")
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+        let siloSharer = listenWithReuseAddress pool.SiloPortBase
+        let gatewaySharer = listenOnIPv6Only (pool.GatewayPortBase + 1)
+        let reuseOnly = listenWithReuseAddress 0
+        let ipv6Only = listenOnIPv6Only 0
+
+        try
+            let reusePort = boundPort reuseOnly
+            let ipv6Port = boundPort ipv6Only
+            let reuseBusy = Program.IsPortFreeToBind reusePort
+            let ipv6Busy = Program.IsPortFreeToBind ipv6Port
+            use skipping = Program.TryLeaseOrleansPorts(pool, Func<int, bool> Program.IsPortFreeToBind)
+            let skippingPorts = portsOf skipping
+            skipping.Dispose()
+            use unbindable = Program.TryLeaseOrleansPorts(pool, (fun port -> port <> pool.SiloPortBase))
+            let none = Program.TryLeaseOrleansPorts(pool, (fun _ -> false))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(reuseBusy, Is.False, "A port an SO_REUSEADDR listener holds isn't free.")
+                    Assert.That(ipv6Busy, Is.False, "A port an IPv6-only listener holds isn't free.")
+                    Assert.That(skippingPorts, Is.EqualTo(pairOf pool 2), "Pairs with a port another listener uses are skipped.")
+                    Assert.That(portsOf unbindable, Is.EqualTo(pairOf pool 1), "A pair with a port this machine won't bind is skipped.")
+                    Assert.That(portsOf none, Is.EqualTo(None: (int * int) option)))
+            )
+        finally
+            [
+                siloSharer
+                gatewaySharer
+                reuseOnly
+                ipv6Only
+            ]
+            |> List.iter (fun socket -> socket.Dispose())
+
+    /// A port with no listener that this machine lets a process bind is free.
+    [<Test>]
+    member _.APortWithNoListenerIsFree() =
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+        Assert.That(Program.IsPortFreeToBind pool.SiloPortBase, Is.True)
+
+    /// A scratch pool's guard keeps every other test process off the pool, so two test processes running these
+    /// diagnostics at once, such as two worktrees', never lease from the same pool. A second pool asked for while the
+    /// first is held is a different one.
+    [<Test>]
+    member _.ScratchPoolsHeldAtTheSameTimeAreDifferent() =
+        let first, firstGuard = freeTestPool ()
+        use _firstGuard = firstGuard
+        let second, secondGuard = freeTestPool ()
+        use _secondGuard = secondGuard
+        Assert.That(second.SiloPortBase, Is.Not.EqualTo first.SiloPortBase, "A held scratch pool isn't handed out again.")
+
+    /// Another process that can't claim every port it's asked to doesn't report that it holds them, so a test can't
+    /// mistake it for another run's lease. The first port is free and the second is taken, so the process gets as far
+    /// as one bind before it fails.
+    [<Test>]
+    member _.AnotherProcessThatCannotClaimEveryPortDoesNotReportHoldingThem() =
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+        use taken = Program.TryClaimPortToken pool.SiloPortBase
+        Assert.That(taken, Is.Not.Null, "This test must hold the port first.")
+
+        Assert.Throws<InvalidOperationException> (fun () ->
+            claimPortsInAnotherProcess [ pool.GatewayPortBase
+                                         pool.SiloPortBase ]
+            |> ignore)
+        |> ignore
+
+    /// Grace.Server uses the Orleans ports a hosted test run sets, keeps Orleans' defaults when neither is set, and
+    /// stops at startup when only one is set or a value isn't a usable port.
+    [<Test>]
+    member _.GraceServerReadsBothOrleansPortsOrNeither() =
+        let configuration (settings: (string * string) list) =
+            Microsoft
+                .Extensions
+                .Configuration
+                .MemoryConfigurationBuilderExtensions
+                .AddInMemoryCollection(
+                    Microsoft.Extensions.Configuration.ConfigurationBuilder(),
+                    settings
+                    |> List.map (fun (name, value) -> KeyValuePair<string, string>(Utilities.getConfigKey name, value))
+                )
+                .Build()
+            :> Microsoft.Extensions.Configuration.IConfiguration
+
+        let read settings = Grace.Server.Program.tryGetOrleansPorts (configuration settings)
+        let silo = Constants.EnvironmentVariables.OrleansSiloPort
+        let gateway = Constants.EnvironmentVariables.OrleansGatewayPort
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(read [ silo, "11112"; gateway, "30001" ], Is.EqualTo(Some(11112, 30001)))
+                Assert.That(read [], Is.EqualTo(None: (int * int) option))
+
+                for settings in
+                    [
+                        [ silo, "11112" ]
+                        [ gateway, "30001" ]
+                        [ silo, "eleven"; gateway, "30001" ]
+                        [ silo, "0"; gateway, "30001" ]
+                        [ silo, "11112"; gateway, "65536" ]
+                        [ silo, "30001"; gateway, "30001" ]
+                    ] do
+                    Assert.Throws<InvalidOperationException>((fun () -> read settings |> ignore), $"%A{settings}")
+                    |> ignore)
+        )
+
+    /// Grace.Server finds an Orleans port that another listener on this machine also holds, which is how a second silo
+    /// on the same port looks once Orleans has bound it, and finds nothing when each port has one listener.
+    [<Test>]
+    member _.GraceServerFindsAnOrleansPortAnotherListenerShares() =
+        let advertised = System.Net.IPAddress.Parse "100.64.0.1"
+        let endpoint (address: System.Net.IPAddress) (port: int) = System.Net.IPEndPoint(address, port)
+        let other = endpoint (System.Net.IPAddress.Parse "127.0.0.1") 5000
+
+        let alone =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint advertised 30001
+                    other
+                ]
+                11112
+                30001
+
+        let sharedGateway =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint advertised 30001
+                    endpoint advertised 30001
+                ]
+                11112
+                30001
+
+        let sharedOnAnotherAddress =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint System.Net.IPAddress.IPv6Any 11112
+                    endpoint advertised 30001
+                ]
+                11112
+                30001
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(alone, Is.Empty)
+                Assert.That(sharedGateway.Length, Is.EqualTo 1, $"%A{sharedGateway}")
+
+                Assert.That(
+                    sharedGateway
+                    |> List.forall (fun message -> message.Contains "30001"),
+                    Is.True,
+                    $"%A{sharedGateway}"
+                )
+
+                Assert.That(sharedOnAnotherAddress.Length, Is.EqualTo 1, $"%A{sharedOnAnotherAddress}")
+
+                Assert.That(
+                    sharedOnAnotherAddress
+                    |> List.forall (fun message -> message.Contains "11112"),
+                    Is.True,
+                    $"%A{sharedOnAnotherAddress}"
+                ))
+        )
+
+    /// A silo set up by Grace.Server's useOrleansPorts starts when it holds its ports alone, and stops at startup,
+    /// naming the port, when another listener shares its gateway port. It runs a real silo in this process on loopback
+    /// with in-memory membership and no Grace storage.
+    [<Test>]
+    member _.ASiloSetUpWithGraceServerPortsStopsWhenAnotherListenerSharesItsPort() =
+        task {
+            Assume.That(System.Net.Sockets.Socket.OSSupportsIPv6, Is.True, "This machine has no IPv6.")
+            let pool, poolGuard = freeTestPool ()
+            use _poolGuard = poolGuard
+
+            /// Starts a silo on the pair's ports with Grace.Server's port setup, then stops it, and returns the
+            /// startup failure, if any.
+            let startSiloAsync (siloPort: int) (gatewayPort: int) =
+                task {
+                    let host =
+                        Microsoft
+                            .Extensions
+                            .Hosting
+                            .OrleansSiloGenericHostExtensions
+                            .UseOrleans(
+                                Microsoft.Extensions.Hosting.Host.CreateDefaultBuilder(),
+                                Action<Orleans.Hosting.ISiloBuilder> (fun siloBuilder ->
+                                    Orleans.Hosting.CoreHostingExtensions.UseDevelopmentClustering(
+                                        siloBuilder,
+                                        System.Net.IPEndPoint(System.Net.IPAddress.Loopback, siloPort)
+                                    )
+                                    |> ignore
+
+                                    Microsoft.Extensions.DependencyInjection.OptionsServiceCollectionExtensions.Configure<Orleans.Configuration.EndpointOptions>(
+                                        siloBuilder.Services,
+                                        Action<Orleans.Configuration.EndpointOptions> (fun options ->
+                                            options.AdvertisedIPAddress <- System.Net.IPAddress.Loopback)
+                                    )
+                                    |> ignore
+
+                                    Microsoft.Extensions.DependencyInjection.OptionsServiceCollectionExtensions.Configure<Orleans.Configuration.ClusterOptions>(
+                                        siloBuilder.Services,
+                                        Action<Orleans.Configuration.ClusterOptions> (fun options ->
+                                            options.ClusterId <- $"grace-port-check-{gatewayPort}"
+                                            options.ServiceId <- "grace-port-check")
+                                    )
+                                    |> ignore
+
+                                    Grace.Server.Program.useOrleansPorts siloBuilder siloPort gatewayPort)
+                            )
+                            .Build()
+
+                    try
+                        try
+                            do! host.StartAsync()
+                            do! host.StopAsync()
+                            return None
+                        with
+                        | ex -> return Some ex
+                    finally
+                        host.Dispose()
+                }
+
+            let! alone = startSiloAsync pool.SiloPortBase pool.GatewayPortBase
+            let sharer = listenOnIPv6Only (pool.GatewayPortBase + 1)
+
+            let! shared =
+                task {
+                    try
+                        return! startSiloAsync (pool.SiloPortBase + 1) (pool.GatewayPortBase + 1)
+                    finally
+                        sharer.Dispose()
+                }
+
+            let failure =
+                shared
+                |> Option.map (fun ex -> ex.ToString())
+                |> Option.defaultValue ""
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(alone |> Option.map (fun ex -> ex.ToString()), Is.EqualTo(None: string option), "A silo that holds its ports alone starts.")
+                    Assert.That(shared.IsSome, Is.True, "A silo whose gateway port another listener shares must not start.")
+                    Assert.That(failure, Does.Contain $"Orleans gateway port {pool.GatewayPortBase + 1} has 2 listeners", failure))
+            )
+        }
 
     /// The DebugLocal profile reuses one Azurite data folder across launches, so a restart keeps its blobs.
     [<Test>]

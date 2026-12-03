@@ -73,6 +73,138 @@ public partial class Program
         return "http://127.0.0.1:" + port;
     }
 
+    /// <summary>A range of Orleans silo and gateway port pairs: pair i is silo port SiloPortBase + i and gateway port
+    /// GatewayPortBase + i.</summary>
+    internal sealed record OrleansPortPool(int SiloPortBase, int GatewayPortBase, int PairCount);
+
+    /// <summary>The port pairs hosted test runs lease. The silo ports start above Orleans' default silo port and the
+    /// gateway ports above its default gateway port, which DebugLocal keeps, and both end below the OS's dynamic port
+    /// range, so a run's own outbound connections can't take one of its ports.</summary>
+    internal static readonly OrleansPortPool OrleansTestPortPool = new(11112, 30001, 800);
+
+    /// <summary>A hosted test run's Orleans silo and gateway ports. The lease holds a loopback UDP socket bound to each
+    /// port number. A bound port is exclusive across every process and account on the machine, so no other test run
+    /// leases the pair, and the OS frees it when the process exits, so a run that crashes frees its pair. No datagram
+    /// is ever sent or read, and the TCP ports Orleans binds are separate from these UDP ports.</summary>
+    internal sealed class OrleansPortLease(int siloPort, int gatewayPort, Socket siloToken, Socket gatewayToken) : IDisposable
+    {
+        internal int SiloPort { get; } = siloPort;
+        internal int GatewayPort { get; } = gatewayPort;
+
+        public void Dispose()
+        {
+            siloToken.Dispose();
+            gatewayToken.Dispose();
+        }
+    }
+
+    /// <summary>Claims a port number for this process by binding a loopback UDP socket to it without sharing, or
+    /// returns null when another socket holds it.</summary>
+    internal static Socket? TryClaimPortToken(int port)
+    {
+        var token = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                // Without this, Windows lets a later socket that sets SO_REUSEADDR bind the same port.
+                token.ExclusiveAddressUse = true;
+            }
+            else
+            {
+                token.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
+            }
+
+            token.Bind(new IPEndPoint(IPAddress.Loopback, port));
+            return token;
+        }
+        catch (SocketException)
+        {
+            token.Dispose();
+            return null;
+        }
+    }
+
+    /// <summary>Leases the first pair in the pool whose port numbers no other process has claimed and whose two TCP
+    /// ports are free, or returns null when there is none.</summary>
+    internal static OrleansPortLease? TryLeaseOrleansPorts(OrleansPortPool pool, Func<int, bool> isFree)
+    {
+        for (var pair = 0; pair < pool.PairCount; pair++)
+        {
+            var siloPort = pool.SiloPortBase + pair;
+            var gatewayPort = pool.GatewayPortBase + pair;
+
+            // Claim first, then check, so no other test run can take either port between the check and the lease.
+            var siloToken = TryClaimPortToken(siloPort);
+            if (siloToken is null)
+            {
+                continue;
+            }
+
+            var gatewayToken = TryClaimPortToken(gatewayPort);
+            if (gatewayToken is not null && isFree(siloPort) && isFree(gatewayPort))
+            {
+                return new OrleansPortLease(siloPort, gatewayPort, siloToken, gatewayToken);
+            }
+
+            gatewayToken?.Dispose();
+            siloToken.Dispose();
+        }
+
+        return null;
+    }
+
+    /// <summary>Reports whether a silo could hold the TCP port alone now. The port must have no listener on any
+    /// address, which is the rule Grace.Server checks at startup, and this machine must let a process bind it, which
+    /// skips ports the OS reserves (Windows excludes some ranges for Hyper-V). It doesn't claim the port: the lease
+    /// keeps other test runs off it, and Grace.Server stops at startup if it finds another listener on it.</summary>
+    internal static bool IsPortFreeToBind(int port)
+    {
+        var listeners = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+        foreach (var listener in listeners)
+        {
+            if (listener.Port == port)
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.Bind(new IPEndPoint(IPAddress.Any, port));
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Each test run's Orleans port lease, by run id, held until the process exits.</summary>
+    private static readonly Dictionary<string, OrleansPortLease> orleansPortLeases = new(StringComparer.Ordinal);
+
+    /// <summary>Returns the run's Orleans port pair, leasing one the first time the run asks. A later launch of the
+    /// run's Grace.Server, such as a restart, gets the same pair, so the address in its membership row stays the
+    /// run's.</summary>
+    internal static OrleansPortLease GetOrleansPortLease(string runId)
+    {
+        lock (orleansPortLeases)
+        {
+            if (!orleansPortLeases.TryGetValue(runId, out var lease))
+            {
+                var pool = OrleansTestPortPool;
+                lease = TryLeaseOrleansPorts(pool, IsPortFreeToBind)
+                    ?? throw new InvalidOperationException(
+                        $"No Orleans port pair is free for this test run: other runs hold, or other listeners use, all "
+                        + $"{pool.PairCount} pairs from silo port {pool.SiloPortBase} and gateway port {pool.GatewayPortBase}.");
+                orleansPortLeases[runId] = lease;
+            }
+
+            return lease;
+        }
+    }
+
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
     private static int Main(string[] args)
@@ -200,6 +332,18 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.GracePubSubSystem, pubSubSystem)
                     .AsHttp2Service()
                     .WithOtlpExporter();
+
+                if (isTestRun && !useFixedTestPorts && runSuffix is not null)
+                {
+                    // Orleans listens with SO_REUSEADDR, so two silos on one port both start and a client can reach
+                    // the other run's silo. Each test run leases its own silo and gateway ports. DebugLocal and
+                    // GRACE_TEST_FIXED_PORTS runs keep Orleans' defaults.
+                    var orleansPorts = GetOrleansPortLease(runSuffix);
+                    graceServer
+                        .WithEnvironment(EnvironmentVariables.OrleansSiloPort, orleansPorts.SiloPort.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        .WithEnvironment(EnvironmentVariables.OrleansGatewayPort, orleansPorts.GatewayPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
+                }
 
                 graceCache?
                     .WithReference(graceServer)
