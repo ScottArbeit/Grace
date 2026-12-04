@@ -1,5 +1,8 @@
 namespace Grace.Types.Tests
 
+open Markdig
+open Markdig.Syntax
+open Markdig.Syntax.Inlines
 open NUnit.Framework
 open System
 open System.IO
@@ -369,26 +372,6 @@ type RepositoryContractTests() =
         let referenceLink = Regex(@"^\s*\[[^\]]+\]:\s*<?(?<target>[^\s<>]+)", RegexOptions.Multiline)
         let quotedGuide = Regex(@"[""'](?<target>[^""'\s]*AGENTS\.md(?:[?#][^""'\s]*)?)[""']", RegexOptions.IgnoreCase)
 
-        let destinationText =
-            if Path
-                .GetExtension(documentPath)
-                   .Equals(".toml", StringComparison.OrdinalIgnoreCase) then
-                text
-            else
-                Regex.Replace(text, @"(?m)^[ \t]*(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)+", "")
-
-        let patterns =
-            if Path
-                .GetExtension(documentPath)
-                   .Equals(".toml", StringComparison.OrdinalIgnoreCase) then
-                [
-                    markdownLink
-                    referenceLink
-                    quotedGuide
-                ]
-            else
-                [ markdownLink; referenceLink ]
-
         let targets =
             seq {
                 if Path
@@ -397,13 +380,29 @@ type RepositoryContractTests() =
                     for candidate in pathToken.Matches(text) |> Seq.cast<Match> do
                         yield candidate.Value
 
-                for pattern in patterns do
-                    for candidate in
-                        pattern.Matches(destinationText)
-                        |> Seq.cast<Match> do
-                        yield candidate.Groups["target"].Value
-            }
+                    for pattern in
+                        [
+                            markdownLink
+                            referenceLink
+                            quotedGuide
+                        ] do
+                        for candidate in pattern.Matches(text) |> Seq.cast<Match> do
+                            yield candidate.Groups["target"].Value
+                else
+                    let document = Markdown.Parse(text)
 
+                    for link in document.Descendants<LinkInline>() do
+                        if not (isNull link.Url) then yield link.Url
+
+                    // Definitions can be unused and are stored separately from the block tree.
+                    let definitions = document.GetLinkReferenceDefinitions(false)
+
+                    if not (isNull definitions) then
+                        for definition in definitions do
+                            match definition with
+                            | :? LinkReferenceDefinition as link when not (isNull link.Url) -> yield link.Url
+                            | _ -> ()
+            }
         // Preserve the existing rooted literal-reference rule within each line.
         // Relative Markdown references come from destinations, not titles or prose fragments.
         (text.Split('\n')
@@ -654,6 +653,11 @@ type RepositoryContractTests() =
     [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n- [old]: ./AGENTS.md", true)>]
     [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n1. [old]: ./AGENTS.md", true)>]
     [<TestCase("README.md", "> [Guide][old]\n>\n> [old]: ./AGENTS.md", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Root guide](../../AGENTS.md)\n\n```markdown\n> [old]: ./AGENTS.md\n```", false)>]
+    [<TestCase("src/Grace.Server/README.md", "    [old](./AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "`[old](./AGENTS.md)`", false)>]
+    [<TestCase("src/Grace.Server/README.md", "\\[old](./AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "```markdown\n[old](./AGENTS.md)\n```\n\n[real](./AGENTS.md)", true)>]
     member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
         Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
 
