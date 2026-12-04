@@ -70,9 +70,9 @@ jobs:
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
-  # Pull requests and runs on other branches. On main, fast and hosted below split this job's work and reuse the steps
-  # marked with an anchor (&).
   full:
+    # Pull requests and runs on other branches. On main, fast and hosted below split this job's work and reuse the
+    # steps marked with an anchor (&).
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
