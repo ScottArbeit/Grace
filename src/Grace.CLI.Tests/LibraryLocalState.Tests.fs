@@ -643,6 +643,74 @@ module LibraryLocalStateTests =
             )
         }
 
+    /// Resumes a rejection that hasn't retired yet, then treats the retired one as a record: rerunning the same rename
+    /// selects again under a new operation with first-run checks, and never reports the old rejection.
+    [<TestCase(false); TestCase(true)>]
+    let ``rerunning a retired rejected rename selects again like a first run`` sourceGone =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db = configuration.GraceStatusFile
+            let selected = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            let request = LibraryOperation.freezeRequest "frozen namespace request" selected
+            updateOperation db before.RepositoryId selected request
+
+            let receipt =
+                {
+                    OperationId = selected.OperationId
+                    RequestHash = "exact hash"
+                    Outcome = "rejected"
+                    Change = None
+                    ReasonCode = Some "NamespaceVersionMismatch"
+                    CurrentLibraryCatalog = None
+                }
+
+            let rejected = LibraryOperation.receive receipt request
+            updateOperation db before.RepositoryId request rejected
+
+            // Until it retires, the rejection resumes on the same operation, so a rename never doubles.
+            let resumed = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            Assert.That(serialize resumed, Is.EqualTo(serialize rejected))
+
+            retireRejectedRename db before.RepositoryId rejected
+
+            let recorded = readOperations db before.RepositoryId
+
+            let retired =
+                recorded
+                |> Array.find (fun operation -> operation.OperationId = selected.OperationId)
+
+            if sourceGone then
+                File.Delete(Path.Combine(configuration.RootDirectory, "Library/item.bin"))
+
+                Assert.That(
+                    Action (fun () ->
+                        LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                        |> ignore),
+                    Throws.Exception
+                )
+
+                Assert.That(readOperations db before.RepositoryId, Is.EqualTo<PendingOperation>(recorded))
+            else
+                let retry = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                Assert.That(retry.OperationId, Is.Not.EqualTo(selected.OperationId))
+                Assert.That(retry.Terminal || retry.RequestJson.IsSome, Is.False)
+                Assert.That(retry.MaterializedBase, Is.EqualTo(selected.MaterializedBase))
+                Assert.That(retry.TargetPath, Is.EqualTo(selected.TargetPath))
+
+                Assert.That(
+                    readOperations db before.RepositoryId
+                    |> Array.find (fun operation -> operation.OperationId = selected.OperationId),
+                    Is.EqualTo(retired)
+                )
+
+                // The fresh attempt is now the intent the same command resumes.
+                let again = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                Assert.That(serialize again, Is.EqualTo(serialize retry))
+        }
+
     /// Rolls back completion if repository or operation records change between the item write and progress commit.
     [<TestCase("repository"); TestCase("operation")>]
     let ``completion exact record changes roll back item operation and cursor`` changed =

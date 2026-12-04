@@ -594,7 +594,9 @@ module internal LibrarySynchronization =
     /// Reports the selected rename using a typed internal outcome until the CLI output boundary.
     type RenameResult = { OperationId: Guid; SourcePath: string; TargetPath: string; Outcome: RenameOutcome }
 
-    /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent.
+    /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent. A
+    /// retired rejection is a record, not an intent: rerunning the command selects again with the same checks as a first
+    /// run, under a new operation.
     let internal selectRenameWith afterIntent (configuration: GraceConfiguration) sourcePath newName =
         let source =
             normalizeRepositoryRelativePath sourcePath
@@ -616,13 +618,14 @@ module internal LibrarySynchronization =
                 && operation.Placement.Name = name)
 
         match matching with
+        // A rejection not yet retired, and an unknown outcome, resume the same operation so a rename never doubles.
         | Some operation when not operation.Terminal -> operation
+        // A completed rename reports completion again. A retired rejection falls through to a fresh selection.
         | Some operation when
-            operation.Receipt
-            |> Option.exists (fun receipt -> receipt.Outcome = OutcomeKind.Rejected)
+            operation.Accepted.IsSome
+            && not (File.Exists(fullPath configuration source))
             ->
             operation
-        | Some operation when not (File.Exists(fullPath configuration source)) -> operation
         | _ ->
             if current.Baseline.IsSome
                || current.State <> "current"
