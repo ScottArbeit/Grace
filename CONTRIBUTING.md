@@ -20,13 +20,16 @@ pwsh ./scripts/bootstrap.ps1     # checks tools, restores .NET tools and package
 dotnet build ./src/Grace.slnx
 ```
 
-F# is formatted with Fantomas, and CI doesn't check it, so format the files you touch. From `./src`:
+F# is formatted with Fantomas, and `Validate` checks changed F# files in its `lint` job (along with markdownlint,
+`git diff --check`, and OpenAPI/SDK metadata checks). Format the files you touch from `./src`:
 
 ```powershell
 dotnet tool run fantomas <files>
 ```
 
-Build, test, and project-placement rules for source work are in `src/AGENTS.md`.
+Build in Release before running `--no-build` tests; coding, CLI, server, and project-boundary rules are enforced by the
+executable contract tests in `Grace.Types.Tests`, `Grace.CLI.Tests`, `Grace.Server.Unit.Tests`, and
+`Grace.Authorization.Tests`.
 
 ### Running Grace locally
 
@@ -81,7 +84,7 @@ decisions in the issue.
 
 Create issues with `gh issue create --body-file <file>`, copying the sections below the front matter of
 `.github/ISSUE_TEMPLATE/task.md`. One issue owns one outcome. List the surfaces it changes so reviewers can check
-propagation (see `src/AGENTS.md`). Decisions and their reasons live in the issue and its PR.
+propagation. Decisions and their reasons live in the issue and its PR.
 
 ### Epics
 

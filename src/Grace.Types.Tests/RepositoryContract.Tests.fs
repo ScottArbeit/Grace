@@ -546,3 +546,58 @@ type RepositoryContractTests() =
             Is.Empty,
             $"""Use SharedGraceServerRestartScenarios for server stop/restart tests:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
         )
+
+    /// Enforces that pruned coding-agent instruction guides remain deleted and no tracked Markdown or TOML file links to them.
+    [<Test>]
+    member _.TrackedDocsDoNotReferenceDeletedAgentGuides() =
+        let nestedAgentGuides =
+            Directory.EnumerateFiles(srcRoot, "AGENTS.md", SearchOption.AllDirectories)
+            |> Seq.filter (fun path -> not (isBuildArtifactPath path))
+            |> Seq.map relativePath
+            |> Seq.toArray
+
+        Assert.That(
+            nestedAgentGuides,
+            Is.Empty,
+            $"""Nested AGENTS.md files under src/ were pruned per ablation results:{Environment.NewLine}{String.Join(Environment.NewLine, nestedAgentGuides)}"""
+        )
+
+        let skillRoot = Path.Combine(repoRoot, "skills", "grace")
+
+        let remainingSkillFiles =
+            if Directory.Exists(skillRoot) then
+                Directory.EnumerateFiles(skillRoot, "*", SearchOption.AllDirectories)
+                |> Seq.map relativePath
+                |> Seq.toArray
+            else
+                Array.empty
+
+        Assert.That(
+            remainingSkillFiles,
+            Is.Empty,
+            $"""skills/grace files were pruned per ablation results:{Environment.NewLine}{String.Join(Environment.NewLine, remainingSkillFiles)}"""
+        )
+
+        let docFiles =
+            Seq.append (enumerateFiles repoRoot "*.md") (enumerateFiles repoRoot "*.toml")
+            |> Seq.filter (fun path ->
+                let rel = relativePath path
+
+                not (rel.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
+                && not (rel.StartsWith("src/bin/", StringComparison.OrdinalIgnoreCase))
+                && not (rel.StartsWith("src/obj/", StringComparison.OrdinalIgnoreCase)))
+
+        let deletedGuidePattern = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])?AGENTS\.md)")
+
+        let selfFile = relativePath (Path.Combine(__SOURCE_DIRECTORY__, "RepositoryContract.Tests.fs"))
+
+        let staleReferences =
+            docFiles
+            |> Seq.filter (fun path -> relativePath path <> selfFile)
+            |> fun files -> findMatches files id deletedGuidePattern
+
+        Assert.That(
+            staleReferences,
+            Is.Empty,
+            $"""Tracked docs and configs must not reference deleted agent guides:{Environment.NewLine}{String.Join(Environment.NewLine, staleReferences)}"""
+        )

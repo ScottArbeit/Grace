@@ -2,6 +2,7 @@ namespace Grace.CLI.Tests
 
 open FsUnit
 open Grace.CLI
+open Grace.CLI.CommandOutputContract
 open NUnit.Framework
 open System
 open System.Collections.Generic
@@ -11,7 +12,7 @@ open System.Reflection
 open System.Reflection.Emit
 open System.Text.RegularExpressions
 
-/// Executable CLI contract tests replacing prose rules in src/Grace.CLI/AGENTS.md and src/Grace.CLI.Tests/AGENTS.md.
+/// Executable CLI contract tests enforcing help sections, positional arguments, parsing hygiene, and output contracts.
 [<Parallelizable(ParallelScope.All)>]
 type CliContractTests() =
 
@@ -360,3 +361,23 @@ type CliContractTests() =
                     violations.Add($"{relativePath path}:{index + 1}: forbidden stateful API in pure parsing test: {line.Trim()}")
 
         Assert.That(violations, Is.Empty, String.Join(Environment.NewLine, violations))
+
+    /// Enforces that every live leaf CLI command declares a CommandOutputContract entry without waiting on non-parallel suite runs.
+    [<Test>]
+    member _.EveryLeafCommandHasCommandOutputContractEntry() =
+        let discovered =
+            CommandOutputContract.discoverLeafCommands GraceCommand.fullRootCommand.Value
+            |> List.map (fun identity -> identity.CommandId)
+            |> Set.ofList
+
+        let registered =
+            CommandOutputContract.entries
+            |> List.map (fun entry -> entry.Identity.CommandId)
+            |> Set.ofList
+
+        let missing = Set.difference discovered registered
+        let stale = Set.difference registered discovered
+
+        Assert.That(missing, Is.Empty, $"""Leaf commands missing from CommandOutputContract.CLI.fs: {String.Join(", ", missing)}""")
+
+        Assert.That(stale, Is.Empty, $"""Stale entries in CommandOutputContract.CLI.fs: {String.Join(", ", stale)}""")

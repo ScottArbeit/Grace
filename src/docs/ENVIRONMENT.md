@@ -350,6 +350,10 @@ bash / zsh:
 export grace__text_content__max_characters="65536"
 ```
 
+### Libraries
+
+- `grace__libraries__token_secret`: base64 HMAC key protecting Library cursors and grants.
+
 ### Reminders
 
 - `grace__reminder__batch__size`: batch size for reminder processing.

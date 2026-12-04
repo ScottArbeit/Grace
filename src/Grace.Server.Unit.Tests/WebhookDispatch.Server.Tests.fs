@@ -1230,3 +1230,89 @@ type WebhookDispatchUnitTests() =
             Assert.That(deliveries[0].LastError.Value, Does.Contain("signature=REDACTED"))
             Assert.That(deliveries[0].LastError.Value, Does.Contain("secret=REDACTED"))
         }
+
+    /// Verifies that overlapping scheduled-retry drains atomically claim a due delivery once and dispatch it once.
+    [<Test>]
+    member _.ProcessScheduledRetriesClaimsEachDueDeliveryAtomicallyAcrossConcurrentDrains() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let targetBranchId = Guid.NewGuid()
+            let promotionSetId = Guid.NewGuid()
+
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
+            WebhookStore.upsertRule rule |> ignore
+
+            let! dispatchResult =
+                WebhookDispatchTestHelpers.dispatch
+                    (WebhookDispatchTestHelpers.RecordingTransport(
+                        [
+                            OutboundWebhookResult.TransientFailure(Option.Some 503, "service unavailable")
+                        ]
+                    ))
+                    (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId (Guid.NewGuid()))
+
+            Assert.That(dispatchResult.FailedCount, Is.EqualTo(1))
+            let scheduledDelivery = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
+            let now = scheduledDelivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0))
+
+            let firstStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let releaseFirst = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let transport =
+                WebhookDispatchTestHelpers.ScriptedTransport(
+                    [
+                        fun _ _ ->
+                            task {
+                                firstStarted.TrySetResult(()) |> ignore
+                                do! releaseFirst.Task
+                                return OutboundWebhookResult.Succeeded 200
+                            }
+                        fun _ _ -> Task.FromResult(OutboundWebhookResult.Succeeded 200)
+                    ]
+                )
+
+            let firstDrainTask =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    now
+                    10
+                    CancellationToken.None
+
+            do! firstStarted.Task
+
+            let! secondResult =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    now
+                    10
+                    CancellationToken.None
+
+            releaseFirst.TrySetResult(()) |> ignore
+            let! firstResult = firstDrainTask
+
+            Assert.That(transport.Requests, Has.Length.EqualTo(1))
+
+            Assert.That(
+                firstResult.DeliveredCount
+                + secondResult.DeliveredCount,
+                Is.EqualTo(1)
+            )
+
+            Assert.That(secondResult.DeliveredCount, Is.EqualTo(0))
+            Assert.That(secondResult.SkippedCount, Is.EqualTo(1))
+
+            let finalDelivery =
+                WebhookStore.tryGetDelivery scheduledDelivery.WebhookDeliveryId
+                |> Option.get
+
+            Assert.That(finalDelivery.Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+            Assert.That(finalDelivery.AttemptCount, Is.EqualTo(2))
+        }

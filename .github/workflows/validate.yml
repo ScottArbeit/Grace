@@ -65,6 +65,10 @@ jobs:
           fi
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Check OpenAPI generated SDK metadata proof
+        run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
+      - name: Check generated SDK client harness freshness
+        run: pwsh -NoProfile -File ./sdk/scripts/generate-sdk-clients.ps1 -Mode Check
 
   full:
     runs-on: ubuntu-latest
