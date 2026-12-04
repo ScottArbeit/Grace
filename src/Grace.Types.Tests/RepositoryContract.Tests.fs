@@ -1,0 +1,548 @@
+namespace Grace.Types.Tests
+
+open NUnit.Framework
+open System
+open System.IO
+open System.Reflection
+open System.Text
+open System.Text.RegularExpressions
+
+/// Executable repository contract tests that enforce architectural and coding rules previously kept only in prose.
+[<Parallelizable(ParallelScope.All)>]
+type RepositoryContractTests() =
+
+    static let srcRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
+    static let repoRoot = Path.GetFullPath(Path.Combine(srcRoot, ".."))
+
+    static let hasProjectFile (directoryPath: string) =
+        not (Seq.isEmpty (Directory.EnumerateFiles(directoryPath, "*.fsproj")))
+        || not (Seq.isEmpty (Directory.EnumerateFiles(directoryPath, "*.csproj")))
+
+    static let productionProjects =
+        Directory.EnumerateDirectories(srcRoot)
+        |> Seq.filter (fun dirPath ->
+            let name = Path.GetFileName(dirPath)
+
+            not (name.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase))
+            && hasProjectFile dirPath)
+        |> Seq.map Path.GetFileName
+        |> Seq.sort
+        |> Seq.toArray
+
+    /// Strips F# comments (`//`, nested `(* ... *)`) and optionally string/char literals while preserving newlines so line
+    /// numbers remain accurate for diagnostics.
+    let stripFSharpTrivia (stripStringLiterals: bool) (source: string) =
+        let len = source.Length
+        let sb = StringBuilder(len)
+
+        let emitChar (c: char) =
+            if c = '\n' then sb.Append('\n') |> ignore
+            elif stripStringLiterals then sb.Append(' ') |> ignore
+
+        let emitRaw (c: char) = sb.Append(c) |> ignore
+
+        let rec skipLineComment i =
+            if i >= len then
+                len
+            elif source[i] = '\n' then
+                sb.Append('\n') |> ignore
+                i + 1
+            else
+                skipLineComment (i + 1)
+
+        let rec skipBlockComment depth i =
+            if i >= len || depth = 0 then
+                i
+            elif i + 1 < len
+                 && source[i] = '('
+                 && source[i + 1] = '*' then
+                skipBlockComment (depth + 1) (i + 2)
+            elif i + 1 < len
+                 && source[i] = '*'
+                 && source[i + 1] = ')' then
+                skipBlockComment (depth - 1) (i + 2)
+            else
+                if source[i] = '\n' then sb.Append('\n') |> ignore
+                skipBlockComment depth (i + 1)
+
+        let rec skipTripleQuote (emitFn: char -> unit) i =
+            if i >= len then
+                len
+            elif i + 2 < len
+                 && source[i] = '"'
+                 && source[i + 1] = '"'
+                 && source[i + 2] = '"' then
+                emitFn '"'
+                emitFn '"'
+                emitFn '"'
+                i + 3
+            else
+                emitFn source[i]
+                skipTripleQuote emitFn (i + 1)
+
+        let rec skipVerbatimQuote (emitFn: char -> unit) i =
+            if i >= len then
+                len
+            elif source[i] = '"' then
+                emitFn '"'
+
+                if i + 1 < len && source[i + 1] = '"' then
+                    emitFn '"'
+                    skipVerbatimQuote emitFn (i + 2)
+                else
+                    i + 1
+            else
+                emitFn source[i]
+                skipVerbatimQuote emitFn (i + 1)
+
+        let rec skipNormalQuote (emitFn: char -> unit) i =
+            if i >= len then
+                len
+            elif source[i] = '\\' && i + 1 < len then
+                emitFn source[i]
+                emitFn source[i + 1]
+                skipNormalQuote emitFn (i + 2)
+            elif source[i] = '"' then
+                emitFn '"'
+                i + 1
+            else
+                emitFn source[i]
+                skipNormalQuote emitFn (i + 1)
+
+        let trySkipCharLiteral i =
+            if i + 2 < len && source[i] = '\'' then
+                if source[i + 1] <> '\\'
+                   && source[i + 1] <> '\''
+                   && source[i + 1] <> '\n'
+                   && source[i + 2] = '\'' then
+                    Some(i + 3)
+                elif source[i + 1] = '\\' then
+                    let mutable j = i + 2
+
+                    while j < len
+                          && j < i + 12
+                          && source[j] <> '\''
+                          && source[j] <> '\n' do
+                        j <- j + 1
+
+                    if j < len && source[j] = '\'' then Some(j + 1) else None
+                else
+                    None
+            else
+                None
+
+        let rec scanCode stopOnCloseBrace braceDepth i =
+            if i >= len then
+                len
+            elif stopOnCloseBrace
+                 && source[i] = '}'
+                 && braceDepth = 1 then
+                sb.Append(' ') |> ignore
+                i + 1
+            elif stopOnCloseBrace && source[i] = '{' then
+                sb.Append('{') |> ignore
+                scanCode true (braceDepth + 1) (i + 1)
+            elif stopOnCloseBrace && source[i] = '}' then
+                sb.Append('}') |> ignore
+                scanCode true (braceDepth - 1) (i + 1)
+            elif i + 1 < len
+                 && source[i] = '/'
+                 && source[i + 1] = '/' then
+                let next = skipLineComment (i + 2)
+                scanCode stopOnCloseBrace braceDepth next
+            elif i + 1 < len
+                 && source[i] = '('
+                 && source[i + 1] = '*' then
+                let next = skipBlockComment 1 (i + 2)
+                scanCode stopOnCloseBrace braceDepth next
+            elif i + 1 < len
+                 && source[i] = '$'
+                 && source[i + 1] = '"' then
+                let isTriple =
+                    i + 3 < len
+                    && source[i + 2] = '"'
+                    && source[i + 3] = '"'
+
+                if isTriple then
+                    if not stripStringLiterals then
+                        sb.Append("$") |> ignore
+                        sb.Append("\"\"\"") |> ignore
+                    else
+                        sb.Append(" ") |> ignore
+
+                    let next = scanInterpolated true false (i + 4)
+                    scanCode stopOnCloseBrace braceDepth next
+                else
+                    if not stripStringLiterals then
+                        sb.Append("$\"") |> ignore
+                    else
+                        sb.Append(" ") |> ignore
+
+                    let next = scanInterpolated false false (i + 2)
+                    scanCode stopOnCloseBrace braceDepth next
+            elif i + 2 < len
+                 && ((source[i] = '$'
+                      && source[i + 1] = '@'
+                      && source[i + 2] = '"')
+                     || (source[i] = '@'
+                         && source[i + 1] = '$'
+                         && source[i + 2] = '"')) then
+                if not stripStringLiterals then
+                    sb.Append(source.Substring(i, 3)) |> ignore
+                else
+                    sb.Append(" ") |> ignore
+
+                let next = scanInterpolated false true (i + 3)
+                scanCode stopOnCloseBrace braceDepth next
+            elif i + 2 < len
+                 && source[i] = '"'
+                 && source[i + 1] = '"'
+                 && source[i + 2] = '"' then
+                let emitFn = if stripStringLiterals then emitChar else emitRaw
+                emitFn '"'
+                emitFn '"'
+                emitFn '"'
+                let next = skipTripleQuote emitFn (i + 3)
+                scanCode stopOnCloseBrace braceDepth next
+            elif i + 1 < len
+                 && source[i] = '@'
+                 && source[i + 1] = '"' then
+                let emitFn = if stripStringLiterals then emitChar else emitRaw
+                emitFn '@'
+                emitFn '"'
+                let next = skipVerbatimQuote emitFn (i + 2)
+                scanCode stopOnCloseBrace braceDepth next
+            elif source[i] = '"' then
+                let emitFn = if stripStringLiterals then emitChar else emitRaw
+                emitFn '"'
+                let next = skipNormalQuote emitFn (i + 1)
+                scanCode stopOnCloseBrace braceDepth next
+            else
+                match trySkipCharLiteral i with
+                | Some next when stripStringLiterals ->
+                    sb.Append(' ') |> ignore
+                    scanCode stopOnCloseBrace braceDepth next
+                | _ ->
+                    sb.Append(source[i]) |> ignore
+                    scanCode stopOnCloseBrace braceDepth (i + 1)
+
+        and scanInterpolated isTriple isVerbatim i =
+            let emitFn = if stripStringLiterals then emitChar else emitRaw
+
+            if i >= len then
+                len
+            elif isTriple
+                 && i + 2 < len
+                 && source[i] = '"'
+                 && source[i + 1] = '"'
+                 && source[i + 2] = '"' then
+                emitFn '"'
+                emitFn '"'
+                emitFn '"'
+                i + 3
+            elif not isTriple && isVerbatim && source[i] = '"' then
+                emitFn '"'
+
+                if i + 1 < len && source[i + 1] = '"' then
+                    emitFn '"'
+                    scanInterpolated isTriple isVerbatim (i + 2)
+                else
+                    i + 1
+            elif not isTriple
+                 && not isVerbatim
+                 && source[i] = '\\'
+                 && i + 1 < len then
+                emitFn source[i]
+                emitFn source[i + 1]
+                scanInterpolated isTriple isVerbatim (i + 2)
+            elif not isTriple && not isVerbatim && source[i] = '"' then
+                emitFn '"'
+                i + 1
+            elif source[i] = '{' then
+                if i + 1 < len && source[i + 1] = '{' then
+                    emitFn '{'
+                    emitFn '{'
+                    scanInterpolated isTriple isVerbatim (i + 2)
+                else
+                    sb.Append(' ') |> ignore
+                    let next = scanCode true 1 (i + 1)
+                    scanInterpolated isTriple isVerbatim next
+            else
+                emitFn source[i]
+                scanInterpolated isTriple isVerbatim (i + 1)
+
+        scanCode false 0 0 |> ignore
+        sb.ToString()
+
+    /// Strips C# comments (`//`, `/* ... */`) while preserving newlines.
+    let stripCSharpComments (source: string) =
+        let len = source.Length
+        let sb = StringBuilder(len)
+        let mutable i = 0
+        let mutable inString = false
+        let mutable inVerbatim = false
+        let mutable inLineComment = false
+        let mutable inBlockComment = false
+
+        while i < len do
+            let c = source[i]
+
+            if inLineComment then
+                if c = '\n' then
+                    sb.Append('\n') |> ignore
+                    inLineComment <- false
+            elif inBlockComment then
+                if c = '\n' then
+                    sb.Append('\n') |> ignore
+                elif c = '*' && i + 1 < len && source[i + 1] = '/' then
+                    inBlockComment <- false
+                    i <- i + 1
+            elif inVerbatim then
+                sb.Append(c) |> ignore
+
+                if c = '"' then
+                    if i + 1 < len && source[i + 1] = '"' then
+                        sb.Append('"') |> ignore
+                        i <- i + 1
+                    else
+                        inVerbatim <- false
+            elif inString then
+                sb.Append(c) |> ignore
+
+                if c = '\\' && i + 1 < len then
+                    sb.Append(source[i + 1]) |> ignore
+                    i <- i + 1
+                elif c = '"' then
+                    inString <- false
+            else if c = '/' && i + 1 < len && source[i + 1] = '/' then
+                inLineComment <- true
+                i <- i + 1
+            elif c = '/' && i + 1 < len && source[i + 1] = '*' then
+                inBlockComment <- true
+                i <- i + 1
+            elif c = '@' && i + 1 < len && source[i + 1] = '"' then
+                sb.Append("@\"") |> ignore
+                inVerbatim <- true
+                i <- i + 1
+            elif c = '"' then
+                sb.Append('"') |> ignore
+                inString <- true
+            else
+                sb.Append(c) |> ignore
+
+            i <- i + 1
+
+        sb.ToString()
+
+    let isBuildArtifactPath (path: string) =
+        path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+        || path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
+
+    let enumerateFiles (root: string) (pattern: string) =
+        Directory.EnumerateFiles(root, pattern, SearchOption.AllDirectories)
+        |> Seq.filter (fun path -> not (isBuildArtifactPath path))
+        |> Seq.sort
+        |> Seq.toArray
+
+    let relativePath (path: string) =
+        Path
+            .GetRelativePath(repoRoot, path)
+            .Replace('\\', '/')
+
+    let findMatches (paths: string seq) (transform: string -> string) (pattern: Regex) =
+        [
+            for path in paths do
+                let text = File.ReadAllText(path) |> transform
+                let lines = text.Split('\n')
+
+                for index in 0 .. lines.Length - 1 do
+                    let line = lines[index]
+
+                    if pattern.IsMatch(line) then
+                        yield $"{relativePath path}:{index + 1}: {line.Trim()}"
+        ]
+
+    /// Enforces that Grace.Types stays independent of ASP.NET Core and Giraffe, and prevents new System.Net.Http usage outside grandfathered PromotionSet.Types.fs.
+    [<Test>]
+    member _.GraceTypesHasNoHttpOrAspNetCoreDependencies() =
+        let graceTypesAssembly = Assembly.Load("Grace.Types")
+        Assert.That(graceTypesAssembly.GetName().Name, Is.EqualTo("Grace.Types"))
+
+        let allReferencedAssemblies = graceTypesAssembly.GetReferencedAssemblies()
+        Assert.That(allReferencedAssemblies, Is.Not.Empty)
+
+        let referencedAssemblies =
+            allReferencedAssemblies
+            |> Array.map (fun assembly -> assembly.Name)
+            |> Array.filter (fun name ->
+                name.StartsWith("Microsoft.AspNetCore", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Giraffe", StringComparison.OrdinalIgnoreCase))
+
+        Assert.That(referencedAssemblies, Is.Empty, $"""Grace.Types must not reference ASP.NET Core or Giraffe: {String.Join(", ", referencedAssemblies)}""")
+
+        let typesFiles = enumerateFiles (Path.Combine(srcRoot, "Grace.Types")) "*.fs"
+
+        let aspNetMatches = findMatches typesFiles (stripFSharpTrivia true) (Regex(@"\b(?:Microsoft\.AspNetCore|Giraffe)\b"))
+
+        Assert.That(
+            aspNetMatches,
+            Is.Empty,
+            $"""Grace.Types must stay free of ASP.NET Core and Giraffe:{Environment.NewLine}{String.Join(Environment.NewLine, aspNetMatches)}"""
+        )
+
+        // PromotionSet.Types.fs grandfathers OpenRouterConflictResolutionModelProvider until moved out in its own refactor.
+        let nonGrandfatheredTypesFiles =
+            typesFiles
+            |> Array.filter (fun path ->
+                not (
+                    Path
+                        .GetFileName(path)
+                        .Equals("PromotionSet.Types.fs", StringComparison.OrdinalIgnoreCase)
+                ))
+
+        let netHttpMatches = findMatches nonGrandfatheredTypesFiles (stripFSharpTrivia true) (Regex(@"\bSystem\.Net\.Http\b"))
+
+        Assert.That(
+            netHttpMatches,
+            Is.Empty,
+            $"""New Grace.Types files must not introduce System.Net.Http dependencies:{Environment.NewLine}{String.Join(Environment.NewLine, netHttpMatches)}"""
+        )
+
+    /// Enforces modern F# indexing syntax (`x[i]` rather than `x.[i]`) across src/.
+    [<Test>]
+    member _.FSharpSourcesUseModernIndexerSyntax() =
+        let fsFiles = enumerateFiles srcRoot "*.fs"
+
+        let matches = findMatches fsFiles (stripFSharpTrivia true) (Regex(@"[A-Za-z0-9_\)\]]\.\["))
+
+        Assert.That(
+            matches,
+            Is.Empty,
+            $"""Use modern F# indexer syntax x[i] instead of x.[i]:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
+        )
+
+    /// Enforces that FS3511 is fixed rather than suppressed anywhere in src/.
+    [<Test>]
+    member _.NoProjectOrSourceSuppressesFS3511() =
+        let fsFiles = enumerateFiles srcRoot "*.fs"
+
+        let fsMatches = findMatches fsFiles (stripFSharpTrivia false) (Regex(@"^\s*#nowarn\b.*3511"))
+
+        let projectFiles =
+            Seq.append
+                (enumerateFiles srcRoot "*.fsproj")
+                [|
+                    Path.Combine(srcRoot, "Directory.Build.props")
+                |]
+
+        let projectMatches = findMatches projectFiles (fun content -> content.Replace("\r\n", "\n")) (Regex(@"<NoWarn>[^<]*3511"))
+
+        let matches = fsMatches @ projectMatches
+
+        Assert.That(
+            matches,
+            Is.Empty,
+            $"""Do not suppress FS3511; restructure task expressions instead:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
+        )
+
+    /// Enforces that production F# code uses task { } rather than async { }.
+    [<Test>]
+    member _.ProductionFSharpCodeUsesTaskInsteadOfAsync() =
+        Assert.That(productionProjects, Does.Contain("Grace.Server"))
+        Assert.That(productionProjects, Does.Contain("Grace.CLI"))
+
+        let fsFiles =
+            productionProjects
+            |> Array.collect (fun project ->
+                let dir = Path.Combine(srcRoot, project)
+                if Directory.Exists(dir) then enumerateFiles dir "*.fs" else Array.empty)
+
+        let matches = findMatches fsFiles (stripFSharpTrivia true) (Regex(@"\basync\s*\{"))
+
+        Assert.That(
+            matches,
+            Is.Empty,
+            $"""Use task {{ }} instead of async {{ }} in production code:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
+        )
+
+    /// Enforces that Grace environment variable lookups in production code use Constants.EnvironmentVariables.
+    [<Test>]
+    member _.ProductionCodeUsesConstantsForGraceEnvironmentVariables() =
+        Assert.That(productionProjects, Does.Contain("Grace.Server"))
+        Assert.That(productionProjects, Does.Contain("Grace.CLI"))
+
+        let prodFiles =
+            productionProjects
+            |> Array.collect (fun project ->
+                let dir = Path.Combine(srcRoot, project)
+
+                if Directory.Exists(dir) then
+                    Array.append (enumerateFiles dir "*.fs") (enumerateFiles dir "*.cs")
+                else
+                    Array.empty)
+            |> Array.filter (fun path -> not (path.EndsWith("Constants.Shared.fs", StringComparison.OrdinalIgnoreCase)))
+
+        let pattern = Regex(@"Environment\.GetEnvironmentVariable\s*\(?\s*""(?:grace__|GRACE_)")
+
+        let matches =
+            [
+                for path in prodFiles do
+                    let text =
+                        if path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) then
+                            File.ReadAllText(path) |> stripCSharpComments
+                        else
+                            File.ReadAllText(path) |> stripFSharpTrivia false
+
+                    let lines = text.Split('\n')
+
+                    for index in 0 .. lines.Length - 1 do
+                        if pattern.IsMatch(lines[index]) then
+                            yield $"{relativePath path}:{index + 1}: {lines[ index ].Trim()}"
+            ]
+
+        Assert.That(
+            matches,
+            Is.Empty,
+            $"""Use Constants.EnvironmentVariables instead of raw GRACE_* / grace__* strings:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
+        )
+
+    /// Enforces that Grace.Server uses ActorProxy helpers rather than raw IGrainFactory.GetGrain<...> calls so CorrelationId is preserved.
+    [<Test>]
+    member _.GraceServerUsesActorProxyHelpersInsteadOfRawGetGrain() =
+        let serverFiles = enumerateFiles (Path.Combine(srcRoot, "Grace.Server")) "*.fs"
+
+        let matches = findMatches serverFiles (stripFSharpTrivia true) (Regex(@"\.GetGrain<"))
+
+        Assert.That(
+            matches,
+            Is.Empty,
+            $"""Use ActorProxy.*.CreateActorProxy instead of raw .GetGrain<...>:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
+        )
+
+    /// Enforces that server stop/restart orchestration in Grace.Server.Tests stays in SharedGraceServerRestartScenarios or measurement suites.
+    [<Test>]
+    member _.GraceServerTestsRestartServerOnlyViaSharedScenariosOrMeasurements() =
+        let serverTestDir = Path.Combine(srcRoot, "Grace.Server.Tests")
+
+        let files =
+            enumerateFiles serverTestDir "*.fs"
+            |> Array.filter (fun path ->
+                let fileName = Path.GetFileName(path)
+
+                not (fileName.Equals("AspireTestHost.fs", StringComparison.OrdinalIgnoreCase))
+                && not (fileName.Equals("RestartDurability.Server.Tests.fs", StringComparison.OrdinalIgnoreCase))
+                && not (fileName.EndsWith(".Measurement.Tests.fs", StringComparison.OrdinalIgnoreCase)))
+
+        let matches =
+            findMatches
+                files
+                (stripFSharpTrivia true)
+                (Regex(
+                    @"\b(?:stopGraceServerAsync|restartGraceServerAsync|restartGraceServerWithEvidenceAsync|restartGraceServerWithOfflinePreparationAsync)\b"
+                ))
+
+        Assert.That(
+            matches,
+            Is.Empty,
+            $"""Use SharedGraceServerRestartScenarios for server stop/restart tests:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
+        )

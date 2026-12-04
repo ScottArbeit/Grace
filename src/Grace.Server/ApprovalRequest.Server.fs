@@ -2,6 +2,7 @@ namespace Grace.Server
 
 open Giraffe
 open Grace.Server.Security
+open Grace.Shared
 open Grace.Shared.Authorization
 open Grace.Shared.Parameters.Approval
 open Grace.Shared.Utilities
@@ -26,7 +27,7 @@ module ApprovalRequest =
         /// Determines whether development.
         let isDevelopment value = String.Equals(value, "Development", StringComparison.OrdinalIgnoreCase)
 
-        Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+        Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
         || isDevelopment (Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"))
         || isDevelopment (Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT"))
 

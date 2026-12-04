@@ -10,6 +10,7 @@ open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
 open Grace.CLI.Command
+open Grace.Shared
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Utilities
 open Grace.Types.Common
@@ -74,9 +75,12 @@ module LocalStateDb =
     /// Coordinates local SQLite state for set verbose, including Grace status, object cache, or watch metadata.
     let setVerbose enabled = verboseEnabled <- enabled
     /// Reads trace file path from ParseResult, local configuration, or Grace ids.
-    let private getTraceFilePath () = Environment.GetEnvironmentVariable("GRACE_LOCALSTATE_DB_TRACE_PATH")
+    let private getTraceFilePath () = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceLocalStateDbTracePath)
+
     /// Resolves the local-state database should trace open connections value used to open .grace/grace-local.db.
-    let private shouldTraceOpenConnections () = not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GRACE_LOCALSTATE_DB_TRACE_OPEN")))
+    let private shouldTraceOpenConnections () =
+        not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceLocalStateDbTraceOpen)))
+
     let private initLocks = ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase)
     let private initializedDbs = ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase)
 

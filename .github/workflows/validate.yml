@@ -21,6 +21,51 @@ permissions:
   packages: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Check diff whitespace and conflict markers
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
+            git diff --check "${GITHUB_BASE_SHA}" HEAD
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1 HEAD
+          fi
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Markdown lint
+        run: npx --yes markdownlint-cli2@0.24.2 '**/*.md' '!LICENSE.md' '!**/bin/**' '!**/obj/**' '!**/node_modules/**'
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Check Fantomas formatting on changed F# files
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
+            changed_fs=$(git diff --name-only --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- 'src/**/*.fs' 'src/**/*.fsi' 'src/**/*.fsx' | sed 's|^src/||')
+            if [ -n "${changed_fs}" ]; then
+              dotnet tool restore
+              pushd src >/dev/null
+              mapfile -t files <<< "${changed_fs}"
+              dotnet tool run fantomas --check "${files[@]}"
+              popd >/dev/null
+            else
+              echo "No changed F# files in this PR."
+            fi
+          else
+            echo "Skipping PR-scoped Fantomas check on non-PR trigger."
+          fi
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+
   full:
     runs-on: ubuntu-latest
     timeout-minutes: 60

@@ -37,6 +37,7 @@
     <Compile Include="WorkItem.Types.Tests.fs" />
     <Compile Include="Usage.Types.Tests.fs" />
     <Compile Include="OpenApiDiffStructure.Types.Tests.fs" />
+    <Compile Include="RepositoryContract.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

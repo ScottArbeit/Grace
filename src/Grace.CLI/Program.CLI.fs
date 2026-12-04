@@ -499,9 +499,9 @@ module GraceCommand =
         String.Join(Environment.NewLine, output)
 
     /// Defines structured data exchanged by CLI helpers.
-    type HelpSection = { Heading: string; CommandNames: string list }
+    type internal HelpSection = { Heading: string; CommandNames: string list }
 
-    let private rootHelpSections =
+    let internal rootHelpSections =
         [
             { Heading = "Getting started"; CommandNames = [ "authenticate"; "connect"; "config" ] }
             {
@@ -592,6 +592,7 @@ module GraceCommand =
                 CommandNames =
                     [
                         "create"
+                        "switch"
                         "commit"
                         "checkpoint"
                         "save"
@@ -672,11 +673,20 @@ module GraceCommand =
 
     let private workItemHelpSections =
         [
-            { Heading = "Create and update"; CommandNames = [ "create"; "show"; "set-status" ] }
+            {
+                Heading = "Create and update"
+                CommandNames =
+                    [
+                        "create"
+                        "show"
+                        "description"
+                        "set-status"
+                    ]
+            }
             { Heading = "Link and attach"; CommandNames = [ "link"; "attachments"; "links" ] }
         ]
 
-    let private groupedHelpSectionsByCommandName =
+    let internal groupedHelpSectionsByCommandName =
         let lookup = Dictionary<string, HelpSection list>(StringComparer.InvariantCultureIgnoreCase)
         lookup["repository"] <- repositoryHelpSections
         lookup["repo"] <- repositoryHelpSections

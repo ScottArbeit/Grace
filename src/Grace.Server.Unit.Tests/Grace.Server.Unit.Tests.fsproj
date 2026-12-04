@@ -90,6 +90,7 @@
     <Compile Include="WorkItem.Attachments.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
+    <Compile Include="ProjectBoundary.Unit.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

@@ -163,20 +163,21 @@ type ArtifactSizeDiagnosisHttpTests() =
 
             Assert.That(artifactDocuments.Length, Is.EqualTo 2, "Both documents must originate from public Create/actor persistence.")
 
+            let hasFirstArtifactId (artifactId: ArtifactId) (doc: JsonElement) =
+                let events = decodeArtifactSizeDocument doc
+                events[0].ArtifactId = artifactId
+
             let positiveDocument =
                 artifactDocuments
-                |> Array.find (fun doc -> (decodeArtifactSizeDocument doc).[0].ArtifactId = positive.ArtifactId)
+                |> Array.find (hasFirstArtifactId positive.ArtifactId)
 
             let zeroDocument =
                 artifactDocuments
-                |> Array.find (fun doc -> (decodeArtifactSizeDocument doc).[0].ArtifactId = zero.ArtifactId)
+                |> Array.find (hasFirstArtifactId zero.ArtifactId)
 
-            Assert.That(
-                zeroDocument.GetProperty("State").[0]
-                    .GetProperty("Size")
-                    .GetInt64(),
-                Is.Zero
-            )
+            let stateZero = (zeroDocument.GetProperty("State"))[0]
+
+            Assert.That(stateZero.GetProperty("Size").GetInt64(), Is.Zero)
 
             let realEvents = decodeArtifactSizeDocument positiveDocument
             let inserted = ResizeArray<string>()
@@ -288,14 +289,17 @@ type ArtifactSizeDiagnosisHttpTests() =
 
                 match kind with
                 | "missing-state" -> node.AsObject().Remove("State") |> ignore
-                | "null-state" -> node.["State"] <- null
+                | "null-state" -> node["State"] <- null
                 | "missing-size" ->
-                    node.["State"].[0].AsObject().Remove("Size")
-                    |> ignore
-                | "duplicate-size" -> node.["State"].[0].["Size"] <- JsonValue.Create 14L
+                    let stateFirst = (node["State"])[0]
+                    stateFirst.AsObject().Remove("Size") |> ignore
+                | "duplicate-size" ->
+                    let stateFirst = (node["State"])[0]
+                    stateFirst["Size"] <- JsonValue.Create 14L
                 | _ ->
-                    let changed = node.["State"].[0].DeepClone()
-                    changed.["Event"] <- JsonValue.Create ArtifactEventNames.LogicalDeleted
+                    let stateFirst = (node["State"])[0]
+                    let changed = stateFirst.DeepClone()
+                    changed["Event"] <- JsonValue.Create ArtifactEventNames.LogicalDeleted
 
                     let field =
                         match kind with
@@ -304,8 +308,8 @@ type ArtifactSizeDiagnosisHttpTests() =
                         | "foreign-repository" -> "RepositoryId"
                         | _ -> "ArtifactId"
 
-                    changed.[field] <- JsonValue.Create(string (Guid.NewGuid()))
-                    node.["State"].AsArray().Add changed
+                    changed[field] <- JsonValue.Create(string (Guid.NewGuid()))
+                    node[ "State" ].AsArray().Add changed
 
                 let! _ = container.UpsertItemAsync<JsonNode>(node, partition)
                 do! rejected parameters

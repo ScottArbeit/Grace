@@ -1,5 +1,6 @@
 namespace Grace.Actors
 
+open Grace.Shared
 open Microsoft.Extensions.DependencyInjection
 open Orleans
 open Orleans.Runtime
@@ -27,7 +28,7 @@ module LostStorageAcknowledgement =
     /// Returns the repository a hosted test named, if any.
     let private faultRepositoryId =
         lazy
-            (if Environment.GetEnvironmentVariable("GRACE_TESTING") = "1" then
+            (if Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1" then
                  match Guid.TryParse(Environment.GetEnvironmentVariable RepositoryIdVariable) with
                  | true, repositoryId -> Some repositoryId
                  | _ -> None
