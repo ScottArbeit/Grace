@@ -12,9 +12,13 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+# A pull request or a branch other than main keeps one Validate run, and a newer push replaces it. Each run on main gets
+# a group of its own, so a newer push never cancels hosted testing or its Azure teardown. On main, each push waits five
+# minutes on its own, a tip check drops pushes that a newer one has superseded, and the main-hosted job group below
+# decides what waits for the hosted slot. A workflow-level group that cancels would override that job-level group.
 concurrency:
-  group: validate-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && format('validate-main-run-{0}', github.run_id) || format('validate-{0}', github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -67,6 +71,9 @@ jobs:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
   full:
+    # Pull requests and runs on other branches. On main, fast and hosted below split this job's work and reuse the
+    # steps marked with an anchor (&).
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -76,15 +83,18 @@ jobs:
       RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@v6
-      - name: Setup .NET
+      - &setup-dotnet
+        name: Setup .NET
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
-      - name: Restore NuGet packages
+      - &restore
+        name: Restore NuGet packages
         env:
           NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
         run: dotnet restore "src/Grace.slnx"
-      - name: Pre-pull Aspire images and build the solution
+      - &build
+        name: Pre-pull Aspire images and build the solution
         shell: bash
         run: |
           set -uo pipefail
@@ -195,3 +205,139 @@ jobs:
           $testExit = $LASTEXITCODE
           $summary = ./scripts/test-results.ps1 -TrxPath (Join-Path $results "windows-cli.trx")
           if ($testExit -ne 0 -or -not $summary.Ok) { exit 1 }
+
+  # Main only: every push, nightly run, and manual run gets its own quick result for its exact commit: a Release build
+  # and every non-hosted test project, with no Docker, Aspire, or Azure credentials.
+  fast:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GraceBuildKind: ci
+      GraceBuildNumber: ${{ github.run_number }}
+      GraceSourceRevisionId: ${{ github.sha }}
+      RUN_HOSTED_TESTS: "false"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - *setup-dotnet
+      - *restore
+      - *build
+      - name: Test every non-hosted project
+        shell: pwsh
+        run: |
+          [xml]$solution = Get-Content src/Grace.slnx -Raw
+          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
+            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
+            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  # Main pushes only: a burst of merges hosts only its last commit. Each push waits here for five minutes, creating no
+  # Azure resources, and hosted-candidate then drops it if a newer push has landed. The waits share no cancelling
+  # group: GitHub cancels by the order jobs reach a group, not push order, so a late older wait could cancel the newest
+  # one. Nightly and manual runs skip it.
+  quiet-period:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Wait five minutes for a newer push to main
+        run: sleep 300
+
+  # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main queues for hosted
+  # validation. A run that is already stale stops here instead of taking a place in the queue. This check and the
+  # queueing are not atomic, so a run that goes stale while it waits is caught by the second check inside hosted.
+  hosted-candidate:
+    needs: [fast, windows-cli, quiet-period]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      needs.fast.result == 'success' && needs.windows-cli.result == 'success' &&
+      (needs.quiet-period.result == 'success' ||
+      (github.event_name != 'push' && needs.quiet-period.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      current: ${{ steps.tip.outputs.current }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+      - name: Check that this commit is still the tip of main
+        id: tip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
+
+  # Main only: the Full profile against one exact commit at a time. A newer candidate waits for the running one to
+  # finish its tests and Azure teardown, which is never cancelled. With queue: max, GitHub keeps up to 100 candidates
+  # waiting and no later arrival replaces one; they generally start in the order they began waiting, though GitHub
+  # doesn't guarantee it, and an arrival beyond 100 is cancelled. Once this job holds the slot it checks the tip again,
+  # just before the step that creates Azure resources, and skips that step if main has moved on; the job then succeeds
+  # with a summary saying no hosted validation ran, and the report job below is skipped. Only that report's pass line,
+  # which names the commit, shows hosted tests ran. A push after that check doesn't stop this run, which still reports
+  # only its own commit.
+  hosted:
+    name: Hosted slot
+    needs: hosted-candidate
+    if: needs.hosted-candidate.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: main-hosted
+      cancel-in-progress: false
+      queue: max
+    env:
+      GraceBuildKind: ci
+      GraceBuildNumber: ${{ github.run_number }}
+      GraceSourceRevisionId: ${{ github.sha }}
+      RUN_HOSTED_TESTS: "true"
+    outputs:
+      tested: ${{ steps.tests.outcome }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - *setup-dotnet
+      - *restore
+      - *build
+      - name: Check that this commit is still the tip of main
+        id: tip
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
+      - name: Test every solution project through the shared Full profile
+        id: tests
+        if: steps.tip.outputs.current == 'true'
+        env:
+          GRACE_TEST_SERVER_CLEANUP: "0"
+          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
+        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+
+  # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed, fails
+  # when the hosted job failed, and is skipped when no hosted validation ran (stale, cancelled because the queue was
+  # full, or timed out). A failure may come from any commit merged since the last green hosted run, because a burst of
+  # merges is validated only at its tip; bisect across that burst.
+  hosted-validated:
+    name: Hosted validation report
+    needs: hosted
+    if: >-
+      ${{ !cancelled() && (needs.hosted.result == 'failure' ||
+      (needs.hosted.result == 'success' && needs.hosted.outputs.tested == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report hosted validation of this commit
+        env:
+          HOSTED_RESULT: ${{ needs.hosted.result }}
+        run: |
+          if [ "${HOSTED_RESULT}" = "success" ]; then
+            echo "Hosted validation passed for ${GITHUB_SHA}." | tee -a "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          echo "::error::Hosted validation did not pass for ${GITHUB_SHA}; see the hosted job."
+          exit 1
