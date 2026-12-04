@@ -579,12 +579,34 @@ type RepositoryContractTests() =
         )
 
         let docFiles =
-            Seq.append (enumerateFiles repoRoot "*.md") (enumerateFiles repoRoot "*.toml")
-            |> Seq.filter (fun path ->
-                not (
-                    (relativePath path)
-                        .StartsWith(".git/", StringComparison.OrdinalIgnoreCase)
-                ))
+            let startInfo = System.Diagnostics.ProcessStartInfo("git")
+            startInfo.WorkingDirectory <- repoRoot
+            startInfo.UseShellExecute <- false
+            startInfo.CreateNoWindow <- true
+            startInfo.RedirectStandardOutput <- true
+            startInfo.RedirectStandardError <- true
+            startInfo.StandardOutputEncoding <- Encoding.UTF8
+            startInfo.ArgumentList.Add("ls-files")
+            startInfo.ArgumentList.Add("-z")
+            use git = new System.Diagnostics.Process(StartInfo = startInfo)
+            Assert.That(git.Start(), Is.True, "Could not list tracked repository files.")
+            let output = git.StandardOutput.ReadToEndAsync()
+            let error = git.StandardError.ReadToEndAsync()
+
+            if not (git.WaitForExit(30_000)) then
+                git.Kill(true)
+                failwith "Listing tracked repository files timed out."
+
+            Assert.That(git.ExitCode, Is.EqualTo 0, error.GetAwaiter().GetResult())
+
+            output
+                .GetAwaiter()
+                .GetResult()
+                .Split('\u0000', StringSplitOptions.RemoveEmptyEntries)
+            |> Array.filter (fun path ->
+                path.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".toml", StringComparison.OrdinalIgnoreCase))
+            |> Array.map (fun path -> Path.Combine(repoRoot, path))
 
         let deletedGuidePattern = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])?AGENTS\.md)")
 

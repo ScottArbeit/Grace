@@ -7,6 +7,11 @@ open System.Reflection
 open System.Reflection.Emit
 open System.Text.RegularExpressions
 
+// Matches the type-owned generic parameter and Invoke signature of the audited callbacks,
+// but belongs to an unrelated call site and must never inherit their exception.
+type private UnexpectedRawMapCallback<'U>() =
+    member _.Invoke(payload: 'U, context: Microsoft.AspNetCore.Http.HttpContext) = Grace.Server.Services.result200Ok payload context
+
 /// Executable server contract tests enforcing wire envelope invariants across HTTP handlers.
 [<Parallelizable(ParallelScope.All)>]
 type ServerContractUnitTests() =
@@ -256,13 +261,26 @@ type ServerContractUnitTests() =
 
     [<Test>]
     member _.UnexpectedBareDtoAndGenericCallSitesRemainRejected() =
-        for methodName in
+        let typeOwnedCallback = typedefof<UnexpectedRawMapCallback<_>>.GetMethod ("Invoke", bindingFlags)
+
+        let typeOwnedPayload =
+            findResultPayloads typeOwnedCallback
+            |> List.exactlyOne
+
+        Assert.That(typeOwnedPayload.IsGenericParameter, Is.True)
+        Assert.That(typeOwnedPayload.DeclaringMethod, Is.Null)
+        Assert.That(typeOwnedPayload.DeclaringType, Is.EqualTo typeOwnedCallback.DeclaringType)
+
+        let negativeControls =
             [
-                "UnexpectedBareDto"
-                "UnexpectedGeneric"
-            ] do
-            let methodBase = typeof<ServerContractUnitTests>.GetMethod (methodName, bindingFlags)
-            Assert.That(methodBase, Is.Not.Null, methodName)
+                typeof<ServerContractUnitTests>.GetMethod ("UnexpectedBareDto", bindingFlags)
+                typeof<ServerContractUnitTests>.GetMethod ("UnexpectedGeneric", bindingFlags)
+                typeOwnedCallback
+            ]
+
+        for methodBase in negativeControls do
+            Assert.That(methodBase, Is.Not.Null)
+            let methodName = $"{methodBase.DeclaringType.FullName}.{methodBase.Name}"
             let payloads = findResultPayloads methodBase
             Assert.That(payloads.Length, Is.EqualTo 1, $"Negative control {methodName} must contain a real response call.")
 
