@@ -57,14 +57,225 @@ type ServerContractUnitTests() =
         else
             t.Name
 
-    /// Enforces that Services.result200Ok<'T> and returnResult<'T> callers wrap responses in GraceReturnValue<_> or GraceError, matching Grace.SDK.Common.postServer and OpenAPI contracts.
+    static let serverAssembly = Assembly.Load("Grace.Server")
+    static let servicesType = serverAssembly.GetType("Grace.Server.Services", true)
+
+    static let bindingFlags =
+        BindingFlags.Public
+        ||| BindingFlags.NonPublic
+        ||| BindingFlags.Instance
+        ||| BindingFlags.Static
+        ||| BindingFlags.DeclaredOnly
+
+    static let isEnvelope (payloadType: Type) =
+        payloadType = typeof<GraceError>
+        || (payloadType.IsGenericType
+            && payloadType.GetGenericTypeDefinition() = typeof<GraceReturnValue<_>>.GetGenericTypeDefinition ())
+
+    // #1153 deliberately returns raw maps from these two helpers. Match the actual nested
+    // response callback and its signature, not every method in Owner/Organization or every U.
+    static let isAuditedRawMapCall (methodBase: MethodBase) (payloadType: Type) =
+        let declaringType = methodBase.DeclaringType
+
+        let expectedOwner =
+            if isNull declaringType
+               || isNull declaringType.DeclaringType then
+                None
+            else
+                match declaringType.DeclaringType.FullName with
+                | "Grace.Server.Owner" -> Some "Grace.Server.Owner.processRawQuery"
+                | "Grace.Server.Organization" -> Some "Grace.Server.Organization.processRawQuery"
+                | _ -> None
+
+        match expectedOwner with
+        | None -> false
+        | Some owner ->
+            let parameters = methodBase.GetParameters()
+
+            declaringType.Assembly = serverAssembly
+            && normalizeOwnerName declaringType methodBase = owner
+            && methodBase.Name = "Invoke"
+            && not methodBase.IsStatic
+            && declaringType.IsGenericType
+            && declaringType.GetGenericArguments().Length = 1
+            && payloadType.IsGenericParameter
+            && payloadType.DeclaringType = declaringType
+            && payloadType.GenericParameterPosition = 0
+            && parameters.Length = 2
+            && parameters[0].ParameterType = payloadType
+            && parameters[1].ParameterType = typeof<Microsoft.AspNetCore.Http.HttpContext>
+            && (match methodBase with
+                | :? MethodInfo as methodInfo -> methodInfo.ReturnType = typeof<System.Threading.Tasks.Task<Microsoft.AspNetCore.Http.HttpContext option>>
+                | _ -> false)
+
+    static let isAllowedResponse methodBase payloadType =
+        isEnvelope payloadType
+        || isAuditedRawMapCall methodBase payloadType
+
+    static let findResultPayloads (methodBase: MethodBase) =
+        let body = methodBase.GetMethodBody()
+
+        if isNull body then
+            []
+        else
+            let il = body.GetILAsByteArray()
+
+            if isNull il || il.Length = 0 then
+                []
+            else
+                let typeArgs =
+                    if
+                        not (isNull methodBase.DeclaringType)
+                        && methodBase.DeclaringType.IsGenericType
+                    then
+                        methodBase.DeclaringType.GetGenericArguments()
+                    else
+                        Array.empty
+
+                let methodArgs =
+                    if methodBase.IsGenericMethod then
+                        methodBase.GetGenericArguments()
+                    else
+                        Array.empty
+
+                let matches = ResizeArray<Type>()
+                let mutable pos = 0
+
+                while pos < il.Length do
+                    let b = il[pos]
+                    pos <- pos + 1
+
+                    let opCode =
+                        if b = 0xfeuy then
+                            let b2 = il[pos]
+                            pos <- pos + 1
+                            multiByteOpCodes[int b2]
+                        else
+                            singleByteOpCodes[int b]
+
+                    if opCode = OpCodes.Call
+                       || opCode = OpCodes.Callvirt
+                       || opCode = OpCodes.Ldftn
+                       || opCode = OpCodes.Ldvirtftn then
+                        let metadataToken = BitConverter.ToInt32(il, pos)
+                        let callee = methodBase.Module.ResolveMethod(metadataToken, typeArgs, methodArgs)
+
+                        if not (isNull callee)
+                           && callee.DeclaringType = servicesType
+                           && (callee.Name = "returnResult"
+                               || callee.Name = "result200Ok")
+                           && callee.IsGenericMethod then
+                            let payloadType = callee.GetGenericArguments()[0]
+
+                            matches.Add(payloadType)
+
+                    match opCode.OperandType with
+                    | OperandType.InlineNone -> ()
+                    | OperandType.ShortInlineBrTarget
+                    | OperandType.ShortInlineI
+                    | OperandType.ShortInlineVar -> pos <- pos + 1
+                    | OperandType.InlineVar -> pos <- pos + 2
+                    | OperandType.InlineI
+                    | OperandType.ShortInlineR
+                    | OperandType.InlineBrTarget
+                    | OperandType.InlineField
+                    | OperandType.InlineMethod
+                    | OperandType.InlineSig
+                    | OperandType.InlineString
+                    | OperandType.InlineTok
+                    | OperandType.InlineType -> pos <- pos + 4
+                    | OperandType.InlineI8
+                    | OperandType.InlineR -> pos <- pos + 8
+                    | OperandType.InlineSwitch ->
+                        let count = BitConverter.ToInt32(il, pos)
+                        pos <- pos + 4 + (count * 4)
+                    | other -> failwith $"Unsupported IL OperandType {other} in {methodBase.Name}"
+
+                matches |> Seq.toList
+
+
+    static let responseCalls (assembly: Assembly) =
+        [
+            for declaredType in assembly.GetTypes() do
+                let isServicesType =
+                    declaredType = servicesType
+                    || (not (isNull declaredType.FullName)
+                        && declaredType.FullName.StartsWith($"{servicesType.FullName}+", StringComparison.Ordinal))
+
+                if not isServicesType then
+                    let methods =
+                        declaredType.GetMethods(bindingFlags)
+                        |> Array.map (fun m -> m :> MethodBase)
+
+                    let constructors =
+                        declaredType.GetConstructors(bindingFlags)
+                        |> Array.map (fun c -> c :> MethodBase)
+
+                    for methodBase in Array.append methods constructors do
+                        for payloadType in findResultPayloads methodBase do
+                            yield methodBase, payloadType
+        ]
+
+    static let describeCall (methodBase: MethodBase, payloadType: Type) =
+        $"{normalizeOwnerName methodBase.DeclaringType methodBase} -> {formatTypeName payloadType}"
+
+    // Never invoked: their IL is a negative control for the same scanner/policy used on Grace.Server.
+    static member private UnexpectedBareDto(context: Microsoft.AspNetCore.Http.HttpContext) =
+        Grace.Server.Services.result200Ok (Unchecked.defaultof<Grace.Types.Owner.OwnerDto>) context
+
+    static member private UnexpectedGeneric<'T>(payload: 'T, context: Microsoft.AspNetCore.Http.HttpContext) = Grace.Server.Services.result200Ok payload context
+
+    [<Test>]
+    member _.AuditedRawMapCallbacksAreRecognizedPrecisely() =
+        let rawCallbacks =
+            responseCalls serverAssembly
+            |> List.filter (fun (methodBase, _) ->
+                let owner = normalizeOwnerName methodBase.DeclaringType methodBase
+
+                owner = "Grace.Server.Owner.processRawQuery"
+                || owner = "Grace.Server.Organization.processRawQuery")
+
+        Assert.That(rawCallbacks.Length, Is.EqualTo 2, "Expect exactly one raw response callback in each audited helper.")
+
+        let owners =
+            rawCallbacks
+            |> List.map (fun (methodBase, _) -> normalizeOwnerName methodBase.DeclaringType methodBase)
+            |> Set.ofList
+
+        Assert.That(
+            owners,
+            Is.EqualTo(
+                set [ "Grace.Server.Owner.processRawQuery"
+                      "Grace.Server.Organization.processRawQuery" ]
+            )
+        )
+
+        for methodBase, payloadType in rawCallbacks do
+            Assert.That(isAuditedRawMapCall methodBase payloadType, Is.True, describeCall (methodBase, payloadType))
+            Assert.That(isAuditedRawMapCall methodBase typeof<Grace.Types.Owner.OwnerDto>, Is.False)
+
+    [<Test>]
+    member _.UnexpectedBareDtoAndGenericCallSitesRemainRejected() =
+        for methodName in
+            [
+                "UnexpectedBareDto"
+                "UnexpectedGeneric"
+            ] do
+            let methodBase = typeof<ServerContractUnitTests>.GetMethod (methodName, bindingFlags)
+            Assert.That(methodBase, Is.Not.Null, methodName)
+            let payloads = findResultPayloads methodBase
+            Assert.That(payloads.Length, Is.EqualTo 1, $"Negative control {methodName} must contain a real response call.")
+
+            Assert.That(
+                payloads
+                |> List.exists (isAllowedResponse methodBase),
+                Is.False,
+                methodName
+            )
+
+    /// Enforces envelope responses apart from individually audited raw-map callbacks and tracked legacy DTO handlers.
     [<Test>]
     member _.ServerResult200OkCallsWrapGraceReturnValue() =
-        let serverAssembly = Assembly.Load("Grace.Server")
-        let servicesType = serverAssembly.GetType("Grace.Server.Services", true)
-        let graceErrorType = typeof<GraceError>
-        let result200OkDefinition = typeof<GraceReturnValue<_>>.GetGenericTypeDefinition ()
-
         // Pre-existing bare-DTO handlers tracked in #1225; remove entries as those endpoints migrate to GraceReturnValue<_>.
         let expectedLegacyBareDtoAllowlist =
             set [ "Grace.Server.ApprovalPolicy.Create -> ApprovalPolicy"
@@ -87,139 +298,25 @@ type ServerContractUnitTests() =
                   "Grace.Server.WebhookRule.Update -> WebhookRule"
                   "Grace.Server.WebhookRule.setStatus -> WebhookRule" ]
 
-        let bindingFlags =
-            BindingFlags.Public
-            ||| BindingFlags.NonPublic
-            ||| BindingFlags.Instance
-            ||| BindingFlags.Static
-            ||| BindingFlags.DeclaredOnly
-
-        let mutable envelopeCallCount = 0
-
-        let findBareResult200OkCalls (methodBase: MethodBase) =
-            let body = methodBase.GetMethodBody()
-
-            if isNull body then
-                []
-            else
-                let il = body.GetILAsByteArray()
-
-                if isNull il || il.Length = 0 then
-                    []
-                else
-                    let typeArgs =
-                        if
-                            not (isNull methodBase.DeclaringType)
-                            && methodBase.DeclaringType.IsGenericType
-                        then
-                            methodBase.DeclaringType.GetGenericArguments()
-                        else
-                            Array.empty
-
-                    let methodArgs =
-                        if methodBase.IsGenericMethod then
-                            methodBase.GetGenericArguments()
-                        else
-                            Array.empty
-
-                    let matches = ResizeArray<string>()
-                    let mutable pos = 0
-
-                    while pos < il.Length do
-                        let b = il[pos]
-                        pos <- pos + 1
-
-                        let opCode =
-                            if b = 0xfeuy then
-                                let b2 = il[pos]
-                                pos <- pos + 1
-                                multiByteOpCodes[int b2]
-                            else
-                                singleByteOpCodes[int b]
-
-                        if opCode = OpCodes.Call
-                           || opCode = OpCodes.Callvirt
-                           || opCode = OpCodes.Ldftn
-                           || opCode = OpCodes.Ldvirtftn then
-                            let metadataToken = BitConverter.ToInt32(il, pos)
-                            let callee = methodBase.Module.ResolveMethod(metadataToken, typeArgs, methodArgs)
-
-                            if not (isNull callee)
-                               && callee.DeclaringType = servicesType
-                               && (callee.Name = "returnResult"
-                                   || callee.Name = "result200Ok")
-                               && callee.IsGenericMethod then
-                                let payloadType = callee.GetGenericArguments()[0]
-
-                                let isEnvelope =
-                                    payloadType = graceErrorType
-                                    || (payloadType.IsGenericType
-                                        && payloadType.GetGenericTypeDefinition() = result200OkDefinition)
-
-                                if isEnvelope then
-                                    envelopeCallCount <- envelopeCallCount + 1
-                                else
-                                    let owner = normalizeOwnerName methodBase.DeclaringType methodBase
-                                    let payloadName = formatTypeName payloadType
-                                    matches.Add($"{owner} -> {payloadName}")
-
-                        match opCode.OperandType with
-                        | OperandType.InlineNone -> ()
-                        | OperandType.ShortInlineBrTarget
-                        | OperandType.ShortInlineI
-                        | OperandType.ShortInlineVar -> pos <- pos + 1
-                        | OperandType.InlineVar -> pos <- pos + 2
-                        | OperandType.InlineI
-                        | OperandType.ShortInlineR
-                        | OperandType.InlineBrTarget
-                        | OperandType.InlineField
-                        | OperandType.InlineMethod
-                        | OperandType.InlineSig
-                        | OperandType.InlineString
-                        | OperandType.InlineTok
-                        | OperandType.InlineType -> pos <- pos + 4
-                        | OperandType.InlineI8
-                        | OperandType.InlineR -> pos <- pos + 8
-                        | OperandType.InlineSwitch ->
-                            let count = BitConverter.ToInt32(il, pos)
-                            pos <- pos + 4 + (count * 4)
-                        | other -> failwith $"Unsupported IL OperandType {other} in {methodBase.Name}"
-
-                    matches |> Seq.toList
-
-        let isServicesType (declaredType: Type) =
-            declaredType = servicesType
-            || (not (isNull declaredType.FullName)
-                && declaredType.FullName.StartsWith($"{servicesType.FullName}+", StringComparison.Ordinal))
-
-        let actual =
-            [
-                for declaredType in serverAssembly.GetTypes() do
-                    if not (isServicesType declaredType) then
-                        let methods =
-                            declaredType.GetMethods(bindingFlags)
-                            |> Array.map (fun m -> m :> MethodBase)
-
-                        let constructors =
-                            declaredType.GetConstructors(bindingFlags)
-                            |> Array.map (fun c -> c :> MethodBase)
-
-                        for methodBase in Array.append methods constructors do
-                            yield! findBareResult200OkCalls methodBase
-            ]
-            |> Set.ofList
+        let calls = responseCalls serverAssembly
 
         Assert.That(
-            envelopeCallCount,
-            Is.GreaterThan(0),
-            "Expected Grace.Server to invoke Services.returnResult/result200Ok with GraceReturnValue<_> or GraceError."
+            calls
+            |> List.filter (snd >> isEnvelope)
+            |> List.length,
+            Is.GreaterThan 0,
+            "Expected actual envelope response calls in Grace.Server."
         )
+
+        let actual =
+            calls
+            |> List.filter (fun (methodBase, payloadType) -> not (isAllowedResponse methodBase payloadType))
+            |> List.map describeCall
+            |> Set.ofList
 
         let unexpected = Set.difference actual expectedLegacyBareDtoAllowlist
         let removed = Set.difference expectedLegacyBareDtoAllowlist actual
         let unexpectedText = String.Join(Environment.NewLine, unexpected)
         let removedText = String.Join(Environment.NewLine, removed)
-
         Assert.That(unexpected, Is.Empty, $"New Services.result200Ok calls must wrap responses in GraceReturnValue<_>:{Environment.NewLine}{unexpectedText}")
-
         Assert.That(removed, Is.Empty, $"expectedLegacyBareDtoAllowlist contains resolved handlers that must be removed:{Environment.NewLine}{removedText}")
