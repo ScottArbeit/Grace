@@ -5,6 +5,7 @@ open Aspire.Hosting.ApplicationModel
 open Grace.Actors
 open Grace.Server
 open Grace.Server.Tests.Services
+open Grace.Server.TestDiagnostics
 open Grace.Types.Common
 open Grace.Types.RepositoryContentCounter
 open Microsoft.Extensions.DependencyInjection
@@ -77,6 +78,8 @@ type RepositoryCounterRecentResultIntegrationTests() =
             )
 
             let rawConfiguration = RepositoryCounterRecentResult.configurationForEndpoint redisEndpoint.Host redisEndpoint.Port
+            // The test's own connection reads INFO server, which StackExchange.Redis allows only in admin mode.
+            rawConfiguration.AllowAdmin <- true
             let! rawConnection = ConnectionMultiplexer.ConnectAsync(rawConfiguration)
             use rawConnection = rawConnection
             let database = rawConnection.GetDatabase()
@@ -98,13 +101,18 @@ type RepositoryCounterRecentResultIntegrationTests() =
                 )
             )
 
-            let redisVersion =
+            let server =
                 rawConnection.GetServers()
                 |> Seq.tryHead
-                |> Option.map (fun server -> string server.Version)
-                |> Option.defaultValue "unavailable"
+                |> Option.defaultWith (fun () -> failwith "The Aspire Redis connection exposed no server.")
 
-            Assert.That(redisVersion, Does.StartWith("8.6.3"))
+            let! infoServer = server.InfoRawAsync("server")
+
+            match RedisServerVersion.check server.Version infoServer with
+            | Ok _ -> ()
+            | Error reason -> Assert.Fail reason
+
+            let redisVersion = string server.Version
 
             let! deleted = database.KeyDeleteAsync redisKey
             Assert.That(deleted, Is.True, "Deleting the accelerator entry must simulate Redis result loss.")
