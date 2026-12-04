@@ -3207,27 +3207,18 @@ type BranchServer() =
                 (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
                     .ReturnValue
 
-            TestContext.Progress.WriteLine(
-                $"Saves in creation order: {String.Join(',', saveReferenceIds)}; getReferences MaxCount=2 returned: {String.Join(
-                                                                                                                         ',',
-                                                                                                                         returned
-                                                                                                                         |> Array.map (fun reference -> reference.ReferenceId)
-                                                                                                                     )}"
+            // SORT-PROBE (evidence for #1197): the raw emulator order of this branch's References under both ORDER BY fields.
+            let probe = ResizeArray<string>()
+            probe.Add($"Saves in creation order: {String.Join(',', saveReferenceIds)}")
+
+            probe.Add(
+                $"getReferences MaxCount=2 returned: {String.Join(
+                                                          ',',
+                                                          returned
+                                                          |> Array.map (fun reference -> reference.ReferenceId)
+                                                      )}"
             )
 
-            Assert.That(
-                returned
-                |> Array.map (fun reference -> reference.ReferenceId),
-                Is.EqualTo(
-                    [|
-                        saveReferenceIds[2]
-                        saveReferenceIds[3]
-                    |]
-                ),
-                "getReferences with MaxCount must return the newest References in creation order."
-            )
-
-            // SORT-PROBE (scratch, not committed): print the raw emulator order under both ORDER BY fields.
             use cosmos = AspireTestHost.createCosmosClient HostState.Value
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
 
@@ -3241,19 +3232,35 @@ type BranchServer() =
                         .Azure
                         .Cosmos
                         .QueryDefinition(
-                            $"SELECT TOP 2 c.State[0].Event.created.ReferenceId AS ReferenceId, c.State[0].Event.created.ReferenceType AS ReferenceType, c.State[0].Metadata.Timestamp AS Timestamp FROM c WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey ORDER BY {orderBy} DESC"
+                            $"SELECT c.State[0].Event.created.ReferenceId AS ReferenceId, c.State[0].Event.created.ReferenceType AS ReferenceType, c.State[0].Metadata.Timestamp AS Timestamp FROM c WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey ORDER BY {orderBy} DESC"
                         )
                         .WithParameter("@branchId", $"{branch.BranchId}")
                         .WithParameter("@grainType", Grace.Actors.Constants.StateName.Reference)
                         .WithParameter("@partitionKey", repositoryId)
 
                 use iterator = container.GetItemQueryIterator<System.Text.Json.JsonElement>(query)
+                probe.Add($"SORT-PROBE ORDER BY {orderBy} DESC:")
 
                 while iterator.HasMoreResults do
                     let! page = iterator.ReadNextAsync()
 
                     for document in page.Resource do
-                        TestContext.Progress.WriteLine($"SORT-PROBE ORDER BY {orderBy} DESC (TOP 2): {document.GetRawText()}")
+                        probe.Add($"  {document.GetRawText()}")
+
+            let probeText = String.Join(Environment.NewLine, probe)
+            TestContext.Out.WriteLine(probeText)
+
+            Assert.That(
+                returned
+                |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EqualTo(
+                    [|
+                        saveReferenceIds[2]
+                        saveReferenceIds[3]
+                    |]
+                ),
+                $"getReferences with MaxCount must return the newest References in creation order.{Environment.NewLine}{probeText}"
+            )
         }
 
     /// A Save, a Commit and a Checkpoint each write only their Reference, and Watch replay still returns all three in
