@@ -3163,6 +3163,264 @@ type BranchServer() =
                     })
         }
 
+    /// A capped getReferences call returns the branch's newest References, because the query orders by creation time.
+    [<Test; NonParallelizable>]
+    member _.GetReferencesWithMaxCountReturnsNewestReferences() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let parentBranchId = repositoryDefaultBranchIds[0]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"NewestReferences{Guid.NewGuid():N}"
+            let saveReferenceIds = ResizeArray<ReferenceId>()
+
+            for index in 1..4 do
+                let parameters = Parameters.Branch.CreateReferenceParameters()
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- $"{branch.BranchId}"
+                parameters.ReferenceId <- Guid.NewGuid()
+                parameters.DirectoryVersionId <- branch.BasedOn.DirectoryId
+                parameters.Sha256Hash <- branch.BasedOn.Sha256Hash
+                parameters.Blake3Hash <- branch.BasedOn.Blake3Hash
+                parameters.Message <- $"Newest references save {index}"
+                parameters.CorrelationId <- generateCorrelationId ()
+
+                let! response = Client.PostAsync("/branch/save", createJsonContent parameters)
+                let! body = response.Content.ReadAsStringAsync()
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                saveReferenceIds.Add parameters.ReferenceId
+
+            let getReferencesParameters = Parameters.Branch.GetReferencesParameters()
+            getReferencesParameters.OwnerId <- ownerId
+            getReferencesParameters.OrganizationId <- organizationId
+            getReferencesParameters.RepositoryId <- repositoryId
+            getReferencesParameters.BranchId <- $"{branch.BranchId}"
+            getReferencesParameters.MaxCount <- 2
+            getReferencesParameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/branch/getReferences", createJsonContent getReferencesParameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let returned =
+                (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
+                    .ReturnValue
+
+            TestContext.Progress.WriteLine(
+                $"Saves in creation order: {String.Join(',', saveReferenceIds)}; getReferences MaxCount=2 returned: {String.Join(
+                                                                                                                         ',',
+                                                                                                                         returned
+                                                                                                                         |> Array.map (fun reference -> reference.ReferenceId)
+                                                                                                                     )}"
+            )
+
+            Assert.That(
+                returned
+                |> Array.map (fun reference -> reference.ReferenceId),
+                Is.EqualTo(
+                    [|
+                        saveReferenceIds[2]
+                        saveReferenceIds[3]
+                    |]
+                ),
+                "getReferences with MaxCount must return the newest References in creation order."
+            )
+
+            // SORT-PROBE (scratch, not committed): print the raw emulator order under both ORDER BY fields.
+            use cosmos = AspireTestHost.createCosmosClient HostState.Value
+            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
+
+            for orderBy in
+                [
+                    "c.State[0].Event.created.CreatedAt"
+                    "c.State[0].Metadata.Timestamp"
+                ] do
+                let query =
+                    Microsoft
+                        .Azure
+                        .Cosmos
+                        .QueryDefinition(
+                            $"SELECT TOP 2 c.State[0].Event.created.ReferenceId AS ReferenceId, c.State[0].Event.created.ReferenceType AS ReferenceType, c.State[0].Metadata.Timestamp AS Timestamp FROM c WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey ORDER BY {orderBy} DESC"
+                        )
+                        .WithParameter("@branchId", $"{branch.BranchId}")
+                        .WithParameter("@grainType", Grace.Actors.Constants.StateName.Reference)
+                        .WithParameter("@partitionKey", repositoryId)
+
+                use iterator = container.GetItemQueryIterator<System.Text.Json.JsonElement>(query)
+
+                while iterator.HasMoreResults do
+                    let! page = iterator.ReadNextAsync()
+
+                    for document in page.Resource do
+                        TestContext.Progress.WriteLine($"SORT-PROBE ORDER BY {orderBy} DESC (TOP 2): {document.GetRawText()}")
+        }
+
+    /// A Save, a Commit and a Checkpoint each write only their Reference, and Watch replay still returns all three in
+    /// creation order from the cursor a client held before them.
+    [<Test; NonParallelizable>]
+    member _.SaveCommitAndCheckpointWriteOnlyTheirReferencesAndReplayInCreationOrder() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let parentBranchId = repositoryDefaultBranchIds[0]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"ReferenceOnly{Guid.NewGuid():N}"
+
+            /// Reads the Branch's own durable event list through the public route.
+            let getBranchEventsAsync () =
+                task {
+                    let! response =
+                        Client.PostAsync("/branch/getEvents", createJsonContent (BranchServerTestHelpers.getBranchParameters repositoryId $"{branch.BranchId}"))
+
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+                    return
+                        (deserialize<GraceReturnValue<string array>> body)
+                            .ReturnValue
+                }
+
+            /// Creates one Reference of the given kind through its public route and returns its ReferenceId.
+            let createReferenceAsync (route: string) (message: string) =
+                task {
+                    let parameters = Parameters.Branch.CreateReferenceParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.BranchId <- $"{branch.BranchId}"
+                    parameters.ReferenceId <- Guid.NewGuid()
+                    parameters.DirectoryVersionId <- branch.BasedOn.DirectoryId
+                    parameters.Sha256Hash <- branch.BasedOn.Sha256Hash
+                    parameters.Blake3Hash <- branch.BasedOn.Blake3Hash
+                    parameters.Message <- message
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    let! response = Client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                    return parameters.ReferenceId
+                }
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
+
+                        // The cursor a freshly connected client holds: the branch's default materialization boundary.
+                        let boundaryParameters = Parameters.Branch.GetReferenceMaterializationBoundaryParameters()
+                        boundaryParameters.OwnerId <- ownerId
+                        boundaryParameters.OrganizationId <- organizationId
+                        boundaryParameters.RepositoryId <- repositoryId
+                        boundaryParameters.BranchId <- $"{branch.BranchId}"
+                        boundaryParameters.CorrelationId <- generateCorrelationId ()
+                        let! boundaryResult = Grace.SDK.Branch.GetReferenceMaterializationBoundary boundaryParameters
+
+                        let heldCursor =
+                            match boundaryResult with
+                            | Ok returnValue -> returnValue.ReturnValue.EventCursor
+                            | Error error ->
+                                Assert.Fail($"Expected the new branch's default boundary, got {error.Error}.")
+                                String.Empty
+
+                        let! eventsBefore = getBranchEventsAsync ()
+
+                        let! saveReferenceId = createReferenceAsync "/branch/save" "Reference-only save"
+                        let! commitReferenceId = createReferenceAsync "/branch/commit" "Reference-only commit"
+                        let! checkpointReferenceId = createReferenceAsync "/branch/checkpoint" "Reference-only checkpoint"
+
+                        let! eventsAfter = getBranchEventsAsync ()
+
+                        Assert.That(eventsAfter, Is.EqualTo(eventsBefore), "A Save, a Commit and a Checkpoint must not append to the Branch's own event list.")
+
+                        let replayParameters = Parameters.Branch.ReplayReferenceEventsParameters()
+                        replayParameters.OwnerId <- ownerId
+                        replayParameters.OrganizationId <- organizationId
+                        replayParameters.RepositoryId <- repositoryId
+                        replayParameters.BranchId <- $"{branch.BranchId}"
+                        replayParameters.CursorRepositoryId <- repositoryId
+                        replayParameters.CursorBranchId <- $"{branch.BranchId}"
+                        replayParameters.EventCursor <- heldCursor
+                        replayParameters.CorrelationId <- generateCorrelationId ()
+                        let! replayResult = Grace.SDK.Branch.ReplayReferenceEvents replayParameters
+
+                        match replayResult with
+                        | Ok returnValue ->
+                            let replay = returnValue.ReturnValue
+
+                            Assert.That(
+                                replay.Events
+                                |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
+                                Is.EqualTo(
+                                    [|
+                                        saveReferenceId
+                                        commitReferenceId
+                                        checkpointReferenceId
+                                    |]
+                                )
+                            )
+
+                            Assert.That(replay.ScannedThroughCursor, Is.EqualTo(replay.Events[2].EventCursor))
+                        | Error error -> Assert.Fail($"Expected replay from the held cursor, got {error.Error}.")
+
+                        // A cursor from the old Branch-event-list format is rejected, not translated.
+                        replayParameters.EventCursor <- "branch-event-v1:0"
+                        replayParameters.CorrelationId <- generateCorrelationId ()
+                        let! oldCursorResponse = Client.PostAsync("/branch/replayReferenceEvents", createJsonContent replayParameters)
+                        let! oldCursorBody = oldCursorResponse.Content.ReadAsStringAsync()
+                        Assert.That(oldCursorResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), oldCursorBody)
+
+                        Assert.That(
+                            (deserialize<GraceError> oldCursorBody).Error,
+                            Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
+                        )
+                    })
+        }
+
+    /// A new repository's main branch has a default materialization boundary straight away: its initial Promotion.
+    [<Test; NonParallelizable>]
+    member _.NewRepositoryMainDefaultBoundaryIsTheInitialPromotion() =
+        task {
+            let repositoryId = $"{Guid.NewGuid()}"
+            let createParameters = Parameters.Repository.CreateRepositoryParameters()
+            createParameters.OwnerId <- ownerId
+            createParameters.OrganizationId <- organizationId
+            createParameters.RepositoryId <- repositoryId
+            createParameters.RepositoryName <- $"FreshConnect{Guid.NewGuid():N}"
+            createParameters.CorrelationId <- generateCorrelationId ()
+            let! createResponse = Client.PostAsync("/repository/create", createJsonContent createParameters)
+            let! createBody = createResponse.Content.ReadAsStringAsync()
+            Assert.That(createResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), createBody)
+            let createReturnValue = deserialize<GraceReturnValue<string>> createBody
+            let mainBranchId = Grace.Server.Tests.Common.requireGuidProperty (nameof BranchId) createReturnValue.Properties[nameof BranchId]
+            let! mainBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId $"{mainBranchId}"
+            Assert.That(mainBranch.LatestPromotion.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty), "Repository creation promotes an empty root.")
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
+
+                        // No selector: the same request `grace connect` makes for the default boundary.
+                        let parameters = Parameters.Branch.GetReferenceMaterializationBoundaryParameters()
+                        parameters.OwnerId <- ownerId
+                        parameters.OrganizationId <- organizationId
+                        parameters.RepositoryId <- repositoryId
+                        parameters.BranchId <- $"{mainBranchId}"
+                        parameters.CorrelationId <- generateCorrelationId ()
+                        let! result = Grace.SDK.Branch.GetReferenceMaterializationBoundary parameters
+
+                        match result with
+                        | Ok returnValue ->
+                            let boundary = returnValue.ReturnValue
+                            Assert.That(boundary.RepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
+                            Assert.That(boundary.BranchId, Is.EqualTo(mainBranchId))
+                            Assert.That(boundary.DirectoryId, Is.EqualTo(mainBranch.LatestPromotion.DirectoryId))
+                            Assert.That(boundary.Sha256Hash, Is.EqualTo(mainBranch.LatestPromotion.Sha256Hash))
+                            Assert.That(boundary.Blake3Hash, Is.EqualTo(mainBranch.LatestPromotion.Blake3Hash))
+                            Assert.That(boundary.EventCursor, Is.Not.Empty)
+                        | Error error -> Assert.Fail($"Expected the initial Promotion as the default boundary, got {error.Error}.")
+                    })
+        }
+
     /// Verifies authenticated SDK replay preserves branch scope, event order, cursor closure, and generic cursor failures through the hosted route.
     [<Test; NonParallelizable>]
     member _.ReplayReferenceEventsRouteAndSdkPreserveOrderedBranchScopedCursorContract() =
