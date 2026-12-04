@@ -1250,7 +1250,7 @@ module internal LibrarySynchronization =
                                     operation.Direction = "local"
                                     && not operation.Terminal
                                     && operation.MaterializedBase.IsNone
-                                    && operation.OriginatingCreateId.IsNone
+                                    && operation.PredecessorId.IsNone
                                     && pathsEqual operation.SourcePath relative)
                                 |> Option.map (fun operation -> operation.OperationId)
 
@@ -1291,7 +1291,65 @@ module internal LibrarySynchronization =
     /// Captures saved changes after complete object publication, without injecting an interruption.
     let internal captureSaved configuration = captureSavedWith ignore configuration
 
-    /// Freezes saved content or an explicit namespace intent; create successors resolve only from their exact terminal originating create.
+    /// What a local operation's request edits: its materialized base, or nothing for a create. A save chained on an
+    /// earlier save or create edits the item that one produced, so it's Error, naming the predecessor, until that one is
+    /// terminal with an acceptance (#1146).
+    let internal editBase (operations: PendingOperation array) (operation: PendingOperation) =
+        match operation.PredecessorId with
+        | None -> Ok operation.MaterializedBase
+        | Some id ->
+            match operations
+                  |> Array.tryFind (fun value -> value.OperationId = id && value.Terminal)
+                  |> Option.bind (fun predecessor -> predecessor.Accepted)
+                with
+            | Some accepted -> Ok(Some accepted.Item)
+            | None -> Error id
+
+    /// Shapes the one request a local operation submits: an edit of `prior` with its exact content or namespace as the
+    /// precondition, or a create at the operation's placement when there's nothing to edit.
+    let internal changeRequest (configuration: GraceConfiguration) correlationId (operation: PendingOperation) (prior: LibraryItemDto option) uploadSessionId =
+        let request = scoped configuration correlationId (SubmitLibraryChangeParameters())
+        request.OperationId <- operation.OperationId
+        request.ItemKind <- LibraryOperation.kindToWire operation.Kind
+
+        match prior with
+        | Some item when operation.Rename ->
+            request.ChangeKind <- ChangeKind.Rename
+            request.ItemId <- Nullable(item.ItemId)
+            request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
+            request.DestinationName <- operation.Placement.Name
+        | Some item ->
+            request.ChangeKind <- ChangeKind.UpdateContent
+            request.ItemId <- Nullable(item.ItemId)
+
+            request.ContentPrecondition <-
+                Some
+                    {
+                        ItemId = item.ItemId
+                        ExpectedContentVersionId = item.Content.Value.ContentVersionId
+                        ExpectedContentRevision = item.ContentRevision.Value
+                    }
+        | None ->
+            request.ChangeKind <-
+                if operation.Kind = Grace.Types.Common.ItemKind.Directory then
+                    ChangeKind.CreateDirectory
+                else
+                    ChangeKind.CreateFile
+
+            // The server settles a name another copy took first: it merges the same bytes and keeps
+            // different ones as a conflict copy, so a create never needs to look at the name first.
+            request.DestinationParent <- Some operation.Placement.Parent
+            request.DestinationName <- operation.Placement.Name
+
+        uploadSessionId
+        |> Option.iter (fun (id: Guid) -> request.UploadSessionId <- Nullable(id))
+
+        validateChangeShape request
+        |> Result.defaultWith invalidOp
+
+        request
+
+    /// Freezes saved content or an explicit namespace intent; a chained save resolves only from its exact terminal predecessor.
     let private submitLocal (configuration: GraceConfiguration) correlationId (operation: PendingOperation) =
         task {
             let mutable operation = operation
@@ -1303,17 +1361,8 @@ module internal LibrarySynchronization =
 
             if operation.Accepted.IsNone then
                 let prior =
-                    match operation.OriginatingCreateId with
-                    | None -> operation.MaterializedBase
-                    | Some id ->
-                        let origin =
-                            readOperations configuration.GraceStatusFile configuration.RepositoryId
-                            |> Array.find (fun value -> value.OperationId = id)
-
-                        if not origin.Terminal then
-                            invalidOp "The originating Library create must materialize before its saved successor can upload."
-
-                        Some origin.Accepted.Value.Item
+                    editBase (readOperations configuration.GraceStatusFile configuration.RepositoryId) operation
+                    |> Result.defaultWith (fun _ -> invalidOp "An earlier save of this Library file must apply before this one can upload.")
 
                 let current = state configuration
                 do! checkCatalog configuration correlationId current
@@ -1336,44 +1385,14 @@ module internal LibrarySynchronization =
                         match operation.RequestJson with
                         | Some json -> return deserialize<SubmitLibraryChangeParameters> json
                         | None ->
-                            let request = scoped configuration correlationId (SubmitLibraryChangeParameters())
-                            request.OperationId <- operation.OperationId
-                            request.ItemKind <- LibraryOperation.kindToWire operation.Kind
-
-                            match prior with
-                            | Some item when operation.Rename ->
-                                request.ChangeKind <- ChangeKind.Rename
-                                request.ItemId <- Nullable(item.ItemId)
-                                request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
-                                request.DestinationName <- operation.Placement.Name
-                            | Some item ->
-                                request.ChangeKind <- ChangeKind.UpdateContent
-                                request.ItemId <- Nullable(item.ItemId)
-
-                                request.ContentPrecondition <-
-                                    Some
-                                        {
-                                            ItemId = item.ItemId
-                                            ExpectedContentVersionId = item.Content.Value.ContentVersionId
-                                            ExpectedContentRevision = item.ContentRevision.Value
-                                        }
-                            | None ->
-                                request.ChangeKind <-
-                                    if operation.Kind = Grace.Types.Common.ItemKind.Directory then
-                                        ChangeKind.CreateDirectory
-                                    else
-                                        ChangeKind.CreateFile
-
-                                // The server settles a name another copy took first: it merges the same bytes and keeps
-                                // different ones as a conflict copy, so a create never needs to look at the name first.
-                                request.DestinationParent <- Some operation.Placement.Parent
-                                request.DestinationName <- operation.Placement.Name
-
-                            prepared
-                            |> Option.iter (fun value -> request.UploadSessionId <- Nullable(value.UploadSessionId))
-
-                            validateChangeShape request
-                            |> Result.defaultWith invalidOp
+                            let request =
+                                changeRequest
+                                    configuration
+                                    correlationId
+                                    operation
+                                    prior
+                                    (prepared
+                                     |> Option.map (fun value -> value.UploadSessionId))
 
                             let updated = LibraryOperation.freezeRequest (serialize request) operation
                             updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
@@ -2028,11 +2047,7 @@ module internal LibrarySynchronization =
                             cancellationToken.ThrowIfCancellationRequested()
                             let operation = pending[index]
 
-                            let originReady =
-                                operation.OriginatingCreateId
-                                |> Option.forall (fun id ->
-                                    pending
-                                    |> Array.exists (fun value -> value.OperationId = id && value.Terminal))
+                            let originReady = Result.isOk (editBase pending operation)
 
                             if operation.Direction = "local"
                                && not operation.Terminal
