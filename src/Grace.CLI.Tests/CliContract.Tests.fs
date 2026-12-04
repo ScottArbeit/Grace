@@ -7,11 +7,29 @@ open System
 open System.Collections.Generic
 open System.CommandLine
 open System.IO
+open System.Reflection
+open System.Reflection.Emit
 open System.Text.RegularExpressions
 
 /// Executable CLI contract tests replacing prose rules in src/Grace.CLI/AGENTS.md and src/Grace.CLI.Tests/AGENTS.md.
 [<Parallelizable(ParallelScope.All)>]
 type CliContractTests() =
+
+    static let singleByteOpCodes, multiByteOpCodes =
+        let single = Array.zeroCreate<OpCode> 256
+        let multi = Array.zeroCreate<OpCode> 256
+
+        for field in typeof<OpCodes>.GetFields (BindingFlags.Public ||| BindingFlags.Static) do
+            if field.FieldType = typeof<OpCode> then
+                let opCode = field.GetValue(null) :?> OpCode
+                let value = uint16 opCode.Value
+
+                if value < 0x100us then
+                    single[int value] <- opCode
+                elif (value &&& 0xff00us) = 0xfe00us then
+                    multi[int (value &&& 0xffus)] <- opCode
+
+        single, multi
 
     let cliRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.CLI"))
     let cliTestsRoot = __SOURCE_DIRECTORY__
@@ -141,49 +159,136 @@ type CliContractTests() =
             $"""Positional argument allowlist contains commands that no longer declare positional arguments: {String.Join(", ", removed)}"""
         )
 
-    /// Enforces that CLI helpers use Services.getResultByName / Services.getValueByName rather than raw ParseResult.GetResult(optionName).
+    /// Enforces via compiled IL inspection that Grace.CLI calls ParseResult.GetResult(string) only in Services.tryFindSymbolResultByName.
     [<Test>]
     member _.CliCodeDoesNotCallRawParseResultGetResultByStringName() =
-        let fsFiles =
-            Directory.EnumerateFiles(cliRoot, "*.fs", SearchOption.AllDirectories)
-            |> Seq.filter (fun path ->
-                not (
-                    path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-                    || path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-                ))
-            |> Seq.sort
-            |> Seq.toArray
+        let cliAssembly = Assembly.Load("grace")
+        Assert.That(cliAssembly.GetName().Name, Is.EqualTo("grace"))
 
-        let rawStringGetResultPattern = Regex(@"parseResult\.GetResult\s*\(\s*(?:""|OptionName\.)")
+        let bindingFlags =
+            BindingFlags.Public
+            ||| BindingFlags.NonPublic
+            ||| BindingFlags.Instance
+            ||| BindingFlags.Static
+            ||| BindingFlags.DeclaredOnly
 
-        let violations =
-            [
-                for path in fsFiles do
-                    let fileName = Path.GetFileName(path)
-                    let lines = File.ReadAllLines(path)
+        let isParseResultGetResultByString (callee: MethodBase) =
+            if not (isNull callee)
+               && callee.DeclaringType = typeof<ParseResult>
+               && callee.Name = "GetResult" then
+                let parameters = callee.GetParameters()
 
-                    for index in 0 .. lines.Length - 1 do
-                        let line = lines[index]
+                parameters.Length = 1
+                && parameters[0].ParameterType = typeof<string>
+            else
+                false
 
+        let callsParseResultGetResultByString (methodBase: MethodBase) =
+            let body = methodBase.GetMethodBody()
+
+            if isNull body then
+                false
+            else
+                let il = body.GetILAsByteArray()
+
+                if isNull il || il.Length = 0 then
+                    false
+                else
+                    let typeArgs =
                         if
-                            not (
-                                line
-                                    .TrimStart()
-                                    .StartsWith("//", StringComparison.Ordinal)
-                            )
-                            && not (
-                                fileName.Equals("Services.CLI.fs", StringComparison.OrdinalIgnoreCase)
-                                && line.Contains("parseResult.GetResult(name)", StringComparison.Ordinal)
-                            )
-                            && rawStringGetResultPattern.IsMatch(line)
+                            not (isNull methodBase.DeclaringType)
+                            && methodBase.DeclaringType.IsGenericType
                         then
-                            yield $"{relativePath path}:{index + 1}: {line.Trim()}"
-            ]
+                            methodBase.DeclaringType.GetGenericArguments()
+                        else
+                            Array.empty
+
+                    let methodArgs =
+                        if methodBase.IsGenericMethod then
+                            methodBase.GetGenericArguments()
+                        else
+                            Array.empty
+
+                    let mutable pos = 0
+                    let mutable found = false
+
+                    while pos < il.Length && not found do
+                        let b = il[pos]
+                        pos <- pos + 1
+
+                        let opCode =
+                            if b = 0xfeuy then
+                                let b2 = il[pos]
+                                pos <- pos + 1
+                                multiByteOpCodes[int b2]
+                            else
+                                singleByteOpCodes[int b]
+
+                        if opCode = OpCodes.Call
+                           || opCode = OpCodes.Callvirt
+                           || opCode = OpCodes.Ldftn
+                           || opCode = OpCodes.Ldvirtftn then
+                            let metadataToken = BitConverter.ToInt32(il, pos)
+                            let callee = methodBase.Module.ResolveMethod(metadataToken, typeArgs, methodArgs)
+
+                            if isParseResultGetResultByString callee then found <- true
+
+                        match opCode.OperandType with
+                        | OperandType.InlineNone -> ()
+                        | OperandType.ShortInlineBrTarget
+                        | OperandType.ShortInlineI
+                        | OperandType.ShortInlineVar -> pos <- pos + 1
+                        | OperandType.InlineVar -> pos <- pos + 2
+                        | OperandType.InlineI
+                        | OperandType.ShortInlineR
+                        | OperandType.InlineBrTarget
+                        | OperandType.InlineField
+                        | OperandType.InlineMethod
+                        | OperandType.InlineSig
+                        | OperandType.InlineString
+                        | OperandType.InlineTok
+                        | OperandType.InlineType -> pos <- pos + 4
+                        | OperandType.InlineI8
+                        | OperandType.InlineR -> pos <- pos + 8
+                        | OperandType.InlineSwitch ->
+                            let count = BitConverter.ToInt32(il, pos)
+                            pos <- pos + 4 + (count * 4)
+                        | other -> failwith $"Unsupported IL OperandType {other} in {methodBase.Name}"
+
+                    found
+
+        let callers =
+            [|
+                for declaredType in cliAssembly.GetTypes() do
+                    let methods =
+                        declaredType.GetMethods(bindingFlags)
+                        |> Array.map (fun methodInfo -> methodInfo :> MethodBase)
+
+                    let constructors =
+                        declaredType.GetConstructors(bindingFlags)
+                        |> Array.map (fun ctor -> ctor :> MethodBase)
+
+                    for methodBase in Array.append methods constructors do
+                        if callsParseResultGetResultByString methodBase then
+                            let typeName =
+                                if isNull declaredType.FullName then
+                                    declaredType.Name
+                                else
+                                    declaredType.FullName
+
+                            yield $"{typeName}.{methodBase.Name}"
+            |]
+            |> Array.distinct
+            |> Array.sort
 
         Assert.That(
-            violations,
-            Is.Empty,
-            $"""Use Services.getResultByName instead of raw ParseResult.GetResult(name):{Environment.NewLine}{String.Join(Environment.NewLine, violations)}"""
+            callers,
+            Is.EqualTo(
+                [|
+                    "Grace.CLI.Services.tryFindSymbolResultByName"
+                |]
+            ),
+            $"""Use Services.getResultByName instead of raw ParseResult.GetResult(name). Found callers: {String.Join(", ", callers)}"""
         )
 
     /// Enforces that `grace history` never requires a repository graceconfig.json (`Configuration.Current`).

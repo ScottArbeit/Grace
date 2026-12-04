@@ -32,7 +32,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git diff --check
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
             git diff --check "${GITHUB_BASE_SHA}" HEAD
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
@@ -41,7 +40,7 @@ jobs:
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Markdown lint
-        run: npx --yes markdownlint-cli2 '**/*.md' '!LICENSE.md' '!**/bin/**' '!**/obj/**' '!**/node_modules/**'
+        run: npx --yes markdownlint-cli2@0.24.2 '**/*.md' '!LICENSE.md' '!**/bin/**' '!**/obj/**' '!**/node_modules/**'
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
         with:
@@ -51,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
-            changed_fs=$(git diff --name-only --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- 'src/**/*.fs' 'src/**/*.fsi' 'src/**/*.fsx' | sed 's|^src/||' || true)
+            changed_fs=$(git diff --name-only --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- 'src/**/*.fs' 'src/**/*.fsi' 'src/**/*.fsx' | sed 's|^src/||')
             if [ -n "${changed_fs}" ]; then
               dotnet tool restore
               pushd src >/dev/null

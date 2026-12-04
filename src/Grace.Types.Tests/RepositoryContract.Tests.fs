@@ -3,6 +3,7 @@ namespace Grace.Types.Tests
 open NUnit.Framework
 open System
 open System.IO
+open System.Reflection
 open System.Text
 open System.Text.RegularExpressions
 
@@ -13,23 +14,20 @@ type RepositoryContractTests() =
     static let srcRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
     static let repoRoot = Path.GetFullPath(Path.Combine(srcRoot, ".."))
 
+    static let hasProjectFile (directoryPath: string) =
+        not (Seq.isEmpty (Directory.EnumerateFiles(directoryPath, "*.fsproj")))
+        || not (Seq.isEmpty (Directory.EnumerateFiles(directoryPath, "*.csproj")))
+
     static let productionProjects =
-        [|
-            "Grace.Types"
-            "Grace.Shared"
-            "Grace.Actors"
-            "Grace.Server"
-            "Grace.SDK"
-            "Grace.CLI"
-            "Grace.CLI.LocalStateDb.Worker"
-            "Grace.Cache"
-            "Grace.Cache.Storage"
-            "Grace.Operations.Data"
-            "Grace.Aspire.AppHost"
-            "Grace.Aspire.ServiceDefaults"
-            "Grace.Orleans.CodeGen"
-            "Grace.Load"
-        |]
+        Directory.EnumerateDirectories(srcRoot)
+        |> Seq.filter (fun dirPath ->
+            let name = Path.GetFileName(dirPath)
+
+            not (name.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase))
+            && hasProjectFile dirPath)
+        |> Seq.map Path.GetFileName
+        |> Seq.sort
+        |> Seq.toArray
 
     /// Strips F# comments (`//`, nested `(* ... *)`) and optionally string/char literals while preserving newlines so line
     /// numbers remain accurate for diagnostics.
@@ -367,8 +365,14 @@ type RepositoryContractTests() =
     /// Enforces that Grace.Types stays independent of ASP.NET Core and Giraffe, and prevents new System.Net.Http usage outside grandfathered PromotionSet.Types.fs.
     [<Test>]
     member _.GraceTypesHasNoHttpOrAspNetCoreDependencies() =
+        let graceTypesAssembly = Assembly.Load("Grace.Types")
+        Assert.That(graceTypesAssembly.GetName().Name, Is.EqualTo("Grace.Types"))
+
+        let allReferencedAssemblies = graceTypesAssembly.GetReferencedAssemblies()
+        Assert.That(allReferencedAssemblies, Is.Not.Empty)
+
         let referencedAssemblies =
-            typeof<Grace.Types.Common.OwnerId>.Assembly.GetReferencedAssemblies ()
+            allReferencedAssemblies
             |> Array.map (fun assembly -> assembly.Name)
             |> Array.filter (fun name ->
                 name.StartsWith("Microsoft.AspNetCore", StringComparison.OrdinalIgnoreCase)
@@ -444,6 +448,9 @@ type RepositoryContractTests() =
     /// Enforces that production F# code uses task { } rather than async { }.
     [<Test>]
     member _.ProductionFSharpCodeUsesTaskInsteadOfAsync() =
+        Assert.That(productionProjects, Does.Contain("Grace.Server"))
+        Assert.That(productionProjects, Does.Contain("Grace.CLI"))
+
         let fsFiles =
             productionProjects
             |> Array.collect (fun project ->
@@ -461,6 +468,9 @@ type RepositoryContractTests() =
     /// Enforces that Grace environment variable lookups in production code use Constants.EnvironmentVariables.
     [<Test>]
     member _.ProductionCodeUsesConstantsForGraceEnvironmentVariables() =
+        Assert.That(productionProjects, Does.Contain("Grace.Server"))
+        Assert.That(productionProjects, Does.Contain("Grace.CLI"))
+
         let prodFiles =
             productionProjects
             |> Array.collect (fun project ->
@@ -472,7 +482,7 @@ type RepositoryContractTests() =
                     Array.empty)
             |> Array.filter (fun path -> not (path.EndsWith("Constants.Shared.fs", StringComparison.OrdinalIgnoreCase)))
 
-        let pattern = Regex(@"Environment\.GetEnvironmentVariable\s*\(\s*""(?:grace__|GRACE_)")
+        let pattern = Regex(@"Environment\.GetEnvironmentVariable\s*\(?\s*""(?:grace__|GRACE_)")
 
         let matches =
             [
