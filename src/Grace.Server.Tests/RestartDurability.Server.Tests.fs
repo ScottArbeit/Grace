@@ -380,7 +380,12 @@ module ManifestCounterFixtures =
     open Grace.Types.RepositoryContentCounter
     open System.Threading.Tasks
 
-    /// A counter whose pending list holds exactly `MaximumPendingRemovals` unconfirmed removals from synthetic
+    /// The pending-removal cap #1157 decided, written as a literal so a change to the production constant fails these
+    /// fixtures instead of moving their boundary with it.
+    [<Literal>]
+    let ExpectedPendingRemovalCap = 128
+
+    /// A counter whose pending list holds exactly `ExpectedPendingRemovalCap` unconfirmed removals from synthetic
     /// DirectoryVersion holders, plus one synthetic holder that is never released, so the count stays above zero.
     type Saturation =
         {
@@ -393,6 +398,8 @@ module ManifestCounterFixtures =
             WithheldRemovals: RepositoryContentCounterOperationId list
             /// The decision the first withheld removal returned when it was applied.
             FirstRemoval: RepositoryContentCounterDecision
+            /// The completed change the last withheld removal recorded, which the counter must reload exactly.
+            LastStagedRemoval: RepositoryContentCounterCompletedChange
             /// The counter as stored once the pending list is full.
             Saturated: RepositoryContentCounterDto
         }
@@ -468,14 +475,15 @@ module ManifestCounterFixtures =
         Assert.That(actual.LastCompletedChange, Is.EqualTo(expected.LastCompletedChange), $"{description}: last completed change")
         Assert.That(actual.PendingTrackedAdd, Is.EqualTo(expected.PendingTrackedAdd), $"{description}: pending tracked add")
 
-    /// Fills one manifest's pending list: adds `MaximumPendingRemovals + 1` synthetic holders through the counter's
-    /// ordinary add command, then releases `MaximumPendingRemovals` of them through `RemoveTrackedReference` and never
+    /// Fills one manifest's pending list: adds `ExpectedPendingRemovalCap + 1` synthetic holders through the counter's
+    /// ordinary add command, then releases `ExpectedPendingRemovalCap` of them through `RemoveTrackedReference` and never
     /// calls `CompleteRelationshipChange` for them. Asserts the exact count, revision and pending list it leaves.
     let saturateAsync (state: TestHostState) (repositoryId: Guid) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) (logicalSize: int64) =
         withCounterAsync state repositoryId storagePoolId manifestAddress (fun counter ->
             task {
+                Assert.That(MaximumPendingRemovals, Is.EqualTo 128, "The production cap is the decided 128.")
                 let! before = counter.Get(generateCorrelationId ())
-                let holders = Array.init (MaximumPendingRemovals + 1) (fun _ -> Guid.NewGuid())
+                let holders = Array.init (ExpectedPendingRemovalCap + 1) (fun _ -> Guid.NewGuid())
                 let mutable index = 0
 
                 while index < holders.Length do
@@ -497,7 +505,7 @@ module ManifestCounterFixtures =
                 let mutable firstRemoval = None
                 index <- 0
 
-                while index < MaximumPendingRemovals do
+                while index < ExpectedPendingRemovalCap do
                     let operationId = holderOperationId holders[index] storagePoolId manifestAddress "remove"
                     let! removed = counter.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress (metadata ())
                     let decision = expectRemoved $"Withheld removal {index}" removed
@@ -511,7 +519,7 @@ module ManifestCounterFixtures =
                 let! saturated = counter.Get(generateCorrelationId ())
 
                 use _ = Assert.EnterMultipleScope()
-                Assert.That(saturated.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals), "The pending list holds exactly the cap.")
+                Assert.That(saturated.PendingRemovals, Has.Length.EqualTo 128, "The pending list holds exactly 128.")
                 Assert.That(pendingOperationIds saturated, Is.EqualTo(List.ofSeq withheld), "The pending list holds exactly the withheld removals.")
                 Assert.That(saturated.Count, Is.EqualTo(before.Count + 1L), "One synthetic holder stays counted.")
 
@@ -519,10 +527,25 @@ module ManifestCounterFixtures =
                     saturated.Revision,
                     Is.EqualTo(
                         before.Revision
-                        + int64 (holders.Length + MaximumPendingRemovals)
+                        + int64 (holders.Length + ExpectedPendingRemovalCap)
                     ),
                     "Every add and every withheld removal moves the revision once."
                 )
+
+                // The last withheld removal lowered the count from the unreleased holder plus one to that holder alone.
+                let lastStagedRemoval =
+                    {
+                        OperationId = withheld[withheld.Count - 1]
+                        Operation = RepositoryContentCounterChangeOperation.Removed
+                        PreviousCount = before.Count + 2L
+                        CurrentCount = before.Count + 1L
+                        Revision =
+                            before.Revision
+                            + int64 (holders.Length + ExpectedPendingRemovalCap)
+                    }
+
+                Assert.That(saturated.LastCompletedChange, Is.EqualTo(Some lastStagedRemoval), "The last withheld removal is the last completed change.")
+                Assert.That(List.last saturated.PendingRemovals, Is.EqualTo lastStagedRemoval, "The last pending entry is the last withheld removal.")
 
                 return
                     {
@@ -532,6 +555,7 @@ module ManifestCounterFixtures =
                         Before = before
                         WithheldRemovals = List.ofSeq withheld
                         FirstRemoval = firstRemoval.Value
+                        LastStagedRemoval = lastStagedRemoval
                         Saturated = saturated
                     }
             })
@@ -580,6 +604,13 @@ module internal PendingRemovalRestartScenario =
                 withCounter (fun counter ->
                     task {
                         let! afterRestart = counter.Get(generateCorrelationId ())
+
+                        Assert.That(
+                            afterRestart.LastCompletedChange,
+                            Is.EqualTo(Some saturation.LastStagedRemoval),
+                            "The last staged removal reloads exactly after the restart."
+                        )
+
                         ManifestCounterFixtures.assertSameAccounting "Reloaded after restart" saturation.Saturated afterRestart
 
                         let! refused =
@@ -591,7 +622,7 @@ module internal PendingRemovalRestartScenario =
                                 (ManifestCounterFixtures.metadata ())
 
                         match ManifestCounterFixtures.expectOk "New removal at capacity" refused with
-                        | RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount -> Assert.That(pendingRemovalCount, Is.EqualTo(MaximumPendingRemovals))
+                        | RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount -> Assert.That(pendingRemovalCount, Is.EqualTo 128)
                         | RepositoryContentCounterRemoval.Removed decision ->
                             Assert.Fail($"A new removal against a full pending list was applied: {decision.OperationId}.")
 
