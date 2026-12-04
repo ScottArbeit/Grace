@@ -93,6 +93,41 @@ module Services =
                 .Length > 0)
         |> Seq.length
 
+    /// Creates a client for the test user that counts the connections it opens, so a test can prove that its
+    /// requests shared one connection: a client quietly reconnects after a server drops a connection.
+    let createConnectionCountingClient () =
+        let opened = ref 0
+        let handler = new SocketsHttpHandler(MaxConnectionsPerServer = 1)
+
+        handler.ConnectCallback <-
+            Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<IO.Stream>> (fun context cancellationToken ->
+                Interlocked.Increment(&opened.contents) |> ignore
+
+                ValueTask<IO.Stream>(
+                    task {
+                        let socket = new Sockets.Socket(Sockets.SocketType.Stream, Sockets.ProtocolType.Tcp, NoDelay = true)
+
+                        try
+                            do! socket.ConnectAsync(context.DnsEndPoint, cancellationToken)
+                            return new Sockets.NetworkStream(socket, ownsSocket = true) :> IO.Stream
+                        with
+                        | ex ->
+                            socket.Dispose()
+
+                            Runtime
+                                .ExceptionServices
+                                .ExceptionDispatchInfo
+                                .Capture(ex)
+                                .Throw()
+
+                            return Unchecked.defaultof<IO.Stream>
+                    }
+                ))
+
+        let client = new HttpClient(handler, BaseAddress = Client.BaseAddress)
+        client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+        client, (fun () -> Volatile.Read(&opened.contents))
+
 open Services
 
 /// Defines the setup and teardown for all tests in the Grace.Server.Tests namespace.
