@@ -1,27 +1,22 @@
 <#
 .SYNOPSIS
-Lets hosted Validate work on main continue only while its exact commit is still the tip of main.
+Reports whether a hosted Validate candidate on main is still the tip of main.
 
 .DESCRIPTION
-The script checks that the checkout is the candidate commit and reads the current tip of the branch from GitHub.
+The script checks that the checkout is the candidate commit, reads the current tip of the branch from GitHub, and
+writes current=true or current=false to GITHUB_OUTPUT. It succeeds either way and fails only when it can't confirm
+something, so a caller that gates on current == 'true' starts no hosted work for a commit that isn't the tip.
 
-With -WriteOutput it writes current=true or current=false to GITHUB_OUTPUT and succeeds either way. Validate's
-hosted-candidate job uses it before queueing for the main-hosted slot, so a candidate that is already stale is skipped
-and can't replace a newer candidate waiting for that slot.
+Validate calls it twice. The hosted-candidate job calls it before queueing for the main-hosted slot, so a candidate
+that is already stale is skipped and can't replace a newer one waiting for that slot. The hosted job calls it again
+after it holds the slot, just before the step that creates Azure resources, and skips that step when main has moved
+on. Either way the step summary says which commit superseded the candidate and that no hosted validation ran.
 
-Otherwise it exits normally only when the two match. The hosted job runs it after it holds the main-hosted slot and
-before it creates any Azure resources.
-
-When main has moved on, the candidate is stale. With -CancelStaleRun the script cancels its own workflow run, so the
-hosted check reports cancelled rather than passed or failed, and waits for that cancellation. If the cancellation
-hasn't landed after -CancelWaitSeconds, or anything can't be confirmed, the script fails, so no hosted work starts for
-a commit that is not the tip.
-
-The ref read and Azure provisioning are not atomic. A push that lands after this check doesn't stop the run: it still
+The ref read and Azure provisioning are not atomic. A push that lands after the check doesn't stop the run: it still
 tests and reports only its own commit, and the newer commit waits for the slot.
 
 .EXAMPLE
-./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA -CancelStaleRun
+./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
 #>
 [CmdletBinding()]
 param(
@@ -32,15 +27,7 @@ param(
 
     [string]$Repository = $env:GITHUB_REPOSITORY,
 
-    [string]$Branch = "main",
-
-    [string]$RunId = $env:GITHUB_RUN_ID,
-
-    [switch]$CancelStaleRun,
-
-    [switch]$WriteOutput,
-
-    [int]$CancelWaitSeconds = 300
+    [string]$Branch = "main"
 )
 
 Set-StrictMode -Version Latest
@@ -64,8 +51,7 @@ function Write-Summary {
     }
 }
 
-if ($CancelStaleRun -and $WriteOutput) { throw "Use -CancelStaleRun or -WriteOutput, not both." }
-if ($WriteOutput -and -not $env:GITHUB_OUTPUT) { throw "-WriteOutput needs GITHUB_OUTPUT." }
+if (-not $env:GITHUB_OUTPUT) { throw "GITHUB_OUTPUT is not set, so the result has nowhere to go." }
 
 Assert-CommitSha $CandidateSha "The candidate commit"
 
@@ -88,32 +74,10 @@ $tipSha = [string]$tipOutput[0]
 Assert-CommitSha $tipSha "The tip of $Branch"
 
 $current = $tipSha -ceq $CandidateSha
-if ($WriteOutput) {
-    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "current=$($current.ToString().ToLowerInvariant())"
-}
+Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "current=$($current.ToString().ToLowerInvariant())"
 
 if ($current) {
     Write-Summary "$CandidateSha is the tip of $Branch."
-    return
+} else {
+    Write-Summary "Stale candidate: $CandidateSha superseded by $tipSha; no hosted validation ran."
 }
-
-Write-Summary "Skipping hosted validation: $CandidateSha is no longer the tip of $Branch, which is now $tipSha. The newer commit gets its own hosted run."
-
-if ($WriteOutput) { return }
-
-if (-not $CancelStaleRun) {
-    throw "$CandidateSha is stale; no hosted work will start."
-}
-
-if ([string]::IsNullOrWhiteSpace($RunId)) { throw "No run id was given, so the stale run can't cancel itself." }
-
-gh run cancel $RunId --repo $Repository
-if ($LASTEXITCODE -ne 0) { throw "Could not cancel stale run $RunId; failing so no hosted work starts." }
-
-# Cancellation is asynchronous. Wait for it here so no later step starts; the runner stops this step when it lands.
-$deadline = [DateTimeOffset]::UtcNow.AddSeconds($CancelWaitSeconds)
-while ([DateTimeOffset]::UtcNow -lt $deadline) {
-    Start-Sleep -Seconds 5
-}
-
-throw "Stale run $RunId was not cancelled within $CancelWaitSeconds seconds; failing so no hosted work starts."
