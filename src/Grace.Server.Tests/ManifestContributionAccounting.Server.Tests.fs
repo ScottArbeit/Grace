@@ -406,3 +406,335 @@ type ManifestContributionAccountingAspireTests() =
             let! subscription = AspireTestHost.describeGraceServerSubscriptionAsync state
             Assert.That(subscription, Does.Not.Contain($"Reference/{referenceId}/Created delivery="))
         }
+
+/// #1157 hosted checks of one manifest counter whose pending-removal list is full. The fixtures hold confirmations back
+/// on purpose through the counter's own grain operations (see `ManifestCounterFixtures`). No route sends a
+/// DirectoryVersion its logical delete, and `/reminder/create` cannot schedule a physical deletion, so the
+/// DirectoryVersion reminder's own deferral is not driven here; the in-process child-grain tests cover it.
+[<NonParallelizable>]
+type ManifestCounterCapacityAspireTests() =
+
+    /// Waits up to one minute for the counter to satisfy `isReady`, and returns the last state read.
+    let waitForCounterAsync state (saturation: ManifestCounterFixtures.Saturation) (isReady: RepositoryContentCounterDto -> bool) description =
+        task {
+            let deadline = DateTime.UtcNow.AddMinutes(1.0)
+            let! first = ManifestCounterFixtures.getCounterAsync state saturation.RepositoryId saturation.StoragePoolId saturation.ManifestAddress
+            let mutable current = first
+
+            while not (isReady current)
+                  && DateTime.UtcNow < deadline do
+                do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
+                let! next = ManifestCounterFixtures.getCounterAsync state saturation.RepositoryId saturation.StoragePoolId saturation.ManifestAddress
+                current <- next
+
+            Assert.That(isReady current, Is.True, $"{description} Last counter state: {serialize current}")
+            return current
+        }
+
+    /// A saved manifest's counter refuses the next release once 128 removals wait for confirmation: the refusal uses the
+    /// exact operation id a DirectoryVersion's physical deletion sends, changes nothing, and keeps the saved edge. Adds,
+    /// replays and confirmations still work at the cap, and one confirmation admits one new removal without evicting any.
+    [<Test>]
+    member _.``a full pending-removal list refuses a saved manifest's next release before any change and admits one after a confirmation``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "counter-capacity"
+            let repositoryGuid = Guid.Parse repositoryId
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+            let mainBranch = branches |> Seq.head
+
+            let! uploadCorrelationId, uploadSessionId, _, manifest = RestartDurabilityHelpers.createConfirmedUploadSessionWithFirstByteAsync repositoryId 157uy
+
+            let! _ = RestartDurabilityHelpers.finalizeManifestUploadAsync repositoryId uploadCorrelationId uploadSessionId manifest
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath(RestartDurabilityHelpers.exactUploadScope uploadSessionId))
+                    (Sha256Hash(String.replicate 64 "e"))
+                    (Blake3Hash manifest.FileContentHash)
+                    String.Empty
+                    true
+                    manifest.Size
+
+            fileVersion.ContentReference <- FileContentReference.FileManifest manifest
+
+            let enableSave = Parameters.Branch.EnableFeatureParameters()
+            enableSave.OwnerId <- ownerId
+            enableSave.OrganizationId <- organizationId
+            enableSave.RepositoryId <- repositoryId
+            enableSave.BranchId <- string mainBranch.BranchId
+            enableSave.Enabled <- true
+            enableSave.CorrelationId <- generateCorrelationId ()
+            use! enableResponse = Client.PostAsync("/branch/enableSave", createJsonContent enableSave)
+            let! enableBody = enableResponse.Content.ReadAsStringAsync()
+            Assert.That(enableResponse.StatusCode, Is.EqualTo HttpStatusCode.OK, enableBody)
+
+            let directory = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "held") fileVersion
+            let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ directory ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ directory; root ]
+            use! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId mainBranch root.DirectoryVersionId root.Sha256Hash
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo HttpStatusCode.OK, saveBody)
+
+            let relationship: DirectoryVersionManifestRelationship =
+                {
+                    RepositoryId = repositoryGuid
+                    StoragePoolId = manifest.StoragePoolId
+                    ManifestAddress = manifest.ManifestAddress
+                    DirectoryVersionId = directory.DirectoryVersionId
+                }
+
+            // The edge is written after the counter applied the save's add, so its presence means the count moved.
+            do! AspireTestHost.waitForExactRelationshipAsync state (ExactRelationship.DirectoryVersionManifest relationship)
+
+            let! held = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+
+            Assert.That(held.Count, Is.EqualTo 1L, "The saved DirectoryVersion is the manifest's only holder.")
+            Assert.That(held.PendingRemovals, Is.Empty, "Nothing waits for confirmation before the fixture runs.")
+
+            let! saturation = ManifestCounterFixtures.saturateAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress manifest.Size
+
+            Assert.That(saturation.Before.Count, Is.EqualTo held.Count)
+            Assert.That(saturation.Saturated.Count, Is.EqualTo 2L, "The saved holder and one synthetic holder stay counted.")
+
+            do!
+                ManifestCounterFixtures.withCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress (fun counter ->
+                    task {
+                        let releaseOperationId = Grace.Actors.DirectoryVersion.manifestReleaseOperationId relationship
+
+                        let! refused =
+                            counter.RemoveTrackedReference
+                                releaseOperationId
+                                repositoryGuid
+                                manifest.StoragePoolId
+                                manifest.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        match ManifestCounterFixtures.expectOk "The saved DirectoryVersion's release at capacity" refused with
+                        | RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount -> Assert.That(pendingRemovalCount, Is.EqualTo MaximumPendingRemovals)
+                        | RepositoryContentCounterRemoval.Removed decision ->
+                            Assert.Fail($"A release against a full pending list was applied: {decision.OperationId}.")
+
+                        let! afterRefusal = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the refused release" saturation.Saturated afterRefusal
+
+                        // Adds never wait on the pending list.
+                        let lateHolder = Guid.NewGuid()
+
+                        let! added =
+                            counter.Handle
+                                (RepositoryContentCounterCommand.AddReference(
+                                    ManifestCounterFixtures.holderOperationId lateHolder manifest.StoragePoolId manifest.ManifestAddress "add",
+                                    repositoryGuid,
+                                    manifest.StoragePoolId,
+                                    manifest.ManifestAddress,
+                                    manifest.Size
+                                ))
+                                (ManifestCounterFixtures.metadata ())
+
+                        let addition = ManifestCounterFixtures.expectOk "An add at capacity" added
+                        Assert.That(addition.WasIdempotentReplay, Is.False)
+                        let! afterAdd = counter.Get(generateCorrelationId ())
+                        Assert.That(afterAdd.Count, Is.EqualTo(saturation.Saturated.Count + 1L), "An add at capacity is applied.")
+                        Assert.That(afterAdd.Revision, Is.EqualTo(saturation.Saturated.Revision + 1L))
+
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds afterAdd,
+                            Is.EqualTo saturation.WithheldRemovals,
+                            "An add leaves the pending list alone."
+                        )
+
+                        let lastWithheld = List.last saturation.WithheldRemovals
+
+                        let! replayed =
+                            counter.RemoveTrackedReference
+                                lastWithheld
+                                repositoryGuid
+                                manifest.StoragePoolId
+                                manifest.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        let replay = ManifestCounterFixtures.expectRemoved "Replay at capacity" replayed
+                        Assert.That(replay.WasIdempotentReplay, Is.True, "A withheld removal replays at capacity.")
+                        let! afterReplay = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the replay at capacity" afterAdd afterReplay
+
+                        let drained = saturation.WithheldRemovals.Head
+                        let! confirmed = counter.CompleteRelationshipChange drained (ManifestCounterFixtures.metadata ())
+                        let confirmation = ManifestCounterFixtures.expectOk "A confirmation at capacity" confirmed
+                        Assert.That(confirmation.WasIdempotentReplay, Is.False, "The confirmation drains one slot.")
+                        let! afterConfirm = counter.Get(generateCorrelationId ())
+                        Assert.That(afterConfirm.Count, Is.EqualTo afterAdd.Count, "A confirmation never decrements.")
+                        Assert.That(afterConfirm.Revision, Is.EqualTo afterAdd.Revision, "A confirmation never moves the revision.")
+
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds afterConfirm,
+                            Is.EqualTo saturation.WithheldRemovals.Tail,
+                            "A confirmation drops only its own entry."
+                        )
+
+                        let admittedOperationId = ManifestCounterFixtures.holderOperationId lateHolder manifest.StoragePoolId manifest.ManifestAddress "remove"
+
+                        let! admitted =
+                            counter.RemoveTrackedReference
+                                admittedOperationId
+                                repositoryGuid
+                                manifest.StoragePoolId
+                                manifest.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        let admission = ManifestCounterFixtures.expectRemoved "A removal after one slot drained" admitted
+                        Assert.That(admission.WasIdempotentReplay, Is.False)
+                        let! afterAdmission = counter.Get(generateCorrelationId ())
+
+                        use _ = Assert.EnterMultipleScope()
+                        Assert.That(afterAdmission.Count, Is.EqualTo saturation.Saturated.Count, "The admitted removal releases the late holder only.")
+                        Assert.That(afterAdmission.Revision, Is.EqualTo(afterAdd.Revision + 1L))
+
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds afterAdmission,
+                            Is.EqualTo(
+                                saturation.WithheldRemovals.Tail
+                                @ [ admittedOperationId ]
+                            ),
+                            "Admission appends one entry and evicts none."
+                        )
+
+                        Assert.That(
+                            afterAdmission.PendingRemovals
+                            |> List.exists (fun pending -> pending.OperationId = releaseOperationId),
+                            Is.False,
+                            "The refused release left no trace."
+                        )
+                    })
+
+            // The refused release touched nothing outside the counter either: the saved edge is still there.
+            do! AspireTestHost.waitForExactRelationshipAsync state (ExactRelationship.DirectoryVersionManifest relationship)
+        }
+
+    /// A Library add of content whose manifest counter already holds 128 unconfirmed removals is accepted and completes:
+    /// the counter takes the add and clears its tracked add, evicts no pending removal, and the change feed and a read
+    /// return the exact uploaded bytes. Repeating the submit replays the receipt and changes nothing.
+    [<Test>]
+    member _.``a Library add on a manifest with a full pending-removal list completes and syncs the exact bytes``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "library-hot-manifest"
+            let repositoryGuid = Guid.Parse repositoryId
+            let libraryPath = $"HotManifest{Guid.NewGuid():N}"
+
+            let getCatalog = Parameters.Library.GetLibraryCatalogParameters()
+            LibraryHttp.scope repositoryId getCatalog
+            getCatalog.CorrelationId <- generateCorrelationId ()
+            let! catalog, _ = LibraryHttp.post<Grace.Types.Library.LibraryCatalogDto> "/libraries/catalog/get" getCatalog
+
+            let addLibrary = Parameters.Library.AddLibraryParameters()
+            LibraryHttp.scope repositoryId addLibrary
+            addLibrary.ExpectedVersion <- catalog.Version
+            addLibrary.LibraryPath <- libraryPath
+            addLibrary.OperationId <- Guid.NewGuid()
+            addLibrary.CorrelationId <- generateCorrelationId ()
+            let! _, _ = LibraryHttp.post<Grace.Types.Library.LibraryCatalogChangeResultDto> "/libraries/add" addLibrary
+
+            let payload = RestartDurabilityHelpers.pseudoRandomBytes 65536
+            Guid.NewGuid().ToByteArray().CopyTo(payload, 0)
+            let operationId = Guid.NewGuid()
+            let! prepared = LibraryHttp.prepare repositoryId operationId payload
+
+            // The same manifest `LibraryHttp.prepare` finalized: one encoded block in the prepared pool. The counter's
+            // completed change below names the Library's own operation, which proves the address matched.
+            let manifest = RestartDurabilityHelpers.manifestForStoragePool prepared.StoragePoolId payload (RestartDurabilityHelpers.encodeBlock payload)
+
+            let! before = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+            Assert.That(before.PendingTrackedAdd, Is.EqualTo None, "No Library add is in flight before the submit.")
+            Assert.That(before.PendingRemovals, Is.Empty)
+
+            let! saturation = ManifestCounterFixtures.saturateAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress manifest.Size
+
+            let submit = Parameters.Library.SubmitLibraryChangeParameters()
+            LibraryHttp.scope repositoryId submit
+            submit.OperationId <- operationId
+            submit.ChangeKind <- Grace.Types.Library.ChangeKind.CreateFile
+            submit.ItemKind <- Grace.Types.Library.ItemKind.File
+            submit.UploadSessionId <- Nullable prepared.UploadSessionId
+
+            submit.DestinationParent <- Some({ Kind = "root"; LibraryPath = Some libraryPath; ItemId = None }: Grace.Types.Library.LibraryParentDto)
+
+            submit.DestinationName <- "hot.bin"
+            submit.CorrelationId <- generateCorrelationId ()
+            let! receipt, _ = LibraryHttp.post<Grace.Types.Library.LibraryOperationReceiptDto> "/libraries/changes/submit" submit
+            Assert.That(receipt.Outcome, Is.EqualTo Grace.Types.Library.OutcomeKind.Accepted, $"Receipt: {serialize receipt}")
+
+            let item = receipt.Change.Value.Item
+            let content = item.Content.Value
+            let libraryCounterOperationId = Grace.Actors.LibraryTransfer.counterOperationId operationId content.ContentVersionId
+
+            let! completed =
+                waitForCounterAsync
+                    state
+                    saturation
+                    (fun counter ->
+                        counter.PendingTrackedAdd.IsNone
+                        && counter.LastCompletedChange
+                           |> Option.exists (fun change -> change.OperationId = libraryCounterOperationId))
+                    "The Library add completes on the full counter."
+
+            use _ = Assert.EnterMultipleScope()
+            Assert.That(completed.Count, Is.EqualTo(saturation.Saturated.Count + 1L), "The Library add is counted once.")
+            Assert.That(completed.Revision, Is.EqualTo(saturation.Saturated.Revision + 1L), "The Library add moves the revision once.")
+
+            Assert.That(
+                completed.LastCompletedChange,
+                Is.EqualTo(
+                    Some
+                        {
+                            OperationId = libraryCounterOperationId
+                            Operation = RepositoryContentCounterChangeOperation.Added
+                            PreviousCount = saturation.Saturated.Count
+                            CurrentCount = saturation.Saturated.Count + 1L
+                            Revision = saturation.Saturated.Revision + 1L
+                        }
+                )
+            )
+
+            Assert.That(completed.PendingRemovals, Is.EqualTo saturation.Saturated.PendingRemovals, "The Library add evicts no pending removal.")
+
+            Assert.That(
+                ManifestCounterFixtures.pendingOperationIds completed,
+                Is.EqualTo saturation.WithheldRemovals,
+                "The pending list still holds exactly the withheld removals."
+            )
+
+            Assert.That(content.Blake3Hash, Is.EqualTo(ContentAddress.computeBlake3Hex payload))
+            Assert.That(content.Size, Is.EqualTo(int64 payload.Length))
+
+            let readContent = Parameters.Library.PrepareLibraryContentReadParameters()
+            LibraryHttp.scope repositoryId readContent
+            readContent.ItemId <- item.ItemId
+            readContent.ContentVersionId <- content.ContentVersionId
+            readContent.ContentRevision <- item.ContentRevision.Value
+            readContent.CorrelationId <- generateCorrelationId ()
+            let! descriptor, _ = LibraryHttp.post<Grace.Types.Library.LibraryContentReadDto> "/libraries/content/read" readContent
+            use! download = Client.GetAsync(descriptor.DownloadPath)
+            let! downloaded = download.Content.ReadAsByteArrayAsync()
+            Assert.That(download.StatusCode, Is.EqualTo HttpStatusCode.OK)
+            Assert.That(Convert.ToHexString downloaded, Is.EqualTo(Convert.ToHexString payload), "The read returns the exact uploaded bytes.")
+
+            let getChanges = Parameters.Library.GetLibraryChangesParameters()
+            LibraryHttp.scope repositoryId getChanges
+            getChanges.AfterCursor <- String.Empty
+            getChanges.CorrelationId <- generateCorrelationId ()
+            let! page, _ = LibraryHttp.post<Grace.Types.Library.LibraryChangePageDto> "/libraries/changes/get" getChanges
+
+            let synced =
+                page.Changes
+                |> Array.filter (fun change -> change.Item.ItemId = item.ItemId)
+
+            Assert.That(synced, Has.Length.EqualTo 1, "A sync from the start sees the new file once.")
+            Assert.That(synced[0].Item.Content, Is.EqualTo(Some content), "A sync sees the same content version, hash and size.")
+
+            let! replayedReceipt, _ = LibraryHttp.post<Grace.Types.Library.LibraryOperationReceiptDto> "/libraries/changes/submit" submit
+            Assert.That(replayedReceipt, Is.EqualTo receipt, "Repeating the submit replays its receipt.")
+            let! afterReplay = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+            ManifestCounterFixtures.assertSameAccounting "After the repeated submit" completed afterReplay
+        }

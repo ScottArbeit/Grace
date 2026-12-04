@@ -371,6 +371,301 @@ module RestartDurabilityHelpers =
             return returnValue.ReturnValue
         }
 
+/// Drives one manifest's repository content counter through a real Orleans client connected to the hosted silo, for the
+/// #1157 hosted fixtures. They hold removal confirmations back on purpose, through the counter's own supported grain
+/// operations, so the counter's pending list really is full; no route reaches that state, and nothing here is a test
+/// switch in production code.
+module ManifestCounterFixtures =
+    open Grace.Actors.Interfaces
+    open Grace.Types.RepositoryContentCounter
+    open System.Threading.Tasks
+
+    /// A counter whose pending list holds exactly `MaximumPendingRemovals` unconfirmed removals from synthetic
+    /// DirectoryVersion holders, plus one synthetic holder that is never released, so the count stays above zero.
+    type Saturation =
+        {
+            RepositoryId: Guid
+            StoragePoolId: StoragePoolId
+            ManifestAddress: ManifestAddress
+            /// The counter as stored before this fixture touched it.
+            Before: RepositoryContentCounterDto
+            /// The removals applied and deliberately left unconfirmed, in the order they were applied.
+            WithheldRemovals: RepositoryContentCounterOperationId list
+            /// The decision the first withheld removal returned when it was applied.
+            FirstRemoval: RepositoryContentCounterDecision
+            /// The counter as stored once the pending list is full.
+            Saturated: RepositoryContentCounterDto
+        }
+
+    /// Builds metadata for one fixture call to the counter.
+    let metadata () = EventMetadata.New (generateCorrelationId ()) "manifest-counter-fixture"
+
+    /// Builds the operation id a DirectoryVersion uses for one manifest edge, for a synthetic holder, so the pending list
+    /// holds the same shape of ids production writes.
+    let holderOperationId (holderId: Guid) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) (suffix: string) =
+        $"directory-version:{holderId:N}:{storagePoolId}:{manifestAddress}:{suffix}"
+
+    /// Unwraps a counter answer, failing the test with the counter's own error.
+    let expectOk description (result: GraceResult<'T>) =
+        match result with
+        | Ok returnValue -> returnValue.ReturnValue
+        | Error error ->
+            Assert.Fail($"{description} failed: {error.Error}")
+            Unchecked.defaultof<'T>
+
+    /// Unwraps a removal the counter applied or replayed, failing the test on `AtCapacity`.
+    let expectRemoved description (result: GraceResult<RepositoryContentCounterRemoval>) =
+        match expectOk description result with
+        | RepositoryContentCounterRemoval.Removed decision -> decision
+        | RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount ->
+            Assert.Fail($"{description} answered AtCapacity with {pendingRemovalCount} pending removals.")
+            Unchecked.defaultof<RepositoryContentCounterDecision>
+
+    /// Runs `useCounter` against one manifest's counter grain through a real Orleans client, and returns its result.
+    let withCounterAsync
+        (state: TestHostState)
+        (repositoryId: Guid)
+        (storagePoolId: StoragePoolId)
+        (manifestAddress: ManifestAddress)
+        (useCounter: IRepositoryContentCounterActor -> Task<'T>)
+        =
+        task {
+            let result = ref Unchecked.defaultof<'T>
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                    task {
+                        let counter =
+                            client.GetGrain<IRepositoryContentCounterActor>(
+                                Grace.Actors.RepositoryContentCounter.primaryKey repositoryId storagePoolId manifestAddress
+                            )
+
+                        let! value = useCounter counter
+                        result.Value <- value
+                    }
+                    :> Task)
+
+            return result.Value
+        }
+
+    /// Reads one manifest's counter as stored.
+    let getCounterAsync state repositoryId storagePoolId manifestAddress =
+        withCounterAsync state repositoryId storagePoolId manifestAddress (fun counter -> counter.Get(generateCorrelationId ()))
+
+    /// Lists the operation ids of a counter's pending removals, in order.
+    let pendingOperationIds (counter: RepositoryContentCounterDto) =
+        counter.PendingRemovals
+        |> List.map (fun pending -> pending.OperationId)
+
+    /// Requires the counter's durable accounting fields to match `expected` exactly. Pending storage-meter changes are left
+    /// out, because the repository's storage meter releases them on its own schedule.
+    let assertSameAccounting description (expected: RepositoryContentCounterDto) (actual: RepositoryContentCounterDto) =
+        use _ = Assert.EnterMultipleScope()
+        Assert.That(actual.Count, Is.EqualTo(expected.Count), $"{description}: count")
+        Assert.That(actual.Revision, Is.EqualTo(expected.Revision), $"{description}: revision")
+        Assert.That(pendingOperationIds actual, Is.EqualTo(pendingOperationIds expected), $"{description}: pending removal ids")
+        Assert.That(actual.PendingRemovals, Is.EqualTo(expected.PendingRemovals), $"{description}: pending removal entries")
+        Assert.That(actual.LastCompletedChange, Is.EqualTo(expected.LastCompletedChange), $"{description}: last completed change")
+        Assert.That(actual.PendingTrackedAdd, Is.EqualTo(expected.PendingTrackedAdd), $"{description}: pending tracked add")
+
+    /// Fills one manifest's pending list: adds `MaximumPendingRemovals + 1` synthetic holders through the counter's
+    /// ordinary add command, then releases `MaximumPendingRemovals` of them through `RemoveTrackedReference` and never
+    /// calls `CompleteRelationshipChange` for them. Asserts the exact count, revision and pending list it leaves.
+    let saturateAsync (state: TestHostState) (repositoryId: Guid) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) (logicalSize: int64) =
+        withCounterAsync state repositoryId storagePoolId manifestAddress (fun counter ->
+            task {
+                let! before = counter.Get(generateCorrelationId ())
+                let holders = Array.init (MaximumPendingRemovals + 1) (fun _ -> Guid.NewGuid())
+                let mutable index = 0
+
+                while index < holders.Length do
+                    let add =
+                        RepositoryContentCounterCommand.AddReference(
+                            holderOperationId holders[index] storagePoolId manifestAddress "add",
+                            repositoryId,
+                            storagePoolId,
+                            manifestAddress,
+                            logicalSize
+                        )
+
+                    let! added = counter.Handle add (metadata ())
+                    let addDecision = expectOk $"Synthetic holder add {index}" added
+                    Assert.That(addDecision.WasIdempotentReplay, Is.False, $"Synthetic holder add {index} must be new.")
+                    index <- index + 1
+
+                let withheld = ResizeArray<RepositoryContentCounterOperationId>()
+                let mutable firstRemoval = None
+                index <- 0
+
+                while index < MaximumPendingRemovals do
+                    let operationId = holderOperationId holders[index] storagePoolId manifestAddress "remove"
+                    let! removed = counter.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress (metadata ())
+                    let decision = expectRemoved $"Withheld removal {index}" removed
+                    Assert.That(decision.WasIdempotentReplay, Is.False, $"Withheld removal {index} must be new.")
+
+                    if firstRemoval.IsNone then firstRemoval <- Some decision
+
+                    withheld.Add operationId
+                    index <- index + 1
+
+                let! saturated = counter.Get(generateCorrelationId ())
+
+                use _ = Assert.EnterMultipleScope()
+                Assert.That(saturated.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals), "The pending list holds exactly the cap.")
+                Assert.That(pendingOperationIds saturated, Is.EqualTo(List.ofSeq withheld), "The pending list holds exactly the withheld removals.")
+                Assert.That(saturated.Count, Is.EqualTo(before.Count + 1L), "One synthetic holder stays counted.")
+
+                Assert.That(
+                    saturated.Revision,
+                    Is.EqualTo(
+                        before.Revision
+                        + int64 (holders.Length + MaximumPendingRemovals)
+                    ),
+                    "Every add and every withheld removal moves the revision once."
+                )
+
+                return
+                    {
+                        RepositoryId = repositoryId
+                        StoragePoolId = storagePoolId
+                        ManifestAddress = manifestAddress
+                        Before = before
+                        WithheldRemovals = List.ofSeq withheld
+                        FirstRemoval = firstRemoval.Value
+                        Saturated = saturated
+                    }
+            })
+
+/// Carries a full pending-removal list across the shared Grace.Server restart. The restart falls between persisted
+/// removals and their confirmations; it is not a lost transport acknowledgement, which the in-process ETag tests cover.
+module internal PendingRemovalRestartScenario =
+    open Grace.Types.RepositoryContentCounter
+
+    /// Identifies the saturated counter prepared before the restart.
+    type Context = { Saturation: ManifestCounterFixtures.Saturation }
+
+    /// Fills one synthetic manifest's counter in a fresh repository before the shared restart.
+    let prepareAsync () =
+        task {
+            try
+                let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-pending-removals"
+                let state = RestartDurabilityHelpers.getSharedHostState ()
+
+                let manifestAddress = ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes $"restart-pending-removals-{Guid.NewGuid():N}")
+
+                let! saturation =
+                    ManifestCounterFixtures.saturateAsync state (Guid.Parse repositoryId) (StoragePoolId Constants.DefaultStoragePoolId) manifestAddress 2765L
+
+                return { Saturation = saturation }
+            with
+            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart pending-removal preparation failed.", ex))
+        }
+
+    /// After the restart, the full pending list is still there; a new removal is refused before any change; a withheld
+    /// removal replays its original answer and confirms once without a second decrement or a revision change; and a new
+    /// removal is admitted once a confirmation frees a slot.
+    let verifyAfterRestartAsync context =
+        task {
+            let saturation = context.Saturation
+            let state = RestartDurabilityHelpers.getSharedHostState ()
+
+            let withCounter useCounter =
+                ManifestCounterFixtures.withCounterAsync state saturation.RepositoryId saturation.StoragePoolId saturation.ManifestAddress useCounter
+
+            let operation suffix = ManifestCounterFixtures.holderOperationId (Guid.NewGuid()) saturation.StoragePoolId saturation.ManifestAddress suffix
+
+            let replayedOperationId = saturation.WithheldRemovals.Head
+
+            do!
+                withCounter (fun counter ->
+                    task {
+                        let! afterRestart = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "Reloaded after restart" saturation.Saturated afterRestart
+
+                        let! refused =
+                            counter.RemoveTrackedReference
+                                (operation "remove")
+                                saturation.RepositoryId
+                                saturation.StoragePoolId
+                                saturation.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        match ManifestCounterFixtures.expectOk "New removal at capacity" refused with
+                        | RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount -> Assert.That(pendingRemovalCount, Is.EqualTo(MaximumPendingRemovals))
+                        | RepositoryContentCounterRemoval.Removed decision ->
+                            Assert.Fail($"A new removal against a full pending list was applied: {decision.OperationId}.")
+
+                        let! afterRefusal = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the refused removal" saturation.Saturated afterRefusal
+
+                        let! replayed =
+                            counter.RemoveTrackedReference
+                                replayedOperationId
+                                saturation.RepositoryId
+                                saturation.StoragePoolId
+                                saturation.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        let replay = ManifestCounterFixtures.expectRemoved "Replay of a withheld removal at capacity" replayed
+
+                        use _ = Assert.EnterMultipleScope()
+                        Assert.That(replay.WasIdempotentReplay, Is.True, "A withheld removal replays after the restart.")
+                        Assert.That(replay.OperationId, Is.EqualTo(saturation.FirstRemoval.OperationId))
+                        Assert.That(replay.Intents, Is.EqualTo(saturation.FirstRemoval.Intents), "The replay keeps its original crossing intent.")
+
+                        let! afterReplay = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the replay" saturation.Saturated afterReplay
+
+                        let! confirmed = counter.CompleteRelationshipChange replayedOperationId (ManifestCounterFixtures.metadata ())
+
+                        ManifestCounterFixtures.expectOk "Confirmation of the replayed removal" confirmed
+                        |> ignore
+
+                        let! afterConfirm = counter.Get(generateCorrelationId ())
+
+                        let expectedAfterConfirm =
+                            { saturation.Saturated with
+                                PendingRemovals =
+                                    saturation.Saturated.PendingRemovals
+                                    |> List.filter (fun pending -> pending.OperationId <> replayedOperationId)
+                            }
+
+                        ManifestCounterFixtures.assertSameAccounting "After one confirmation" expectedAfterConfirm afterConfirm
+
+                        let! confirmedAgain = counter.CompleteRelationshipChange replayedOperationId (ManifestCounterFixtures.metadata ())
+
+                        let repeated = ManifestCounterFixtures.expectOk "Repeated confirmation" confirmedAgain
+                        Assert.That(repeated.WasIdempotentReplay, Is.True, "A repeated confirmation changes nothing.")
+                        let! afterRepeat = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the repeated confirmation" expectedAfterConfirm afterRepeat
+
+                        let admittedOperationId = operation "remove"
+
+                        let! admitted =
+                            counter.RemoveTrackedReference
+                                admittedOperationId
+                                saturation.RepositoryId
+                                saturation.StoragePoolId
+                                saturation.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        let admission = ManifestCounterFixtures.expectRemoved "New removal after one slot drained" admitted
+                        Assert.That(admission.WasIdempotentReplay, Is.False, "The drained slot admits a new removal.")
+                        let! afterAdmission = counter.Get(generateCorrelationId ())
+                        Assert.That(afterAdmission.Count, Is.EqualTo(saturation.Saturated.Count - 1L))
+                        Assert.That(afterAdmission.Revision, Is.EqualTo(saturation.Saturated.Revision + 1L))
+
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds afterAdmission,
+                            Is.EqualTo(
+                                (ManifestCounterFixtures.pendingOperationIds expectedAfterConfirm)
+                                @ [ admittedOperationId ]
+                            ),
+                            "Admission appends one entry and evicts none."
+                        )
+                    })
+        }
+
 /// Owns durable actor state carried across the shared Grace.Server restart fixture.
 module internal RestartDurabilityScenario =
 
@@ -478,6 +773,7 @@ type SharedGraceServerRestartScenarios() =
     let mutable libraryPending: LibraryRestartScenarios.Context option = None
     let mutable libraryAccepted: LibraryRestartScenarios.Context option = None
     let mutable libraryGap: LibraryRestartScenarios.Context option = None
+    let mutable pendingRemovalContext: PendingRemovalRestartScenario.Context option = None
 
     /// Requires preparation state produced by this fixture's one-time setup.
     let requireContext scenarioName context =
@@ -519,6 +815,9 @@ type SharedGraceServerRestartScenarios() =
             let! pendingRepository = RestartDurabilityHelpers.createRepositoryAsync "restart-library-pending"
             let! pending = LibraryRestartScenarios.prepareContentAsync pendingRepository LibraryRestartScenarios.PendingRecovery
             libraryPending <- Some pending
+
+            let! preparedPendingRemovals = PendingRemovalRestartScenario.prepareAsync ()
+            pendingRemovalContext <- Some preparedPendingRemovals
 
             /// Edits expiry and visibility-gap documents only after observing Grace.Server stopped.
             let prepareWhileStopped () =
@@ -611,3 +910,9 @@ type SharedGraceServerRestartScenarios() =
     member _.LibraryVisibilityGapPreservesChangePageContinuation() =
         (requireContext "Library change-page visibility gap" libraryGap)
             .VerifyAfterRestartAsync()
+
+    /// #1157: a counter's full pending-removal list survives the restart; a new removal is refused, a withheld removal
+    /// replays and confirms once without a second decrement, and a drained slot admits a new removal.
+    [<Test>]
+    member _.ManifestCounterPendingRemovalsSurviveRestartAndReplayOnce() =
+        PendingRemovalRestartScenario.verifyAfterRestartAsync (requireContext "manifest counter pending removals" pendingRemovalContext)
