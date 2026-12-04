@@ -85,6 +85,50 @@ module private ManifestContributionAccountingAspireTestHelpers =
             return actorSnapshots
         }
 
+    /// Finds one manifest counter's stored item in the emulator's Cosmos container and returns the UTF-8 byte counts of
+    /// the item's JSON text as the query returned it (Cosmos system properties included) and of its `State` field alone.
+    let readCounterDocumentBytesAsync (state: TestHostState) repositoryId storagePoolId manifestAddress =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let query =
+                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                    .WithParameter("@grainType", "RepoContentCounter")
+
+            use iterator = container.GetItemQueryStreamIterator(query)
+
+            /// Picks the matching counter out of one raw query page.
+            let findInPage (content: IO.Stream) =
+                use page = JsonDocument.Parse(content)
+
+                page
+                    .RootElement
+                    .GetProperty("Documents")
+                    .EnumerateArray()
+                |> Seq.tryPick (fun item ->
+                    match item.TryGetProperty "State" with
+                    | true, stateValue ->
+                        let counter = JsonSerializer.Deserialize<RepositoryContentCounterDto>(stateValue.GetRawText(), Constants.JsonSerializerOptions)
+
+                        if counter.RepositoryId = repositoryId
+                           && counter.StoragePoolId = storagePoolId
+                           && counter.ManifestAddress = manifestAddress then
+                            Some(Encoding.UTF8.GetByteCount(item.GetRawText()), Encoding.UTF8.GetByteCount(stateValue.GetRawText()))
+                        else
+                            None
+                    | _ -> None)
+
+            let mutable found = None
+
+            while found.IsNone && iterator.HasMoreResults do
+                use! response = iterator.ReadNextAsync()
+                response.EnsureSuccessStatusCode() |> ignore
+                found <- findInPage response.Content
+
+            return found
+        }
+
 /// Proves the internal bounded repair route against one shared Aspire host.
 [<NonParallelizable>]
 type ManifestContributionRepairAspireTests() =
@@ -431,6 +475,27 @@ type ManifestCounterCapacityAspireTests() =
             return current
         }
 
+    /// Reports one emulator sample through the fixture receipt log. Samples are reported, never asserted.
+    let reportSample (sample: string) (value: string) (measures: string) =
+        ManifestCounterFixtures.writeReceipt $"emulator sample (reported, not a bound) [{sample}] {value}. Measures: {measures}"
+
+    /// Formats an elapsed time for a sample.
+    let milliseconds (elapsed: TimeSpan) = $"{elapsed.TotalMilliseconds:F1} ms"
+
+    /// Reports one counter's stored-document size, or that no stored item was found.
+    let reportCounterDocument state sample repositoryId storagePoolId manifestAddress (pendingRemovals: int) =
+        task {
+            let! bytes = ManifestContributionAccountingAspireTestHelpers.readCounterDocumentBytesAsync state repositoryId storagePoolId manifestAddress
+
+            match bytes with
+            | Some (itemBytes, stateBytes) ->
+                reportSample
+                    sample
+                    $"{itemBytes} item bytes, {stateBytes} State bytes, {pendingRemovals} pending removals"
+                    "UTF-8 bytes of the counter's stored Cosmos item as the emulator's query returned it (item: with Cosmos system properties; State: the counter snapshot alone)"
+            | None -> reportSample sample "not found" "no stored counter item matched in the emulator's Cosmos container"
+        }
+
     /// A saved manifest's counter refuses the next release once 128 removals wait for confirmation: the refusal uses the
     /// exact operation id a DirectoryVersion's physical deletion sends, changes nothing, and keeps the saved edge. Adds,
     /// replays and confirmations still work at the cap, and one confirmation admits one new removal without evicting any.
@@ -654,7 +719,124 @@ type ManifestCounterCapacityAspireTests() =
             Assert.That(before.PendingTrackedAdd, Is.EqualTo None, "No Library add is in flight before the submit.")
             Assert.That(before.PendingRemovals, Is.Empty)
 
+            reportSample
+                "context"
+                "one local hosted run"
+                "each sample is a round trip from the test process to Grace.Server or its silo, stored in the Aspire test host's Cosmos emulator and Azurite containers with no fake store in the path; none is CLI Save or Library-sync latency, Azure latency, or production latency"
+
+            // Baseline sample, not at the cap: a separate Library add of other bytes, on a counter with no pending
+            // removal, timed the same way as the hot sample below.
+            let baselinePayload = RestartDurabilityHelpers.pseudoRandomBytes 65536
+
+            Guid
+                .NewGuid()
+                .ToByteArray()
+                .CopyTo(baselinePayload, 0)
+
+            let baselineOperationId = Guid.NewGuid()
+            let! baselinePrepared = LibraryHttp.prepare repositoryId baselineOperationId baselinePayload
+
+            let baselineManifest =
+                RestartDurabilityHelpers.manifestForStoragePool
+                    baselinePrepared.StoragePoolId
+                    baselinePayload
+                    (RestartDurabilityHelpers.encodeBlock baselinePayload)
+
+            let baselineBootstrap = Parameters.Library.StartLibraryBootstrapParameters()
+            LibraryHttp.scope repositoryId baselineBootstrap
+            baselineBootstrap.CorrelationId <- generateCorrelationId ()
+            let! baselineBoundary, _ = LibraryHttp.post<Grace.Types.Library.LibraryBootstrapPageDto> "/libraries/bootstrap/start" baselineBootstrap
+
+            let baselineSubmit = Parameters.Library.SubmitLibraryChangeParameters()
+            LibraryHttp.scope repositoryId baselineSubmit
+            baselineSubmit.OperationId <- baselineOperationId
+            baselineSubmit.ChangeKind <- Grace.Types.Library.ChangeKind.CreateFile
+            baselineSubmit.ItemKind <- Grace.Types.Library.ItemKind.File
+            baselineSubmit.UploadSessionId <- Nullable baselinePrepared.UploadSessionId
+            baselineSubmit.DestinationParent <- Some({ Kind = "root"; LibraryPath = Some libraryPath; ItemId = None }: Grace.Types.Library.LibraryParentDto)
+            baselineSubmit.DestinationName <- "baseline.bin"
+            baselineSubmit.CorrelationId <- generateCorrelationId ()
+
+            let baselineClock = Diagnostics.Stopwatch.StartNew()
+            let! baselineReceipt, _ = LibraryHttp.post<Grace.Types.Library.LibraryOperationReceiptDto> "/libraries/changes/submit" baselineSubmit
+            let baselineSubmitElapsed = baselineClock.Elapsed
+
+            reportSample
+                "baseline: submit"
+                (milliseconds baselineSubmitElapsed)
+                "one POST /libraries/changes/submit round trip, on a manifest counter with 0 pending removals"
+
+            match baselineReceipt.Change
+                  |> Option.bind (fun change ->
+                      change.Item.Content
+                      |> Option.map (fun content -> change.Item, content))
+                with
+            | Some (baselineItem, baselineContent) ->
+                let baselineCounterOperationId = Grace.Actors.LibraryTransfer.counterOperationId baselineOperationId baselineContent.ContentVersionId
+
+                let isBaselineAddComplete (counter: RepositoryContentCounterDto) =
+                    counter.PendingTrackedAdd.IsNone
+                    && counter.LastCompletedChange
+                       |> Option.exists (fun change -> change.OperationId = baselineCounterOperationId)
+
+                let deadline = DateTime.UtcNow.AddMinutes(1.0)
+                let! first = ManifestCounterFixtures.getCounterAsync state repositoryGuid baselineManifest.StoragePoolId baselineManifest.ManifestAddress
+                let mutable baselineCounter = first
+
+                while not (isBaselineAddComplete baselineCounter)
+                      && DateTime.UtcNow < deadline do
+                    do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
+                    let! next = ManifestCounterFixtures.getCounterAsync state repositoryGuid baselineManifest.StoragePoolId baselineManifest.ManifestAddress
+                    baselineCounter <- next
+
+                reportSample
+                    "baseline: counter add observed"
+                    (if isBaselineAddComplete baselineCounter then
+                         milliseconds baselineClock.Elapsed
+                     else
+                         "not observed within 1 minute")
+                    "from the submit's start until a 500 ms poll of the counter grain saw this add completed and its tracked add cleared (resolution: the 500 ms poll plus one grain read)"
+
+                let baselineChanges = Parameters.Library.GetLibraryChangesParameters()
+                LibraryHttp.scope repositoryId baselineChanges
+                baselineChanges.AfterCursor <- baselineBoundary.BoundaryCursor
+                baselineChanges.CorrelationId <- generateCorrelationId ()
+                let feedClock = Diagnostics.Stopwatch.StartNew()
+                let! baselinePage, _ = LibraryHttp.post<Grace.Types.Library.LibraryChangePageDto> "/libraries/changes/get" baselineChanges
+
+                reportSample
+                    "baseline: change-feed read"
+                    $"{milliseconds feedClock.Elapsed}, {baselinePage.Changes.Length} changes"
+                    "one POST /libraries/changes/get round trip from the cursor issued before the submit"
+
+                let baselineRead = Parameters.Library.PrepareLibraryContentReadParameters()
+                LibraryHttp.scope repositoryId baselineRead
+                baselineRead.ItemId <- baselineItem.ItemId
+                baselineRead.ContentVersionId <- baselineContent.ContentVersionId
+                baselineRead.ContentRevision <- baselineItem.ContentRevision.Value
+                baselineRead.CorrelationId <- generateCorrelationId ()
+                let readClock = Diagnostics.Stopwatch.StartNew()
+                let! baselineDescriptor, _ = LibraryHttp.post<Grace.Types.Library.LibraryContentReadDto> "/libraries/content/read" baselineRead
+                use! baselineDownload = Client.GetAsync(baselineDescriptor.DownloadPath)
+                let! baselineBytes = baselineDownload.Content.ReadAsByteArrayAsync()
+
+                reportSample
+                    "baseline: content read"
+                    $"{milliseconds readClock.Elapsed}, {baselineBytes.Length} bytes"
+                    "POST /libraries/content/read, then GET of its download path, read to the end"
+
+                do!
+                    reportCounterDocument
+                        state
+                        "baseline: counter document"
+                        repositoryGuid
+                        baselineManifest.StoragePoolId
+                        baselineManifest.ManifestAddress
+                        baselineCounter.PendingRemovals.Length
+            | None -> reportSample "baseline" "not taken" $"the baseline submit returned no content: {serialize baselineReceipt}"
+
             let! saturation = ManifestCounterFixtures.saturateAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress manifest.Size
+            let sinceSaturation = Diagnostics.Stopwatch.StartNew()
 
             // A client syncs from a baseline's boundary: the server-issued cursor of the last change committed when the
             // baseline was built. Taken before the submit, every change the submit commits comes after it.
@@ -674,7 +856,20 @@ type ManifestCounterCapacityAspireTests() =
 
             submit.DestinationName <- "hot.bin"
             submit.CorrelationId <- generateCorrelationId ()
+
+            reportSample
+                "hot: pending age at submit"
+                (milliseconds sinceSaturation.Elapsed)
+                "test-clock time since the fixture wrote the last of the 128 withheld removals; the counter stores no per-entry time, and nothing drains these synthetic removals here"
+
+            let hotClock = Diagnostics.Stopwatch.StartNew()
             let! receipt, _ = LibraryHttp.post<Grace.Types.Library.LibraryOperationReceiptDto> "/libraries/changes/submit" submit
+
+            reportSample
+                "hot: submit"
+                (milliseconds hotClock.Elapsed)
+                "one POST /libraries/changes/submit round trip, on a manifest counter with 128 pending removals"
+
             Assert.That(receipt.Outcome, Is.EqualTo Grace.Types.Library.OutcomeKind.Accepted, $"Receipt: {serialize receipt}")
 
             let item = receipt.Change.Value.Item
@@ -690,6 +885,20 @@ type ManifestCounterCapacityAspireTests() =
                         && counter.LastCompletedChange
                            |> Option.exists (fun change -> change.OperationId = libraryCounterOperationId))
                     "The Library add completes on the full counter."
+
+            reportSample
+                "hot: counter add observed"
+                (milliseconds hotClock.Elapsed)
+                "from the submit's start until a 500 ms poll of the counter grain saw this add completed and its tracked add cleared (resolution: the 500 ms poll plus one grain read)"
+
+            do!
+                reportCounterDocument
+                    state
+                    "hot: counter document"
+                    repositoryGuid
+                    manifest.StoragePoolId
+                    manifest.ManifestAddress
+                    completed.PendingRemovals.Length
 
             // The multiple-assert scope closes, reporting any soft failure, before the receipt can be written.
             do!
@@ -729,9 +938,16 @@ type ManifestCounterCapacityAspireTests() =
                     readContent.ContentVersionId <- content.ContentVersionId
                     readContent.ContentRevision <- item.ContentRevision.Value
                     readContent.CorrelationId <- generateCorrelationId ()
+                    let readClock = Diagnostics.Stopwatch.StartNew()
                     let! descriptor, _ = LibraryHttp.post<Grace.Types.Library.LibraryContentReadDto> "/libraries/content/read" readContent
                     use! download = Client.GetAsync(descriptor.DownloadPath)
                     let! downloaded = download.Content.ReadAsByteArrayAsync()
+
+                    reportSample
+                        "hot: content read"
+                        $"{milliseconds readClock.Elapsed}, {downloaded.Length} bytes"
+                        "POST /libraries/content/read, then GET of its download path, read to the end"
+
                     Assert.That(download.StatusCode, Is.EqualTo HttpStatusCode.OK)
                     Assert.That(Convert.ToHexString downloaded, Is.EqualTo(Convert.ToHexString payload), "The read returns the exact uploaded bytes.")
 
@@ -743,7 +959,14 @@ type ManifestCounterCapacityAspireTests() =
                             LibraryHttp.scope repositoryId getChanges
                             getChanges.AfterCursor <- baseline.BoundaryCursor
                             getChanges.CorrelationId <- generateCorrelationId ()
+                            let feedClock = Diagnostics.Stopwatch.StartNew()
                             let! page, _ = LibraryHttp.post<Grace.Types.Library.LibraryChangePageDto> "/libraries/changes/get" getChanges
+
+                            reportSample
+                                $"hot: change-feed read ({description})"
+                                $"{milliseconds feedClock.Elapsed}, {page.Changes.Length} changes"
+                                "one POST /libraries/changes/get round trip from the cursor issued before the submit"
+
                             Assert.That(page.HasMore, Is.False, $"{description}: one page holds every change after the baseline.")
 
                             let synced =
@@ -766,6 +989,33 @@ type ManifestCounterCapacityAspireTests() =
                     let! afterReplay = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
                     ManifestCounterFixtures.assertSameAccounting "After the repeated submit" completed afterReplay
                 }
+
+            // Drain observation, after every check: one confirmation of a withheld removal, sent by the test, bounded to
+            // 30 seconds.
+            let drainClock = Diagnostics.Stopwatch.StartNew()
+
+            let! drained =
+                (ManifestCounterFixtures.withCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress (fun counter ->
+                    counter.CompleteRelationshipChange saturation.WithheldRemovals.Head (ManifestCounterFixtures.metadata ())))
+                    .WaitAsync(TimeSpan.FromSeconds(30.0))
+
+            let drainElapsed = drainClock.Elapsed
+            let drainReply = if Result.isOk drained then "Ok" else "Error"
+            let! afterDrain = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+
+            reportSample
+                "hot: one confirmation"
+                $"{milliseconds drainElapsed}, {drainReply}, pending removals {completed.PendingRemovals.Length} -> {afterDrain.PendingRemovals.Length}"
+                "one CompleteRelationshipChange round trip from a test Orleans client to the counter grain, including the client's connection"
+
+            do!
+                reportCounterDocument
+                    state
+                    "hot: counter document after one confirmation"
+                    repositoryGuid
+                    manifest.StoragePoolId
+                    manifest.ManifestAddress
+                    afterDrain.PendingRemovals.Length
 
             ManifestCounterFixtures.writeReceipt "Library add on full pending-removal list passed"
         }
