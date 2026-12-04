@@ -362,6 +362,33 @@ type RepositoryContractTests() =
                         yield $"{relativePath path}:{index + 1}: {line.Trim()}"
         ]
 
+    let referencesDeletedGuide (documentPath: string) (line: string) =
+        let rootedGuide = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])*AGENTS\.md)", RegexOptions.IgnoreCase)
+        let pathToken = Regex(@"(?:\.{1,2}[\\/]|(?:src|skills)[\\/])[^\s""'<>()\x60]+", RegexOptions.IgnoreCase)
+
+        rootedGuide.IsMatch(line)
+        || (pathToken.Matches(line)
+            |> Seq.cast<Match>
+            |> Seq.exists (fun candidate ->
+                let token =
+                    candidate
+                        .Value
+                        .TrimEnd('.', ',', ';')
+                        .Split([| '#'; '?' |])[0]
+
+                let target = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(documentPath), Uri.UnescapeDataString(token).Replace('\\', '/')))
+
+                let relative =
+                    Path
+                        .GetRelativePath(repoRoot, target)
+                        .Replace('\\', '/')
+
+                relative.StartsWith("skills/grace/", StringComparison.OrdinalIgnoreCase)
+                || (relative.StartsWith("src/", StringComparison.OrdinalIgnoreCase)
+                    && Path
+                        .GetFileName(target)
+                        .Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase))))
+
     /// Enforces that Grace.Types stays independent of ASP.NET Core and Giraffe, and prevents new System.Net.Http usage outside grandfathered PromotionSet.Types.fs.
     [<Test>]
     member _.GraceTypesHasNoHttpOrAspNetCoreDependencies() =
@@ -547,6 +574,15 @@ type RepositoryContractTests() =
             $"""Use SharedGraceServerRestartScenarios for server stop/restart tests:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
         )
 
+    [<TestCase("src/docs/ENVIRONMENT.md", "[old](../Grace.Server/AGENTS.md)", true)>]
+    [<TestCase("src/docs/ENVIRONMENT.md", "[old](../AGENTS.md)", true)>]
+    [<TestCase("src/docs/ENVIRONMENT.md", "[old](../../skills/grace/SKILL.md)", true)>]
+    [<TestCase("src/docs/ENVIRONMENT.md", "old = '..\\Grace.Server\\AGENTS.md'", true)>]
+    [<TestCase("src/docs/ENVIRONMENT.md", "[root](../../AGENTS.md)", false)>]
+    [<TestCase("AGENTS.md", "[guide](CONTRIBUTING.md)", false)>]
+    member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
+        Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
+
     /// Enforces that pruned coding-agent instruction guides remain deleted and no tracked Markdown or TOML file links to them.
     [<Test>]
     member _.TrackedDocsDoNotReferenceDeletedAgentGuides() =
@@ -608,9 +644,13 @@ type RepositoryContractTests() =
                 || path.EndsWith(".toml", StringComparison.OrdinalIgnoreCase))
             |> Array.map (fun path -> Path.Combine(repoRoot, path))
 
-        let deletedGuidePattern = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])?AGENTS\.md)")
-
-        let staleReferences = findMatches docFiles id deletedGuidePattern
+        let staleReferences =
+            [
+                for path in docFiles do
+                    for index, line in File.ReadAllLines(path) |> Array.indexed do
+                        if referencesDeletedGuide path line then
+                            yield $"{relativePath path}:{index + 1}: {line.Trim()}"
+            ]
 
         Assert.That(
             staleReferences,

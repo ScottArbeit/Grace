@@ -117,7 +117,7 @@ type ServerContractUnitTests() =
         isEnvelope payloadType
         || isAuditedRawMapCall methodBase payloadType
 
-    static let findResultPayloads (methodBase: MethodBase) =
+    static let findCalledMethods (methodBase: MethodBase) =
         let body = methodBase.GetMethodBody()
 
         if isNull body then
@@ -143,7 +143,7 @@ type ServerContractUnitTests() =
                     else
                         Array.empty
 
-                let matches = ResizeArray<Type>()
+                let matches = ResizeArray<MethodBase>()
                 let mutable pos = 0
 
                 while pos < il.Length do
@@ -165,14 +165,7 @@ type ServerContractUnitTests() =
                         let metadataToken = BitConverter.ToInt32(il, pos)
                         let callee = methodBase.Module.ResolveMethod(metadataToken, typeArgs, methodArgs)
 
-                        if not (isNull callee)
-                           && callee.DeclaringType = servicesType
-                           && (callee.Name = "returnResult"
-                               || callee.Name = "result200Ok")
-                           && callee.IsGenericMethod then
-                            let payloadType = callee.GetGenericArguments()[0]
-
-                            matches.Add(payloadType)
+                        if not (isNull callee) then matches.Add(callee)
 
                     match opCode.OperandType with
                     | OperandType.InlineNone -> ()
@@ -199,7 +192,20 @@ type ServerContractUnitTests() =
                 matches |> Seq.toList
 
 
-    static let responseCalls (assembly: Assembly) =
+    static let resultPayload (callee: MethodBase) =
+        if callee.DeclaringType = servicesType
+           && (callee.Name = "returnResult"
+               || callee.Name = "result200Ok")
+           && callee.IsGenericMethod then
+            Some(callee.GetGenericArguments()[0])
+        else
+            None
+
+    static let findResultPayloads methodBase =
+        findCalledMethods methodBase
+        |> List.choose resultPayload
+
+    static let methodCalls (assembly: Assembly) =
         [
             for declaredType in assembly.GetTypes() do
                 let isServicesType =
@@ -216,10 +222,46 @@ type ServerContractUnitTests() =
                         declaredType.GetConstructors(bindingFlags)
                         |> Array.map (fun c -> c :> MethodBase)
 
-                    for methodBase in Array.append methods constructors do
-                        for payloadType in findResultPayloads methodBase do
-                            yield methodBase, payloadType
+                    for caller in Array.append methods constructors do
+                        for callee in findCalledMethods caller do
+                            yield caller, callee
         ]
+
+    static let responseCalls assembly =
+        methodCalls assembly
+        |> List.choose (fun (caller, callee) ->
+            resultPayload callee
+            |> Option.map (fun payload -> caller, payload))
+
+    static let rawHelpers =
+        [
+            serverAssembly
+                .GetType("Grace.Server.Owner", true)
+                .GetMethod("processRawQuery", bindingFlags),
+            "Grace.Server.Owner.ListOrganizations"
+            serverAssembly
+                .GetType("Grace.Server.Organization", true)
+                .GetMethod("processRawQuery", bindingFlags),
+            "Grace.Server.Organization.ListRepositories"
+        ]
+
+    static let rawHelperRoute (callee: MethodBase) =
+        match callee with
+        | :? MethodInfo as methodInfo when methodInfo.IsGenericMethod ->
+            rawHelpers
+            |> List.tryPick (fun (definition, route) ->
+                if methodInfo.GetGenericMethodDefinition() = definition then
+                    Some route
+                else
+                    None)
+        | _ -> None
+
+    static let isAuditedRawHelperUse (caller: MethodBase) (callee: MethodBase) =
+        match rawHelperRoute callee with
+        | Some route ->
+            normalizeOwnerName caller.DeclaringType caller = route
+            && callee.GetGenericArguments()[1] = typeof<System.Collections.Generic.IReadOnlyDictionary<Guid, string>>
+        | None -> false
 
     static let describeCall (methodBase: MethodBase, payloadType: Type) =
         $"{normalizeOwnerName methodBase.DeclaringType methodBase} -> {formatTypeName payloadType}"
@@ -229,6 +271,51 @@ type ServerContractUnitTests() =
         Grace.Server.Services.result200Ok (Unchecked.defaultof<Grace.Types.Owner.OwnerDto>) context
 
     static member private UnexpectedGeneric<'T>(payload: 'T, context: Microsoft.AspNetCore.Http.HttpContext) = Grace.Server.Services.result200Ok payload context
+
+    static member private UnexpectedRawHelperReuse(context: Microsoft.AspNetCore.Http.HttpContext) =
+        Grace.Server.Owner.processRawQuery
+            context
+            (Grace.Shared.Parameters.Owner.GetOwnerParameters())
+            (fun _ -> Array.empty)
+            1
+            (fun _ _ _ -> System.Threading.Tasks.Task.FromResult(Unchecked.defaultof<System.Collections.Generic.IReadOnlyDictionary<Guid, string>>))
+
+    [<Test>]
+    member _.OnlyAuditedListRoutesUseRawMapHelpers() =
+        let calls =
+            methodCalls serverAssembly
+            |> List.filter (fun (_, callee) -> rawHelperRoute callee |> Option.isSome)
+
+        Assert.That(calls.Length, Is.EqualTo 2, "Only the two audited list routes may call the raw helpers.")
+
+        let routes =
+            calls
+            |> List.map (fun (_, callee) -> rawHelperRoute callee |> Option.get)
+            |> Set.ofList
+
+        Assert.That(
+            routes,
+            Is.EqualTo(
+                set [ "Grace.Server.Owner.ListOrganizations"
+                      "Grace.Server.Organization.ListRepositories" ]
+            )
+        )
+
+        for caller, callee in calls do
+            Assert.That(isAuditedRawHelperUse caller callee, Is.True, normalizeOwnerName caller.DeclaringType caller)
+
+        let unexpectedCaller = typeof<ServerContractUnitTests>.GetMethod ("UnexpectedRawHelperReuse", bindingFlags)
+
+        let reusedHelper =
+            findCalledMethods unexpectedCaller
+            |> List.filter (rawHelperRoute >> Option.isSome)
+            |> List.exactlyOne
+
+        Assert.That(
+            isAuditedRawHelperUse unexpectedCaller reusedHelper,
+            Is.False,
+            "A different caller must not reuse the raw-map exception, even with the same payload type."
+        )
 
     [<Test>]
     member _.AuditedRawMapCallbacksAreRecognizedPrecisely() =

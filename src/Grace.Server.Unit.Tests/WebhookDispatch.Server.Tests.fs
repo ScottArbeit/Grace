@@ -1273,6 +1273,8 @@ type WebhookDispatchUnitTests() =
                     ]
                 )
 
+            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
+
             let firstDrainTask =
                 WebhookDispatch.processScheduledRetriesAsync
                     WebhookDispatchTestHelpers.logger
@@ -1281,40 +1283,78 @@ type WebhookDispatchUnitTests() =
                     transport
                     now
                     10
-                    CancellationToken.None
+                    cancellation.Token
 
-            do! firstStarted.Task
+            let mutable secondDrain: Task = Task.CompletedTask
+            let mutable failure: Exception option = Option.None
 
-            let! secondResult =
-                WebhookDispatch.processScheduledRetriesAsync
-                    WebhookDispatchTestHelpers.logger
-                    WebhookDispatchTestHelpers.configuration
-                    WebhookDispatchTestHelpers.hostEnvironment
-                    transport
-                    now
-                    10
-                    CancellationToken.None
+            try
+                try
+                    let! startedOrCompleted =
+                        Task
+                            .WhenAny(firstStarted.Task :> Task, firstDrainTask :> Task)
+                            .WaitAsync(TimeSpan.FromSeconds(5.0))
 
-            releaseFirst.TrySetResult(()) |> ignore
-            let! firstResult = firstDrainTask
+                    if not (Object.ReferenceEquals(startedOrCompleted, firstStarted.Task)) then
+                        let! _ = firstDrainTask
+                        Assert.Fail("The first retry drain completed without starting the due delivery.")
 
-            Assert.That(transport.Requests, Has.Length.EqualTo(1))
+                    let secondDrainTask =
+                        WebhookDispatch.processScheduledRetriesAsync
+                            WebhookDispatchTestHelpers.logger
+                            WebhookDispatchTestHelpers.configuration
+                            WebhookDispatchTestHelpers.hostEnvironment
+                            transport
+                            now
+                            10
+                            cancellation.Token
 
-            Assert.That(
-                firstResult.DeliveredCount
-                + secondResult.DeliveredCount,
-                Is.EqualTo(1)
-            )
+                    secondDrain <- secondDrainTask :> Task
+                    let! secondResult = secondDrainTask.WaitAsync(TimeSpan.FromSeconds(5.0))
+                    releaseFirst.TrySetResult(()) |> ignore
+                    let! firstResult = firstDrainTask.WaitAsync(TimeSpan.FromSeconds(5.0))
 
-            Assert.That(secondResult.DeliveredCount, Is.EqualTo(0))
-            Assert.That(secondResult.SkippedCount, Is.EqualTo(1))
+                    Assert.That(transport.Requests, Has.Length.EqualTo(1))
 
-            let finalDelivery =
-                WebhookStore.tryGetDelivery scheduledDelivery.WebhookDeliveryId
-                |> Option.get
+                    Assert.That(
+                        firstResult.DeliveredCount
+                        + secondResult.DeliveredCount,
+                        Is.EqualTo(1)
+                    )
 
-            Assert.That(finalDelivery.Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
-            Assert.That(finalDelivery.AttemptCount, Is.EqualTo(2))
+                    Assert.That(secondResult.DeliveredCount, Is.EqualTo(0))
+                    Assert.That(secondResult.SkippedCount, Is.EqualTo(1))
+
+                    let finalDelivery =
+                        WebhookStore.tryGetDelivery scheduledDelivery.WebhookDeliveryId
+                        |> Option.get
+
+                    Assert.That(finalDelivery.Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
+                    Assert.That(finalDelivery.AttemptCount, Is.EqualTo(2))
+                with
+                | error -> failure <- Option.Some error
+            finally
+                releaseFirst.TrySetResult(()) |> ignore
+                cancellation.Cancel()
+
+            // Observe both owned drains after releasing the transport even when setup/assertions fail.
+            for drain in [ firstDrainTask :> Task; secondDrain ] do
+                try
+                    do! drain.WaitAsync(TimeSpan.FromSeconds(5.0))
+                with
+                | error -> if failure.IsNone then failure <- Option.Some error
+
+                Assert.That(drain.IsCompleted, Is.True, "An owned retry drain did not settle after release/cancellation.")
+
+            match failure with
+            | Option.Some error ->
+                System
+                    .Runtime
+                    .ExceptionServices
+                    .ExceptionDispatchInfo
+                    .Capture(error)
+                    .Throw()
+            | Option.None -> ()
         }
 
     /// Verifies that tryClaimScheduledRetry revalidates status and due time and releases rejected claims.
