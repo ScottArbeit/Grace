@@ -362,29 +362,36 @@ type RepositoryContractTests() =
                         yield $"{relativePath path}:{index + 1}: {line.Trim()}"
         ]
 
-    let referencesDeletedGuide (documentPath: string) (line: string) =
+    let referencesDeletedGuide (documentPath: string) (text: string) =
         let rootedGuide = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])*AGENTS\.md)", RegexOptions.IgnoreCase)
         let pathToken = Regex(@"(?:\.{1,2}[\\/]|(?:src|skills)[\\/])[^\s""'<>()\x60]+", RegexOptions.IgnoreCase)
         let markdownLink = Regex(@"\]\(\s*<?(?<target>[^)\s<>]+)")
-        let referenceLink = Regex(@"^\s*\[[^\]]+\]:\s*<?(?<target>[^\s<>]+)")
+        let referenceLink = Regex(@"^\s*\[[^\]]+\]:\s*<?(?<target>[^\s<>]+)", RegexOptions.Multiline)
         let quotedGuide = Regex(@"[""'](?<target>[^""'\s]*AGENTS\.md(?:[?#][^""'\s]*)?)[""']", RegexOptions.IgnoreCase)
+
+        let patterns =
+            if Path
+                .GetExtension(documentPath)
+                   .Equals(".toml", StringComparison.OrdinalIgnoreCase) then
+                [
+                    markdownLink
+                    referenceLink
+                    quotedGuide
+                ]
+            else
+                [ markdownLink; referenceLink ]
 
         let targets =
             seq {
-                for candidate in pathToken.Matches(line) |> Seq.cast<Match> do
+                for candidate in pathToken.Matches(text) |> Seq.cast<Match> do
                     yield candidate.Value
 
-                for pattern in
-                    [
-                        markdownLink
-                        referenceLink
-                        quotedGuide
-                    ] do
-                    for candidate in pattern.Matches(line) |> Seq.cast<Match> do
+                for pattern in patterns do
+                    for candidate in pattern.Matches(text) |> Seq.cast<Match> do
                         yield candidate.Groups["target"].Value
             }
 
-        rootedGuide.IsMatch(line)
+        rootedGuide.IsMatch(text)
         || (targets
             |> Seq.exists (fun raw ->
                 let pathAndSuffix =
@@ -620,6 +627,9 @@ type RepositoryContractTests() =
     [<TestCase("src/Grace.Server/settings.toml", "guide = 'AGENTS.md'", true)>]
     [<TestCase("src/Grace.Server/README.md", "[old](AGENTS%2Emd)", true)>]
     [<TestCase("AGENTS.md", "[root](AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n[old]:\n  AGENTS.md", true)>]
+    [<TestCase("README.md", "[Guide][old]\n\n[old]:\n  AGENTS.md", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Remote](https://example.org/AGENTS.md \"AGENTS.md\")", false)>]
     member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
         Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
 
@@ -687,9 +697,10 @@ type RepositoryContractTests() =
         let staleReferences =
             [
                 for path in docFiles do
-                    for index, line in File.ReadAllLines(path) |> Array.indexed do
-                        if referencesDeletedGuide path line then
-                            yield $"{relativePath path}:{index + 1}: {line.Trim()}"
+                    let content = File.ReadAllText(path)
+
+                    if referencesDeletedGuide path content then
+                        yield $"{relativePath path}: references a deleted coding-agent guide"
             ]
 
         Assert.That(
