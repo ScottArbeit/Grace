@@ -221,8 +221,8 @@ module Library =
     /// `parentPath` is the repository-relative path of the folder the copy goes in. When the copy's full path would pass
     /// MaximumPathBytes, the stem is shortened, on a UTF-8 character boundary, until it fits; the .conflict-<operation>
     /// suffix and the extension stay (#1126). When the folder's path alone leaves no room for them, the name is the one
-    /// the segment limit alone allows, whose full path is over the limit: the server refuses to place it, and the client
-    /// keeps it on its own copy and reports it in status.
+    /// the segment limit alone allows, whose full path is over the limit: the server refuses to place it as too long, and
+    /// the client keeps that copy where it is and reports the refusal in status.
     let conflictName (parentPath: string) (name: string) (operationId: Guid) attempt =
         let baseSuffix = ($".conflict-{operationId:N}")[0..18]
         let suffix = if attempt = 0 then baseSuffix else $"{baseSuffix}.{attempt}"

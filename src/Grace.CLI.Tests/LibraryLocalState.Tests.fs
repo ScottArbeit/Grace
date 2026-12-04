@@ -2155,11 +2155,13 @@ module LibraryLocalStateTests =
                 Assert.That(copy, Is.EqualTo(Grace.Shared.Validation.Library.conflictName deepRelative name operationId 0)))
         )
 
-    /// #1126: a file whose path is over the 1,024-byte Library limit, such as a conflict copy kept in a folder whose own
-    /// path left no room for its name, stays where it is. Capture records no work for it, so no save is left pending that
-    /// can never apply, and status names the file and what to do about it.
-    [<Test>]
-    let ``a file whose path is over the Library limit stays on this copy and status reports it`` () =
+    /// #1126: capture treats a file whose path is over the 1,024-byte Library limit as it always has. Here neither has a
+    /// synced folder to go in, so capture records nothing for it, keeps it, and doesn't stop. A conflict copy kept where
+    /// its folder leaves no room is one of these; once its folder is synced, the server refuses it as too long and status
+    /// reports that.
+    [<TestCase("conflict copy")>]
+    [<TestCase("ordinary file")>]
+    let ``a file over the Library path limit is kept and doesn't stop capture`` (kind: string) =
         task {
             if not (OperatingSystem.IsWindows()) then
                 Assert.Ignore("Windows filesystem contract.")
@@ -2168,34 +2170,64 @@ module LibraryLocalStateTests =
             let db, repository = configuration.GraceStatusFile, configuration.RepositoryId
             let folder = Path.Combine(configuration.RootDirectory, "Library")
             let crowded, crowdedRelative = libraryFolderOfBytes folder 1001
-            let kept = Grace.Shared.Validation.Library.conflictName crowdedRelative "a.txt" (Guid.NewGuid()) 0
-            File.WriteAllText(Path.Combine(crowded, kept), "kept on this copy")
-            let keptRelative = crowdedRelative + "/" + kept
-            Assert.That(Text.Encoding.UTF8.GetByteCount keptRelative, Is.GreaterThan(Grace.Shared.Validation.Library.MaximumPathBytes))
 
-            let failure =
-                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
-                    Action (fun () ->
-                        LibrarySynchronization.captureSaved configuration
-                        |> ignore)
-                )
+            let name =
+                if kind = "conflict copy" then
+                    Grace.Shared.Validation.Library.conflictName crowdedRelative "a.txt" (Guid.NewGuid()) 0
+                else
+                    String.replicate 30 "o" + ".txt"
 
-            LibrarySynchronization.finishFailedRun configuration None Threading.CancellationToken.None failure
-            let! status = LibrarySynchronization.status configuration
+            File.WriteAllText(Path.Combine(crowded, name), "kept on this copy")
+            let relative = crowdedRelative + "/" + name
+            Assert.That(Text.Encoding.UTF8.GetByteCount relative, Is.GreaterThan(Grace.Shared.Validation.Library.MaximumPathBytes))
+
+            let outcome = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(File.ReadAllText(Path.Combine(crowded, kept)), Is.EqualTo("kept on this copy"))
+                    Assert.That(outcome.LeftForNextCapture, Is.False)
+                    Assert.That(File.ReadAllText(Path.Combine(crowded, name)), Is.EqualTo("kept on this copy"))
 
                     Assert.That(
                         readOperations db repository
-                        |> Array.filter (fun operation -> operation.SourcePath = keptRelative),
+                        |> Array.filter (fun operation -> operation.SourcePath = relative),
                         Is.Empty
-                    )
+                    ))
+            )
+        }
 
-                    Assert.That(status.LastError.Value, Does.Contain(keptRelative))
-                    Assert.That(status.LastErrorPath, Is.EqualTo(Some keptRelative))
-                    Assert.That(status.NextStep, Is.EqualTo(Some LibrarySynchronization.pathTooLongNextStep)))
+    /// #1126 review: a name that turns decomposed after composing runs is measured as the server measures it, composed.
+    /// Here the decomposed path is 1,055 bytes and the composed one 1,005, so the save waits for the next capture to
+    /// compose it, exactly as a short one does, instead of stopping on a length the server would accept.
+    [<Test>]
+    let ``a save near the limit that turns decomposed after composing waits for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let folder = Path.Combine(configuration.RootDirectory, "Library")
+            let deep, deepRelative = libraryFolderOfBytes folder 900
+            let decomposed = String.replicate 50 "é" + ".txt"
+            let raw = deepRelative + "/" + decomposed
+            Assert.That(Text.Encoding.UTF8.GetByteCount raw, Is.EqualTo(1055))
+            Assert.That(Text.Encoding.UTF8.GetByteCount(raw.Normalize(Text.NormalizationForm.FormC)), Is.EqualTo(1005))
+
+            let composeThenSave configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllText(Path.Combine(deep, decomposed), "saved just after composing")
+
+            let deferred = LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deferred.LeftForNextCapture, Is.True)
+
+                    Assert.That(
+                        readOperations configuration.GraceStatusFile before.RepositoryId
+                        |> Array.filter (fun operation -> operation.SourcePath.StartsWith(deepRelative + "/e", StringComparison.Ordinal)),
+                        Is.Empty
+                    ))
             )
         }
 

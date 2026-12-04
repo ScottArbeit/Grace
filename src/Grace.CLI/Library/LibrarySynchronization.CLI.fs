@@ -817,11 +817,6 @@ module internal LibrarySynchronization =
     let internal incomingSpellingNextStep =
         "Rename or remove the local entry. Library sync waits until then and leaves it as it is. Version-control work isn't affected."
 
-    /// Next step when a Library file or folder's path is longer than the Library path limit, such as a conflict copy
-    /// kept in a folder whose own path leaves no room for its name (#1126).
-    let internal pathTooLongNextStep =
-        "Move it to a folder with a shorter path, or give it a shorter name. Library sync waits until then and leaves it as it is. Version-control work isn't affected."
-
     /// Next step when Grace can't give an entry its composed spelling, usually because another program has it open.
     let internal composeBlockedNextStep =
         "Close any program that has it open. Grace Watch retries automatically; run 'grace library sync run' to retry now. Version-control work isn't affected."
@@ -1138,18 +1133,6 @@ module internal LibrarySynchronization =
                     Path
                         .GetRelativePath(configuration.RootDirectory, path)
                         .Replace('\\', '/')
-
-                // #1126: the server never places a path this long, so capturing it would leave a save pending that can
-                // never apply. It stays where it is, and status says so until it's moved somewhere shorter.
-                if Text.Encoding.UTF8.GetByteCount relative > MaximumPathBytes then
-                    raise (
-                        LibrarySyncFailureException(
-                            $"'{relative}' is longer than the Library path limit of {MaximumPathBytes} UTF-8 bytes, so it stays on this copy only.",
-                            Some relative,
-                            None,
-                            pathTooLongNextStep
-                        )
-                    )
 
                 let parentRelative =
                     Path
