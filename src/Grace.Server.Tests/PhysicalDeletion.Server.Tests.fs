@@ -42,7 +42,8 @@ type internal DeletableResource =
 
 /// Proves #1162: a physical-deletion reminder erases an owner, organization, or repository only while the deletion
 /// that scheduled it is still the current one. Each test delivers the reminder the delete really scheduled, through a
-/// real Orleans client and the Reminder actor's own entry point, instead of waiting out the retention period.
+/// real Orleans client and the Reminder actor's own entry point, instead of waiting out the retention period. Also proves
+/// #1155: once a repository is erased, a server whose cache still lists it answers like a missing repository.
 [<NonParallelizable>]
 type PhysicalDeletionAspireTests() =
 
@@ -333,6 +334,180 @@ type PhysicalDeletionAspireTests() =
         TestContext.Progress.Flush()
         Console.Error.WriteLine(receipt)
         Console.Error.Flush()
+
+    /// Creates a repository with the given ID and name in the given organization, and requires 200.
+    let createRepositoryAsync (organization: string) (repositoryId: string) (repositoryName: string) =
+        task {
+            let! _ =
+                postOkAsync "/repository/create" (fun correlationId ->
+                    let parameters = Parameters.Repository.CreateRepositoryParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organization
+                    parameters.RepositoryId <- repositoryId
+                    parameters.RepositoryName <- repositoryName
+                    parameters.CorrelationId <- correlationId
+                    parameters)
+
+            return ()
+        }
+
+    /// Calls `POST /repository/get` naming the organization and either the repository's ID or, when `repositoryId` is
+    /// empty, its name.
+    let getRepositoryAsync (organization: string) (repositoryId: string) (repositoryName: string) (correlationId: string) =
+        let parameters = Parameters.Repository.GetRepositoryParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organization
+        parameters.RepositoryId <- repositoryId
+        parameters.RepositoryName <- repositoryName
+        parameters.CorrelationId <- correlationId
+        postAsync "/repository/get" parameters correlationId
+
+    /// Requires a `POST /repository/get` answer of 200 with the repository `repositoryId` recorded in `organization`.
+    let assertRepositoryAnswer (organization: string) (repositoryId: string) (status: HttpStatusCode, body: string) (situation: string) =
+        Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{situation}. Body: {body}")
+        use document = JsonDocument.Parse body
+        let repository = document.RootElement.GetProperty("ReturnValue")
+        Assert.That(repository.GetProperty("RepositoryId").GetString(), Is.EqualTo(repositoryId).IgnoreCase, $"{situation}. Body: {body}")
+
+        Assert.That(
+            repository
+                .GetProperty("OrganizationId")
+                .GetString(),
+            Is.EqualTo(organization).IgnoreCase,
+            $"{situation}. Body: {body}"
+        )
+
+    /// Removes the time an answer was written and replaces `named` (an ID or name the request sent) with a
+    /// placeholder, so two answers to requests that differ only in that value can be compared.
+    let normalize (named: string) (body: string) =
+        let node = Nodes.JsonNode.Parse body
+
+        match node with
+        | :? Nodes.JsonObject as answer ->
+            [ "EventTime"; "eventTime" ]
+            |> List.iter (fun name -> answer.Remove name |> ignore)
+        | _ -> ()
+
+        node
+            .ToJsonString()
+            .Replace(named, "<named>", StringComparison.OrdinalIgnoreCase)
+
+    /// Sends `get` for `gone` and then for `missing` (an ID or name no repository has) with the same correlation ID,
+    /// and requires the same status and body for both: the missing-repository answer, which ValidateIds gives as 400.
+    let assertAnswersLikeMissingAsync (get: string -> string -> Task<HttpStatusCode * string>) (gone: string) (missing: string) (situation: string) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! goneStatus, goneBody = get gone correlationId
+            let! missingStatus, missingBody = get missing correlationId
+
+            TestContext.Progress.WriteLine($"#1155 {situation}: erased repository -> {int goneStatus} {goneBody}")
+            TestContext.Progress.WriteLine($"#1155 {situation}: missing repository -> {int missingStatus} {missingBody}")
+
+            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.BadRequest, $"{situation}: a missing repository's answer. Body: {missingBody}")
+            Assert.That(goneStatus, Is.EqualTo missingStatus, $"{situation}: status. Erased-repository body: {goneBody}")
+            Assert.That(normalize gone goneBody, Is.EqualTo(normalize missing missingBody), $"{situation}: body.")
+        }
+
+    /// Logically deletes the repository with force, then delivers the physical-deletion reminder that delete scheduled,
+    /// and requires its stored record to be gone. Requests in between pass ValidateIds on the server's cache.
+    let eraseRepositoryAsync (state: TestHostState) (repositoryId: string) =
+        task {
+            let! deleteCorrelationId = deleteAsync repository repositoryId
+            let! reminderId = findReminderAsync state repository deleteCorrelationId
+            do! deliverReminderAsync state reminderId
+            let! after = eventCountsAsync state repository repositoryId
+            Assert.That(after, Is.Empty, "The reminder erased the repository's record.")
+        }
+
+    /// Done when (#1155): after a right-organization `POST /repository/get` warms the server's cache and the
+    /// repository is physically deleted, the same request gets the same status and body as a repository ID that
+    /// doesn't exist, not 200 with an empty repository.
+    [<Test>]
+    member _.``a physically deleted repository named by ID answers like a missing repository on a warm cache``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId $"erased-{Guid.NewGuid():N}"
+
+            let! warm = getRepositoryAsync organizationId repositoryId String.Empty (generateCorrelationId ())
+            assertRepositoryAnswer organizationId repositoryId warm "A right-organization read before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun id correlationId -> getRepositoryAsync organizationId id String.Empty correlationId)
+                    repositoryId
+                    $"{Guid.NewGuid()}"
+                    "by ID, cache warm"
+
+            writeReceipt
+                "erased-repository-by-id"
+                "repository"
+                "created 200; get 200; deleted 200; reminder erased the record; get answers 400 like a missing ID"
+        }
+
+    /// Done when (#1155): the same holds for a request that names the repository by name after a by-name lookup has
+    /// cached the name.
+    [<Test>]
+    member _.``a physically deleted repository named by name answers like a missing repository on a warm cache``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            let repositoryName = $"erased-{Guid.NewGuid():N}"
+            do! createRepositoryAsync organizationId repositoryId repositoryName
+
+            let! warm = getRepositoryAsync organizationId String.Empty repositoryName (generateCorrelationId ())
+            assertRepositoryAnswer organizationId repositoryId warm "A right-organization read by name before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun name correlationId -> getRepositoryAsync organizationId String.Empty name correlationId)
+                    repositoryName
+                    $"erased-{Guid.NewGuid():N}"
+                    "by name, cache warm"
+
+            writeReceipt
+                "erased-repository-by-name"
+                "repository"
+                "created 200; get by name 200; deleted 200; reminder erased the record; get by name answers 400 like a missing name"
+        }
+
+    /// Done when (#1155): physical deletion lets a later create reuse the ID. A new repository with that ID in another
+    /// organization can't answer a request for the old organization through the old repository's cache entry, and
+    /// still answers for its own organization.
+    [<Test>]
+    member _.``a stale cache entry for an erased repository can't answer for a new repository that reuses its ID``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId $"erased-{Guid.NewGuid():N}"
+
+            let! warm = getRepositoryAsync organizationId repositoryId String.Empty (generateCorrelationId ())
+            assertRepositoryAnswer organizationId repositoryId warm "A right-organization read before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+
+            let! otherOrganizationId = organization.Create()
+            do! createRepositoryAsync otherOrganizationId repositoryId $"reused-{Guid.NewGuid():N}"
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun id correlationId -> getRepositoryAsync organizationId id String.Empty correlationId)
+                    repositoryId
+                    $"{Guid.NewGuid()}"
+                    "old organization, ID reused elsewhere, cache warm"
+
+            let! reused = getRepositoryAsync otherOrganizationId repositoryId String.Empty (generateCorrelationId ())
+            assertRepositoryAnswer otherOrganizationId repositoryId reused "The new repository answers for its own organization"
+
+            writeReceipt
+                "reused-repository-id"
+                "repository"
+                "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 200; old organization get answers 400 like a missing ID; new organization get 200"
+        }
 
     /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all
     /// its events and still reads.
