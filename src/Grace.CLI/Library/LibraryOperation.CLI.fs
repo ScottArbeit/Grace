@@ -329,7 +329,8 @@ module internal LibraryOperation =
         [<JsonIgnore>]
         member this.PredecessorId =
             match this.Work with
-            | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _) -> Some id
+            | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _)
+            | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) -> Some id
             | _ -> None
 
         /// Projects the single genuine acceptance; baseline installation has none.

@@ -1241,18 +1241,34 @@ module internal LibrarySynchronization =
                        && not pendingSource
                        && not unpreparedRenameTarget
                        && publishedPending.Length <> 1 then
-                        let origin =
-                            if prior.IsSome then
-                                None
-                            else
-                                operations
-                                |> Array.tryFind (fun operation ->
-                                    operation.Direction = "local"
-                                    && not operation.Terminal
-                                    && operation.MaterializedBase.IsNone
-                                    && operation.PredecessorId.IsNone
-                                    && pathsEqual operation.SourcePath relative)
-                                |> Option.map (fun operation -> operation.OperationId)
+                        let recorded = operations
+
+                        /// The item an unapplied save edits, as far as this copy knows: the one it was captured
+                        /// against, or the one its create, or the save it chains on, produced.
+                        let rec editedItemId (operation: PendingOperation) =
+                            match operation.MaterializedBase, operation.Accepted with
+                            | Some item, _ -> Some item.ItemId
+                            | None, Some change -> Some change.Item.ItemId
+                            | None, None ->
+                                operation.PredecessorId
+                                |> Option.bind (fun id ->
+                                    recorded
+                                    |> Array.tryFind (fun value -> value.OperationId = id))
+                                |> Option.bind editedItemId
+
+                        // #1146: a save of a file whose earlier save hasn't applied chains on the newest such save, of
+                        // this item or, with no live item here, at this path. It then edits whatever that save
+                        // produces: the item, or its conflict copy. Saves of a new file chain on its create this way.
+                        let predecessor =
+                            recorded
+                            |> Array.filter (fun operation ->
+                                operation.Direction = "local"
+                                && not operation.Terminal
+                                && operation.SourceObject.IsSome
+                                && (match prior with
+                                    | Some item -> editedItemId operation = Some item.ItemId
+                                    | None -> pathsEqual operation.SourcePath relative))
+                            |> Array.tryLast
 
                         let placement = { Parent = parent; Name = Path.GetFileName(path) }
 
@@ -1263,10 +1279,14 @@ module internal LibrarySynchronization =
                                 let saved = LibraryFilesystem.captureObject configuration relative observed
 
                                 let sourceBase =
-                                    match prior, origin with
-                                    | Some item, _ -> SavedBase.MaterializedItem item
-                                    | _, Some id -> SavedBase.PendingCreate(id, placement)
-                                    | _ -> SavedBase.NewFile placement
+                                    match predecessor, prior with
+                                    | Some predecessor, Some item -> SavedBase.PendingSave(predecessor.OperationId, item)
+                                    | Some predecessor, None ->
+                                        match predecessor.MaterializedBase with
+                                        | Some item -> SavedBase.PendingSave(predecessor.OperationId, item)
+                                        | None -> SavedBase.PendingCreate(predecessor.OperationId, placement)
+                                    | None, Some item -> SavedBase.MaterializedItem item
+                                    | None, None -> SavedBase.NewFile placement
 
                                 OperationWork.SavedFile({ SourcePath = relative; Object = saved; Base = sourceBase }, SavedFileProgress.Captured)
 
