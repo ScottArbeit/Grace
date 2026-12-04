@@ -1041,6 +1041,102 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1134: slot keys fold case the way OrdinalIgnoreCase does, for names and for root parents. ToUpperInvariant maps
+    /// ſ (U+017F) to S, but OrdinalIgnoreCase and NTFS keep them apart, so they get different keys. Photos and PHOTOS
+    /// are one name, so they share a key.
+    [<Test>]
+    member _.SlotKeyFoldsCaseTheWayOrdinalIgnoreCaseDoes() =
+        let root path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = root "Media"
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(LibraryDecision.slotKey media "ſ", Is.Not.EqualTo(LibraryDecision.slotKey media "S"))
+                Assert.That(LibraryDecision.slotKey media "PHOTOS", Is.EqualTo(LibraryDecision.slotKey media "Photos"))
+                Assert.That(LibraryDecision.slotKey (root "ſ") "Photos", Is.Not.EqualTo(LibraryDecision.slotKey (root "S") "Photos"))
+                Assert.That(LibraryDecision.slotKey (root "MEDIA") "Photos", Is.EqualTo(LibraryDecision.slotKey media "Photos")))
+        )
+
+    /// #1134: checks every Unicode scalar value that makes a valid one-character name, not a sample. Two such names share
+    /// a slot key exactly when OrdinalIgnoreCase calls them equal, so every character where ToUpperInvariant and
+    /// OrdinalIgnoreCase disagree is covered, in both directions: ToUpperInvariant folds ſ into S, and an operating
+    /// system ICU older than .NET's casing data leaves letters such as Garay's uncased that OrdinalIgnoreCase pairs.
+    /// Longer names are covered too, because OrdinalIgnoreCase compares one character at a time and the key is built one
+    /// character at a time.
+    [<Test>]
+    member _.EveryOneCharacterNameSharesAKeyExactlyWithTheNamesOrdinalIgnoreCaseCallsEqual() =
+        let media = { Kind = "root"; LibraryPath = Some "Media"; ItemId = None }
+        let keyByName = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        let nameByKey = Dictionary<string, string>(StringComparer.Ordinal)
+        let mismatches = List<string>()
+        let disagreements = List<string>()
+        let mutable checkedNames = 0
+
+        // Normalization throws, rather than returning an error, for some code points such as noncharacters. Those can't
+        // name a slot, so they are skipped here.
+        let tryNormalizeName text =
+            try
+                Library.normalizeName text
+            with
+            | :? ArgumentException as ex -> Error ex.Message
+
+        for scalar in 0..0x10FFFF do
+            if Rune.IsValid scalar then
+                match tryNormalizeName (Rune(scalar).ToString()) with
+                | Ok name ->
+                    checkedNames <- checkedNames + 1
+                    let key = LibraryDecision.slotKey media name
+
+                    match keyByName.TryGetValue name with
+                    | true, existing when existing <> key -> mismatches.Add($"U+{scalar:X4} has a different key from an OrdinalIgnoreCase-equal name.")
+                    | true, _ -> ()
+                    | false, _ -> keyByName[name] <- key
+
+                    match nameByKey.TryGetValue key with
+                    | true, other when not (String.Equals(other, name, StringComparison.OrdinalIgnoreCase)) ->
+                        mismatches.Add($"U+{scalar:X4} shares a key with a name OrdinalIgnoreCase calls different.")
+                    | true, _ -> ()
+                    | false, _ -> nameByKey[key] <- name
+
+                    let upper = name.ToUpperInvariant()
+
+                    if
+                        upper <> name
+                        && not (String.Equals(upper, name, StringComparison.OrdinalIgnoreCase))
+                    then
+                        disagreements.Add name
+                | Error _ -> ()
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(checkedNames, Is.GreaterThan(1000000))
+                Assert.That(disagreements, Does.Contain("ſ"), "The check must reach the characters where the two disagree.")
+                Assert.That(mismatches, Is.Empty, $"{mismatches.Count} characters disagree with OrdinalIgnoreCase."))
+        )
+
+    /// #1134: S and ſ are different names to OrdinalIgnoreCase and to Windows, so each gets its own slot and both creates
+    /// are accepted. Creating s afterward lands on the slot S already holds, so it adds no slot.
+    [<Test>]
+    member _.SiblingsThatOnlyToUpperInvariantFoldsTogetherEachGetASlot() =
+        task {
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 0L 0 0) ignore
+            use _provider = provider
+
+            let! upper = actor.Submit (createDirectory (Guid.NewGuid()) "S") "user:test" authorization "corr-upper-s"
+            let! longS = actor.Submit (createDirectory (Guid.NewGuid()) "ſ") "user:test" authorization "corr-long-s"
+            let! lower = actor.Submit (createDirectory (Guid.NewGuid()) "s") "user:test" authorization "corr-lower-s"
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That((receiptOf upper).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That((receiptOf longS).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That((receiptOf lower).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(2), "s shares S's slot; ſ has its own.")
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(2), "Creating directory s merges into directory S."))
+            )
+        }
+
     /// #1127: a merge saved by Submit but never finished, as after a crash right after the decision was reserved, is
     /// finished by the next turn exactly as the first turn would have finished it: the same receipt, the folder's slot
     /// left alone, and no record added. The saved decision is the one a real merge produced.

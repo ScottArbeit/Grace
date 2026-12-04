@@ -4,6 +4,7 @@ open Grace.Shared.Parameters.Library
 open Grace.Types.Library
 open NodaTime
 open System
+open System.Collections.Generic
 open System.Globalization
 open System.IO
 open System.Text
@@ -107,6 +108,66 @@ module Library =
 
     /// Applies case-insensitive portable equality to two normalized paths.
     let pathsEqual left right = String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
+
+    /// Returns true for the Unicode categories that hold every character with a case mapping: cased and modifier letters,
+    /// plus the combining ypogegrammeni, the Roman numerals, and the circled letters. Other characters have no case
+    /// partner.
+    let private mayHaveCasePartner (scalar: int) =
+        match Rune.GetUnicodeCategory(Rune scalar) with
+        | UnicodeCategory.UppercaseLetter
+        | UnicodeCategory.LowercaseLetter
+        | UnicodeCategory.TitlecaseLetter
+        | UnicodeCategory.ModifierLetter
+        | UnicodeCategory.NonSpacingMark
+        | UnicodeCategory.LetterNumber
+        | UnicodeCategory.OtherSymbol -> true
+        | _ -> false
+
+    /// Maps each character that OrdinalIgnoreCase calls equal to some other character onto the lowest code point in
+    /// that group. .NET doesn't expose the casing table OrdinalIgnoreCase uses, so the groups come from asking
+    /// OrdinalIgnoreCase itself. ToUpperInvariant can't stand in for it: it follows the operating system's ICU, and the
+    /// two disagree on ſ (U+017F) and on scripts newer than the installed ICU.
+    let private caseGroupRepresentatives =
+        lazy
+            (let firstInGroup = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+             let representatives = Dictionary<int, int>()
+
+             for scalar in 0..0x10FFFF do
+                 if Rune.IsValid scalar && mayHaveCasePartner scalar then
+                     let text = Rune(scalar).ToString()
+
+                     match firstInGroup.TryGetValue text with
+                     | true, first ->
+                         representatives[first] <- first
+                         representatives[scalar] <- first
+                     | false, _ -> firstInGroup[text] <- scalar
+
+             representatives)
+
+    /// Returns the text two normalized paths share exactly when pathsEqual calls them equal, so a key built from it
+    /// matches the comparison it stands for. OrdinalIgnoreCase compares one character at a time, so mapping each
+    /// character to its group's representative is enough.
+    let pathEqualityKey (path: string) =
+        let representatives = caseGroupRepresentatives.Value
+        let builder = Grace.Shared.Utilities.stringBuilderPool.Get()
+
+        try
+            use mutable enumerator = path.EnumerateRunes().GetEnumerator()
+
+            while enumerator.MoveNext() do
+                let rune =
+                    match representatives.TryGetValue enumerator.Current.Value with
+                    | true, representative -> Rune representative
+                    | false, _ -> enumerator.Current
+
+                if rune.IsBmp then
+                    builder.Append(char rune.Value) |> ignore
+                else
+                    builder.Append(rune.ToString()) |> ignore
+
+            builder.ToString()
+        finally
+            Grace.Shared.Utilities.stringBuilderPool.Return(builder)
 
     /// Returns true when either root owns the other root's exact path or descendants.
     let librariesOverlap left right =
