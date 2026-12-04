@@ -404,6 +404,15 @@ module ManifestCounterFixtures =
             Saturated: RepositoryContentCounterDto
         }
 
+    /// Writes a fixed, value-free receipt that a #1157 hosted fixture passed, to NUnit progress and standard error, so
+    /// default `dotnet test` output names each passing case. Call it only after every assertion in the test.
+    let writeReceipt (message: string) =
+        let receipt = $"Grace.Server.Tests progress: #1157 fixture {message}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
     /// Builds metadata for one fixture call to the counter.
     let metadata () = EventMetadata.New (generateCorrelationId ()) "manifest-counter-fixture"
 
@@ -946,4 +955,7 @@ type SharedGraceServerRestartScenarios() =
     /// replays and confirms once without a second decrement, and a drained slot admits a new removal.
     [<Test>]
     member _.ManifestCounterPendingRemovalsSurviveRestartAndReplayOnce() =
-        PendingRemovalRestartScenario.verifyAfterRestartAsync (requireContext "manifest counter pending removals" pendingRemovalContext)
+        task {
+            do! PendingRemovalRestartScenario.verifyAfterRestartAsync (requireContext "manifest counter pending removals" pendingRemovalContext)
+            ManifestCounterFixtures.writeReceipt "ManifestCounterPendingRemovalsSurviveRestartAndReplayOnce passed"
+        }

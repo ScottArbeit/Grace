@@ -614,6 +614,7 @@ type ManifestCounterCapacityAspireTests() =
 
             // The refused release touched nothing outside the counter either: the saved edge is still there.
             do! AspireTestHost.waitForExactRelationshipAsync state (ExactRelationship.DirectoryVersionManifest relationship)
+            ManifestCounterFixtures.writeReceipt "full pending-removal list refuses next release passed"
         }
 
     /// A Library add of content whose manifest counter already holds 128 unconfirmed removals is accepted and completes:
@@ -683,75 +684,81 @@ type ManifestCounterCapacityAspireTests() =
                            |> Option.exists (fun change -> change.OperationId = libraryCounterOperationId))
                     "The Library add completes on the full counter."
 
-            use _ = Assert.EnterMultipleScope()
-            Assert.That(completed.Count, Is.EqualTo(saturation.Saturated.Count + 1L), "The Library add is counted once.")
-            Assert.That(completed.Revision, Is.EqualTo(saturation.Saturated.Revision + 1L), "The Library add moves the revision once.")
-
-            Assert.That(
-                completed.LastCompletedChange,
-                Is.EqualTo(
-                    Some
-                        {
-                            OperationId = libraryCounterOperationId
-                            Operation = RepositoryContentCounterChangeOperation.Added
-                            PreviousCount = saturation.Saturated.Count
-                            CurrentCount = saturation.Saturated.Count + 1L
-                            Revision = saturation.Saturated.Revision + 1L
-                        }
-                )
-            )
-
-            Assert.That(completed.PendingRemovals, Is.EqualTo saturation.Saturated.PendingRemovals, "The Library add evicts no pending removal.")
-
-            Assert.That(
-                ManifestCounterFixtures.pendingOperationIds completed,
-                Is.EqualTo saturation.WithheldRemovals,
-                "The pending list still holds exactly the withheld removals."
-            )
-
-            Assert.That(content.Blake3Hash, Is.EqualTo(ContentAddress.computeBlake3Hex payload))
-            Assert.That(content.Size, Is.EqualTo(int64 payload.Length))
-
-            let readContent = Parameters.Library.PrepareLibraryContentReadParameters()
-            LibraryHttp.scope repositoryId readContent
-            readContent.ItemId <- item.ItemId
-            readContent.ContentVersionId <- content.ContentVersionId
-            readContent.ContentRevision <- item.ContentRevision.Value
-            readContent.CorrelationId <- generateCorrelationId ()
-            let! descriptor, _ = LibraryHttp.post<Grace.Types.Library.LibraryContentReadDto> "/libraries/content/read" readContent
-            use! download = Client.GetAsync(descriptor.DownloadPath)
-            let! downloaded = download.Content.ReadAsByteArrayAsync()
-            Assert.That(download.StatusCode, Is.EqualTo HttpStatusCode.OK)
-            Assert.That(Convert.ToHexString downloaded, Is.EqualTo(Convert.ToHexString payload), "The read returns the exact uploaded bytes.")
-
-            /// Reads the whole change feed from the start and requires the submitted operation and its item exactly once,
-            /// with the accepted content version.
-            let assertSyncedOnceAsync (description: string) =
+            // The multiple-assert scope closes, reporting any soft failure, before the receipt can be written.
+            do!
                 task {
-                    let getChanges = Parameters.Library.GetLibraryChangesParameters()
-                    LibraryHttp.scope repositoryId getChanges
-                    getChanges.AfterCursor <- String.Empty
-                    getChanges.CorrelationId <- generateCorrelationId ()
-                    let! page, _ = LibraryHttp.post<Grace.Types.Library.LibraryChangePageDto> "/libraries/changes/get" getChanges
-                    Assert.That(page.HasMore, Is.False, $"{description}: one page holds this repository's whole feed.")
+                    use _ = Assert.EnterMultipleScope()
+                    Assert.That(completed.Count, Is.EqualTo(saturation.Saturated.Count + 1L), "The Library add is counted once.")
+                    Assert.That(completed.Revision, Is.EqualTo(saturation.Saturated.Revision + 1L), "The Library add moves the revision once.")
 
-                    let synced =
-                        page.Changes
-                        |> Array.filter (fun change ->
-                            change.OperationId = operationId
-                            || change.Item.ItemId = item.ItemId)
+                    Assert.That(
+                        completed.LastCompletedChange,
+                        Is.EqualTo(
+                            Some
+                                {
+                                    OperationId = libraryCounterOperationId
+                                    Operation = RepositoryContentCounterChangeOperation.Added
+                                    PreviousCount = saturation.Saturated.Count
+                                    CurrentCount = saturation.Saturated.Count + 1L
+                                    Revision = saturation.Saturated.Revision + 1L
+                                }
+                        )
+                    )
 
-                    Assert.That(synced, Has.Length.EqualTo 1, $"{description}: a sync from the start sees the submitted change once.")
-                    Assert.That(synced[0].OperationId, Is.EqualTo operationId, $"{description}: the change is the submitted operation.")
-                    Assert.That(synced[0].Item.ItemId, Is.EqualTo item.ItemId, $"{description}: the change is the accepted item.")
-                    Assert.That(synced[0].Item.Content, Is.EqualTo(Some content), $"{description}: the same content version, hash and size.")
+                    Assert.That(completed.PendingRemovals, Is.EqualTo saturation.Saturated.PendingRemovals, "The Library add evicts no pending removal.")
+
+                    Assert.That(
+                        ManifestCounterFixtures.pendingOperationIds completed,
+                        Is.EqualTo saturation.WithheldRemovals,
+                        "The pending list still holds exactly the withheld removals."
+                    )
+
+                    Assert.That(content.Blake3Hash, Is.EqualTo(ContentAddress.computeBlake3Hex payload))
+                    Assert.That(content.Size, Is.EqualTo(int64 payload.Length))
+
+                    let readContent = Parameters.Library.PrepareLibraryContentReadParameters()
+                    LibraryHttp.scope repositoryId readContent
+                    readContent.ItemId <- item.ItemId
+                    readContent.ContentVersionId <- content.ContentVersionId
+                    readContent.ContentRevision <- item.ContentRevision.Value
+                    readContent.CorrelationId <- generateCorrelationId ()
+                    let! descriptor, _ = LibraryHttp.post<Grace.Types.Library.LibraryContentReadDto> "/libraries/content/read" readContent
+                    use! download = Client.GetAsync(descriptor.DownloadPath)
+                    let! downloaded = download.Content.ReadAsByteArrayAsync()
+                    Assert.That(download.StatusCode, Is.EqualTo HttpStatusCode.OK)
+                    Assert.That(Convert.ToHexString downloaded, Is.EqualTo(Convert.ToHexString payload), "The read returns the exact uploaded bytes.")
+
+                    /// Reads the whole change feed from the start and requires the submitted operation and its item exactly once,
+                    /// with the accepted content version.
+                    let assertSyncedOnceAsync (description: string) =
+                        task {
+                            let getChanges = Parameters.Library.GetLibraryChangesParameters()
+                            LibraryHttp.scope repositoryId getChanges
+                            getChanges.AfterCursor <- String.Empty
+                            getChanges.CorrelationId <- generateCorrelationId ()
+                            let! page, _ = LibraryHttp.post<Grace.Types.Library.LibraryChangePageDto> "/libraries/changes/get" getChanges
+                            Assert.That(page.HasMore, Is.False, $"{description}: one page holds this repository's whole feed.")
+
+                            let synced =
+                                page.Changes
+                                |> Array.filter (fun change ->
+                                    change.OperationId = operationId
+                                    || change.Item.ItemId = item.ItemId)
+
+                            Assert.That(synced, Has.Length.EqualTo 1, $"{description}: a sync from the start sees the submitted change once.")
+                            Assert.That(synced[0].OperationId, Is.EqualTo operationId, $"{description}: the change is the submitted operation.")
+                            Assert.That(synced[0].Item.ItemId, Is.EqualTo item.ItemId, $"{description}: the change is the accepted item.")
+                            Assert.That(synced[0].Item.Content, Is.EqualTo(Some content), $"{description}: the same content version, hash and size.")
+                        }
+
+                    do! assertSyncedOnceAsync "After the submit"
+
+                    let! replayedReceipt, _ = LibraryHttp.post<Grace.Types.Library.LibraryOperationReceiptDto> "/libraries/changes/submit" submit
+                    Assert.That(replayedReceipt, Is.EqualTo receipt, "Repeating the submit replays its receipt.")
+                    do! assertSyncedOnceAsync "After the repeated submit"
+                    let! afterReplay = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+                    ManifestCounterFixtures.assertSameAccounting "After the repeated submit" completed afterReplay
                 }
 
-            do! assertSyncedOnceAsync "After the submit"
-
-            let! replayedReceipt, _ = LibraryHttp.post<Grace.Types.Library.LibraryOperationReceiptDto> "/libraries/changes/submit" submit
-            Assert.That(replayedReceipt, Is.EqualTo receipt, "Repeating the submit replays its receipt.")
-            do! assertSyncedOnceAsync "After the repeated submit"
-            let! afterReplay = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
-            ManifestCounterFixtures.assertSameAccounting "After the repeated submit" completed afterReplay
+            ManifestCounterFixtures.writeReceipt "Library add on full pending-removal list passed"
         }
