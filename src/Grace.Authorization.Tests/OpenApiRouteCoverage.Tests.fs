@@ -1119,7 +1119,16 @@ type OpenApiRouteCoverageTests() =
             "The item record writes HashesValidated even when false."
         )
 
-        Assert.That(has (deleted.GetProperty("DirectoryVersion")) "Size", Is.False, "A directory version with Size 0 omits Size.")
+        Assert.That(
+            has (deleted.GetProperty("DirectoryVersion")) "Size"
+            && deleted
+                .GetProperty("DirectoryVersion")
+                .GetProperty("Size")
+                .GetInt64() = 0L,
+            Is.True,
+            "A directory version with Size 0 writes Size as 0."
+        )
+
         Assert.That(has (deleted.GetProperty("DirectoryVersion")) "HashesValidated", Is.False, "An unvalidated directory version omits HashesValidated.")
 
         Assert.That(
