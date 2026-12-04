@@ -400,7 +400,7 @@ type RepositoryContractTests() =
                     if not (isNull definitions) then
                         for definition in definitions do
                             match definition with
-                            | :? LinkReferenceDefinition as link when not (isNull link.Url) -> yield link.Url
+                            | :? LinkReferenceDefinition as link when not (isNull link.Url) -> yield Markdig.Helpers.HtmlHelper.Unescape(link.Url, false)
                             | _ -> ()
             }
         // Preserve the existing rooted literal-reference rule within each line.
@@ -658,6 +658,11 @@ type RepositoryContractTests() =
     [<TestCase("src/Grace.Server/README.md", "`[old](./AGENTS.md)`", false)>]
     [<TestCase("src/Grace.Server/README.md", "\\[old](./AGENTS.md)", false)>]
     [<TestCase("src/Grace.Server/README.md", "```markdown\n[old](./AGENTS.md)\n```\n\n[real](./AGENTS.md)", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old]: ./AGENTS&#46;md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old]: ./AGENTS&#x2e;md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[remote]: https://example.org/AGENTS&#46;md", false)>]
+    [<TestCase("README.md", "[root]: ./AGENTS&#46;md", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[literal]: ./AGENTS&amp;#46;md", false)>]
     member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
         Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
 
