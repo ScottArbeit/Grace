@@ -365,29 +365,63 @@ type RepositoryContractTests() =
     let referencesDeletedGuide (documentPath: string) (line: string) =
         let rootedGuide = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])*AGENTS\.md)", RegexOptions.IgnoreCase)
         let pathToken = Regex(@"(?:\.{1,2}[\\/]|(?:src|skills)[\\/])[^\s""'<>()\x60]+", RegexOptions.IgnoreCase)
+        let markdownLink = Regex(@"\]\(\s*<?(?<target>[^)\s<>]+)")
+        let referenceLink = Regex(@"^\s*\[[^\]]+\]:\s*<?(?<target>[^\s<>]+)")
+        let quotedGuide = Regex(@"[""'](?<target>[^""'\s]*AGENTS\.md(?:[?#][^""'\s]*)?)[""']", RegexOptions.IgnoreCase)
+
+        let targets =
+            seq {
+                for candidate in pathToken.Matches(line) |> Seq.cast<Match> do
+                    yield candidate.Value
+
+                for pattern in
+                    [
+                        markdownLink
+                        referenceLink
+                        quotedGuide
+                    ] do
+                    for candidate in pattern.Matches(line) |> Seq.cast<Match> do
+                        yield candidate.Groups["target"].Value
+            }
 
         rootedGuide.IsMatch(line)
-        || (pathToken.Matches(line)
-            |> Seq.cast<Match>
-            |> Seq.exists (fun candidate ->
-                let token =
-                    candidate
-                        .Value
-                        .TrimEnd('.', ',', ';')
-                        .Split([| '#'; '?' |])[0]
+        || (targets
+            |> Seq.exists (fun raw ->
+                let pathAndSuffix =
+                    Uri
+                        .UnescapeDataString(raw.TrimEnd('.', ',', ';'))
+                        .Split([| '#'; '?' |])
 
-                let target = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(documentPath), Uri.UnescapeDataString(token).Replace('\\', '/')))
+                let token = pathAndSuffix[ 0 ].Replace('\\', '/')
+                let mutable absoluteUri = Unchecked.defaultof<Uri>
 
-                let relative =
-                    Path
-                        .GetRelativePath(repoRoot, target)
-                        .Replace('\\', '/')
+                let isRemote =
+                    Uri.TryCreate(token, UriKind.Absolute, &absoluteUri)
+                    && not absoluteUri.IsFile
 
-                relative.StartsWith("skills/grace/", StringComparison.OrdinalIgnoreCase)
-                || (relative.StartsWith("src/", StringComparison.OrdinalIgnoreCase)
-                    && Path
-                        .GetFileName(target)
-                        .Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase))))
+                if isRemote then
+                    false
+                elif
+                    not
+                        (
+                            token.EndsWith("AGENTS.md", StringComparison.OrdinalIgnoreCase)
+                            || token.Contains("skills/grace", StringComparison.OrdinalIgnoreCase)
+                        )
+                then
+                    false
+                else
+                    let target = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(documentPath), token))
+
+                    let relative =
+                        Path
+                            .GetRelativePath(repoRoot, target)
+                            .Replace('\\', '/')
+
+                    relative.StartsWith("skills/grace/", StringComparison.OrdinalIgnoreCase)
+                    || (relative.StartsWith("src/", StringComparison.OrdinalIgnoreCase)
+                        && Path
+                            .GetFileName(target)
+                            .Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase))))
 
     /// Enforces that Grace.Types stays independent of ASP.NET Core and Giraffe, and prevents new System.Net.Http usage outside grandfathered PromotionSet.Types.fs.
     [<Test>]
@@ -580,6 +614,12 @@ type RepositoryContractTests() =
     [<TestCase("src/docs/ENVIRONMENT.md", "old = '..\\Grace.Server\\AGENTS.md'", true)>]
     [<TestCase("src/docs/ENVIRONMENT.md", "[root](../../AGENTS.md)", false)>]
     [<TestCase("AGENTS.md", "[guide](CONTRIBUTING.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[old](AGENTS.md)", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old](<AGENTS.md>)", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old]: AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/settings.toml", "guide = 'AGENTS.md'", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old](AGENTS%2Emd)", true)>]
+    [<TestCase("AGENTS.md", "[root](AGENTS.md)", false)>]
     member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
         Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
 
