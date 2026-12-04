@@ -218,32 +218,71 @@ module Library =
     /// Names the sibling where Grace keeps a second version of a Library file: the server's conflict copy of a stale
     /// save, and the client's copy of a save it found where an incoming change was going. One rule, so people see one
     /// name for "Grace kept both". Attempt 0 is the first choice; later attempts add a number when that name is taken.
-    let conflictName (name: string) (operationId: Guid) attempt =
+    /// `parentPath` is the repository-relative path of the folder the copy goes in. When the copy's full path would pass
+    /// MaximumPathBytes, the stem is shortened, on a UTF-8 character boundary, until it fits; the .conflict-<operation>
+    /// suffix and the extension stay (#1126). When the folder's path alone leaves no room for them, the name is the one
+    /// the segment limit alone allows, whose full path is over the limit: the server refuses to place it, and the client
+    /// keeps it on its own copy and reports it in status.
+    let conflictName (parentPath: string) (name: string) (operationId: Guid) attempt =
         let baseSuffix = ($".conflict-{operationId:N}")[0..18]
         let suffix = if attempt = 0 then baseSuffix else $"{baseSuffix}.{attempt}"
         let originalExtension = Path.GetExtension name
 
-        let withStem stem extension =
-            let maximumStemBytes =
-                MaximumSegmentBytes
-                - Encoding.UTF8.GetByteCount(suffix + extension)
+        /// Names the copy within a byte budget for the whole name, or None when the suffix and extension alone don't fit.
+        let fitted budget =
+            let withStem stem extension =
+                let maximumStemBytes =
+                    budget
+                    - Encoding.UTF8.GetByteCount(suffix + extension)
 
-            utf8Prefix maximumStemBytes stem
-            + suffix
-            + extension
+                if maximumStemBytes < 0 then
+                    None
+                else
+                    Some(
+                        utf8Prefix maximumStemBytes stem
+                        + suffix
+                        + extension
+                    )
 
-        // Without the extension, the whole name is the stem. That form starts with the original name, or with more of it
-        // than any device name holds, so it is portable whenever the original name is.
-        let wholeNameStem = withStem name String.Empty
+            if Encoding.UTF8.GetByteCount(suffix + originalExtension) < MaximumSegmentBytes then
+                let stem = Path.GetFileNameWithoutExtension name
 
-        if Encoding.UTF8.GetByteCount(suffix + originalExtension) < MaximumSegmentBytes then
-            // A long extension can leave room for only a few bytes of the stem, and those can spell a Windows device
-            // name: "Console." and a 232-byte extension would become "Con.conflict-…". Drop the extension instead.
-            let keptExtension = withStem (Path.GetFileNameWithoutExtension name) originalExtension
+                match withStem stem originalExtension with
+                | Some keptExtension when isDeviceName keptExtension ->
+                    if budget = MaximumSegmentBytes then
+                        // A long extension can leave room for only a few bytes of the stem, and those can spell a
+                        // Windows device name: "Console." and a 232-byte extension would become "Con.conflict-…". Drop
+                        // the extension instead. Without it the whole name is the stem, which then starts with the
+                        // original name, or with more of it than any device name holds.
+                        withStem name String.Empty
+                    else
+                        // The path limit cut the stem to a device name; one character less is never one.
+                        let keptStem =
+                            keptExtension.Substring(
+                                0,
+                                keptExtension.Length
+                                - suffix.Length
+                                - originalExtension.Length
+                            )
 
-            if isDeviceName keptExtension then wholeNameStem else keptExtension
+                        withStem (utf8Prefix (Encoding.UTF8.GetByteCount keptStem - 1) keptStem) originalExtension
+                | keptExtension -> keptExtension
+            else
+                withStem name String.Empty
+
+        let pathBudget =
+            MaximumPathBytes
+            - Encoding.UTF8.GetByteCount(parentPath.Normalize(NormalizationForm.FormC))
+            - 1
+
+        let segmentName = (fitted MaximumSegmentBytes).Value
+
+        if Encoding.UTF8.GetByteCount segmentName
+           <= pathBudget then
+            segmentName
         else
-            wholeNameStem
+            fitted pathBudget
+            |> Option.defaultValue segmentName
 
     /// Normalizes and sorts one complete root set while enforcing uniqueness, overlap, and count bounds.
     let normalizeLibraries (libraries: string array) =

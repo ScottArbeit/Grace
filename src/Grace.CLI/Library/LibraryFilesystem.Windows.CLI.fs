@@ -285,17 +285,23 @@ module internal LibraryFilesystem =
     [<Literal>]
     let private MaximumConflictAttempts = 100
 
-    /// Returns the conflict-copy paths next to a Library file, first choice first.
-    let private conflictPaths (path: string) operationId =
+    /// Returns the conflict-copy paths next to a Library file, first choice first. `rootDirectory` is the working copy's
+    /// root, so each name fits the Library path limit whenever any stem does (#1126).
+    let private conflictPaths rootDirectory (path: string) operationId =
         let folder = Path.GetDirectoryName path
         let name = Path.GetFileName path
 
+        let parentPath =
+            Path
+                .GetRelativePath(rootDirectory, folder)
+                .Replace('\\', '/')
+
         seq { 0 .. MaximumConflictAttempts - 1 }
-        |> Seq.map (fun attempt -> Path.Combine(folder, Grace.Shared.Validation.Library.conflictName name operationId attempt))
+        |> Seq.map (fun attempt -> Path.Combine(folder, Grace.Shared.Validation.Library.conflictName parentPath name operationId attempt))
 
     /// Returns the first conflict-copy path next to a Library file that nothing occupies.
-    let private vacantConflictPath path operationId =
-        conflictPaths path operationId
+    let private vacantConflictPath rootDirectory path operationId =
+        conflictPaths rootDirectory path operationId
         |> Seq.tryFind (fun candidate ->
             not (
                 File.Exists candidate
@@ -346,8 +352,8 @@ module internal LibraryFilesystem =
 
     /// Renames a Library file to the first free conflict-copy name next to it, without overwriting anything. Returns
     /// None when the file is already gone.
-    let private moveAside (path: string) operationId =
-        conflictPaths path operationId
+    let private moveAside rootDirectory (path: string) operationId =
+        conflictPaths rootDirectory path operationId
         |> Seq.filter (fun candidate ->
             not (
                 File.Exists candidate
@@ -374,11 +380,11 @@ module internal LibraryFilesystem =
     /// it didn't expect. The file is first renamed aside, so a save that lands after the caller's check goes with it,
     /// and then deleted only if it holds exactly the expected bytes. Otherwise it goes back to its path, or stays under
     /// the conflict-copy name when its path has been taken again. Returns true when a file was kept, and false when it
-    /// was removed or was already gone.
-    let removeFile operationId (path: string) expected =
+    /// was removed or was already gone. `rootDirectory` is the working copy's root.
+    let removeFile operationId (path: string) expected rootDirectory =
         beforeDisplace path
 
-        match moveAside path operationId with
+        match moveAside rootDirectory path operationId with
         | None -> false
         | Some aside ->
             if discardIfExpected aside expected then
@@ -396,8 +402,8 @@ module internal LibraryFilesystem =
     /// publication and is kept. Where a file is expected, File.Replace swaps the new bytes in and keeps the displaced
     /// file next to it under the conflict-copy name; it's deleted only if it holds exactly the expected bytes. A save
     /// that landed after the last check therefore survives as a conflict copy, which capture then syncs like any other
-    /// file.
-    let publishAtomic beforePublish operationId (staged: string) (targetPath: string) expected (bytes: byte array) =
+    /// file. `rootDirectory` is the working copy's root, which the conflict-copy name is measured from.
+    let publishAtomic beforePublish operationId (staged: string) (targetPath: string) expected (bytes: byte array) rootDirectory =
         try
             do
                 use stream = new FileStream(staged, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough)
@@ -425,7 +431,7 @@ module internal LibraryFilesystem =
                     ->
                     invalidOp "A file appeared at the Library target before publication; it was kept."
             | Some _ ->
-                let aside = vacantConflictPath targetPath operationId
+                let aside = vacantConflictPath rootDirectory targetPath operationId
 
                 try
                     File.Replace(staged, targetPath, aside, true)

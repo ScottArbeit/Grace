@@ -437,6 +437,9 @@ type LibraryActorTests() =
         |> List.map (fun letter -> String.replicate 220 (string letter))
         |> String.concat "/"
 
+    /// Builds a portable repository-relative folder path of exactly this many UTF-8 bytes, in segments of 200 bytes.
+    let folderOfBytes (bytes: int) = String.init bytes (fun index -> if index % 201 = 200 then "/" else "p")
+
     /// The parent edge for items directly under longRoot.
     let longRootParent = { Kind = "root"; LibraryPath = Some longRoot; ItemId = None }
 
@@ -719,8 +722,8 @@ type LibraryActorTests() =
             + "."
             + String.replicate 300 "x"
 
-        let first = Grace.Shared.Validation.Library.conflictName original operationId 0
-        let second = Grace.Shared.Validation.Library.conflictName original operationId 12
+        let first = Grace.Shared.Validation.Library.conflictName "Library" original operationId 0
+        let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 12
 
         Assert.Multiple(
             Action (fun () ->
@@ -740,8 +743,8 @@ type LibraryActorTests() =
     [<TestCase("COM¹puter", 230)>]
     member _.ConflictNameNeverCutsTheStemToADeviceName(stem: string, extensionLength: int) =
         let original = stem + "." + String.replicate extensionLength "a"
-        let first = Grace.Shared.Validation.Library.conflictName original operationId 0
-        let second = Grace.Shared.Validation.Library.conflictName original operationId 1
+        let first = Grace.Shared.Validation.Library.conflictName "Library" original operationId 0
+        let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 1
 
         Assert.Multiple(
             Action (fun () ->
@@ -750,6 +753,115 @@ type LibraryActorTests() =
                 Assert.That(Library.normalizeName second, Is.EqualTo(Ok second: Result<string, string>))
                 Assert.That(first, Does.StartWith(stem + ".aaa"))
                 Assert.That(first, Does.EndWith(".conflict-6aa16ee48")))
+        )
+
+    /// #1126: a file whose path is 1,010 bytes gets a conflict-copy name whose full path fits the 1,024-byte limit. The
+    /// stem is shortened only as far as it must be, and the suffix, a retry's number, and the extension all stay.
+    [<Test>]
+    member _.ConflictCopyNearThePathLimitShortensTheStemToFit() =
+        let parent = folderOfBytes 900
+        let name = String.replicate 105 "n" + ".txt"
+        let first = Library.conflictName parent name operationId 0
+        let retry = Library.conflictName parent name operationId 12
+        let firstPath = parent + "/" + first
+        let retryPath = parent + "/" + retry
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1010))
+                Assert.That(Encoding.UTF8.GetByteCount firstPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Encoding.UTF8.GetByteCount retryPath, Is.EqualTo(Library.MaximumPathBytes))
+
+                Assert.That(
+                    first,
+                    Is.EqualTo(
+                        String.replicate 100 "n"
+                        + ".conflict-6aa16ee48.txt"
+                    )
+                )
+
+                Assert.That(
+                    retry,
+                    Is.EqualTo(
+                        String.replicate 97 "n"
+                        + ".conflict-6aa16ee48.12.txt"
+                    )
+                )
+
+                Assert.That(Library.normalizeRepositoryRelativePath firstPath, Is.EqualTo(Ok firstPath: Result<string, string>))
+                Assert.That(Library.normalizeRepositoryRelativePath retryPath, Is.EqualTo(Ok retryPath: Result<string, string>)))
+        )
+
+    /// #1126: shortening a stem never splits a character. Each case leaves 101 bytes for the stem, which no whole number
+    /// of these characters fills, so the stem keeps as many whole characters as fit.
+    [<TestCase("é", 2)>]
+    [<TestCase("€", 3)>]
+    [<TestCase("😀", 4)>]
+    member _.ConflictCopyNearThePathLimitCutsOnACharacterBoundary(character: string, characterBytes: int) =
+        let parent = folderOfBytes 899
+
+        let name =
+            String.replicate (120 / characterBytes) character
+            + ".txt"
+
+        let copy = Library.conflictName parent name operationId 0
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(character), Is.EqualTo(characterBytes))
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+
+                Assert.That(
+                    copy,
+                    Is.EqualTo(
+                        String.replicate (101 / characterBytes) character
+                        + ".conflict-6aa16ee48.txt"
+                    )
+                )
+
+                Assert.That(copy.Contains("�", StringComparison.Ordinal), Is.False)
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + copy), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
+        )
+
+    /// #1126: the shortest stem is empty, so a folder that leaves exactly enough room for the suffix and the extension
+    /// still takes the copy. One byte longer, nothing fits: the name is the one the segment limit alone gives, whose
+    /// path is over the limit, so the server refuses it and the client keeps that copy where it is and reports it.
+    [<Test>]
+    member _.ConflictCopyWhoseFolderLeavesNoRoomKeepsItsOrdinaryName() =
+        let name = "a.txt"
+        let roomy = folderOfBytes 1000
+        let crowded = folderOfBytes 1001
+        let fits = Library.conflictName roomy name operationId 0
+        let kept = Library.conflictName crowded name operationId 0
+        let keptPath = crowded + "/" + kept
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(fits, Is.EqualTo(".conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount(roomy + "/" + fits), Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Encoding.UTF8.GetByteCount(crowded + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(kept, Is.EqualTo(Library.conflictName "Library" name operationId 0))
+                Assert.That(kept, Is.EqualTo("a.conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount keptPath, Is.GreaterThan(Library.MaximumPathBytes))
+
+                Assert.That(
+                    Library.normalizeRepositoryRelativePath keptPath
+                    |> Result.isError,
+                    Is.True
+                ))
+        )
+
+    /// #1126: when the path limit cuts a stem to a Windows device name, the stem loses one more character instead, so
+    /// the copy keeps its extension and stays a name Grace accepts.
+    [<Test>]
+    member _.ConflictCopyNearThePathLimitNeverCutsTheStemToADeviceName() =
+        let parent = folderOfBytes 997
+        let copy = Library.conflictName parent "Console.txt" operationId 0
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(copy, Is.EqualTo("Co.conflict-6aa16ee48.txt"))
+                Assert.That(Library.normalizeRepositoryRelativePath (parent + "/" + copy), Is.EqualTo(Ok(parent + "/" + copy): Result<string, string>)))
         )
 
     /// Directory moves reject a descendant path that exceeds the repository-relative UTF-8 limit.
@@ -1243,7 +1355,7 @@ type LibraryActorTests() =
             let fileId = Guid.NewGuid()
             let file = liveItem fileId ItemKind.File longRootParent "Photos" (Guid.NewGuid())
             let operation = Guid.NewGuid()
-            let firstChoice = Grace.Shared.Validation.Library.conflictName "Photos" operation 0
+            let firstChoice = Grace.Shared.Validation.Library.conflictName longRoot "Photos" operation 0
             let taken = liveItem (Guid.NewGuid()) ItemKind.File longRootParent firstChoice (Guid.NewGuid())
 
             let seed storage =
@@ -1266,7 +1378,7 @@ type LibraryActorTests() =
                     Assert.That(item.ItemKind, Is.EqualTo(ItemKind.Directory))
                     Assert.That(item.ItemId, Is.EqualTo(LibraryDecision.deterministicGuid repositoryId operation "item"))
                     Assert.That(item.Namespace.Value.Parent, Is.EqualTo(longRootParent))
-                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName "Photos" operation 1))
+                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName longRoot "Photos" operation 1))
 
                     Assert.That(
                         receipt.Change.Value.Conflict,
@@ -2074,17 +2186,44 @@ type LibraryActorTests() =
             )
         }
 
-    /// A conflict copy is held to the same 1,024-byte path limit as the name it came from. This name fits, but its
-    /// conflict-copy name doesn't.
+    /// #1126: a conflict copy is held to the same 1,024-byte path limit as the name it came from. This name fits with
+    /// 10 bytes to spare, and its conflict copy is placed under a shortened stem that fits too.
     [<Test>]
-    member _.ConflictCopyOfACreateRejectsAPathOverLimit() =
+    member _.ConflictCopyOfACreateNearThePathLimitIsPlaced() =
         task {
             let name = String.replicate 130 "n"
             let file = liveItem (Guid.NewGuid()) ItemKind.File longRootParent name (Guid.NewGuid())
             let actor, _, provider = memoryActor (controlWith longRootCatalog 1L 1 1) (fun storage -> seedOccupant storage file)
             use _provider = provider
+            let operation = Guid.NewGuid()
 
-            let! result = actor.Submit (createDirectory (Guid.NewGuid()) name) "user:test" authorization "corr-conflict-long"
+            let! result = actor.Submit (createDirectory operation name) "user:test" authorization "corr-conflict-long"
+            let receipt = receiptOf result
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+                    let placed = receipt.Change.Value.Item.Namespace.Value.Name
+                    Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName longRoot name operation 0))
+                    Assert.That(Encoding.UTF8.GetByteCount(longRoot + "/" + placed), Is.EqualTo(Library.MaximumPathBytes)))
+            )
+        }
+
+    /// #1126: when a Library's own path leaves no room for even the conflict-copy suffix, the server doesn't place the
+    /// copy; it refuses the change as too long, which the submitting copy reports.
+    [<Test>]
+    member _.ConflictCopyWhoseFolderLeavesNoRoomIsRefused() =
+        task {
+            let root = folderOfBytes 1010
+            let parent = { Kind = "root"; LibraryPath = Some root; ItemId = None }
+            let catalog = { longRootCatalog with Libraries = [| root |] }
+            let file = liveItem (Guid.NewGuid()) ItemKind.File parent "a" (Guid.NewGuid())
+            let actor, _, provider = memoryActor (controlWith catalog 1L 1 1) (fun storage -> seedOccupant storage file)
+            use _provider = provider
+            let operation = Guid.NewGuid()
+            let create = LibraryChangeCommand.CreateDirectory(operation, $"create-no-room-{operation:N}", parent, "a")
+
+            let! result = actor.Submit create "user:test" authorization "corr-conflict-no-room"
             Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
         }
 
@@ -2109,7 +2248,10 @@ type LibraryActorTests() =
                 Action (fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
 
-                    Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName name operation 0)))
+                    Assert.That(
+                        receipt.Change.Value.Item.Namespace.Value.Name,
+                        Is.EqualTo(Grace.Shared.Validation.Library.conflictName "Library" name operation 0)
+                    ))
             )
         }
 

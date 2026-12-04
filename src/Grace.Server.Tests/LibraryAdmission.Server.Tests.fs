@@ -246,7 +246,7 @@ module LibraryAdmissionHttpTests =
                     Assert.That(copy.ChangeKind, Is.EqualTo ChangeKind.CreateFile)
                     Assert.That(copy.Item.ItemId, Is.Not.EqualTo original.ItemId)
                     Assert.That(copy.Item.Namespace.Value.Parent, Is.EqualTo root)
-                    Assert.That(copy.Item.Namespace.Value.Name, Is.EqualTo(Validation.Library.conflictName "notes.txt" request.OperationId 0))
+                    Assert.That(copy.Item.Namespace.Value.Name, Is.EqualTo(Validation.Library.conflictName "Shared" "notes.txt" request.OperationId 0))
                     Assert.That(copy.Conflict, Is.EqualTo(Some { OriginalItemId = original.ItemId; BaseContentVersionId = None; BaseContentRevision = None }))
                     Assert.That(resubmitted, Is.EqualTo different))
             )
@@ -415,7 +415,7 @@ module LibraryAdmissionHttpTests =
 
     /// #1143: when another item took a deleted file's name, an edit of the deleted file still brings it back, beside the
     /// other item under the conflict-copy name named by the edit's operation. Here that first name is taken too, so it
-    /// lands at the next attempt. A conflict-copy path over 1,024 bytes is rejected.
+    /// lands at the next attempt. Near the 1,024-byte path limit, the conflict-copy name is shortened to fit (#1126).
     [<Test>]
     let ``an edit of a deleted file whose name was taken comes back beside it`` () =
         task {
@@ -429,7 +429,7 @@ module LibraryAdmissionHttpTests =
             let! other = createFile repository catalog root "notes.txt" "other"
             let other = acceptedItem other
             let! request = updateContentRequest repository original original "restored"
-            let! taken = createDirectory repository catalog root (Validation.Library.conflictName "notes.txt" request.OperationId 0)
+            let! taken = createDirectory repository catalog root (Validation.Library.conflictName "Shared" "notes.txt" request.OperationId 0)
             acceptedItem taken |> ignore
 
             let! restored = submit repository request
@@ -443,7 +443,7 @@ module LibraryAdmissionHttpTests =
                     Assert.That(item.ItemId, Is.EqualTo original.ItemId)
                     Assert.That(item.Tombstone, Is.EqualTo(None: LibraryTombstoneDto option))
                     Assert.That(item.Namespace.Value.Parent, Is.EqualTo root)
-                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Validation.Library.conflictName "notes.txt" request.OperationId 1))
+                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Validation.Library.conflictName "Shared" "notes.txt" request.OperationId 1))
 
                     Assert.That(
                         restored.Change.Value.Conflict,
@@ -457,7 +457,8 @@ module LibraryAdmissionHttpTests =
             let! otherEdited = updateContent repository catalog other other "other, edited"
             Assert.That((acceptedItem otherEdited).ItemId, Is.EqualTo other.ItemId)
 
-            // The original name fits at 1,009 bytes; its conflict name doesn't.
+            // The original name fits at 1,009 bytes. Its conflict name keeps its suffix and extension, and its stem is
+            // shortened until the copy's path fits.
             let longRepository = Guid.NewGuid().ToString("D")
             let! longCatalog = libraryRepository longRepository longRoot
             let longName = String.replicate 121 "o" + ".txt"
@@ -467,8 +468,25 @@ module LibraryAdmissionHttpTests =
             acceptedItem longDeleted |> ignore
             let! longOther = createFile longRepository longCatalog (rootParent longRoot) longName "other"
             acceptedItem longOther |> ignore
-            let! tooLong = updateContent longRepository longCatalog longOriginal longOriginal "restored"
-            Assert.That(tooLong.ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
+            let! nearLimit = updateContent longRepository longCatalog longOriginal longOriginal "restored"
+            Assert.That(nearLimit.Outcome, Is.EqualTo OutcomeKind.ConflictCopy, $"Got {nearLimit.Outcome} {nearLimit.ReasonCode}.")
+            let placed = nearLimit.Change.Value.Item.Namespace.Value.Name
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(Encoding.UTF8.GetByteCount(longRoot + "/" + placed), Is.LessThanOrEqualTo Validation.Library.MaximumPathBytes)
+                    Assert.That(placed, Is.EqualTo(Validation.Library.conflictName longRoot longName nearLimit.OperationId 0))
+                    Assert.That(placed, Does.StartWith "ooo")
+
+                    Assert.That(
+                        placed,
+                        Does.EndWith(
+                            $".conflict-{nearLimit.OperationId:N}"
+                                .Substring(0, 19)
+                            + ".txt"
+                        )
+                    ))
+            )
         }
 
     /// #1144: an edit of a deleted file whose folder was deleted too brings the folder back as the same item, then the
