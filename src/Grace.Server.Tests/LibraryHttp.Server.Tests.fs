@@ -150,7 +150,6 @@ module LibraryHttp =
 module LibraryContentReuseServerTests =
     open System.Diagnostics
     open System.Net.Http
-    open System.Net.Sockets
     open System.Text.Json
     open System.Threading
     open System.Threading.Tasks
@@ -158,6 +157,9 @@ module LibraryContentReuseServerTests =
     open Grace.Types.RepositoryContentCounter
     open Microsoft.AspNetCore.Builder
     open Microsoft.AspNetCore.Hosting
+    open Microsoft.AspNetCore.Hosting.Server
+    open Microsoft.AspNetCore.Hosting.Server.Features
+    open Microsoft.Extensions.DependencyInjection
 
     /// Builds bytes larger than the largest Rabin chunk (128 KiB), so the CLI's layout always has more blocks than the
     /// one block an HTTP client sends.
@@ -384,15 +386,12 @@ module LibraryContentReuseServerTests =
     /// tests authenticate their copies.
     type private PrincipalProxy(serverBaseAddress: string, principalId: string) =
         let client = new HttpClient()
-
-        let port =
-            use probe = new TcpListener(IPAddress.Loopback, 0)
-            probe.Start()
-            (probe.LocalEndpoint :?> IPEndPoint).Port
-
-        let prefix = $"http://127.0.0.1:{port}"
         let builder = WebApplication.CreateBuilder()
-        do builder.WebHost.UseUrls(prefix) |> ignore
+        // Kestrel binds loopback port 0 itself, so no other process can take the port between choosing and binding it.
+        do
+            builder.WebHost.UseUrls("http://127.0.0.1:0")
+            |> ignore
+
         let app = builder.Build()
 
         /// Forwards one request with its body and headers, replacing only the caller identity.
@@ -449,8 +448,18 @@ module LibraryContentReuseServerTests =
             app.Run(Microsoft.AspNetCore.Http.RequestDelegate(fun context -> forwardAsync context :> Task))
             app.StartAsync().GetAwaiter().GetResult()
 
+        /// The address Kestrel actually bound, read once it has started.
+        let boundAddress =
+            app
+                .Services
+                .GetRequiredService<IServer>()
+                .Features
+                .Get<IServerAddressesFeature>()
+                .Addresses
+            |> Seq.exactlyOne
+
         /// The address a CLI copy uses as its server.
-        member _.BaseAddress = prefix
+        member _.BaseAddress = boundAddress
 
         interface IDisposable with
             member _.Dispose() =
