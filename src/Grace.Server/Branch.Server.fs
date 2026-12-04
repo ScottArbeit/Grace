@@ -908,7 +908,7 @@ module Branch =
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<BranchCommand>)
-        (postSuccess: unit -> Task<Result<unit, GraceError>>)
+        (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         (onFailure: unit -> unit)
         =
         task {
@@ -951,7 +951,9 @@ module Branch =
 
                             match! postSuccess () with
                             | Ok () -> return! context |> result200Ok graceReturnValue
-                            | Error graceError ->
+                            | Error failure ->
+                                let graceError = failure.GraceError
+
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -962,7 +964,9 @@ module Branch =
                                     .enhance ("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return! context |> result500ServerError graceError
+                                return!
+                                    context
+                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             onFailure ()
 
