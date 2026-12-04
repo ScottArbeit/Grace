@@ -26,7 +26,7 @@ module Auth =
 
     /// Determines whether testing.
     let private isTesting () =
-        match Environment.GetEnvironmentVariable("GRACE_TESTING") with
+        match Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTesting) with
         | null -> false
         | value ->
             value.Equals("1", StringComparison.OrdinalIgnoreCase)

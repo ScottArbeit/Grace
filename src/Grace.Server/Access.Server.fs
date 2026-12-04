@@ -28,7 +28,7 @@ module Access =
             | Some _ -> handler next context
             | None -> RequestErrors.UNAUTHORIZED "Grace" "Access" "Authentication required." next context
 
-    let private includeReason = Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+    let private includeReason = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
 
     /// Implements forbidden result for the server request pipeline.
     let private forbiddenResult (context: HttpContext) (reason: string) =

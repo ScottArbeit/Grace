@@ -45,7 +45,7 @@ module RepositoryContentCounter =
         $"{repositoryId:N}|{storagePoolId}|{manifestAddress}"
 
     /// Keys a repository's storage meter by the first segment of every counter key, so the meter shares their partition.
-    let storageMeterPrimaryKey (repositoryId: RepositoryId) = $"{repositoryId:N}"
+    let storageMeterPrimaryKey (repositoryId: RepositoryId) = Extensions.ActorProxy.RepositoryStorageMeter.GetPrimaryKey repositoryId
 
     /// Builds the stable identity for one exact positive logical count replacement.
     let repairOperationId (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) expectedRevision rebuiltCount =

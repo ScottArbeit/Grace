@@ -157,12 +157,13 @@ module Cache =
         >=> json { Code = "CachePermitRedemptionFailed"; Detail = detail }
 
     /// Returns true only for the explicit Grace integration-test process mode.
-    let private isGraceTestingEnabled () = String.Equals(Environment.GetEnvironmentVariable("GRACE_TESTING"), "1", StringComparison.Ordinal)
+    let private isGraceTestingEnabled () =
+        String.Equals(Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting), "1", StringComparison.Ordinal)
 
     /// Pauses only a selected GRACE_TESTING redemption after descriptor preparation and before final access revalidation.
     let private enterPostDescriptorTestGate (context: HttpContext) =
         task {
-            match Environment.GetEnvironmentVariable("GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"),
+            match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestDescriptionClearPreAppendPort),
                   context.Request.Headers.TryGetValue("X-Grace-Test-Cache-Redemption-Gate-Port")
                 with
             | configuredPort, (true, requestedPort) when

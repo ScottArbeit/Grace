@@ -2932,7 +2932,8 @@ module LibrarySynchronizationWindowsServerTests =
                 (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
                     .Value
 
-            let original = (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId).[0]
+            let originalItems = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+            let original = originalItems[0]
             File.WriteAllText(pathA, "remote accepted source")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             proxy.AfterNextContentRead(fun () -> File.WriteAllText(pathB, "save after remote preparation"))

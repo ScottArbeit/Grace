@@ -210,7 +210,7 @@ module StorageUsage =
     let private readManifestBytes (context: HttpContext) (scope: UsageScope) (token: CancellationToken) =
         let correlationId = Grace.Server.Services.getCorrelationId context
 
-        let meter = ApplicationContext.grainFactory.GetGrain<IRepositoryStorageMeterActor>(RepositoryStorageMeter.primaryKey scope.RepositoryId)
+        let meter = RepositoryStorageMeter.CreateActorProxy scope.RepositoryId correlationId
 
         (meter.ReadRetainedManifestBytes correlationId)
             .WaitAsync(token)

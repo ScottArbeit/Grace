@@ -538,7 +538,7 @@ module WorkItem =
 
     /// Determines whether grace testing enabled.
     let private isGraceTestingEnabled () =
-        match Environment.GetEnvironmentVariable("GRACE_TESTING") with
+        match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) with
         | null -> false
         | value ->
             value.Equals("1", StringComparison.OrdinalIgnoreCase)
@@ -551,7 +551,7 @@ module WorkItem =
     /// Reads the private ephemeral loopback port only when the hosted-race request explicitly selects it.
     let private tryGetDescriptionClearPreAppendTestGatePort (context: HttpContext) =
         if isGraceTestingEnabled () then
-            match Environment.GetEnvironmentVariable("GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"),
+            match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestDescriptionClearPreAppendPort),
                   context.Request.Headers.TryGetValue("X-Grace-Test-Description-Clear-Gate-Port")
                 with
             | configuredPort, (true, requestedPort) when
@@ -897,15 +897,12 @@ module WorkItem =
     /// Adds summary content (and optional prompt content) to a work item using the canonical add-summary request mode.
     let AddSummary: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
-            async {
+            task {
                 use activity = activitySource.StartActivity("AddSummary", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
-                let! parameters =
-                    context
-                    |> parse<AddSummaryParameters>
-                    |> Async.AwaitTask
+                let! parameters = context |> parse<AddSummaryParameters>
 
                 let parameterDictionary = getParametersAsDictionary parameters
 
@@ -934,26 +931,20 @@ module WorkItem =
                             GraceError.Create validationError correlationId
                             |> withContext
                         )
-                        |> Async.AwaitTask
                 | Ok _ ->
-                    let! workItemIdResult =
-                        resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId
-                        |> Async.AwaitTask
+                    let! workItemIdResult = resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId
 
                     match workItemIdResult with
                     | Error graceError ->
                         return!
                             context
                             |> result400BadRequest (graceError |> withContext)
-                            |> Async.AwaitTask
                     | Ok workItemId ->
                         let requestMetadata = createMetadata context
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                         let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
-                        let! repositoryDto =
-                            repositoryActorProxy.Get correlationId
-                            |> Async.AwaitTask
+                        let! repositoryDto = repositoryActorProxy.Get correlationId
 
                         let summaryArtifactMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "summary-artifact")
 
@@ -968,25 +959,21 @@ module WorkItem =
                                 ArtifactType.AgentSummary
                                 parameters.SummaryMimeType
                                 parameters.SummaryContent
-                            |> Async.AwaitTask
 
                         match summaryArtifactResult with
                         | Error graceError ->
                             return!
                                 context
                                 |> result400BadRequest (graceError |> withContext)
-                                |> Async.AwaitTask
                         | Ok summaryArtifactId ->
                             let! summaryLinkResult =
                                 handleWorkItemCommandAllowReplay workItemActorProxy (WorkItemCommand.LinkArtifact summaryArtifactId) summaryLinkMetadata
-                                |> Async.AwaitTask
 
                             match summaryLinkResult with
                             | Error graceError ->
                                 return!
                                     context
                                     |> result400BadRequest (graceError |> withContext)
-                                    |> Async.AwaitTask
                             | Ok _ ->
                                 let hasPromptContent =
                                     not
@@ -994,7 +981,7 @@ module WorkItem =
 
                                 let! promptArtifactResult =
                                     if hasPromptContent then
-                                        async {
+                                        task {
                                             let promptArtifactMetadata =
                                                 withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "prompt-artifact")
 
@@ -1009,7 +996,6 @@ module WorkItem =
                                                     ArtifactType.Prompt
                                                     parameters.PromptMimeType
                                                     parameters.PromptContent
-                                                |> Async.AwaitTask
 
                                             match createdPromptArtifactResult with
                                             | Error graceError -> return Error graceError
@@ -1019,23 +1005,19 @@ module WorkItem =
                                                         workItemActorProxy
                                                         (WorkItemCommand.LinkArtifact promptArtifactId)
                                                         promptLinkMetadata
-                                                    |> Async.AwaitTask
 
                                                 match promptLinkResult with
                                                 | Error graceError -> return Error graceError
                                                 | Ok _ -> return Ok(Some promptArtifactId)
                                         }
-                                        |> Async.StartAsTask
-                                        |> Async.AwaitTask
                                     else
-                                        async { return Ok None }
+                                        Task.FromResult(Ok None)
 
                                 match promptArtifactResult with
                                 | Error graceError ->
                                     return!
                                         context
                                         |> result400BadRequest (graceError |> withContext)
-                                        |> Async.AwaitTask
                                 | Ok promptArtifactId ->
                                     let promotionSetIdOption = tryParseNonEmptyGuid parameters.PromotionSetId
 
@@ -1049,15 +1031,13 @@ module WorkItem =
                                                 workItemActorProxy
                                                 (WorkItemCommand.LinkPromotionSet promotionSetId)
                                                 promotionSetLinkMetadata
-                                            |> Async.AwaitTask
-                                        | None -> async { return Ok() }
+                                        | None -> Task.FromResult(Ok())
 
                                     match promotionSetLinkResult with
                                     | Error graceError ->
                                         return!
                                             context
                                             |> result400BadRequest (graceError |> withContext)
-                                            |> Async.AwaitTask
                                     | Ok _ ->
                                         let response =
                                             AddSummaryResult(
@@ -1083,12 +1063,8 @@ module WorkItem =
                                                 .enhance("Command", "AddSummary")
                                                 .enhance ("Path", context.Request.Path.Value)
 
-                                        return!
-                                            context
-                                            |> result200Ok graceReturnValue
-                                            |> Async.AwaitTask
+                                        return! context |> result200Ok graceReturnValue
             }
-            |> Async.StartAsTask
 
     /// Creates a new work item.
     let Create: HttpHandler =

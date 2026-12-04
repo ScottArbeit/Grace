@@ -321,7 +321,8 @@ type DedupeIndexServerTests() =
         let manifest = manifestFor block
         let metadata = metadataFor 1 8L block
         let records = DedupeIndex.recordsAfterFinalize (sourceFor (finalizedSession manifest) manifest block metadata)
-        let expectedProtectedAddress = protectedChunkAddress storagePoolId (decodedChunkAddresses block).[0]
+        let chunkAddresses = decodedChunkAddresses block
+        let expectedProtectedAddress = protectedChunkAddress storagePoolId chunkAddresses[0]
 
         Assert.That(records, Is.Not.Empty)
         Assert.That(records[0].ProtectedChunkAddresses[0], Is.EqualTo(expectedProtectedAddress))

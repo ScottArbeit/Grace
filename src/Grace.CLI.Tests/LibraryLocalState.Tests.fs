@@ -720,11 +720,8 @@ module LibraryLocalStateTests =
 
             Assert.That((readItems db state.RepositoryId).Length, Is.Zero)
 
-            Assert.That(
-                (readOperations db state.RepositoryId).[0]
-                    .Terminal,
-                Is.False
-            )
+            let operationsBefore = readOperations db state.RepositoryId
+            Assert.That(operationsBefore[0].Terminal, Is.False)
 
             complete db state pending
 
@@ -735,18 +732,11 @@ module LibraryLocalStateTests =
                 Is.EqualTo("opaque-after")
             )
 
-            Assert.That(
-                (readItems db state.RepositoryId).[0]
-                    .ContentRevision
-                    .Value,
-                Is.EqualTo("opaque-after")
-            )
+            let itemsAfter = readItems db state.RepositoryId
+            Assert.That(itemsAfter[0].ContentRevision.Value, Is.EqualTo("opaque-after"))
 
-            Assert.That(
-                (readOperations db state.RepositoryId).[0]
-                    .Terminal,
-                Is.True
-            )
+            let operationsAfter = readOperations db state.RepositoryId
+            Assert.That(operationsAfter[0].Terminal, Is.True)
 
             throws<InvalidOperationException> (fun () -> complete db state pending)
             |> ignore

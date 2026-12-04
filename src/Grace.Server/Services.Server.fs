@@ -3,6 +3,7 @@ namespace Grace.Server
 open Giraffe
 open Grace.Actors
 open Grace.Actors.Constants
+open Grace.Actors.Extensions
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
@@ -165,7 +166,7 @@ module Services =
             if Seq.isEmpty relativePaths then
                 return None
             else
-                let actor = grainFactory.GetGrain<IRepositoryLibraryActor>(repositoryId)
+                let actor = ActorProxy.RepositoryLibrary.CreateActorProxy repositoryId correlationId
                 let! catalog = actor.GetCatalog correlationId
                 return Grace.Shared.Validation.Library.tryFindOwnedPath catalog relativePaths
         }
