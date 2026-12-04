@@ -247,18 +247,15 @@ jobs:
         run: sleep 300
 
   # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main queues for hosted
-  # validation. Checking here, before queueing, keeps an older run whose fast lane finished late from replacing a newer
-  # candidate that is already waiting for the slot. This check and the queueing are not atomic: if GitHub delays this
-  # run's hosted job until after a newer candidate is waiting, it replaces that candidate and then finds itself stale
-  # in the slot, so the newer commit's own run gets no hosted validation. A later push validates its own commit; a
-  # nightly or manual run validates the newer commit only if it is still the tip and that run passes these gates. There
-  # is no time-bounded recovery guarantee.
+  # validation. A run that is already stale stops here instead of taking a place in the queue. This check and the
+  # queueing are not atomic, so a run that goes stale while it waits is caught by the second check inside hosted.
   hosted-candidate:
     needs: [fast, windows-cli, quiet-period]
     if: >-
       ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
       needs.fast.result == 'success' && needs.windows-cli.result == 'success' &&
-      (needs.quiet-period.result == 'success' || (github.event_name != 'push' && needs.quiet-period.result == 'skipped')) }}
+      (needs.quiet-period.result == 'success' ||
+      (github.event_name != 'push' && needs.quiet-period.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -276,10 +273,13 @@ jobs:
         run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
 
   # Main only: the Full profile against one exact commit at a time. A newer candidate waits for the running one to
-  # finish its tests and Azure teardown; GitHub keeps one pending candidate and cancels an older pending one. Once this
-  # job holds the slot it checks the tip again, just before the step that creates Azure resources, and skips that step
-  # if main has moved on; the job then succeeds with a summary saying no hosted validation ran, and the report job
-  # below is skipped. Only that report's pass line, which names the commit, shows hosted tests ran. A push after that check doesn't stop this run, which still reports only its own commit.
+  # finish its tests and Azure teardown, which is never cancelled. With queue: max, GitHub keeps up to 100 candidates
+  # waiting and no later arrival replaces one; they generally start in the order they began waiting, though GitHub
+  # doesn't guarantee it, and an arrival beyond 100 is cancelled. Once this job holds the slot it checks the tip again,
+  # just before the step that creates Azure resources, and skips that step if main has moved on; the job then succeeds
+  # with a summary saying no hosted validation ran, and the report job below is skipped. Only that report's pass line,
+  # which names the commit, shows hosted tests ran. A push after that check doesn't stop this run, which still reports
+  # only its own commit.
   hosted:
     name: Hosted slot
     needs: hosted-candidate
@@ -289,6 +289,7 @@ jobs:
     concurrency:
       group: main-hosted
       cancel-in-progress: false
+      queue: max
     env:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
@@ -318,8 +319,9 @@ jobs:
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
 
   # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed, fails
-  # when the hosted job failed, and is skipped when no hosted validation ran (stale, replaced while waiting, or timed
-  # out). A failure may come from any commit merged since the last green hosted run; bisect across that burst.
+  # when the hosted job failed, and is skipped when no hosted validation ran (stale, cancelled because the queue was
+  # full, or timed out). A failure may come from any commit merged since the last green hosted run, because a burst of
+  # merges is validated only at its tip; bisect across that burst.
   hosted-validated:
     name: Hosted validation report
     needs: hosted
