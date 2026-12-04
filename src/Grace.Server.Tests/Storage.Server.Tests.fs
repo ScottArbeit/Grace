@@ -4195,27 +4195,67 @@ module LibraryRestartScenarios =
                     | Error error -> Assert.Fail($"The normal counter add failed: {error.Error}")
                     | Ok _ -> ()
 
+                    // The interrupted submit's zero crossing hinted the storage meter, whose sweep releases that change from
+                    // the counter on its own schedule. A storage read drains every pending change first, so the counter and
+                    // meter snapshots captured below cannot move before the restart, and the meter shows recovery counts nothing again.
+                    do!
+                        AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                            task {
+                                let meter = client.GetGrain<IRepositoryStorageMeterActor>(RepositoryStorageMeter.primaryKey (Guid.Parse repositoryId))
+                                let! _ = meter.ReadRetainedManifestBytes(generateCorrelationId ())
+                                return ()
+                            })
+
                     let timeoutAt = DateTime.UtcNow.AddSeconds(30.0)
                     let mutable interveningCounter = None
+                    let mutable settledMeter = None
+                    let mutable repositoryCounters = Array.empty<RepositoryContentCounterDto>
 
-                    while interveningCounter.IsNone
+                    while (interveningCounter.IsNone || settledMeter.IsNone)
                           && DateTime.UtcNow < timeoutAt do
                         let! counters = LibraryActorSnapshots.read<RepositoryContentCounterDto> state "RepoContentCounter"
+                        let! meters = LibraryActorSnapshots.read<Grace.Types.Usage.RepositoryStorageMeterDto> state "RepoStorageMeter"
+
+                        let currentCounters =
+                            counters
+                            |> Array.filter (fun counter -> counter.RepositoryId = Guid.Parse repositoryId)
+
+                        repositoryCounters <- currentCounters
 
                         interveningCounter <-
-                            counters
+                            currentCounters
                             |> Array.tryFind (fun counter ->
-                                counter.RepositoryId = Guid.Parse repositoryId
-                                && counter.StoragePoolId = manifestY.StoragePoolId
+                                counter.StoragePoolId = manifestY.StoragePoolId
                                 && counter.ManifestAddress = manifestY.ManifestAddress
                                 && counter.Count = 2L
-                                && counter.Revision > capturedCounter.Revision)
+                                && counter.Revision > capturedCounter.Revision
+                                && counter.PendingMeterChanges.IsEmpty)
 
-                        if interveningCounter.IsNone then do! System.Threading.Tasks.Task.Delay 25
+                        // A release whose meter write failed is finished by the meter's retry timer; wait for that too.
+                        settledMeter <-
+                            meters
+                            |> Array.tryFind (fun meter ->
+                                meter.RepositoryId = Guid.Parse repositoryId
+                                && meter.AppliedChanges.IsEmpty
+                                && currentCounters
+                                   |> Array.forall (fun counter -> counter.PendingMeterChanges.IsEmpty))
+
+                        if interveningCounter.IsNone || settledMeter.IsNone then
+                            do! System.Threading.Tasks.Task.Delay 25
 
                     let interveningCounter =
                         interveningCounter
-                        |> Option.defaultWith (fun () -> invalidOp "The normal Reference add did not advance the Library manifest counter.")
+                        |> Option.defaultWith (fun () ->
+                            invalidOp "The normal Reference add did not advance the Library manifest counter, or the storage meter did not release its change.")
+
+                    let settledMeter =
+                        settledMeter
+                        |> Option.defaultWith (fun () -> invalidOp "The storage meter did not settle every pending change for the Library repository.")
+
+                    let retainedLogicalSize =
+                        repositoryCounters
+                        |> Array.filter (fun counter -> counter.Count > 0L)
+                        |> Array.sumBy (fun counter -> counter.LogicalSize)
 
                     let! interveningWorkflows = LibraryActorSnapshots.read<ManifestContributionWorkflowDto> state "ManifestContributionWorkflow"
 
@@ -4239,6 +4279,7 @@ module LibraryRestartScenarios =
                             Assert.That(interveningCounter.PendingTrackedAdd, Is.EqualTo(None))
                             Assert.That(interveningCounter.LastCompletedChange.Value.OperationId, Is.EqualTo(interveningOperationId))
                             Assert.That(interveningCounter.LastCompletedChange.Value.Operation, Is.EqualTo(RepositoryContentCounterChangeOperation.Added))
+                            Assert.That(settledMeter.RetainedManifestBytes, Is.EqualTo(retainedLogicalSize))
                             Assert.That(interveningWorkflow, Is.EqualTo(capturedWorkflow))
 
                             match interveningControl.Pending with
@@ -4260,6 +4301,12 @@ module LibraryRestartScenarios =
 
                             let! recoveredReceipts =
                                 LibraryActorSnapshots.readFrom<LibraryReceiptDocument> state "grace-library-receipts" "Grace.Library.Receipt.v2"
+
+                            let! recoveredMeters = LibraryActorSnapshots.read<Grace.Types.Usage.RepositoryStorageMeterDto> state "RepoStorageMeter"
+
+                            let recoveredMeter =
+                                recoveredMeters
+                                |> Array.find (fun meter -> meter.RepositoryId = Guid.Parse repositoryId)
 
                             let recoveredCounter =
                                 recoveredCounters
@@ -4288,6 +4335,7 @@ module LibraryRestartScenarios =
                                     Assert.That(updateYReceipt.Outcome, Is.EqualTo(OutcomeKind.Accepted))
                                     Assert.That(updateYReplay, Is.EqualTo(updateYReceipt))
                                     Assert.That(recoveredCounter, Is.EqualTo(interveningCounter))
+                                    Assert.That(recoveredMeter, Is.EqualTo(settledMeter))
                                     Assert.That(recoveredWorkflow, Is.EqualTo(interveningWorkflow))
                                     Assert.That(recoveredControl.Pending, Is.EqualTo(None))
                                     Assert.That(recoveredReceipt, Is.EqualTo(capturedReceipt)))
