@@ -369,6 +369,14 @@ type RepositoryContractTests() =
         let referenceLink = Regex(@"^\s*\[[^\]]+\]:\s*<?(?<target>[^\s<>]+)", RegexOptions.Multiline)
         let quotedGuide = Regex(@"[""'](?<target>[^""'\s]*AGENTS\.md(?:[?#][^""'\s]*)?)[""']", RegexOptions.IgnoreCase)
 
+        let destinationText =
+            if Path
+                .GetExtension(documentPath)
+                   .Equals(".toml", StringComparison.OrdinalIgnoreCase) then
+                text
+            else
+                Regex.Replace(text, @"(?m)^[ \t]*(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)+", "")
+
         let patterns =
             if Path
                 .GetExtension(documentPath)
@@ -390,7 +398,9 @@ type RepositoryContractTests() =
                         yield candidate.Value
 
                 for pattern in patterns do
-                    for candidate in pattern.Matches(text) |> Seq.cast<Match> do
+                    for candidate in
+                        pattern.Matches(destinationText)
+                        |> Seq.cast<Match> do
                         yield candidate.Groups["target"].Value
             }
 
@@ -638,6 +648,12 @@ type RepositoryContractTests() =
     [<TestCase("src/Grace.Server/README.md", "[Remote](https://example.org/AGENTS.md \"AGENTS.md\")", false)>]
     [<TestCase("README.md", "The implementation is under src/.\n\n[Root instructions](./AGENTS.md)", false)>]
     [<TestCase("src/Grace.Server/README.md", "[Remote](https://example.org/guide \"./AGENTS.md\")", false)>]
+    [<TestCase("src/Grace.Server/README.md", "> [Guide][old]\n>\n> [old]: ./AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "> [Guide][old]\n>\n> [old]:\n>   AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", ">> [Guide][old]\n>>\n>> [old]: ./AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n- [old]: ./AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n1. [old]: ./AGENTS.md", true)>]
+    [<TestCase("README.md", "> [Guide][old]\n>\n> [old]: ./AGENTS.md", false)>]
     member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
         Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
 
