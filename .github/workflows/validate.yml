@@ -234,30 +234,29 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-  # Main pushes only: a burst of merges hosts only its last commit. Each push waits here, and a newer push cancels only
-  # this wait, which creates no Azure resources. Nightly runs, manual runs, and re-runs skip it, so re-running an old
-  # run can't cancel the newest push's wait.
+  # Main pushes only: a burst of merges hosts only its last commit. Each push waits here for five minutes, creating no
+  # Azure resources, and hosted-candidate then drops it if a newer push has landed. The waits share no cancelling
+  # group: GitHub cancels by the order jobs reach a group, not push order, so a late older wait could cancel the newest
+  # one. Nightly and manual runs skip it.
   quiet-period:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    concurrency:
-      group: validate-main-quiet-period
-      cancel-in-progress: true
     steps:
       - name: Wait five minutes for a newer push to main
         run: sleep 300
 
   # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main queues for hosted
   # validation. Checking here, before queueing, keeps an older run whose fast lane finished late from replacing a newer
-  # candidate that is already waiting for the slot.
+  # candidate that is already waiting for the slot. This check and the queueing are not atomic: if GitHub delays this
+  # run's hosted job until after a newer candidate is waiting, it replaces that candidate and then finds itself stale
+  # in the slot. The newer commit is then hosted by the next push or the nightly run.
   hosted-candidate:
     needs: [fast, windows-cli, quiet-period]
     if: >-
       ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
       needs.fast.result == 'success' && needs.windows-cli.result == 'success' &&
-      (needs.quiet-period.result == 'success' ||
-      ((github.event_name != 'push' || github.run_attempt > 1) && needs.quiet-period.result == 'skipped')) }}
+      (needs.quiet-period.result == 'success' || (github.event_name != 'push' && needs.quiet-period.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -277,9 +276,10 @@ jobs:
   # Main only: the Full profile against one exact commit at a time. A newer candidate waits for the running one to
   # finish its tests and Azure teardown; GitHub keeps one pending candidate and cancels an older pending one. Once this
   # job holds the slot it checks the tip again, just before the step that creates Azure resources, and skips that step
-  # if main has moved on; the job then succeeds with a summary saying no hosted validation ran, and hosted-validated
-  # below is skipped. A push after that check doesn't stop this run, which still reports only its own commit.
+  # if main has moved on; the job then succeeds with a summary saying no hosted validation ran, and the report job
+  # below is skipped. Only that report's pass line, which names the commit, shows hosted tests ran. A push after that check doesn't stop this run, which still reports only its own commit.
   hosted:
+    name: Hosted slot
     needs: hosted-candidate
     if: needs.hosted-candidate.outputs.current == 'true'
     runs-on: ubuntu-latest
@@ -319,6 +319,7 @@ jobs:
   # when the hosted job failed, and is skipped when no hosted validation ran (stale, replaced while waiting, or timed
   # out). A failure may come from any commit merged since the last green hosted run; bisect across that burst.
   hosted-validated:
+    name: Hosted validation report
     needs: hosted
     if: >-
       ${{ !cancelled() && (needs.hosted.result == 'failure' ||
