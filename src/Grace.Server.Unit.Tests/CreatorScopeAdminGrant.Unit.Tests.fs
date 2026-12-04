@@ -31,7 +31,7 @@ type CreatorScopeAdminGrantUnit() =
 
             /// Builds check Admin test data for the server unit creator Scope Admin Grant scenarios in this file.
             let checkAdmin principals effectiveClaims operation resource =
-                Task.FromResult(checkPermission roleCatalog assignments [] principals effectiveClaims operation resource)
+                Task.FromResult(Decided(checkPermission roleCatalog assignments [] principals effectiveClaims operation resource))
 
             /// Builds grant Creator Admin test data for the server unit creator Scope Admin Grant scenarios in this file.
             let grantCreatorAdmin (grant: RoleAssignment) =
@@ -192,7 +192,7 @@ type CreatorScopeAdminGrantUnit() =
             let ownerId = Guid.NewGuid()
             let creator = userPrincipal "creator-user"
             let scope = Scope.Owner ownerId
-            let checkAdmin _ _ _ _ = Task.FromResult(Denied "missing admin")
+            let checkAdmin _ _ _ _ = Task.FromResult(Decided(Denied "missing admin"))
             let grantCreatorAdmin _ = Task.FromResult(Error(GraceError.Create "grant failed" "test-correlation"))
 
             let! result =
@@ -217,7 +217,7 @@ type CreatorScopeAdminGrantUnit() =
             let ownerId = Guid.NewGuid()
             let creator = userPrincipal "creator-user"
             let scope = Scope.Owner ownerId
-            let checkAdmin _ _ _ _ = Task.FromResult(Denied "missing admin")
+            let checkAdmin _ _ _ _ = Task.FromResult(Decided(Denied "missing admin"))
             let grantCreatorAdmin _ = Task.FromResult(Ok(GraceReturnValue.Create [] "test-correlation"))
 
             let! result =
@@ -241,7 +241,7 @@ type CreatorScopeAdminGrantUnit() =
         task {
             let ownerId = Guid.NewGuid()
             let scope = Scope.Owner ownerId
-            let checkAdmin _ _ _ _ = Task.FromResult(Denied "missing admin")
+            let checkAdmin _ _ _ _ = Task.FromResult(Decided(Denied "missing admin"))
             let grantCreatorAdmin _ = Task.FromResult(Ok(GraceReturnValue.Create [] "test-correlation"))
 
             let! result = CreatorScopeAdminGrant.ensureCreatorAdminCore "test-correlation" None [] Set.empty scope checkAdmin grantCreatorAdmin
@@ -249,4 +249,66 @@ type CreatorScopeAdminGrantUnit() =
             match result with
             | Error error -> Assert.That(error.Error, Does.Contain("no mapped Grace user id"))
             | Ok value -> Assert.Fail($"Expected missing user failure but got {value}.")
+        }
+
+    /// When the first admin check cannot run, the creator still gets the direct grant, and the proof decides the outcome.
+    [<Test>]
+    member _.UnavailableFirstCheckStillGrantsAndProves() =
+        task {
+            let scope = Scope.Owner(Guid.NewGuid())
+            let creator = userPrincipal "creator-user"
+            let mutable calls = 0
+
+            let checkAdmin _ _ _ _ =
+                calls <- calls + 1
+
+                if calls = 1 then
+                    Task.FromResult(CouldNotEvaluate(TimeoutException "assignment lookup timed out"))
+                else
+                    Task.FromResult(Decided(Allowed "granted"))
+
+            let grants = ResizeArray<RoleAssignment>()
+
+            let grantCreatorAdmin (grant: RoleAssignment) =
+                grants.Add grant
+                Task.FromResult(Ok(GraceReturnValue.Create [ grant ] "test-correlation"))
+
+            let! result =
+                CreatorScopeAdminGrant.ensureCreatorAdminCore
+                    "test-correlation"
+                    (Some creator.PrincipalId)
+                    [ creator ]
+                    Set.empty
+                    scope
+                    checkAdmin
+                    grantCreatorAdmin
+
+            assertOk CreatorScopeAdminGrant.DirectGrantPersisted result
+            assertSingleGrant creator scope "OwnerAdmin" (Seq.toList grants)
+        }
+
+    /// A grant whose proof cannot run is not reported as success, and the error carries no exception text.
+    [<Test>]
+    member _.UnavailableProofPreventsSuccess() =
+        task {
+            let scope = Scope.Owner(Guid.NewGuid())
+            let creator = userPrincipal "creator-user"
+            let checkAdmin _ _ _ _ = Task.FromResult(CouldNotEvaluate(TimeoutException "private lookup detail"))
+            let grantCreatorAdmin (grant: RoleAssignment) = Task.FromResult(Ok(GraceReturnValue.Create [ grant ] "test-correlation"))
+
+            let! result =
+                CreatorScopeAdminGrant.ensureCreatorAdminCore
+                    "test-correlation"
+                    (Some creator.PrincipalId)
+                    [ creator ]
+                    Set.empty
+                    scope
+                    checkAdmin
+                    grantCreatorAdmin
+
+            match result with
+            | Error error ->
+                Assert.That(error.Error, Does.Contain("permission could not be checked"))
+                Assert.That(error.Error, Does.Not.Contain("private lookup detail"))
+            | Ok value -> Assert.Fail($"Expected an unconfirmed grant failure but got {value}.")
         }

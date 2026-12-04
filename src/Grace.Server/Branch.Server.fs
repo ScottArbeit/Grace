@@ -508,7 +508,14 @@ module Branch =
             return! directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
         }
 
-    /// Checks authorization needed for can read reference branch server behavior.
+    /// Why an annotation request failed: a request the caller must fix (400), or a branch-read check on a reference in
+    /// its history that could not run (a retryable 503). A history never comes back shortened because a check failed.
+    type internal AnnotationFailure =
+        | InvalidAnnotationRequest of GraceError
+        | AnnotationPermissionUnavailable of resource: Resource * error: exn
+
+    /// Checks BranchRead on the branch that owns one reference in an annotation history. `Error` means the check could
+    /// not run; the caller fails the request rather than treating the reference as unreadable.
     let private canReadReferenceBranch (context: HttpContext) (referenceDto: Reference.ReferenceDto) =
         task {
             let principals = PrincipalMapper.getPrincipals context.User
@@ -518,8 +525,9 @@ module Branch =
             let resource = Resource.Branch(referenceDto.OwnerId, referenceDto.OrganizationId, referenceDto.RepositoryId, referenceDto.BranchId)
 
             match! evaluator.CheckAsync(principals, claims, Operation.BranchRead, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
+            | Decided (Allowed _) -> return Ok true
+            | Decided (Denied _) -> return Ok false
+            | CouldNotEvaluate ex -> return Error(AnnotationPermissionUnavailable(resource, ex))
         }
 
     /// Gets try get based on reference id data needed by the server flow.
@@ -632,7 +640,7 @@ module Branch =
             let effectiveHistoryByReferenceId = Dictionary<ReferenceId, EffectiveHistoryDocument>()
             let mutable retainedBytes = 0L
             let mutable currentReferenceId = Some targetReferenceId
-            let mutable error: GraceError option = None
+            let mutable error: AnnotationFailure option = None
             let mutable boundaryReached = false
             let visited = HashSet<ReferenceId>()
 
@@ -650,9 +658,11 @@ module Branch =
                         | true, referenceId -> referenceId
                         | false, _ -> None
 
-                    let! isAuthorized = canReadReferenceBranch context referenceDto
+                    let! readCheck = canReadReferenceBranch context referenceDto
 
-                    if isAuthorized then
+                    match readCheck with
+                    | Error failure -> error <- Some failure
+                    | Ok true ->
                         match! materializeAnnotationDocument context repositoryDto path referenceDto with
                         | materializationResult ->
                             match effectiveHistoryFromMaterializationResult path targetReferenceId referenceDto basedOnReferenceId materializationResult with
@@ -672,8 +682,8 @@ module Branch =
                                                                                                    (Some boundaryKind)
 
                                     boundaryReached <- true
-                            | Error materializationError -> error <- Some materializationError
-                    else
+                            | Error materializationError -> error <- Some(InvalidAnnotationRequest materializationError)
+                    | Ok false ->
                         effectiveHistoryByReferenceId[referenceDto.ReferenceId] <- effectiveHistoryDocument
                                                                                        (emptyAnnotationDocument path referenceDto)
                                                                                        basedOnReferenceId
@@ -811,13 +821,13 @@ module Branch =
             let correlationId = getCorrelationId context
 
             match parameters.Validate() with
-            | Error errors -> return Error(annotationError correlationId (String.Join(" ", errors)))
+            | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
             | Ok () when String.IsNullOrWhiteSpace parameters.Path ->
-                return Error(annotationError correlationId "Annotation Path must be a relative file path.")
+                return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation Path must be a relative file path."))
             | Ok () when isMalformedAnnotationPath parameters.Path ->
-                return Error(annotationError correlationId "Annotation Path must be a relative file path.")
+                return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation Path must be a relative file path."))
             | Ok () when parameters.TargetReferenceId = ReferenceId.Empty ->
-                return Error(annotationError correlationId (BranchError.getErrorMessage BranchError.InvalidReferenceId))
+                return Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.InvalidReferenceId)))
             | Ok () ->
                 let normalizedPath = normalizeAnnotationPath parameters.Path
                 let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
@@ -827,18 +837,29 @@ module Branch =
                 let! targetReference = referenceActorProxy.Get correlationId
 
                 if targetReference.ReferenceId = ReferenceId.Empty then
-                    return Error(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist))
+                    return Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
                 elif targetReference.DeletedAt.IsSome then
-                    return Error(annotationError correlationId "Annotation target Reference has been deleted.")
+                    return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation target Reference has been deleted."))
                 elif targetReference.RepositoryId
                      <> graceIds.RepositoryId
                      || targetReference.BranchId <> graceIds.BranchId then
-                    return Error(annotationError correlationId "Annotation target Reference must belong to the requested repository and branch.")
+                    return
+                        Error(
+                            InvalidAnnotationRequest(
+                                annotationError correlationId "Annotation target Reference must belong to the requested repository and branch."
+                            )
+                        )
                 else
                     let! targetContents = getReferenceContents repositoryDto.RepositoryId correlationId targetReference
 
                     match tryFindFileVersion normalizedPath targetContents with
-                    | None -> return Error(annotationError correlationId $"Annotation target path '{normalizedPath}' was not found in the target Reference.")
+                    | None ->
+                        return
+                            Error(
+                                InvalidAnnotationRequest(
+                                    annotationError correlationId $"Annotation target path '{normalizedPath}' was not found in the target Reference."
+                                )
+                            )
                     | Some _ ->
                         let! branchReferences = getReferences targetReference.RepositoryId targetReference.BranchId Int32.MaxValue correlationId
 
@@ -875,11 +896,11 @@ module Branch =
                                         traversal
                                     )
                                 with
-                            | Error errors -> return Error(annotationError correlationId (String.Join(" ", errors)))
+                            | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
                             | Ok annotation ->
                                 match Annotation.validate annotation with
                                 | Ok () -> return Ok annotation
-                                | Error errors -> return Error(annotationError correlationId (String.Join(" ", errors)))
+                                | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
         }
 
     /// Coordinates process command with post success processing for Grace Server.
@@ -2555,7 +2576,7 @@ module Branch =
                         )
 
                         return! context |> result200Ok graceReturnValue
-                    | Error graceError ->
+                    | Error (InvalidAnnotationRequest graceError) ->
                         graceError
                             .enhance(getParametersAsDictionary parameters)
                             .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -2566,6 +2587,8 @@ module Branch =
                         |> ignore
 
                         return! context |> result400BadRequest graceError
+                    | Error (AnnotationPermissionUnavailable (resource, ex)) ->
+                        return! AuthorizationMiddleware.permissionUnavailable context Operation.BranchRead resource ex next context
                 with
                 | ex ->
                     let duration_ms = getDurationRightAligned_ms startTime

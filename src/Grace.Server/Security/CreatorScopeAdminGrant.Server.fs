@@ -20,7 +20,7 @@ module CreatorScopeAdminGrant =
         | DirectGrantPersisted
 
     /// Represents admin check used by Grace Server APIs and background services.
-    type AdminCheck = Principal list -> Set<string> -> Operation -> Resource -> Task<PermissionCheckResult>
+    type AdminCheck = Principal list -> Set<string> -> Operation -> Resource -> Task<PermissionEvaluation>
 
     /// Represents grant creator admin used by Grace Server APIs and background services.
     type GrantCreatorAdmin = RoleAssignment -> Task<GraceResult<RoleAssignment list>>
@@ -72,9 +72,12 @@ module CreatorScopeAdminGrant =
                 let operation = adminOperationForScope scope
                 let resource = resourceForScope scope
 
+                // The first check only spares a redundant grant. When it cannot run, granting the creator admin directly
+                // is still correct, and the proof below decides the outcome.
                 match! checkAdmin principals effectiveClaims operation resource with
-                | Allowed _ -> return Ok InheritedAdminAlreadyApplies
-                | Denied _ ->
+                | Decided (Allowed _) -> return Ok InheritedAdminAlreadyApplies
+                | Decided (Denied _)
+                | CouldNotEvaluate _ ->
                     let creatorPrincipal = { PrincipalType = PrincipalType.User; PrincipalId = userId }
 
                     let assignment =
@@ -91,8 +94,15 @@ module CreatorScopeAdminGrant =
                     | Error error -> return Error error
                     | Ok _ ->
                         match! checkAdmin [ creatorPrincipal ] Set.empty operation resource with
-                        | Allowed _ -> return Ok DirectGrantPersisted
-                        | Denied reason ->
+                        | Decided (Allowed _) -> return Ok DirectGrantPersisted
+                        | CouldNotEvaluate _ ->
+                            return
+                                Error(
+                                    GraceError.Create
+                                        $"Creator admin grant for role '{assignment.RoleId}' on the new scope was saved, but permission could not be checked to confirm it."
+                                        correlationId
+                                )
+                        | Decided (Denied reason) ->
                             return
                                 Error(
                                     GraceError.Create

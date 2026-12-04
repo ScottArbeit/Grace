@@ -58,11 +58,10 @@ module StorageUsage =
         |> Task.FromResult
 
     /// Reads the repository and its meter, re-checking permission after the reads so a revoked caller sees nothing.
-    /// Any failure, including an evaluator that throws on the re-check, is a retryable 503 reported to
-    /// `reportFailure`. The first check already confirmed OwnerAdmin, so a 503 reveals nothing a 403 would hide.
+    /// Any failure, including a re-check that could not run, is a retryable 503 reported to `reportFailure`. The first check already confirmed OwnerAdmin, so a 503 reveals nothing a 403 would hide.
     let internal readWith
         (reportFailure: exn -> unit)
-        (check: unit -> Task<PermissionCheckResult>)
+        (check: unit -> Task<PermissionEvaluation>)
         (lookupRepository: CancellationToken -> Task<(OwnerId * OrganizationId) option>)
         (readManifestBytes: CancellationToken -> Task<int64>)
         (now: unit -> Instant)
@@ -71,12 +70,13 @@ module StorageUsage =
         =
         task {
             /// Re-checks permission; only a decision counts as a denial, and the caller checks the deadline before
-            /// trusting the answer.
+            /// trusting the answer. A check that could not run fails the read, which answers 503.
             let allowed () =
                 task {
                     match! (check ()).WaitAsync(token) with
-                    | Allowed _ -> return true
-                    | Denied _ -> return false
+                    | Decided (Allowed _) -> return true
+                    | Decided (Denied _) -> return false
+                    | CouldNotEvaluate ex -> return raise ex
                 }
 
             try

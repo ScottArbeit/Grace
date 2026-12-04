@@ -167,6 +167,14 @@ module Library =
         context
         |> Services.returnResult statusCode (GraceError.Create message (Services.getCorrelationId context))
 
+    /// Answers a write the repository Library actor refused. The actor re-checks LibraryWrite inside its turn; a check
+    /// that could not run comes back with the unavailable message and is a retryable 503, not a permission error.
+    let internal refusal context (reason: string) =
+        if reason = PermissionEvaluation.UnavailableMessage then
+            error StatusCodes.Status503ServiceUnavailable context reason
+        else
+            error StatusCodes.Status403Forbidden context reason
+
     /// Reads the current repository aggregate used by upload and outgoing-system checks.
     let private repositoryState context =
         task {
@@ -329,7 +337,7 @@ module Library =
                            correlationId
                     with
                 | Ok result -> return! ok context result
-                | Error reason -> return! error StatusCodes.Status403Forbidden context reason
+                | Error reason -> return! refusal context reason
             }
 
     /// Adds one exact-version Library root.
@@ -420,7 +428,7 @@ module Library =
                     match! (libraryActor ids.RepositoryId).Submit command (principalId context) (writeAuthorization context) (Services.getCorrelationId context)
                         with
                     | Ok receipt -> return! ok context receipt
-                    | Error reason -> return! error StatusCodes.Status403Forbidden context reason
+                    | Error reason -> return! refusal context reason
             }
 
     /// Returns the stored, content-free repository Library status. It reads storage directly instead of calling the

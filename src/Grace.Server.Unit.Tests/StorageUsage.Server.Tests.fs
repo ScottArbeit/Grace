@@ -51,10 +51,16 @@ type StorageUsageReadTests() =
                         )
                     )
 
-            /// Supplies fresh assignments on each permission check; a slow check answers long after the test's budget.
+            /// Supplies fresh assignments on each permission check; a slow check answers long after the test's budget,
+            /// and a failing loader throws on every check or only on the re-check after the reads.
             let assignments (scope, _) =
                 task {
                     if scenario = "slow-first-check" then do! Task.Delay 2000
+
+                    match scenario with
+                    | "loader-fails" -> raise (TimeoutException "private assignment lookup detail")
+                    | "loader-fails-second-check" when reads > 0 -> raise (TimeoutException "private assignment lookup detail")
+                    | _ -> ()
 
                     let roleScope =
                         match role with
@@ -132,6 +138,20 @@ type StorageUsageReadTests() =
             .RootElement
             .GetProperty("Error")
             .GetString()
+
+    /// Drops the one field that differs between two otherwise identical answers: when the error was created.
+    let withoutEventTime (body: string) =
+        let node =
+            System
+                .Text
+                .Json
+                .Nodes
+                .JsonNode
+                .Parse(body)
+                .AsObject()
+
+        node.Remove("EventTime") |> ignore
+        node.ToJsonString()
 
     [<OneTimeSetUp>]
     member _.SetUp() =
@@ -257,7 +277,7 @@ type StorageUsageReadTests() =
             let! outcome =
                 StorageUsage.readWith
                     ignore
-                    (fun () -> Task.FromResult(Allowed "test"))
+                    (fun () -> Task.FromResult(Decided(Allowed "test")))
                     lookup
                     (fun _ -> Task.FromResult 0L)
                     (fun () -> Instant.FromUnixTimeSeconds 0L)
@@ -273,7 +293,7 @@ type StorageUsageReadTests() =
         task {
             use deadline = new CancellationTokenSource()
             let scope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
-            let never = TaskCompletionSource<PermissionCheckResult>()
+            let never = TaskCompletionSource<PermissionEvaluation>()
 
             let check () =
                 deadline.Cancel()
@@ -314,7 +334,7 @@ type StorageUsageReadTests() =
             let! outcome =
                 StorageUsage.readWith
                     reported.Add
-                    (fun () -> Task.FromException<PermissionCheckResult>(InvalidOperationException "assignment store unavailable"))
+                    (fun () -> Task.FromResult(CouldNotEvaluate(InvalidOperationException "assignment store unavailable")))
                     (fun _ -> Task.FromResult(Some(ownerId, organizationId)))
                     (fun _ -> Task.FromResult 2765L)
                     (fun () -> Instant.FromUnixTimeSeconds 0L)
@@ -351,4 +371,33 @@ type StorageUsageReadTests() =
             for (queryText, (status, body, reads)) in List.zip invalid (List.ofArray results) do
                 Assert.That(status, Is.EqualTo 400, $"{queryText}: {body}")
                 Assert.That(reads, Is.Zero)
+        }
+
+    /// Done-when check: when the assignment loader fails, a hidden repository and a missing one get the same retryable
+    /// 503 and body, nothing is read, and no exception text leaks.
+    [<Test>]
+    member _.``a loader failure answers the same retryable 503 for a hidden and a missing repository``() =
+        task {
+            let! hiddenStatus, hiddenBody, hiddenReads = invoke true "None" query "exists" "loader-fails"
+            let! missingStatus, missingBody, missingReads = invoke true "None" query "missing" "loader-fails"
+
+            Assert.That(hiddenStatus, Is.EqualTo 503, hiddenBody)
+            Assert.That(missingStatus, Is.EqualTo hiddenStatus)
+            Assert.That(withoutEventTime missingBody, Is.EqualTo(withoutEventTime hiddenBody))
+            Assert.That(errorText hiddenBody, Is.EqualTo PermissionEvaluation.UnavailableMessage)
+            Assert.That(hiddenBody, Does.Not.Contain "private")
+            Assert.That(hiddenReads, Is.Zero)
+            Assert.That(missingReads, Is.Zero)
+        }
+
+    /// Done-when check: through the real evaluator, a loader that fails only on the re-check after the reads is a
+    /// retryable 503, not a 403, and the usage is not disclosed.
+    [<Test>]
+    member _.``a loader failure on the re-check is a retryable 503``() =
+        task {
+            let! status, body, reads = invoke true "OwnerAdmin" query "exists" "loader-fails-second-check"
+            Assert.That(status, Is.EqualTo 503, body)
+            Assert.That(reads, Is.EqualTo 2, "The first check should have passed and both reads run.")
+            Assert.That(body, Does.Not.Contain "2765")
+            Assert.That(body, Does.Not.Contain "private")
         }
