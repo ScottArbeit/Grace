@@ -234,11 +234,26 @@ module LibraryContentReuseServerTests =
             return receipt, manifest
         }
 
-    /// Folds the stored ContentBlockMetadata event streams whose document ids name one block, each given as its document
-    /// id and its State JSON (null when the document has none), into that block's current metadata. A stream that
-    /// can't be decoded, holds no events or folds to no metadata, no stream at all, or anything other than exactly one
-    /// stream for this pool and block is an error, so the retention checks never run on a block that silently went
-    /// missing.
+    /// The end of the Cosmos document id Orleans gives the ContentBlockMetadata actor for one pool and block:
+    /// "{serviceId}__{grain type}_" followed by the actor key "{pool}|{block}", escaped as the Orleans Cosmos provider
+    /// escapes ids. The escaped key holds no bare "_", so this suffix names exactly one actor.
+    let private blockDocumentIdSuffix (storagePoolId: StoragePoolId) (address: ContentBlockAddress) =
+        let escaped =
+            (Grace.Actors.ContentBlockMetadataActorKey.Create storagePoolId address)
+                .Replace("~", "~5")
+                .Replace("/", "~0")
+                .Replace("\\", "~1")
+                .Replace("?", "~2")
+                .Replace("#", "~3")
+                .Replace("_", "~4")
+
+        "_" + escaped
+
+    /// Folds the ContentBlockMetadata actor of one pool and block into its current metadata, given candidate documents
+    /// as their id and State JSON (null when the document has none). Only documents whose id names that actor are
+    /// decoded, so another actor's document can't fail or satisfy the check. No such document, more than one, or one
+    /// that can't be decoded, holds no events, folds to no metadata or names another block is an error, so the
+    /// retention checks never run on a block that silently went missing.
     let private foldBlockMetadata (storagePoolId: StoragePoolId) (address: ContentBlockAddress) (streams: (string * string) array) =
         let decode (documentId: string, stateJson: string) =
             if String.IsNullOrWhiteSpace stateJson then
@@ -261,29 +276,28 @@ module LibraryContentReuseServerTests =
                     | Some metadata -> Ok metadata
                     | None -> Error $"ContentBlockMetadata document {documentId} folds to no metadata."
 
-        let decoded = streams |> Array.map decode
+        let suffix = blockDocumentIdSuffix storagePoolId address
 
-        match decoded
-              |> Array.tryPick (function
-                  | Error message -> Some message
-                  | Ok _ -> None)
-            with
-        | Some message -> Error message
-        | None ->
-            let matching =
-                decoded
-                |> Array.choose (function
-                    | Ok metadata when
-                        metadata.StoragePoolId = storagePoolId
-                        && metadata.ContentBlockAddress = address
-                        ->
-                        Some metadata
-                    | _ -> None)
+        let matching =
+            streams
+            |> Array.filter (fun (documentId, _) ->
+                not (isNull documentId)
+                && documentId.EndsWith(suffix, StringComparison.Ordinal))
 
-            match matching with
-            | [| metadata |] -> Ok metadata
-            | [||] -> Error $"Block {address} in storage pool {storagePoolId} has no stored ContentBlockMetadata ({streams.Length} candidate documents)."
-            | _ -> Error $"Block {address} in storage pool {storagePoolId} has {matching.Length} ContentBlockMetadata streams; expected one."
+        match matching with
+        | [| documentId, stateJson |] ->
+            match decode (documentId, stateJson) with
+            | Ok metadata when
+                metadata.StoragePoolId = storagePoolId
+                && metadata.ContentBlockAddress = address
+                ->
+                Ok metadata
+            | Ok metadata ->
+                Error
+                    $"ContentBlockMetadata document {documentId} holds block {metadata.ContentBlockAddress} in storage pool {metadata.StoragePoolId}, not block {address} in storage pool {storagePoolId}."
+            | Error message -> Error message
+        | [||] -> Error $"Block {address} in storage pool {storagePoolId} has no stored ContentBlockMetadata ({streams.Length} other documents)."
+        | _ -> Error $"Block {address} in storage pool {storagePoolId} has {matching.Length} ContentBlockMetadata documents; expected one."
 
     /// Reads the current ContentBlockMetadata of each block from its persisted event stream in the shared actor
     /// container, the way the hosted accounting tests do, and fails the test when any block's stream is missing or
@@ -300,9 +314,13 @@ module LibraryContentReuseServerTests =
                 let address = addresses[index]
 
                 let query =
-                    QueryDefinition("SELECT c.id, c.State FROM c WHERE c.GrainType = @grainType AND CONTAINS(c.id, @address, true)")
+                    // ContentBlockMetadata documents are partitioned by storage pool (GracePartitionKeyProvider).
+                    QueryDefinition(
+                        "SELECT c.id, c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @storagePoolId AND ENDSWITH(c.id, @idSuffix)"
+                    )
                         .WithParameter("@grainType", "ContentBlockMetadata")
-                        .WithParameter("@address", string address)
+                        .WithParameter("@storagePoolId", string storagePoolId)
+                        .WithParameter("@idSuffix", blockDocumentIdSuffix storagePoolId address)
 
                 use iterator = container.GetItemQueryIterator<Dictionary<string, obj>>(query)
                 let streams = ResizeArray<string * string>()
@@ -384,10 +402,10 @@ module LibraryContentReuseServerTests =
                     )
         }
 
-    /// Requires the repository's retained manifest bytes to read `expected`, retrying a 503 for up to 30 seconds. Every
-    /// tracked reference was committed before its create returned, and the meter applies committed changes before it
-    /// answers, so the first answered read already holds every change these creates made.
-    let private requireManifestBytesAsync repository (expected: int64) (message: string) =
+    /// Reads the repository's retained manifest bytes, retrying a 503 for up to 30 seconds; None means the meter never
+    /// answered. Every tracked reference was committed before its create returned, and the meter applies committed
+    /// changes before it answers, so the first answered read already holds every change these creates made.
+    let private answeredManifestBytesAsync repository =
         task {
             let deadline = DateTime.UtcNow.AddSeconds 30.0
             let! first = readManifestBytesAsync repository
@@ -398,7 +416,7 @@ module LibraryContentReuseServerTests =
                 let! next = readManifestBytesAsync repository
                 latest <- next
 
-            Assert.That($"%A{latest}", Is.EqualTo($"%A{Some expected}"), message)
+            return latest
         }
 
     /// #1177: an HTTP client creates notes.txt as one block, then another client creates copy.txt with the same bytes in
@@ -415,7 +433,8 @@ module LibraryContentReuseServerTests =
             let! second, unused = createFileAsync repository "copy.txt" bytes (LibraryHttp.rabinLayout bytes)
             let! storedCounter, storedBlocks = retentionAsync repositoryId stored
             let! unusedCounter, unusedBlocks = retentionAsync repositoryId unused
-            do! requireManifestBytesAsync repository (int64 bytes.Length) "Storage usage counts the stored bytes once."
+            // Read, not asserted here, so every accounting assertion below is checked together.
+            let! manifestBytes = answeredManifestBytesAsync repository
 
             // A block whose metadata holds no physical range reads as -1, so it can't pass as "unreferenced".
             let activeCounts (blocks: ContentBlockMetadata array) =
@@ -437,6 +456,7 @@ module LibraryContentReuseServerTests =
                 Assert.That(second.Change.Value.Item.Content, Is.EqualTo(first.Change.Value.Item.Content), "The second file reuses the stored content.")
                 Assert.That(storedCounter.Count, Is.EqualTo(2L), "Both files hold a tracked reference to the stored manifest.")
                 Assert.That(unusedCounter.Count, Is.EqualTo(0L), "The second upload's manifest is never tracked.")
+                Assert.That($"%A{manifestBytes}", Is.EqualTo($"%A{Some(int64 bytes.Length)}"), "Storage usage counts the stored bytes once.")
                 Assert.That(storedBlocks, Has.Length.EqualTo(1), "The stored manifest's one block has stored metadata.")
                 Assert.That(unusedBlocks, Has.Length.EqualTo(unused.Blocks.Count), "Every block the second upload sent has stored metadata.")
                 Assert.That(activeCounts storedBlocks, Has.All.GreaterThan(0), "The stored manifest's blocks are active.")
