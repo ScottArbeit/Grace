@@ -88,19 +88,16 @@ module LibraryDecision =
            | None, None -> true
            | _ -> false
 
-    /// Returns the unambiguous length-delimited identity hashed for one parent/name slot.
+    /// Returns the unambiguous length-delimited identity hashed for one parent/name slot. Names and roots are folded with
+    /// the same equivalence readSlot and parentsEqual compare with, so two names share a slot exactly when they are equal.
     let slotIdentity (parent: LibraryParentDto) name =
-        let normalizedName =
-            normalizeName name
-            |> fun value -> value.ToUpperInvariant()
+        let normalizedName = normalizeName name |> Library.pathEqualityKey
 
         let parentIdentity =
             match parent.Kind, parent.LibraryPath, parent.ItemId with
             | "root", Some root, None ->
                 "root:"
-                + root
-                    .Normalize(NormalizationForm.FormC)
-                    .ToUpperInvariant()
+                + Library.pathEqualityKey (root.Normalize(NormalizationForm.FormC))
             | "item", None, Some itemId -> "item:" + itemId.ToString("D")
             | _ -> invalidArg (nameof parent) "A Library parent must identify one configured root or directory item."
 

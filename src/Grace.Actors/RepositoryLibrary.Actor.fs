@@ -121,7 +121,7 @@ type RepositoryLibraryActor
                 with
             | Some (record, etag) when
                 LibraryDecision.parentsEqual record.Slot.Parent parent
-                && String.Equals(record.Slot.Name, LibraryDecision.normalizeName name, StringComparison.OrdinalIgnoreCase)
+                && Grace.Shared.Validation.Library.pathsEqual record.Slot.Name (LibraryDecision.normalizeName name)
                 ->
                 return Some(record, etag)
             | Some _ -> return invalidOp "A Library slot hash collision was detected."
