@@ -416,11 +416,7 @@ type RepositoryScopeAspireTests() =
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- listedOrganization
             parameters.CorrelationId <- generateCorrelationId ()
-            // This route writes its answer and then a second body after it, and the server closes that connection. A
-            // client of its own keeps the shared client from sending its next request on the closed connection.
-            use listingClient = new HttpClient(BaseAddress = Client.BaseAddress)
-            listingClient.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
-            let! status, body = postAsync listingClient "/organization/listRepositories" parameters parameters.CorrelationId
+            let! status, body = postAsync Client "/organization/listRepositories" parameters parameters.CorrelationId
             Assert.That(status, Is.EqualTo HttpStatusCode.OK, body)
 
             use document = JsonDocument.Parse body
@@ -432,4 +428,41 @@ type RepositoryScopeAspireTests() =
                 |> Set.ofSeq
 
             Assert.That(listed, Is.EquivalentTo [ first; second ], $"Listed {body}; elsewhere: {elsewhere}")
+        }
+
+    /// Done when (#1153): `POST /organization/listRepositories` answers with only the RepositoryId -> RepositoryName
+    /// map, and a `POST /repository/get` on the same client right after it succeeds.
+    [<Test>]
+    member _.``a repository read on the same client right after listing an organization's repositories succeeds``() =
+        task {
+            let! _ = AspireTestHost.startAsync testUserId
+            let! listedOrganization = createOrganizationAsync ()
+            let repositoryId = $"{Guid.NewGuid()}"
+            let repositoryName = $"scope-{Guid.NewGuid():N}"
+            let! createdStatus, createdBody = createRepositoryAsync listedOrganization repositoryId repositoryName
+            Assert.That(createdStatus, Is.EqualTo HttpStatusCode.OK, createdBody)
+
+            // One connection, so the read must go out on the connection that carried the listing's answer.
+            use client = new HttpClient(new SocketsHttpHandler(MaxConnectionsPerServer = 1), BaseAddress = Client.BaseAddress)
+            client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+
+            let parameters = Parameters.Organization.ListRepositoriesParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- listedOrganization
+            parameters.CorrelationId <- generateCorrelationId ()
+            let! listStatus, listBody = postAsync client "/organization/listRepositories" parameters parameters.CorrelationId
+            Assert.That(listStatus, Is.EqualTo HttpStatusCode.OK, listBody)
+
+            // Parsing the whole body fails if anything follows the map.
+            use document = JsonDocument.Parse listBody
+
+            let listed =
+                document.RootElement.EnumerateObject()
+                |> Seq.map (fun repository -> repository.Name, repository.Value.GetString())
+                |> List.ofSeq
+
+            Assert.That(listed, Is.EqualTo [ repositoryId, repositoryName ], listBody)
+
+            let! readStatus, readBody = getRepositoryAsync client listedOrganization repositoryId (generateCorrelationId ())
+            Assert.That(readStatus, Is.EqualTo HttpStatusCode.OK, $"The read after the listing must succeed. Body: {readBody}")
         }

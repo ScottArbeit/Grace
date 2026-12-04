@@ -59,6 +59,50 @@ type Owner() =
             return returnValue.ReturnValue
         }
 
+    /// Done when (#1153): `POST /owner/listOrganizations` answers with only the OrganizationId -> OrganizationName map,
+    /// and a `POST /owner/get` on the same client right after it succeeds.
+    [<Test>]
+    member public this.OwnerReadOnTheSameClientAfterListingOrganizationsSucceeds() =
+        task {
+            let! createdOwnerId = createOwnerAsync ()
+            let organizationParameters = Parameters.Organization.CreateOrganizationParameters()
+            organizationParameters.OwnerId <- createdOwnerId
+            organizationParameters.OrganizationId <- $"{Guid.NewGuid()}"
+            organizationParameters.OrganizationName <- $"ListedOrganization{Guid.NewGuid():N}"
+            organizationParameters.CorrelationId <- generateCorrelationId ()
+            let! created = Client.PostAsync("/organization/create", createJsonContent organizationParameters)
+            let! createdText = created.Content.ReadAsStringAsync()
+            Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK), createdText)
+
+            // One connection, so the read must go out on the connection that carried the listing's answer.
+            use client = new HttpClient(new SocketsHttpHandler(MaxConnectionsPerServer = 1), BaseAddress = Client.BaseAddress)
+            client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+
+            let listParameters = Parameters.Owner.ListOrganizationsParameters()
+            listParameters.OwnerId <- createdOwnerId
+            listParameters.CorrelationId <- generateCorrelationId ()
+            use! listed = client.PostAsync("/owner/listOrganizations", createJsonContent listParameters)
+            let! listedText = listed.Content.ReadAsStringAsync()
+            Assert.That(listed.StatusCode, Is.EqualTo(HttpStatusCode.OK), listedText)
+
+            // Parsing the whole body fails if anything follows the map.
+            use document = System.Text.Json.JsonDocument.Parse listedText
+
+            let organizations =
+                document.RootElement.EnumerateObject()
+                |> Seq.map (fun organization -> organization.Name, organization.Value.GetString())
+                |> List.ofSeq
+
+            Assert.That(organizations, Is.EqualTo [ organizationParameters.OrganizationId, organizationParameters.OrganizationName ], listedText)
+
+            let getParameters = Parameters.Owner.GetOwnerParameters()
+            getParameters.OwnerId <- createdOwnerId
+            getParameters.CorrelationId <- generateCorrelationId ()
+            use! read = client.PostAsync("/owner/get", createJsonContent getParameters)
+            let! readText = read.Content.ReadAsStringAsync()
+            Assert.That(read.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"The read after the listing must succeed. Body: {readText}")
+        }
+
     /// Exposes test context for test diagnostics.
     member val public TestContext = TestContext.CurrentContext with get, set
 
