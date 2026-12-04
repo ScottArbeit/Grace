@@ -13,9 +13,9 @@ on:
   workflow_dispatch:
 
 # A pull request or a branch other than main keeps one Validate run, and a newer push replaces it. Each run on main gets
-# a group of its own, so a newer push never cancels hosted testing or its Azure teardown; the quiet-period and
-# main-hosted job groups below decide what waits and what is replaced. A workflow-level group that cancels would
-# override those job-level groups.
+# a group of its own, so a newer push never cancels hosted testing or its Azure teardown. On main, each push waits five
+# minutes on its own, a tip check drops pushes that a newer one has superseded, and the main-hosted job group below
+# decides what waits for the hosted slot. A workflow-level group that cancels would override that job-level group.
 concurrency:
   group: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && format('validate-main-run-{0}', github.run_id) || format('validate-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
@@ -250,7 +250,9 @@ jobs:
   # validation. Checking here, before queueing, keeps an older run whose fast lane finished late from replacing a newer
   # candidate that is already waiting for the slot. This check and the queueing are not atomic: if GitHub delays this
   # run's hosted job until after a newer candidate is waiting, it replaces that candidate and then finds itself stale
-  # in the slot. The newer commit is then hosted by the next push or the nightly run.
+  # in the slot, so the newer commit's own run gets no hosted validation. A later push validates its own commit; a
+  # nightly or manual run validates the newer commit only if it is still the tip and that run passes these gates. There
+  # is no time-bounded recovery guarantee.
   hosted-candidate:
     needs: [fast, windows-cli, quiet-period]
     if: >-
