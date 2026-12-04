@@ -159,6 +159,12 @@ paths:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getSaves'
   /branch/getTags:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getTags'
+  /branch/getVersion:
+    $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getVersion'
+  /branch/listContents:
+    $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1listContents'
+  /branch/getRecursiveSize:
+    $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getRecursiveSize'
 
 
   /diff/populate:
@@ -426,6 +432,10 @@ components:
       $ref: 'Branch.Components.OpenAPI.yaml#/SwitchParameters'
     GetBranchVersionParameters:
       $ref: 'Branch.Components.OpenAPI.yaml#/GetBranchVersionParameters'
+    ListContentsParameters:
+      $ref: 'Branch.Components.OpenAPI.yaml#/ListContentsParameters'
+    GetBranchRecursiveSizeParameters:
+      $ref: 'Branch.Components.OpenAPI.yaml#/GetBranchRecursiveSizeParameters'
 
     DiffParameters:
       $ref: 'Diff.Components.OpenAPI.yaml#/DiffParameters'

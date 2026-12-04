@@ -1771,6 +1771,266 @@ type BranchServer() =
             Assert.That(blake3Size, Is.Not.EqualTo(Constants.InitialDirectorySize))
         }
 
+    /// Verifies that the checked-in contract publishes the three branch hash lookup operations with paired locators, then
+    /// resolves one known root through the real F# SDK with a SHA-256 prefix only, a BLAKE3 prefix only, and both.
+    [<Test; NonParallelizable>]
+    member _.PublishedBranchHashLookupOperationsResolveKnownRootThroughSdk() =
+        task {
+            let openApiRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI"))
+
+            let published =
+                [
+                    "/branch/getVersion", "GetBranchVersion", "GetBranchVersionParameters"
+                    "/branch/listContents", "ListBranchContents", "ListContentsParameters"
+                    "/branch/getRecursiveSize", "GetBranchRecursiveSize", "GetBranchRecursiveSizeParameters"
+                ]
+
+            /// Returns the lines nested under the line equal to `header`. YAML indentation is absolute, so a header found at
+            /// its indentation inside an already bounded block is that block's direct child.
+            let blockUnder (lines: string array) (header: string) =
+                let indent = header.Length - header.TrimStart().Length
+
+                match lines
+                      |> Array.tryFindIndex (fun line -> line = header)
+                    with
+                | None -> Array.empty
+                | Some index ->
+                    lines
+                    |> Array.skip (index + 1)
+                    |> Array.takeWhile (fun line ->
+                        String.IsNullOrWhiteSpace line
+                        || line.Length - line.TrimStart().Length > indent)
+
+            /// Follows exact header lines from the document root down to one structural position.
+            let blockAt (lines: string array) (headers: string list) = headers |> List.fold blockUnder lines
+
+            /// Checks whether a block holds a line exactly equal to the expected text, indentation included.
+            let hasLine (block: string array) (text: string) = block |> Array.contains text
+
+            for exportName in
+                [
+                    "Grace.OpenAPI.yaml"
+                    "Grace.OpenAPI.3.1.2.yaml"
+                ] do
+                let lines = File.ReadAllLines(Path.Combine(openApiRoot, exportName))
+                let schemas = blockAt lines [ "components:"; "  schemas:" ]
+
+                for path, operationId, requestSchema in published do
+                    let post = blockAt lines [ "paths:"; $"  {path}:"; "    post:" ]
+                    Assert.That(hasLine post $"      operationId: {operationId}", Is.True, $"{exportName} must publish POST {path} as {operationId}.")
+
+                    let requestBodySchema =
+                        blockAt
+                            post
+                            [
+                                "      requestBody:"
+                                "        content:"
+                                "          application/json:"
+                                "            schema:"
+                            ]
+
+                    Assert.That(
+                        hasLine requestBodySchema $"              $ref: '#/components/schemas/{requestSchema}'",
+                        Is.True,
+                        $"{exportName} POST {path} request body must be {requestSchema}."
+                    )
+
+                    let requestAllOf =
+                        blockAt
+                            schemas
+                            [
+                                $"    {requestSchema}:"
+                                "      allOf:"
+                            ]
+
+                    Assert.That(
+                        hasLine requestAllOf "        - $ref: '#/components/schemas/BranchHashQueryParameters'",
+                        Is.True,
+                        $"{exportName} {requestSchema} allOf must include the paired hash locators."
+                    )
+
+                let hashAllOf =
+                    blockAt
+                        schemas
+                        [
+                            "    BranchHashQueryParameters:"
+                            "      allOf:"
+                        ]
+
+                Assert.That(
+                    hasLine hashAllOf "        - $ref: '#/components/schemas/BranchQueryParameters'",
+                    Is.True,
+                    $"{exportName} BranchHashQueryParameters allOf must include BranchQueryParameters."
+                )
+
+                Assert.That(
+                    hasLine (blockUnder hashAllOf "          properties:") "            Blake3Hash:",
+                    Is.True,
+                    $"{exportName} BranchHashQueryParameters must declare Blake3Hash."
+                )
+
+                let queryAllOf =
+                    blockAt
+                        schemas
+                        [
+                            "    BranchQueryParameters:"
+                            "      allOf:"
+                        ]
+
+                Assert.That(
+                    hasLine (blockUnder queryAllOf "          properties:") "            Sha256Hash:",
+                    Is.True,
+                    $"{exportName} BranchQueryParameters must declare Sha256Hash."
+                )
+
+            use routeClassification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(openApiRoot, "RouteClassification.json")))
+
+            let classifiedRoutes =
+                routeClassification
+                    .RootElement
+                    .GetProperty("classifications")
+                    .EnumerateArray()
+                |> Seq.collect (fun entry ->
+                    entry.GetProperty("routes").EnumerateArray()
+                    |> Seq.map (fun route ->
+                        route.GetProperty("method").GetString(), route.GetProperty("path").GetString(), entry.GetProperty("classification").GetString()))
+                |> Seq.toArray
+
+            for path, _, _ in published do
+                let classifications =
+                    classifiedRoutes
+                    |> Array.filter (fun (method, routePath, _) -> method = "POST" && routePath = path)
+
+                Assert.That(classifications, Is.Empty, $"{path} is a public contract route, so RouteClassification.json must not classify it.")
+
+            let repositoryId = repositoryIds[0]
+            let branchId = repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            let payload = Encoding.UTF8.GetBytes($"sdk-hash-lookup-{Guid.NewGuid():N}")
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath $"sdk-hash-lookup-{Guid.NewGuid():N}.txt")
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+
+            let shaPrefix = root.Sha256Hash.Substring(0, 16)
+            let blake3Prefix = root.Blake3Hash.Substring(0, 16)
+
+            /// Fills the scope and locator fields that every branch hash lookup request carries.
+            let fill (parameters: #Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
+                parameters.OwnerId <- ownerId
+                parameters.OrganizationId <- organizationId
+                parameters.RepositoryId <- repositoryId
+                parameters.BranchId <- branchIdValue
+                parameters.Sha256Hash <- sha256Hash
+                parameters.Blake3Hash <- blake3Hash
+                parameters.CorrelationId <- generateCorrelationId ()
+
+            /// Writes one progress receipt for a fixture case; callers write it only after that case's assertions pass. Like
+            /// AspireTestHost's logProgress, it also writes to standard error, which default dotnet test console output shows
+            /// for a passing test.
+            let writeReceipt (message: string) =
+                let receipt = $"Grace.Server.Tests progress: #395 SDK fixture {message}"
+                TestContext.Progress.WriteLine(receipt)
+                TestContext.Progress.Flush()
+                Console.Error.WriteLine(receipt)
+                Console.Error.Flush()
+
+            /// Calls all three SDK lookups with one locator shape and checks the known root, its file, and its size.
+            let assertLocatorAsync (name: string) (sha256Hash: string) (blake3Hash: string) =
+                task {
+                    // The receipt names the selector mode from the locators actually sent.
+                    let mode =
+                        match String.IsNullOrEmpty sha256Hash, String.IsNullOrEmpty blake3Hash with
+                        | false, false -> "paired"
+                        | false, true -> "sha256"
+                        | _ -> "blake3"
+
+                    let versionParameters = Parameters.Branch.GetBranchVersionParameters()
+                    fill versionParameters $"{branch.BranchId}" sha256Hash blake3Hash
+
+                    match! Grace.SDK.Branch.GetVersion versionParameters with
+                    | Ok returnValue ->
+                        Assert.That(returnValue.ReturnValue, Does.Contain(root.DirectoryVersionId), $"GetVersion {name}")
+                        writeReceipt $"GetVersion {mode} passed: SDK Ok; known root DirectoryVersionId returned."
+                    | Error error -> Assert.Fail($"GetVersion {name} failed: {error.Error}")
+
+                    let contentsParameters = Parameters.Branch.ListContentsParameters()
+                    fill contentsParameters $"{branch.BranchId}" sha256Hash blake3Hash
+
+                    match! Grace.SDK.Branch.ListContents contentsParameters with
+                    | Ok returnValue ->
+                        let directoryVersions = returnValue.ReturnValue |> Seq.toArray
+                        Assert.That(directoryVersions, Is.Not.Empty, $"ListContents {name}")
+
+                        let rootDirectoryVersion =
+                            directoryVersions
+                            |> Array.tryFind (fun dto -> dto.DirectoryVersion.DirectoryVersionId = root.DirectoryVersionId)
+
+                        Assert.That(rootDirectoryVersion.IsSome, Is.True, $"ListContents {name} must include the known root.")
+
+                        Assert.That(
+                            rootDirectoryVersion.Value.DirectoryVersion.Files
+                            |> Seq.exists (fun file -> file.RelativePath = fileVersion.RelativePath),
+                            Is.True,
+                            $"ListContents {name} must include the known file."
+                        )
+
+                        writeReceipt
+                            $"ListContents {mode} passed: SDK Ok; {directoryVersions.Length} DirectoryVersionDto(s), known root and known file path present."
+                    | Error error -> Assert.Fail($"ListContents {name} failed: {error.Error}")
+
+                    let sizeParameters = Parameters.Branch.ListContentsParameters()
+                    fill sizeParameters $"{branch.BranchId}" sha256Hash blake3Hash
+
+                    match! Grace.SDK.Branch.GetRecursiveSize sizeParameters with
+                    | Ok returnValue ->
+                        Assert.That(returnValue.ReturnValue, Is.EqualTo(fileVersion.Size), $"GetRecursiveSize {name}")
+                        writeReceipt $"GetRecursiveSize {mode} passed: SDK Ok; byte count {returnValue.ReturnValue} equals the known file size."
+                    | Error error -> Assert.Fail($"GetRecursiveSize {name} failed: {error.Error}")
+                }
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
+                        do! assertLocatorAsync "SHA-256 only" shaPrefix String.Empty
+                        do! assertLocatorAsync "BLAKE3 only" String.Empty blake3Prefix
+                        do! assertLocatorAsync "both" shaPrefix blake3Prefix
+
+                        let rejectedParameters = Parameters.Branch.GetBranchVersionParameters()
+                        fill rejectedParameters String.Empty shaPrefix blake3Prefix
+
+                        match! Grace.SDK.Branch.GetVersion rejectedParameters with
+                        | Ok _ -> Assert.Fail("GetVersion without BranchId or BranchName must be rejected.")
+                        | Error error ->
+                            // A ValidateIds 400 carries the server's GraceError as the response body; the SDK records the
+                            // status and wraps that body, so compare the deserialized inner error.
+                            let statusCode =
+                                match error.Properties.TryGetValue "StatusCode" with
+                                | true, value -> $"{value}"
+                                | _ -> String.Empty
+
+                            Assert.That(statusCode, Is.EqualTo($"{HttpStatusCode.BadRequest}"), error.Error)
+                            let serverError = deserialize<GraceError> error.Error
+                            Assert.That(serverError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
+
+                            writeReceipt
+                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; inner server error equals EitherBranchIdOrBranchNameRequired."
+
+                        writeReceipt
+                            "fixture matrix completed: GetVersion, ListContents, and GetRecursiveSize passed for sha256, blake3, and paired, and the branch-required rejection passed."
+                    })
+        }
+
     /// Verifies the hash read queries reject inconsistent SHA and BLAKE3 root evidence scenario.
     [<Test>]
     member _.HashReadQueriesRejectInconsistentShaAndBlake3RootEvidence() =
