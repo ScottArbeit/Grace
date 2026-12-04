@@ -28,7 +28,10 @@
         RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
         BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
     BranchQueryParameters:
-      description: Parameters for branch query endpoints that can resolve a branch or reference by SHA-256 hash or reference id.
+      description: >-
+        Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends
+        on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to
+        select anything. Version lookup by hash uses BranchHashQueryParameters.
       allOf:
         - $ref: '#/BranchParameters'
         - type: object
@@ -38,7 +41,13 @@
             ReferenceId:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
     BranchHashQueryParameters:
-      description: Parameters for branch query endpoints that support SHA-256, BLAKE3, or reference id locators.
+      description: >-
+        Version locators for the branch version lookup routes /branch/getVersion, /branch/listContents, and
+        /branch/getRecursiveSize. The request must still select a branch with BranchId or BranchName. Sha256Hash and
+        Blake3Hash are 2- to 64-character prefixes; send one or both. When both are sent, a version must match both
+        prefixes, which disambiguates a short prefix. Hash prefixes are matched against the directory versions of the
+        selected branch's whole repository, not only the References on that branch. ReferenceId selects one Reference by
+        id. A prefix that matches more than one directory version returns 400.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
@@ -151,11 +160,18 @@
             NewParentBranchName:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
     GetReferenceParameters:
-      description: Parameters for the /branch/getReference endpoint.
+      description: >-
+        Parameters for the /branch/getReference endpoint, which selects one Reference by ReferenceId only. The
+        inherited Sha256Hash field is accepted for client compatibility but is not read. To look up a version by
+        SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/BranchQueryParameters'
     GetReferenceMaterializationBoundaryParameters:
-      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization.
+      description: >-
+        Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by
+        DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the latest Promotion and
+        otherwise falls back to the branch base. The inherited Sha256Hash field is accepted for client compatibility but
+        is not read.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
@@ -270,27 +286,56 @@
               minimum: 1
               example: 50
     GetBranchParameters:
-      description: Parameters for the /branch/get endpoint.
+      description: >-
+        Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or
+        BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client
+        compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion,
+        /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
           properties:
             IncludeDeleted:
               type: boolean
+              description: Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.
               example: false
     SwitchParameters:
-      description: Parameters for the /branch/switch endpoint.
+      description: >-
+        Branch hash locator shape kept for client compatibility. Grace Server has no /branch/switch route, and no server
+        route reads this schema.
       allOf:
         - $ref: '#/BranchHashQueryParameters'
     GetBranchVersionParameters:
-      description: Parameters for the /branch/getVersion endpoint.
+      description: >-
+        Parameters for the /branch/getVersion endpoint. Uses the BranchHashQueryParameters locators to select a root
+        directory version.
       allOf:
         - $ref: '#/BranchHashQueryParameters'
         - type: object
           properties:
             IncludeDeleted:
               type: boolean
+              description: Accepted for client compatibility; /branch/getVersion does not read it.
               example: false
+    ListContentsParameters:
+      description: >-
+        Parameters for the /branch/listContents endpoint. Uses the BranchHashQueryParameters locators to select a root
+        directory version and returns that directory version and all of its descendants.
+      allOf:
+        - $ref: '#/BranchHashQueryParameters'
+        - type: object
+          properties:
+            ForceRecompute:
+              type: boolean
+              description: When true, recomputes the recursive directory listing instead of using the cached listing.
+              example: false
+    GetBranchRecursiveSizeParameters:
+      description: >-
+        Parameters for the /branch/getRecursiveSize endpoint. Uses the BranchHashQueryParameters locators; unlike the
+        other lookup routes, a hash prefix here may match any directory version in the repository, not only a root
+        directory version.
+      allOf:
+        - $ref: '#/BranchHashQueryParameters'
     BranchCommandReturnValue:
       description: Grace response envelope returned by branch command endpoints.
       type: object
@@ -986,6 +1031,269 @@
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/annotate
+    BranchLookupResponseProperties:
+      description: >-
+        Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes
+        every field of the route's bound parameter type, including fields its request schema does not list, under a
+        "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or
+        parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId,
+        OrganizationId, RepositoryId, BranchId, and the request Path as strings.
+      type: object
+      additionalProperties:
+        type: [string, boolean, 'null']
+    BranchVersionReturnValue:
+      description: >-
+        Grace response envelope whose ReturnValue lists the DirectoryVersionId of the selected root directory version
+        and every descendant directory version. The list is empty when no version matches.
+      type: object
+      properties:
+        ReturnValue:
+          type: array
+          items:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryVersionId'
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          $ref: '#/BranchLookupResponseProperties'
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
+      example:
+        ReturnValue:
+          - 1686fe2c-954c-4f7d-b630-8db88ffc5982
+          - 33a4e36b-828f-4fae-9343-50b6560dc842
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          'parameter:Blake3Hash': 9a35d91b2f63
+          'parameter:IncludeDeleted': false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+          Path: /branch/getVersion
+    BranchContentsDirectoryVersion:
+      description: >-
+        One directory version returned by /branch/listContents, with the same five fields as DirectoryVersionApiDto.
+        Grace writes all five fields on every item. DeletedAt is null while the directory version is active and an
+        Instant string once it is logically deleted.
+      type: object
+      properties:
+        DirectoryVersion:
+          $ref: '#/BranchContentsDirectoryVersionDetail'
+        RecursiveSize:
+          type: integer
+          format: int64
+          example: 4096
+        DeletedAt:
+          type: [string, 'null']
+          format: date-time
+          example: null
+        DeleteReason:
+          type: string
+          example: ''
+        HashesValidated:
+          type: boolean
+          example: true
+      required: [DirectoryVersion, RecursiveSize, DeletedAt, DeleteReason, HashesValidated]
+    BranchContentsDirectoryVersionDetail:
+      description: >-
+        The DirectoryVersion inside a /branch/listContents item, as Grace serializes it. Grace omits a field that holds
+        its default value, so Size is absent when it is 0 and HashesValidated is absent when it is false.
+      type: object
+      properties:
+        Class:
+          type: string
+          enum: [DirectoryVersion]
+        DirectoryVersionId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryVersionId'
+        OwnerId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/OwnerId'
+        OrganizationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/OrganizationId'
+        RepositoryId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryId'
+        RelativePath:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RelativePath'
+        Sha256Hash:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Sha256Hash'
+        Blake3Hash:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Blake3Hash'
+        Directories:
+          type: array
+          items:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/DirectoryVersionId'
+        Files:
+          type: array
+          items:
+            $ref: '#/BranchContentsFileVersion'
+        Size:
+          type: integer
+          format: int64
+          default: 0
+          description: Size in bytes recorded on this directory version. Absent when it is 0.
+        CreatedAt:
+          type: string
+          format: date-time
+        HashesValidated:
+          type: boolean
+          default: false
+          description: Whether Grace Server validated this directory version's hashes. Absent when it is false.
+      required: [Class, DirectoryVersionId, OwnerId, OrganizationId, RepositoryId, RelativePath, Sha256Hash, Blake3Hash, Directories, Files, CreatedAt]
+    BranchContentsFileVersion:
+      description: >-
+        A file inside a /branch/listContents DirectoryVersion, as Grace serializes it. Grace omits a field that holds its
+        default value, so IsBinary is absent for a text file and Size is absent for an empty file. GetObjectFileName and
+        RelativeDirectory are derived from RelativePath and Sha256Hash.
+      type: object
+      properties:
+        Class:
+          type: string
+          enum: [FileVersion]
+        RelativePath:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RelativePath'
+        Sha256Hash:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Sha256Hash'
+        Blake3Hash:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Blake3Hash'
+        IsBinary:
+          type: boolean
+          default: false
+          description: True for a binary file. Absent for a text file.
+        Size:
+          type: integer
+          format: int64
+          default: 0
+          description: File size in bytes. Absent when it is 0.
+        CreatedAt:
+          type: string
+          format: date-time
+        BlobUri:
+          type: string
+        ContentReference:
+          $ref: '#/BranchContentsFileContentReference'
+        GetObjectFileName:
+          type: string
+          description: Object-cache file name derived from RelativePath and Sha256Hash.
+          example: App_805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243.fs
+        RelativeDirectory:
+          type: string
+          description: Directory part of RelativePath; "." for a file at the repository root.
+          example: src
+      required: [Class, RelativePath, Sha256Hash, Blake3Hash, CreatedAt, ContentReference, GetObjectFileName, RelativeDirectory]
+    BranchContentsFileContentReference:
+      description: >-
+        How a /branch/listContents file refers to its bytes, as Grace serializes it. ReferenceType is the camelCase name
+        of Grace's FileContentReferenceType: wholeFileContent with a null Manifest, or fileManifest with its FileManifest.
+      type: object
+      properties:
+        Class:
+          type: string
+          enum: [FileContentReference]
+        ReferenceType:
+          type: string
+          enum: [wholeFileContent, fileManifest]
+        Manifest:
+          anyOf:
+            - $ref: 'Storage.Components.OpenAPI.yaml#/FileManifest'
+            - type: 'null'
+      required: [Class, ReferenceType, Manifest]
+    BranchContentsMissingDirectoryVersion:
+      description: >-
+        The placeholder item /branch/listContents can return when ReferenceId names no Reference. The missing
+        Reference has an empty DirectoryId, and when Grace's lookup of that empty DirectoryVersion completes without a
+        storage error it returns the never-created default DirectoryVersionDto. Its ids are absent (Grace omits empty
+        GUIDs), RelativePath and both hashes are empty, both sizes are -1, and CreatedAt is Grace's default timestamp.
+        The same request can instead return an empty list when that lookup fails. No real directory version matches
+        this shape.
+      type: object
+      properties:
+        DirectoryVersion:
+          type: object
+          properties:
+            Class:
+              type: string
+              enum: [DirectoryVersion]
+            RelativePath:
+              type: string
+              enum: ['']
+            Sha256Hash:
+              type: string
+              enum: ['']
+            Blake3Hash:
+              type: string
+              enum: ['']
+            Directories:
+              type: array
+              maxItems: 0
+            Files:
+              type: array
+              maxItems: 0
+            Size:
+              type: integer
+              format: int64
+              enum: [-1]
+            CreatedAt:
+              type: string
+              enum: ['2000-01-01T00:00:00Z']
+          required: [Class, RelativePath, Sha256Hash, Blake3Hash, Directories, Files, Size, CreatedAt]
+          additionalProperties: false
+        RecursiveSize:
+          type: integer
+          format: int64
+          enum: [-1]
+        DeletedAt:
+          type: 'null'
+        DeleteReason:
+          type: string
+          enum: ['']
+        HashesValidated:
+          type: boolean
+          enum: [false]
+      required: [DirectoryVersion, RecursiveSize, DeletedAt, DeleteReason, HashesValidated]
+      additionalProperties: false
+    BranchContentsReturnValue:
+      description: >-
+        Grace response envelope whose ReturnValue lists the selected root directory version and every descendant
+        directory version. The list is empty when no version matches. A ReferenceId that names no Reference can yield the
+        BranchContentsMissingDirectoryVersion placeholder instead.
+      type: object
+      properties:
+        ReturnValue:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/BranchContentsDirectoryVersion'
+              - $ref: '#/BranchContentsMissingDirectoryVersion'
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          $ref: '#/BranchLookupResponseProperties'
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
+    BranchRecursiveSizeReturnValue:
+      description: >-
+        Grace response envelope whose ReturnValue is the recursive size in bytes of the selected directory version.
+        ReturnValue is -1 when no directory version matches or the branch has no Reference yet.
+      type: object
+      properties:
+        ReturnValue:
+          type: integer
+          format: int64
+          example: 4096
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          $ref: '#/BranchLookupResponseProperties'
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
+      example:
+        ReturnValue: 4096
+        EventTime: '2026-06-04T18:15:00Z'
+        CorrelationId: cli-20260604T181500Z-0001
+        Properties:
+          'parameter:ForceRecompute': false
+          BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+          Path: /branch/getRecursiveSize
     BranchCommandResponse:
       description: OK
       content:
@@ -1040,3 +1348,21 @@
         application/json:
           schema:
             $ref: '#/BranchAnnotationReturnValue'
+    BranchVersionResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/BranchVersionReturnValue'
+    BranchContentsResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/BranchContentsReturnValue'
+    BranchRecursiveSizeResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/BranchRecursiveSizeReturnValue'

@@ -70,7 +70,7 @@ jobs:
           fi
 
           images=(
-            "redis:8.6.3"
+            "redis:latest"
             "mcr.microsoft.com/azure-storage/azurite:latest"
             "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest"
           )
