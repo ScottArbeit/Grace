@@ -74,9 +74,8 @@ type Owner() =
             let! createdText = created.Content.ReadAsStringAsync()
             Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK), createdText)
 
-            // One connection, so the read must go out on the connection that carried the listing's answer.
-            use client = new HttpClient(new SocketsHttpHandler(MaxConnectionsPerServer = 1), BaseAddress = Client.BaseAddress)
-            client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+            let client, openedConnections = createConnectionCountingClient ()
+            use client = client
 
             let listParameters = Parameters.Owner.ListOrganizationsParameters()
             listParameters.OwnerId <- createdOwnerId
@@ -101,6 +100,7 @@ type Owner() =
             use! read = client.PostAsync("/owner/get", createJsonContent getParameters)
             let! readText = read.Content.ReadAsStringAsync()
             Assert.That(read.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"The read after the listing must succeed. Body: {readText}")
+            Assert.That(openedConnections (), Is.EqualTo 1, "The listing must leave its connection open for the read after it.")
         }
 
     /// Exposes test context for test diagnostics.

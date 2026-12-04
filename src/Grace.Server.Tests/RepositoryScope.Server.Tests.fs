@@ -442,9 +442,8 @@ type RepositoryScopeAspireTests() =
             let! createdStatus, createdBody = createRepositoryAsync listedOrganization repositoryId repositoryName
             Assert.That(createdStatus, Is.EqualTo HttpStatusCode.OK, createdBody)
 
-            // One connection, so the read must go out on the connection that carried the listing's answer.
-            use client = new HttpClient(new SocketsHttpHandler(MaxConnectionsPerServer = 1), BaseAddress = Client.BaseAddress)
-            client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
+            let client, openedConnections = createConnectionCountingClient ()
+            use client = client
 
             let parameters = Parameters.Organization.ListRepositoriesParameters()
             parameters.OwnerId <- ownerId
@@ -465,4 +464,5 @@ type RepositoryScopeAspireTests() =
 
             let! readStatus, readBody = getRepositoryAsync client listedOrganization repositoryId (generateCorrelationId ())
             Assert.That(readStatus, Is.EqualTo HttpStatusCode.OK, $"The read after the listing must succeed. Body: {readBody}")
+            Assert.That(openedConnections (), Is.EqualTo 1, "The listing must leave its connection open for the read after it.")
         }
