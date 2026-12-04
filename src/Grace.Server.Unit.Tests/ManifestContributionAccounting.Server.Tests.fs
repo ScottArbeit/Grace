@@ -2002,3 +2002,387 @@ type ManifestContributionAccountingServerTests() =
                     }
                     :> Task)
         }
+
+    /// #1157: physical deletion through the real Reminder, DirectoryVersion, and counter grains, interrupted after the
+    /// counter durably wrote a 2-to-1 release and its pending entry. The fault is one of: the test-supplied exact store
+    /// fails the manifest edge removal once, before it changes anything; the counter's confirmation commits and its reply
+    /// is lost; or the confirmation fails before it reaches the counter. A save adds the same manifest before the retry.
+    /// The retry is the next reminder delivery, and every grain call runs on a fresh activation over the stored
+    /// documents. This is real grain code over in-memory documents in one test process, with a test-supplied fault and
+    /// re-activation standing in for a reload. It is not a hosted silo restart and not a process crash. A 2-to-1 release
+    /// starts no workflow, so this reaches the boundary on a release that does not cross 1 to 0.
+    [<TestCase("edge-removal-fails")>]
+    [<TestCase("confirmation-reply-lost")>]
+    [<TestCase("confirmation-fails-before-commit")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PhysicalDeletionInterruptedAfterTheCounterWriteRetriesOnFreshActivationsAndReleasesOnce(case: string) =
+        task {
+            let correlationId = "physical-deletion-interrupted"
+            let metadata = EventMetadata.New correlationId "unit-test"
+            let counterKey = CounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(currentDirectoryVersionId))
+            let reminderId = Guid.Parse "6a4f2c1e-3b5d-4e7f-9a1b-2c3d4e5f6a7b"
+            let reminderGrainId = GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(reminderId))
+            let releaseOperationId = DirectoryVersionActor.manifestReleaseOperationId currentManifestRelationship
+            let interveningAddId = "intervening-save:add"
+
+            // This DirectoryVersion and one retained elsewhere both hold the manifest, so the release runs 2 to 1.
+            let initialCounter = addHolder (addHolder CounterTypes.RepositoryContentCounterDto.Default "own-add") "holder-retained:add"
+
+            let expectedRelease: CounterTypes.RepositoryContentCounterCompletedChange =
+                {
+                    OperationId = releaseOperationId
+                    Operation = CounterTypes.RepositoryContentCounterChangeOperation.Removed
+                    PreviousCount = 2L
+                    CurrentCount = 1L
+                    Revision = initialCounter.Revision + 1L
+                }
+
+            let counterDocument = ActorTestHarness.counterDocument ()
+            counterDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (CounterTypes.RepositoryContentCounterState initialCounter)))
+
+            let directoryDocument =
+                StoredGrainDocument<List<DirectoryVersionEvent>>(
+                    (fun events -> box (List<DirectoryVersionEvent>(events))),
+                    (fun stored -> List<DirectoryVersionEvent>(unbox<List<DirectoryVersionEvent>> stored)),
+                    (fun () -> List<DirectoryVersionEvent>())
+                )
+
+            let createdEvent: DirectoryVersionEvent =
+                { Event = DirectoryVersionEventType.Created (currentDirectoryVersionDto ()).DirectoryVersion; Metadata = metadata }
+
+            directoryDocument.Document <- Some(box (List<DirectoryVersionEvent>([ createdEvent ])))
+
+            let reminderDocument =
+                StoredGrainDocument<ReminderWrapper>(
+                    (fun wrapper -> box wrapper.Reminder),
+                    (fun stored ->
+                        let wrapper = ReminderWrapper()
+                        wrapper.Reminder <- unbox<ReminderDto> stored
+                        wrapper),
+                    (fun () -> ReminderWrapper())
+                )
+
+            reminderDocument.EnforceEtag <- true
+
+            let edge = ExactRelationship.DirectoryVersionManifest currentManifestRelationship
+            let present = HashSet<ExactRelationship>([ edge ])
+            let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+            let activateCounter () = ActorTestHarness.activateCounter counterDocument emptyRecentResults counterKey factory.Value
+
+            // The stored counter and the edge as they were when the fault fired.
+            let atFault: (CounterTypes.RepositoryContentCounterDto * bool) option ref = ref None
+
+            let recordFault () =
+                task {
+                    let! stored = (activateCounter ()).Get correlationId
+                    atFault.Value <- Some(stored, present.Contains edge)
+                }
+
+            let faultPending () = atFault.Value.IsNone
+
+            let exactRelationships =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(_, _) = failwith "Physical deletion must not add relationships."
+
+                    member _.EnsureAbsentAsync(relationship, _) =
+                        task {
+                            if case = "edge-removal-fails" && faultPending () then
+                                do! recordFault ()
+                                return raise (TimeoutException "The edge removal failed before it changed anything.")
+                            elif present.Remove relationship then
+                                return ExactRelationshipWriteOutcome.Changed
+                            else
+                                return ExactRelationshipWriteOutcome.AlreadyConverged
+                        }
+
+                    member _.EnumerateAsync(_, _, _, _) = Task.FromResult { Relationships = Array.empty; ContinuationToken = None }
+
+                    member _.VerifyAsync(relationship, _) =
+                        Task.FromResult(
+                            if present.Contains relationship then
+                                ExactRelationshipPresence.Present
+                            else
+                                ExactRelationshipPresence.Absent
+                        )
+                }
+
+            let invokeOn (target: obj) (methodInfo: System.Reflection.MethodInfo) (arguments: obj array) =
+                try
+                    methodInfo.Invoke(target, arguments)
+                with
+                | :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+
+            // Every release decision the counter answered, in order.
+            let removals = ResizeArray<CounterTypes.RepositoryContentCounterDecision>()
+            let confirmedBeforeLoss: GraceResult<CounterTypes.RepositoryContentCounterDecision> option ref = ref None
+
+            let lostConfirmation () : Task<GraceResult<CounterTypes.RepositoryContentCounterDecision>> =
+                task {
+                    do! recordFault ()
+                    return raise (TimeoutException "The confirmation's reply never reached the DirectoryVersion.")
+                }
+
+            // The real counter grain, on a fresh activation for each call; the confirmation fault is injected here.
+            let counter =
+                ActorTestHarness.dispatchProxy<IRepositoryContentCounterActor> (fun methodInfo arguments ->
+                    match methodInfo.Name with
+                    | "RemoveTrackedReference" ->
+                        box (
+                            task {
+                                let! result =
+                                    invokeOn (activateCounter ()) methodInfo arguments :?> Task<GraceResult<CounterTypes.RepositoryContentCounterRemoval>>
+
+                                match result with
+                                | Ok removal ->
+                                    match removal.ReturnValue with
+                                    | CounterTypes.RepositoryContentCounterRemoval.Removed decision -> removals.Add decision
+                                    | CounterTypes.RepositoryContentCounterRemoval.AtCapacity _ -> ()
+                                | Error _ -> ()
+
+                                return result
+                            }
+                        )
+                    | "CompleteRelationshipChange" when
+                        case = "confirmation-fails-before-commit"
+                        && faultPending ()
+                        ->
+                        box (lostConfirmation ())
+                    | "CompleteRelationshipChange" when
+                        case = "confirmation-reply-lost"
+                        && faultPending ()
+                        ->
+                        box (
+                            task {
+                                let! committed =
+                                    invokeOn (activateCounter ()) methodInfo arguments :?> Task<GraceResult<CounterTypes.RepositoryContentCounterDecision>>
+
+                                confirmedBeforeLoss.Value <- Some committed
+                                return! lostConfirmation ()
+                            }
+                        )
+                    | _ -> invokeOn (activateCounter ()) methodInfo arguments)
+
+            let workflowCalls = ref 0
+
+            let workflow =
+                ActorTestHarness.dispatchProxy<IManifestContributionWorkflowActor> (fun methodInfo _ ->
+                    workflowCalls.Value <- workflowCalls.Value + 1
+                    failwith $"A 2-to-1 release must not call the workflow ({methodInfo.Name}).")
+
+            let directoryActivations = ref 0
+
+            let directoryVersion =
+                ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
+                    let grain = DirectoryVersionActor.DirectoryVersionActor(directoryDocument.Activate(), exactRelationships)
+                    ActorTestHarness.attachGrain grain directoryGrainId factory.Value ignore
+
+                    (grain.OnActivateAsync CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    directoryActivations.Value <- directoryActivations.Value + 1
+                    invokeOn grain methodInfo arguments)
+
+            let reminder =
+                ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
+                    let grain = Grace.Actors.Reminder.ReminderActor(reminderDocument.Activate())
+                    ActorTestHarness.attachGrain grain reminderGrainId factory.Value ignore
+
+                    (grain.OnActivateAsync CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    invokeOn grain methodInfo arguments)
+
+            let turnTimeout = TimeSpan.FromSeconds 5.0
+            let directoryTurns = SimulatedGrainTurns("directoryversion", turnTimeout)
+            let reminderTurns = SimulatedGrainTurns($"reminder/{reminderId:N}", turnTimeout)
+
+            factory.Value <-
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<IRepositoryContentCounterActor> then
+                        if unbox<string> key <> counterKey then
+                            failwith "Deletion addressed a different counter."
+
+                        box counter
+                    elif grainInterface = typeof<IManifestContributionWorkflowActor> then
+                        box workflow
+                    elif grainInterface = typeof<IRepositoryStorageMeterActor> then
+                        box (ActorTestHarness.acceptingStorageMeter ())
+                    elif grainInterface = typeof<IDirectoryVersionActor> then
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns directoryGrainId directoryVersion)
+                    elif grainInterface = typeof<IReminderActor> then
+                        if unbox<Guid> key <> reminderId then
+                            failwith "Delivery addressed a different reminder."
+
+                        box (ActorTestHarness.turnGated<IGatedReminderActor> reminderTurns reminderGrainId reminder)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            // Delivers the reminder the way ReminderService.Server.fs does: it is deleted only when its handler answers
+            // Ok; an Error or an exception leaves it stored.
+            let deliver () =
+                task {
+                    let proxy = Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy reminderId correlationId
+
+                    let! outcome =
+                        task {
+                            try
+                                return! proxy.Remind correlationId
+                            with
+                            | ex -> return Error(GraceError.Create ex.Message correlationId)
+                        }
+
+                    match outcome with
+                    | Ok () ->
+                        do! proxy.Delete correlationId
+                        return true
+                    | Error error ->
+                        TestContext.Out.WriteLine($"Reminder {reminderId} stays stored: {error.Error}")
+                        return false
+                }
+
+            do!
+                ActorTestHarness.withActorContext factory.Value (fun () ->
+                    task {
+                        let physicalDeletion =
+                            ReminderDto.CreateWithId
+                                reminderId
+                                Grace.Actors.Constants.ActorName.DirectoryVersion
+                                $"{directoryGrainId}"
+                                ownerId
+                                organizationId
+                                repositoryId
+                                ReminderTypes.PhysicalDeletion
+                                metadata.Timestamp
+                                (ReminderState.DirectoryVersionPhysicalDeletion(
+                                    { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                ))
+                                correlationId
+
+                        do!
+                            (Grace.Actors.Extensions.ActorProxy.Reminder.CreateActorProxy reminderId correlationId)
+                                .Create
+                                physicalDeletion
+                                correlationId
+
+                        // The interrupted delivery.
+                        let! firstDelivered = deliver ()
+                        let! afterFirst = (activateCounter ()).Get correlationId
+
+                        // The boundary under test is checked first: the fault fired after the counter's durable write.
+                        do!
+                            task {
+                                use _ = Assert.EnterMultipleScope()
+
+                                match atFault.Value with
+                                | None -> Assert.Fail("The fault never fired, so the delivery was not interrupted.")
+                                | Some (storedAtFault, edgeAtFault) ->
+                                    Assert.That(storedAtFault.Count, Is.EqualTo 1L, "The counter durably decremented 2 to 1 before the fault.")
+
+                                    Assert.That(
+                                        storedAtFault.LastCompletedChange,
+                                        Is.EqualTo(Some expectedRelease),
+                                        "The stored change is this release, 2 to 1."
+                                    )
+
+                                    Assert.That(afterFirst, Is.EqualTo storedAtFault, "Nothing changed the counter after the fault.")
+
+                                    match case with
+                                    | "edge-removal-fails" ->
+                                        Assert.That(
+                                            storedAtFault.PendingRemovals,
+                                            Is.EqualTo([ expectedRelease ]),
+                                            "The pending entry was stored before the fault."
+                                        )
+
+                                        Assert.That(edgeAtFault, Is.True, "The fault hit before the edge removal changed anything.")
+                                    | "confirmation-reply-lost" ->
+                                        Assert.That(storedAtFault.PendingRemovals, Is.Empty, "The confirmation committed before its reply was lost.")
+                                        Assert.That(edgeAtFault, Is.False, "The edge was removed before the confirmation.")
+
+                                        Assert.That(
+                                            confirmedBeforeLoss.Value
+                                            |> Option.map Result.isOk,
+                                            Is.EqualTo(Some true),
+                                            "The counter answered the lost confirmation Ok."
+                                        )
+                                    | _ ->
+                                        Assert.That(
+                                            storedAtFault.PendingRemovals,
+                                            Is.EqualTo([ expectedRelease ]),
+                                            "The confirmation never reached the counter."
+                                        )
+
+                                        Assert.That(edgeAtFault, Is.False, "The edge was removed before the confirmation.")
+
+                                Assert.That(firstDelivered, Is.False, "The interrupted delivery did not answer Ok.")
+                                Assert.That(reminderDocument.Document.IsSome, Is.True, "The reminder stays stored for the retry.")
+                                Assert.That(directoryDocument.Document.IsSome, Is.True, "The DirectoryVersion's record was not cleared.")
+                                Assert.That(removals, Has.Count.EqualTo 1, "The first delivery released once.")
+
+                                Assert.That(
+                                    removals
+                                    |> Seq.map (fun decision -> decision.WasIdempotentReplay, decision.Intents)
+                                    |> Seq.toList,
+                                    Is.EqualTo(
+                                        [
+                                            false, ([]: CounterTypes.RepositoryContentCounterIntent list)
+                                        ]
+                                    ),
+                                    "The release was applied, not replayed, and a 2-to-1 release carries no zero-crossing intent."
+                                )
+                            }
+
+                        // A save adds the same manifest through the real counter grain before the retry.
+                        let! added =
+                            (activateCounter ()).Handle
+                                (CounterTypes.RepositoryContentCounterCommand.AddReference(interveningAddId, repositoryId, storagePoolId, manifestAddress, 4L))
+                                metadata
+
+                        Assert.That(Result.isOk added, Is.True, "The intervening add was accepted.")
+
+                        // The retry: the next delivery, with every grain on a fresh activation over the stored documents.
+                        let activationsBeforeRetry = directoryActivations.Value
+                        let! retried = deliver ()
+                        let! final = (activateCounter ()).Get correlationId
+
+                        use _ = Assert.EnterMultipleScope()
+                        Assert.That(retried, Is.True, "The retry answered Ok, so the reminder was deleted.")
+                        Assert.That(final.Count, Is.EqualTo 2L, "Two holders, one release, and one add: the count dropped once.")
+                        Assert.That(final.Revision, Is.EqualTo(initialCounter.Revision + 2L), "Only the release and the add moved the revision.")
+
+                        Assert.That(
+                            final.LastCompletedChange
+                            |> Option.map (fun change -> change.OperationId),
+                            Is.EqualTo(Some interveningAddId),
+                            "The retry recorded no new change over the intervening add."
+                        )
+
+                        Assert.That(final.PendingRemovals, Is.Empty, "The release was confirmed.")
+                        Assert.That(counterDocument.Writes, Is.EqualTo 3, "The counter wrote the release, the add, and one confirmation, and nothing else.")
+
+                        match case with
+                        | "edge-removal-fails" ->
+                            Assert.That(removals, Has.Count.EqualTo 2, "The retry found the edge and asked the counter again.")
+
+                            Assert.That(
+                                removals.Count = 2
+                                && removals[1].WasIdempotentReplay
+                                && removals[1].Intents = removals[0].Intents,
+                                Is.True,
+                                "The retry replayed the pending release with the original's intents."
+                            )
+                        | _ -> Assert.That(removals, Has.Count.EqualTo 1, "The retry found the edge gone and only confirmed.")
+
+                        Assert.That(present.Contains edge, Is.False, "The manifest edge is gone.")
+                        Assert.That(directoryDocument.Document.IsNone, Is.True, "The DirectoryVersion's record was cleared.")
+                        Assert.That(reminderDocument.Document.IsNone, Is.True, "The reminder was deleted.")
+                        Assert.That(reminderDocument.ClearAttempts, Is.EqualTo 1, "The reminder was cleared exactly once.")
+                        Assert.That(workflowCalls.Value, Is.Zero, "A 2-to-1 release starts no workflow.")
+                        Assert.That(directoryActivations.Value, Is.GreaterThan activationsBeforeRetry, "The retry ran on a fresh DirectoryVersion activation.")
+                        Assert.That(directoryTurns.TimedOut + reminderTurns.TimedOut, Is.Zero, "No call waited on a grain that waited on it.")
+                    }
+                    :> Task)
+        }
