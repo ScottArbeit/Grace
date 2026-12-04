@@ -1316,3 +1316,33 @@ type WebhookDispatchUnitTests() =
             Assert.That(finalDelivery.Status, Is.EqualTo(WebhookDeliveryStatus.Succeeded))
             Assert.That(finalDelivery.AttemptCount, Is.EqualTo(2))
         }
+
+    /// Verifies that tryClaimScheduledRetry revalidates status and due time and releases rejected claims.
+    [<Test>]
+    member _.TryClaimScheduledRetryRevalidatesEligibilityAndReleasesRejectedClaim() =
+        let baseInstant = Instant.FromUtc(2026, 6, 2, 12, 0)
+        let dueAt = baseInstant.Plus(Duration.FromSeconds(10.0))
+
+        let delivery =
+            { WebhookDelivery.Default with
+                WebhookDeliveryId = Guid.NewGuid()
+                WebhookRuleId = Guid.NewGuid()
+                DedupeKey = $"claim-boundary-{Guid.NewGuid():N}"
+                Status = WebhookDeliveryStatus.RetryScheduled
+                NextAttemptAt = Some dueAt
+            }
+
+        WebhookStore.addDelivery delivery |> ignore
+
+        Assert.That(WebhookStore.tryClaimScheduledRetry delivery.WebhookDeliveryId baseInstant, Is.EqualTo(Option.None))
+
+        let boundaryClaim = WebhookStore.tryClaimScheduledRetry delivery.WebhookDeliveryId dueAt
+        Assert.That(boundaryClaim.IsSome, Is.True)
+        Assert.That(boundaryClaim.Value.WebhookDeliveryId, Is.EqualTo(delivery.WebhookDeliveryId))
+
+        WebhookStore.releaseScheduledRetryClaim delivery.WebhookDeliveryId
+
+        WebhookStore.upsertDelivery { delivery with Status = WebhookDeliveryStatus.Succeeded; NextAttemptAt = Option.None }
+        |> ignore
+
+        Assert.That(WebhookStore.tryClaimScheduledRetry delivery.WebhookDeliveryId (baseInstant.Plus(Duration.FromSeconds(60.0))), Is.EqualTo(Option.None))

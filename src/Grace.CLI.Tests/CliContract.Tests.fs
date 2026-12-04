@@ -362,19 +362,32 @@ type CliContractTests() =
 
         Assert.That(violations, Is.Empty, String.Join(Environment.NewLine, violations))
 
-    /// Enforces that every live leaf CLI command declares a CommandOutputContract entry without waiting on non-parallel suite runs.
+    /// Enforces that every live leaf CLI command declares a single CommandOutputContract entry without duplicates or stale entries.
     [<Test>]
     member _.EveryLeafCommandHasCommandOutputContractEntry() =
-        let discovered =
+        let discoveredList =
             CommandOutputContract.discoverLeafCommands GraceCommand.fullRootCommand.Value
             |> List.map (fun identity -> identity.CommandId)
-            |> Set.ofList
 
-        let registered =
+        let registeredList =
             CommandOutputContract.entries
             |> List.map (fun entry -> entry.Identity.CommandId)
-            |> Set.ofList
 
+        let duplicatesIn ids =
+            ids
+            |> List.countBy id
+            |> List.filter (fun (_, count) -> count > 1)
+            |> List.map fst
+
+        let duplicateLeafCommands = duplicatesIn discoveredList
+        let duplicateContracts = duplicatesIn registeredList
+
+        Assert.That(duplicateLeafCommands, Is.Empty, $"""Leaf commands discovered more than once: {String.Join(", ", duplicateLeafCommands)}.""")
+
+        Assert.That(duplicateContracts, Is.Empty, $"""Commands with more than one output contract: {String.Join(", ", duplicateContracts)}.""")
+
+        let discovered = Set.ofList discoveredList
+        let registered = Set.ofList registeredList
         let missing = Set.difference discovered registered
         let stale = Set.difference registered discovered
 

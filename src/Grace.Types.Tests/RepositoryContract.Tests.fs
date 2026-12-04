@@ -581,20 +581,14 @@ type RepositoryContractTests() =
         let docFiles =
             Seq.append (enumerateFiles repoRoot "*.md") (enumerateFiles repoRoot "*.toml")
             |> Seq.filter (fun path ->
-                let rel = relativePath path
-
-                not (rel.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
-                && not (rel.StartsWith("src/bin/", StringComparison.OrdinalIgnoreCase))
-                && not (rel.StartsWith("src/obj/", StringComparison.OrdinalIgnoreCase)))
+                not (
+                    (relativePath path)
+                        .StartsWith(".git/", StringComparison.OrdinalIgnoreCase)
+                ))
 
         let deletedGuidePattern = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])?AGENTS\.md)")
 
-        let selfFile = relativePath (Path.Combine(__SOURCE_DIRECTORY__, "RepositoryContract.Tests.fs"))
-
-        let staleReferences =
-            docFiles
-            |> Seq.filter (fun path -> relativePath path <> selfFile)
-            |> fun files -> findMatches files id deletedGuidePattern
+        let staleReferences = findMatches docFiles id deletedGuidePattern
 
         Assert.That(
             staleReferences,
