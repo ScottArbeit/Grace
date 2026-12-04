@@ -234,47 +234,99 @@ module LibraryContentReuseServerTests =
             return receipt, manifest
         }
 
+    /// Folds the stored ContentBlockMetadata event streams whose document ids name one block, each given as its document
+    /// id and its State JSON (null when the document has none), into that block's current metadata. A stream that
+    /// can't be decoded, holds no events or folds to no metadata, no stream at all, or anything other than exactly one
+    /// stream for this pool and block is an error, so the retention checks never run on a block that silently went
+    /// missing.
+    let private foldBlockMetadata (storagePoolId: StoragePoolId) (address: ContentBlockAddress) (streams: (string * string) array) =
+        let decode (documentId: string, stateJson: string) =
+            if String.IsNullOrWhiteSpace stateJson then
+                Error $"ContentBlockMetadata document {documentId} has no State."
+            else
+                let events =
+                    try
+                        Ok(JsonSerializer.Deserialize<List<ContentBlockMetadataEvent>>(stateJson, Constants.JsonSerializerOptions))
+                    with
+                    | ex -> Error $"ContentBlockMetadata document {documentId} could not be decoded: {ex.Message}"
+
+                match events with
+                | Error message -> Error message
+                | Ok events when isNull events || events.Count = 0 -> Error $"ContentBlockMetadata document {documentId} holds no events."
+                | Ok events ->
+                    match (events
+                           |> Seq.fold (fun dto metadataEvent -> ContentBlockMetadataDto.UpdateDto metadataEvent dto) ContentBlockMetadataDto.Empty)
+                        .Metadata
+                        with
+                    | Some metadata -> Ok metadata
+                    | None -> Error $"ContentBlockMetadata document {documentId} folds to no metadata."
+
+        let decoded = streams |> Array.map decode
+
+        match decoded
+              |> Array.tryPick (function
+                  | Error message -> Some message
+                  | Ok _ -> None)
+            with
+        | Some message -> Error message
+        | None ->
+            let matching =
+                decoded
+                |> Array.choose (function
+                    | Ok metadata when
+                        metadata.StoragePoolId = storagePoolId
+                        && metadata.ContentBlockAddress = address
+                        ->
+                        Some metadata
+                    | _ -> None)
+
+            match matching with
+            | [| metadata |] -> Ok metadata
+            | [||] -> Error $"Block {address} in storage pool {storagePoolId} has no stored ContentBlockMetadata ({streams.Length} candidate documents)."
+            | _ -> Error $"Block {address} in storage pool {storagePoolId} has {matching.Length} ContentBlockMetadata streams; expected one."
+
     /// Reads the current ContentBlockMetadata of each block from its persisted event stream in the shared actor
-    /// container, the way the hosted accounting tests do. A block with no stored metadata reads as None.
+    /// container, the way the hosted accounting tests do, and fails the test when any block's stream is missing or
+    /// unreadable.
     let private blockMetadataAsync (storagePoolId: StoragePoolId) (addresses: ContentBlockAddress array) =
         task {
             let state = HostState.Value
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+            let blocks = ResizeArray<ContentBlockMetadata>()
+            let mutable index = 0
 
-            let query =
-                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
-                    .WithParameter("@grainType", "ContentBlockMetadata")
+            while index < addresses.Length do
+                let address = addresses[index]
 
-            use iterator = container.GetItemQueryIterator<Dictionary<string, obj>>(query)
-            let found = Dictionary<ContentBlockAddress, ContentBlockMetadata>()
+                let query =
+                    QueryDefinition("SELECT c.id, c.State FROM c WHERE c.GrainType = @grainType AND CONTAINS(c.id, @address, true)")
+                        .WithParameter("@grainType", "ContentBlockMetadata")
+                        .WithParameter("@address", string address)
 
-            while iterator.HasMoreResults do
-                let! page = iterator.ReadNextAsync()
+                use iterator = container.GetItemQueryIterator<Dictionary<string, obj>>(query)
+                let streams = ResizeArray<string * string>()
 
-                page
-                |> Seq.iter (fun document ->
-                    match document.TryGetValue "State" with
-                    | true, (:? JsonElement as events) when events.ValueKind = JsonValueKind.Array ->
-                        let current =
-                            JsonSerializer.Deserialize<List<ContentBlockMetadataEvent>>(events.GetRawText(), Constants.JsonSerializerOptions)
-                            |> Seq.fold (fun dto metadataEvent -> ContentBlockMetadataDto.UpdateDto metadataEvent dto) ContentBlockMetadataDto.Empty
+                while iterator.HasMoreResults do
+                    let! page = iterator.ReadNextAsync()
 
-                        match current.Metadata with
-                        | Some metadata when
-                            metadata.StoragePoolId = storagePoolId
-                            && Array.contains metadata.ContentBlockAddress addresses
-                            ->
-                            found[metadata.ContentBlockAddress] <- metadata
-                        | _ -> ()
-                    | _ -> ())
+                    page
+                    |> Seq.iter (fun document ->
+                        let text name =
+                            match document.TryGetValue name with
+                            | true, (:? JsonElement as value) when value.ValueKind = JsonValueKind.String -> value.GetString()
+                            | true, (:? JsonElement as value) when value.ValueKind <> JsonValueKind.Null -> value.GetRawText()
+                            | _ -> null
 
-            return
-                addresses
-                |> Array.map (fun address ->
-                    match found.TryGetValue address with
-                    | true, metadata -> Some metadata
-                    | false, _ -> None)
+                        streams.Add((text "id", text "State")))
+
+                match foldBlockMetadata storagePoolId address (streams.ToArray()) with
+                | Ok metadata -> blocks.Add metadata
+                | Error message -> Assert.Fail(message)
+
+                index <- index + 1
+
+            return blocks.ToArray()
         }
 
     /// Reads the repository's tracked-reference counter for one manifest through the hosted silo, and the stored
@@ -365,14 +417,15 @@ module LibraryContentReuseServerTests =
             let! unusedCounter, unusedBlocks = retentionAsync repositoryId unused
             do! requireManifestBytesAsync repository (int64 bytes.Length) "Storage usage counts the stored bytes once."
 
-            let activeCounts (blocks: ContentBlockMetadata option array) =
+            // A block whose metadata holds no physical range reads as -1, so it can't pass as "unreferenced".
+            let activeCounts (blocks: ContentBlockMetadata array) =
                 blocks
                 |> Array.map (fun metadata ->
-                    match metadata with
-                    | Some value ->
-                        value.Ranges
-                        |> Array.sumBy (fun range -> range.ActiveManifestCount)
-                    | None -> -1)
+                    if Array.isEmpty metadata.Ranges then
+                        -1
+                    else
+                        metadata.Ranges
+                        |> Array.sumBy (fun range -> range.ActiveManifestCount))
 
             Assert.Multiple (fun () ->
                 Assert.That(unused.Blocks.Count, Is.GreaterThan(1), "The CLI's layout splits the bytes.")
@@ -384,6 +437,8 @@ module LibraryContentReuseServerTests =
                 Assert.That(second.Change.Value.Item.Content, Is.EqualTo(first.Change.Value.Item.Content), "The second file reuses the stored content.")
                 Assert.That(storedCounter.Count, Is.EqualTo(2L), "Both files hold a tracked reference to the stored manifest.")
                 Assert.That(unusedCounter.Count, Is.EqualTo(0L), "The second upload's manifest is never tracked.")
+                Assert.That(storedBlocks, Has.Length.EqualTo(1), "The stored manifest's one block has stored metadata.")
+                Assert.That(unusedBlocks, Has.Length.EqualTo(unused.Blocks.Count), "Every block the second upload sent has stored metadata.")
                 Assert.That(activeCounts storedBlocks, Has.All.GreaterThan(0), "The stored manifest's blocks are active.")
                 Assert.That(activeCounts unusedBlocks, Has.All.EqualTo(0), "The second upload's blocks stay finalized and unreferenced."))
         }
