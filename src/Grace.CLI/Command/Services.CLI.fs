@@ -2470,10 +2470,11 @@ module Services =
     /// Determines if the given difference is for a file, instead of a directory.
     let isFileChange difference = not <| isDirectoryChange difference
 
-    /// Processes directory additions or changes
+    /// Processes directory additions or changes.
+    ///
+    /// A new directory takes its owner, organization, and repository from the current configuration, like every other
+    /// status builder, so the first save in a repository with no local status yet still names its repository.
     let private processDirectoryChange (newGraceStatus: GraceStatus) (previousGraceStatus: GraceStatus) (difference: FileSystemDifference) =
-
-        let previousRootVersion = getRootDirectoryVersion previousGraceStatus
 
         let previousDirectoryVersion =
             previousGraceStatus
@@ -2494,9 +2495,9 @@ module Services =
             Some(
                 LocalDirectoryVersion.CreateWithHashes
                     (Guid.NewGuid())
-                    previousRootVersion.OwnerId
-                    previousRootVersion.OrganizationId
-                    previousRootVersion.RepositoryId
+                    (Current().OwnerId)
+                    (Current().OrganizationId)
+                    (Current().RepositoryId)
                     difference.RelativePath
                     sha256Hash
                     blake3Hash
