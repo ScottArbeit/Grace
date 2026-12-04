@@ -950,7 +950,8 @@ module internal LibrarySynchronization =
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
     /// and protected; already-captured positive sources and exact submitted requests are retained. A save of a deleted
-    /// file stays on disk and is captured as an edit that brings the item back (#1143). `compose` gives decomposed names
+    /// file stays on disk and is captured as an edit that brings the item back (#1143), and is never captured again as an
+    /// edit of another file arriving at its path (#1164). `compose` gives decomposed names
     /// their composed spelling first (#1133); tests pass one that changes the folder after it runs.
     let internal captureSavedAfter compose afterInsert (configuration: GraceConfiguration) =
         compose configuration
@@ -993,6 +994,56 @@ module internal LibrarySynchronization =
                 pathItems
                 (pathItems
                  |> Array.find (fun current -> current.ItemId = item.ItemId))
+
+        // #1164: each deleted item's latest pending save, by where its kept file sits now (#1143). Built once per scan,
+        // with items looked up by ID, so each scanned file costs one lookup in a map that's usually empty.
+        let keptSaves =
+            let latest = Collections.Generic.Dictionary<Guid, PendingOperation>()
+
+            for operation in operations do
+                if operation.Direction = "local"
+                   && not operation.Terminal
+                   && operation.SourceObject.IsSome then
+                    operation.MaterializedBase
+                    |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+
+            let byPath = Collections.Generic.Dictionary<string, ResizeArray<PendingOperation>>(StringComparer.OrdinalIgnoreCase)
+
+            if latest.Count > 0 then
+                let byId = Collections.Generic.Dictionary<Guid, LibraryItemDto>()
+
+                for item in pathItems do
+                    byId[item.ItemId] <- item
+
+                /// Resolves a parent's current path through live folders, or None when one on the way isn't live.
+                let rec livePath (parent: LibraryParentDto) =
+                    match parent.Kind, parent.LibraryPath, parent.ItemId with
+                    | "root", Some path, None -> Some path
+                    | "item", None, Some id ->
+                        match byId.TryGetValue(id) with
+                        | true, folder when folder.Tombstone.IsNone ->
+                            folder.Namespace
+                            |> Option.bind (fun ns ->
+                                livePath ns.Parent
+                                |> Option.map (fun path -> path + "/" + ns.Name))
+                        | _ -> None
+                    | _ -> None
+
+                for KeyValue (itemId, save) in latest do
+                    match byId.TryGetValue(itemId) with
+                    | true, item when item.Tombstone.IsSome ->
+                        let last = item.Tombstone.Value.LastNamespace
+
+                        livePath last.Parent
+                        |> Option.iter (fun parent ->
+                            let kept = parent + "/" + last.Name
+
+                            match byPath.TryGetValue(kept) with
+                            | true, saves -> saves.Add(save)
+                            | _ -> byPath[kept] <- ResizeArray [ save ])
+                    | _ -> ()
+
+            byPath
 
         for libraryRoot in
             (if current.Paused || current.Baseline.IsSome then
@@ -1120,31 +1171,36 @@ module internal LibrarySynchronization =
                             pending
                             |> Array.filter (fun operation -> pathsEqual operation.SourcePath relative)
 
-                        // A save is found by its item, not only by the path it was captured at, because a folder
-                        // rename moves it. That includes a save kept when its item was deleted (#1143), found through
-                        // the same recovered placement as live items, so a folder move that reached the disk before
-                        // its completion still finds it.
-                        let baseHere (materialized: LibraryItemDto) =
-                            match prior with
-                            | Some prior -> materialized.ItemId = prior.ItemId
-                            | None ->
-                                pathItems
-                                |> Array.exists (fun item ->
-                                    item.ItemId = materialized.ItemId
-                                    && keptPath pathItems item
-                                       |> Option.exists (pathsEqual relative))
-
-                        (if samePath.Length > 0 then
-                             samePath
-                         else
-                             pending
-                             |> Array.filter (fun operation ->
-                                 operation.MaterializedBase
-                                 |> Option.exists baseHere))
-                        |> Array.tryLast
-                        |> Option.exists (fun operation ->
+                        /// Whether these are exactly the bytes the operation saved.
+                        let savedBytes (operation: PendingOperation) =
                             (operation.SourceObject
-                             |> Option.map (fun value -> value.Content)) = observed)
+                             |> Option.map (fun value -> value.Content)) = observed
+
+                        // A deleted item's kept save is found where it sits now, whether or not another item is live
+                        // or arriving at that path, so a sync that stopped before writing the arriving file never
+                        // captures the save again as an edit of it (#1164). Only the latest save counts, so a file
+                        // reverted to an older save's bytes is still captured.
+                        let kept =
+                            observed.IsSome
+                            && (match keptSaves.TryGetValue(relative) with
+                                | true, saves -> saves |> Seq.exists savedBytes
+                                | _ -> false)
+
+                        // A live item's save is found by its item, not only by the path it was captured at, because a
+                        // folder rename moves it.
+                        kept
+                        || (if samePath.Length > 0 then
+                                samePath
+                            else
+                                match prior with
+                                | Some prior ->
+                                    pending
+                                    |> Array.filter (fun operation ->
+                                        operation.MaterializedBase
+                                        |> Option.exists (fun materialized -> materialized.ItemId = prior.ItemId))
+                                | None -> [||])
+                           |> Array.tryLast
+                           |> Option.exists savedBytes
 
                     let publishedPending =
                         operations

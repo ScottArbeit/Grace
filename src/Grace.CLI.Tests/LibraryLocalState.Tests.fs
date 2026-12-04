@@ -2424,6 +2424,210 @@ module LibraryLocalStateTests =
             Assert.That(File.Exists(combining) && File.Exists(angstrom), Is.True)
         }
 
+    /// #1164: a copy whose `Library/Archive/notes.txt` was deleted by another copy after this copy saved it. The save was
+    /// captured at `savedAt`, before the delete arrived, and the delete kept the file. `saves` are the item's pending
+    /// saves, oldest first, and the file holds the first one. With `arriving`, the copy's `Archive/other.txt` is being
+    /// renamed onto `Archive/notes.txt`, and the pull stopped after preparing that rename and before writing it.
+    let private keptSaveCopy (savedAt: string) (saves: string list) (arriving: bool) =
+        task {
+            let root, db = location ()
+            let archive = Path.Combine(root, "Library", "Archive")
+            Directory.CreateDirectory(archive) |> ignore
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- root
+            configuration.ObjectDirectory <- Path.Combine(root, ".grace", "objects")
+            configuration.GraceStatusFile <- db
+            do! initialize db
+            let initial, template = prepared ()
+            configuration.RepositoryId <- initial.RepositoryId
+            enable db initial
+            let accepted = template.Accepted.Value
+            let bytes (text: string) = Text.Encoding.UTF8.GetBytes(text)
+
+            /// Completes one incoming change, as a pull that applied it would.
+            let apply (item: LibraryItemDto) changeKind path =
+                let current = (readRepository db initial.RepositoryId).Value
+
+                let operation =
+                    incoming
+                        current.AppliedCursor
+                        path
+                        path
+                        None
+                        EchoState.Clear
+                        { accepted with OperationId = Guid.NewGuid(); ChangeKind = changeKind; Item = item }
+
+                insertOperation db initial.RepositoryId operation
+                complete db current operation
+
+            let folder =
+                { accepted.Item with
+                    ItemId = Guid.NewGuid()
+                    ItemKind = ItemKind.Directory
+                    LastChangeCursor = "folder-created"
+                    Namespace = Some { accepted.Item.Namespace.Value with Name = "Archive"; NamespaceVersion = Guid.NewGuid() }
+                    Content = None
+                    ContentRevision = None
+                }
+
+            let inFolder = { Kind = "item"; LibraryPath = None; ItemId = Some folder.ItemId }
+
+            /// A file in Archive holding exactly these bytes.
+            let file name (text: string) cursor =
+                let content = LibraryFilesystem.content (bytes text)
+
+                { accepted.Item with
+                    ItemId = Guid.NewGuid()
+                    LastChangeCursor = cursor
+                    Namespace = Some { Parent = inFolder; Name = name; NamespaceVersion = Guid.NewGuid() }
+                    Content =
+                        Some
+                            { accepted.Item.Content.Value with
+                                ContentVersionId = Guid.NewGuid()
+                                Blake3Hash = content.Blake3Hash
+                                Sha256Hash = content.Sha256Hash
+                                Size = content.Size
+                            }
+                    ContentRevision = Some cursor
+                }
+
+            let notes = file "notes.txt" "notes before the delete" "notes-created"
+            let other = file "other.txt" "the arriving file" "other-created"
+            apply folder ChangeKind.CreateDirectory "Library/Archive"
+            apply notes ChangeKind.CreateFile "Library/Archive/notes.txt"
+            apply other ChangeKind.CreateFile "Library/Archive/other.txt"
+
+            let deleted =
+                { notes with
+                    LastChangeCursor = "notes-deleted"
+                    Namespace = None
+                    Tombstone =
+                        Some
+                            {
+                                DeletedAt = getCurrentInstant ()
+                                DeletedBy = "library-test"
+                                DeleteCursor = "notes-deleted"
+                                LastNamespace = notes.Namespace.Value
+                                LastContentVersionId =
+                                    notes.Content
+                                    |> Option.map (fun content -> content.ContentVersionId)
+                            }
+                }
+
+            apply deleted ChangeKind.Delete "Library/Archive/notes.txt"
+
+            saves
+            |> List.iteri (fun index text ->
+                insertOperation
+                    db
+                    initial.RepositoryId
+                    {
+                        OperationId = Guid.NewGuid()
+                        Work =
+                            OperationWork.SavedFile(
+                                { SourcePath = savedAt; Object = objectReference (bytes text); Base = SavedBase.MaterializedItem notes },
+                                SavedFileProgress.Captured
+                            )
+                        CreatedAtTicks = 10L + int64 index
+                    })
+
+            let kept = Path.Combine(archive, "notes.txt")
+            File.WriteAllBytes(kept, bytes saves.Head)
+            File.WriteAllBytes(Path.Combine(archive, "other.txt"), bytes "the arriving file")
+
+            if arriving then
+                let items = readItems db initial.RepositoryId
+                let stored id = items |> Array.find (fun item -> item.ItemId = id)
+                let current = (readRepository db initial.RepositoryId).Value
+
+                let renamed =
+                    { other with
+                        LastChangeCursor = "other-renamed"
+                        Namespace = Some { other.Namespace.Value with Name = "notes.txt"; NamespaceVersion = Guid.NewGuid() }
+                    }
+
+                insertOperation
+                    db
+                    initial.RepositoryId
+                    {
+                        OperationId = Guid.NewGuid()
+                        CreatedAtTicks = 100L
+                        Work =
+                            OperationWork.Incoming(
+                                { accepted with OperationId = Guid.NewGuid(); ChangeKind = ChangeKind.Rename; Item = renamed },
+                                "Library/Archive/other.txt",
+                                Some(stored other.ItemId),
+                                ApplicationProgress.Prepared
+                                    {
+                                        ExpectedCursor = current.AppliedCursor
+                                        ExpectedAncestry =
+                                            [|
+                                                stored other.ItemId
+                                                stored folder.ItemId
+                                            |]
+                                        ExpectedTarget = LibraryOperation.targetObservation (LibraryFilesystem.fingerprint kept)
+                                        SourcePath = "Library/Archive/other.txt"
+                                        TargetPath = "Library/Archive/notes.txt"
+                                        Echo = EchoState.Pending
+                                    }
+                            )
+                    }
+
+            return configuration
+        }
+
+    /// #1164: another copy deleted `notes.txt`, this copy saved it, and the save was captured and kept. Then another file
+    /// is renamed onto `notes.txt`, and this copy's pull stops after preparing it and before writing it. Capture still
+    /// finds the kept save, so it doesn't capture the save again as an edit of the arriving file, which would replace
+    /// that file's bytes on every copy. With the save captured at `Drafts/notes.txt`, a folder rename has moved it since,
+    /// and on main capture took it as an edit of the arriving file. With the save captured where it sits, main already
+    /// found it by its path.
+    /// Without an arriving file, the kept save is found where the folder rename moved it, as #1143 found it.
+    [<TestCase("Library/Drafts/notes.txt", true); TestCase("Library/Archive/notes.txt", true); TestCase("Library/Drafts/notes.txt", false)>]
+    let ``a kept save isn't captured again as an edit of a file arriving at its path`` (savedAt: string) (arriving: bool) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration = keptSaveCopy savedAt [ "saved on this copy" ] arriving
+            let before = readOperations configuration.GraceStatusFile configuration.RepositoryId
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+
+            Assert.That(readOperations configuration.GraceStatusFile configuration.RepositoryId, Is.EqualTo<PendingOperation>(before))
+        }
+
+    /// #1164: only the latest save of a deleted file counts as kept. A file reverted to an earlier save's bytes is a new
+    /// save, so capture records it.
+    [<Test>]
+    let ``a kept file reverted to an earlier save is captured`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration = keptSaveCopy "Library/Drafts/notes.txt" [ "first save"; "second save" ] false
+            let before = readOperations configuration.GraceStatusFile configuration.RepositoryId
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let captured =
+                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.filter (fun operation ->
+                    not (
+                        before
+                        |> Array.exists (fun prior -> prior.OperationId = operation.OperationId)
+                    ))
+                |> Array.exactlyOne
+
+            Assert.That(captured.SourcePath, Is.EqualTo("Library/Archive/notes.txt"))
+
+            Assert.That(
+                captured.SourceObject.Value.Content,
+                Is.EqualTo(
+                    (objectReference (Text.Encoding.UTF8.GetBytes("first save")))
+                        .Content
+                )
+            )
+        }
+
     /// #1133: a working copy opened through a junction at its root is refused before any rename, as publication refuses
     /// it, so composing names never renames through it.
     [<Test>]
