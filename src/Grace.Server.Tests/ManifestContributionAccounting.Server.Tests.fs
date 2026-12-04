@@ -656,6 +656,13 @@ type ManifestCounterCapacityAspireTests() =
 
             let! saturation = ManifestCounterFixtures.saturateAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress manifest.Size
 
+            // A client syncs from a baseline's boundary: the server-issued cursor of the last change committed when the
+            // baseline was built. Taken before the submit, every change the submit commits comes after it.
+            let startBootstrap = Parameters.Library.StartLibraryBootstrapParameters()
+            LibraryHttp.scope repositoryId startBootstrap
+            startBootstrap.CorrelationId <- generateCorrelationId ()
+            let! baseline, _ = LibraryHttp.post<Grace.Types.Library.LibraryBootstrapPageDto> "/libraries/bootstrap/start" startBootstrap
+
             let submit = Parameters.Library.SubmitLibraryChangeParameters()
             LibraryHttp.scope repositoryId submit
             submit.OperationId <- operationId
@@ -728,16 +735,16 @@ type ManifestCounterCapacityAspireTests() =
                     Assert.That(download.StatusCode, Is.EqualTo HttpStatusCode.OK)
                     Assert.That(Convert.ToHexString downloaded, Is.EqualTo(Convert.ToHexString payload), "The read returns the exact uploaded bytes.")
 
-                    /// Reads the whole change feed from the start and requires the submitted operation and its item exactly once,
-                    /// with the accepted content version.
+                    /// Reads the change feed from the pre-submit baseline boundary and requires the submitted operation and its item
+                    /// exactly once, with the accepted content version.
                     let assertSyncedOnceAsync (description: string) =
                         task {
                             let getChanges = Parameters.Library.GetLibraryChangesParameters()
                             LibraryHttp.scope repositoryId getChanges
-                            getChanges.AfterCursor <- String.Empty
+                            getChanges.AfterCursor <- baseline.BoundaryCursor
                             getChanges.CorrelationId <- generateCorrelationId ()
                             let! page, _ = LibraryHttp.post<Grace.Types.Library.LibraryChangePageDto> "/libraries/changes/get" getChanges
-                            Assert.That(page.HasMore, Is.False, $"{description}: one page holds this repository's whole feed.")
+                            Assert.That(page.HasMore, Is.False, $"{description}: one page holds every change after the baseline.")
 
                             let synced =
                                 page.Changes
@@ -745,7 +752,7 @@ type ManifestCounterCapacityAspireTests() =
                                     change.OperationId = operationId
                                     || change.Item.ItemId = item.ItemId)
 
-                            Assert.That(synced, Has.Length.EqualTo 1, $"{description}: a sync from the start sees the submitted change once.")
+                            Assert.That(synced, Has.Length.EqualTo 1, $"{description}: a sync from the baseline sees the submitted change once.")
                             Assert.That(synced[0].OperationId, Is.EqualTo operationId, $"{description}: the change is the submitted operation.")
                             Assert.That(synced[0].Item.ItemId, Is.EqualTo item.ItemId, $"{description}: the change is the accepted item.")
                             Assert.That(synced[0].Item.Content, Is.EqualTo(Some content), $"{description}: the same content version, hash and size.")
