@@ -1590,7 +1590,12 @@ module Services =
     /// Decides whether any of an organization's repositories holds a name, comparing each repository's current name
     /// (folded from all its events, so a rename counts) without regard to case. A logically deleted repository still
     /// holds its name until its record is permanently erased, so undeleting it can never collide (#1219, decision 7).
-    let internal repositoryNameIsHeld (repositoryName: string) (repositoryEventHistories: RepositoryEvent array seq) =
+    /// A rename passes the renamed repository as excludedRepositoryId, so its own name or a case-only variant is free.
+    let internal repositoryNameIsHeld
+        (excludedRepositoryId: RepositoryId option)
+        (repositoryName: string)
+        (repositoryEventHistories: RepositoryEvent array seq)
+        =
         repositoryEventHistories
         |> Seq.exists (fun repositoryEvents ->
             let repositoryDto =
@@ -1601,10 +1606,18 @@ module Services =
                         |> RepositoryDto.UpdateDto repositoryEvent)
                     RepositoryDto.Default
 
-            String.Equals(repositoryDto.RepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase))
+            Some repositoryDto.RepositoryId
+            <> excludedRepositoryId
+            && String.Equals(repositoryDto.RepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase))
 
-    /// Checks if the specified repository name is unique for the specified organization.
-    let repositoryNameIsUnique<'T> (ownerId: string) (organizationId: string) (repositoryName: string) (correlationId: CorrelationId) =
+    /// Checks whether no repository in the organization other than excludedRepositoryId holds the specified name.
+    let private repositoryNameIsUniqueExcept
+        (excludedRepositoryId: RepositoryId option)
+        (ownerId: string)
+        (organizationId: string)
+        (repositoryName: string)
+        (correlationId: CorrelationId)
+        =
         task {
             match actorStateStorageProvider with
             | Unknown -> return Ok false
@@ -1636,11 +1649,26 @@ module Services =
                         result.Resource
                         |> Seq.iter (fun eventsForOneRepository -> repositoryEventHistories.Add(eventsForOneRepository.State))
 
-                    return Ok(not (repositoryNameIsHeld repositoryName repositoryEventHistories))
+                    return Ok(not (repositoryNameIsHeld excludedRepositoryId repositoryName repositoryEventHistories))
                 with
                 | ex -> return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
         }
+
+    /// Checks that no repository in the organization holds the name a new repository would take.
+    let repositoryNameIsUnique<'T> (ownerId: string) (organizationId: string) (repositoryName: string) (correlationId: CorrelationId) =
+        repositoryNameIsUniqueExcept None ownerId organizationId repositoryName correlationId
+
+    /// Checks that no other repository in the organization holds the name a repository is being renamed to, so a
+    /// repository can be renamed to its own name or a case-only variant of it.
+    let repositoryNameIsUniqueForRename
+        (repositoryId: RepositoryId)
+        (ownerId: string)
+        (organizationId: string)
+        (repositoryName: string)
+        (correlationId: CorrelationId)
+        =
+        repositoryNameIsUniqueExcept (Some repositoryId) ownerId organizationId repositoryName correlationId
 
     /// Gets a list of repositories for the specified organization.
     let getRepositories (ownerId: OwnerId) (organizationId: OrganizationId) (maxCount: int) includeDeleted =

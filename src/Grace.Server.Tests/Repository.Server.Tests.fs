@@ -254,6 +254,25 @@ type Repository() =
             assertNameAlreadyExists status responseText
         }
 
+    /// Verifies a repository can be renamed to its own name or a case-only variant, and still not to another's name.
+    [<Test>]
+    member _.SetNameAcceptsTheRepositorysOwnNameInAnyCase() =
+        task {
+            let! organization = createOrganizationAsync ()
+            let! _ = createNamedRepositoryAsync organization "other"
+            let! renamed = createNamedRepositoryAsync organization "myrepo"
+            do! grantRepositoryAdminInAsync organization renamed
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "myrepo"
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), responseText)
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "MyRepo"
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), responseText)
+
+            let! status, responseText = postSetRepositoryNameAsync organization renamed "OTHER"
+            assertNameAlreadyExists status responseText
+        }
+
     /// Verifies a name taken by a rename, not at creation, is held too.
     [<Test>]
     member _.CreateRejectsANameTakenByARename() =
