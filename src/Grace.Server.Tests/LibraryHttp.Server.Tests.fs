@@ -148,6 +148,7 @@ module LibraryHttp =
 /// #1177: identical Library bytes merge, and reuse the content already stored, whatever block layout each upload used.
 [<NonParallelizable>]
 module LibraryContentReuseServerTests =
+    open System.Collections.Generic
     open System.Diagnostics
     open System.Net.Http
     open System.Text.Json
@@ -159,6 +160,7 @@ module LibraryContentReuseServerTests =
     open Microsoft.AspNetCore.Hosting
     open Microsoft.AspNetCore.Hosting.Server
     open Microsoft.AspNetCore.Hosting.Server.Features
+    open Microsoft.Azure.Cosmos
     open Microsoft.Extensions.DependencyInjection
 
     /// Builds bytes larger than the largest Rabin chunk (128 KiB), so the CLI's layout always has more blocks than the
@@ -232,12 +234,54 @@ module LibraryContentReuseServerTests =
             return receipt, manifest
         }
 
-    /// Reads, through the hosted silo, the repository's tracked-reference counter for one manifest and the metadata of
-    /// every block that manifest names.
+    /// Reads the current ContentBlockMetadata of each block from its persisted event stream in the shared actor
+    /// container, the way the hosted accounting tests do. A block with no stored metadata reads as None.
+    let private blockMetadataAsync (storagePoolId: StoragePoolId) (addresses: ContentBlockAddress array) =
+        task {
+            let state = HostState.Value
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let query =
+                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                    .WithParameter("@grainType", "ContentBlockMetadata")
+
+            use iterator = container.GetItemQueryIterator<Dictionary<string, obj>>(query)
+            let found = Dictionary<ContentBlockAddress, ContentBlockMetadata>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                page
+                |> Seq.iter (fun document ->
+                    match document.TryGetValue "State" with
+                    | true, (:? JsonElement as events) when events.ValueKind = JsonValueKind.Array ->
+                        let current =
+                            JsonSerializer.Deserialize<List<ContentBlockMetadataEvent>>(events.GetRawText(), Constants.JsonSerializerOptions)
+                            |> Seq.fold (fun dto metadataEvent -> ContentBlockMetadataDto.UpdateDto metadataEvent dto) ContentBlockMetadataDto.Empty
+
+                        match current.Metadata with
+                        | Some metadata when
+                            metadata.StoragePoolId = storagePoolId
+                            && Array.contains metadata.ContentBlockAddress addresses
+                            ->
+                            found[metadata.ContentBlockAddress] <- metadata
+                        | _ -> ()
+                    | _ -> ())
+
+            return
+                addresses
+                |> Array.map (fun address ->
+                    match found.TryGetValue address with
+                    | true, metadata -> Some metadata
+                    | false, _ -> None)
+        }
+
+    /// Reads the repository's tracked-reference counter for one manifest through the hosted silo, and the stored
+    /// metadata of every block that manifest names.
     let private retentionAsync (repositoryId: Guid) (manifest: FileManifest) =
         task {
             let counter = ref Unchecked.defaultof<RepositoryContentCounterDto>
-            let blocks = ResizeArray<ContentBlockMetadata option>()
 
             let addresses =
                 manifest.Blocks
@@ -255,21 +299,11 @@ module LibraryContentReuseServerTests =
 
                         let! current = counterActor.Get(generateCorrelationId ())
                         counter.Value <- current
-                        let mutable index = 0
-
-                        while index < addresses.Length do
-                            let metadataActor =
-                                client.GetGrain<Grace.Actors.Interfaces.IContentBlockMetadataActor>(
-                                    Grace.Actors.ContentBlockMetadataActorKey.Create manifest.StoragePoolId addresses[index]
-                                )
-
-                            let! metadata = metadataActor.Get(generateCorrelationId ())
-                            blocks.Add metadata
-                            index <- index + 1
                     }
                     :> Task)
 
-            return counter.Value, blocks.ToArray()
+            let! blocks = blockMetadataAsync manifest.StoragePoolId addresses
+            return counter.Value, blocks
         }
 
     /// Reads the repository's retained manifest bytes through the public usage route; a 503 reads as None.
