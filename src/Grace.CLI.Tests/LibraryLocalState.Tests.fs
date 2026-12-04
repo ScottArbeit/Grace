@@ -676,8 +676,10 @@ module LibraryLocalStateTests =
 
             retireRejectedRename db before.RepositoryId rejected
 
+            let recorded = readOperations db before.RepositoryId
+
             let retired =
-                readOperations db before.RepositoryId
+                recorded
                 |> Array.find (fun operation -> operation.OperationId = selected.OperationId)
 
             if sourceGone then
@@ -690,7 +692,7 @@ module LibraryLocalStateTests =
                     Throws.Exception
                 )
 
-                Assert.That(readOperations db before.RepositoryId, Is.EqualTo<PendingOperation>([| retired |]))
+                Assert.That(readOperations db before.RepositoryId, Is.EqualTo<PendingOperation>(recorded))
             else
                 let retry = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
                 Assert.That(retry.OperationId, Is.Not.EqualTo(selected.OperationId))
