@@ -47,6 +47,10 @@ module Organization =
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
+        /// Drops this process's cached deleted state for this organization, so the next delete or undelete check asks the actor
+        /// instead of a cached answer from before this organization was deleted, undeleted or erased (#1162).
+        member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedOrganizationIdEntry(this.GetPrimaryKey())
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -64,7 +68,10 @@ module Organization =
                 try
                     state.State.Add(organizationEvent)
 
-                    do! state.WriteStateAsync()
+                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+
+                    if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
+                        this.ForgetCachedDeletedState()
 
                     // Update the Dto based on the current event.
                     organizationDto <-
@@ -177,22 +184,43 @@ module Organization =
                     | ReminderTypes.PhysicalDeletion, ReminderState.OrganizationPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        do! state.ClearStateAsync()
+                        let deletionIsCurrent =
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.organizationDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for organization; OrganizationId: {organizationId}; OrganizationName: {organizationName}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            organizationDto.OrganizationId,
-                            organizationDto.OrganizationName,
-                            organizationDto.OwnerId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        if not deletionIsCurrent then
+                            // The deletion that scheduled this reminder is no longer current: the organization was undeleted, or deleted again
+                            // with its own reminder. Answer Ok so the reminder is not retried, and keep the state.
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for organization; its deletion is no longer current; OrganizationId: {organizationId}; DeletedAt: {deletedAt}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                organizationDto.OrganizationId,
+                                organizationDto.DeletedAt
+                            )
 
-                        // Deactivate the actor after the PhysicalDeletion reminder is processed.
-                        this.DeactivateActorOnIdle()
-                        return Ok()
+                            return Ok()
+                        else
+                            do! state.ClearStateAsync()
+                            this.ForgetCachedDeletedState()
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for organization; OrganizationId: {organizationId}; OrganizationName: {organizationName}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                organizationDto.OrganizationId,
+                                organizationDto.OrganizationName,
+                                organizationDto.OwnerId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
+
+                            // Deactivate the actor after the PhysicalDeletion reminder is processed.
+                            this.DeactivateActorOnIdle()
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(
@@ -313,6 +341,7 @@ module Organization =
                                     | OrganizationCommand.DeletePhysical ->
                                         // Delete saved state for this actor.
                                         do! state.ClearStateAsync()
+                                        this.ForgetCachedDeletedState()
 
                                         // Deactivate the actor after the PhysicalDeletion is processed.
                                         this.DeactivateActorOnIdle()

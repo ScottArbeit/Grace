@@ -64,6 +64,7 @@
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
+    <Compile Include="PhysicalDeletionGuard.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />
     <Compile Include="ManifestContributionRepair.Server.Tests.fs" />

@@ -111,6 +111,10 @@ module Repository =
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
+        /// Drops this process's cached deleted state for this repository, so the next delete or undelete check asks the actor
+        /// instead of a cached answer from before this repository was deleted, undeleted or erased (#1162).
+        member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedRepositoryIdEntry(this.GetPrimaryKey())
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -141,7 +145,10 @@ module Repository =
                     if not matchingCreatedRetry then
                         // Add the new event to the list of events, and write the state to storage.
                         state.State.Add repositoryEvent
-                        do! state.WriteStateAsync()
+                        do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+
+                        if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
+                            this.ForgetCachedDeletedState()
 
                         // Update the repositoryDto with the new event.
                         repositoryDto <-
@@ -425,22 +432,43 @@ module Repository =
                     | ReminderTypes.PhysicalDeletion, ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState ->
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
 
-                        do! state.ClearStateAsync()
+                        let deletionIsCurrent =
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.repositoryDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            repositoryDto.RepositoryId,
-                            repositoryDto.RepositoryName,
-                            repositoryDto.OrganizationId,
-                            repositoryDto.OwnerId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
+                        if not deletionIsCurrent then
+                            // The deletion that scheduled this reminder is no longer current: the repository was undeleted, or deleted again
+                            // with its own reminder. Answer Ok so the reminder is not retried, and keep the state.
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for repository; its deletion is no longer current; RepositoryId: {repositoryId}; DeletedAt: {deletedAt}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                repositoryDto.RepositoryId,
+                                repositoryDto.DeletedAt
+                            )
 
-                        this.DeactivateActorOnIdle()
-                        return Ok()
+                            return Ok()
+                        else
+                            do! state.ClearStateAsync()
+                            this.ForgetCachedDeletedState()
+
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                repositoryDto.RepositoryId,
+                                repositoryDto.RepositoryName,
+                                repositoryDto.OrganizationId,
+                                repositoryDto.OwnerId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
+
+                            this.DeactivateActorOnIdle()
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(
@@ -470,6 +498,7 @@ module Repository =
                         state.State.Clear()
                         state.State.AddRange(events)
                         do! state.WriteStateAsync()
+                        this.ForgetCachedDeletedState()
                         return Ok events.Count
                     with
                     | ex -> return Error(ImportError.Exception(ExceptionResponse.Create ex))
@@ -497,6 +526,7 @@ module Repository =
                                     state.State.Clear()
                                     state.State.AddRange revertedEvents
                                     do! state.WriteStateAsync()
+                                    this.ForgetCachedDeletedState()
                                 | DoNotSave -> ()
 
                                 return Ok newRepositoryDto
@@ -528,6 +558,7 @@ module Repository =
                                         state.State.Clear()
                                         state.State.AddRange revertedEvents
                                         do! state.WriteStateAsync()
+                                        this.ForgetCachedDeletedState()
                                     }
                                     |> ignore
                                 | DoNotSave -> ()
@@ -669,6 +700,7 @@ module Repository =
                                     | DeletePhysical ->
                                         // Delete the state from storage, and deactivate the actor.
                                         do! state.ClearStateAsync()
+                                        this.ForgetCachedDeletedState()
                                         this.DeactivateActorOnIdle()
                                         return PhysicalDeleted
                                     | RepositoryCommand.Undelete -> return Undeleted
