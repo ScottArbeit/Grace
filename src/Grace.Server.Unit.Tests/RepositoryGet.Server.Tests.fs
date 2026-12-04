@@ -159,3 +159,69 @@ type RepositoryGetRecordCheck() =
 
             Assert.That(resolved, Is.EqualTo(Some scope.RepositoryId))
         }
+
+/// Proves that a request by name is answered only by a record created with that name, ignoring case: the test a cold
+/// by-name lookup applies to a repository's first event (#1155). A renamed repository keeps its created name's access.
+[<Parallelizable(ParallelScope.All)>]
+type RepositoryCreatedNameCheck() =
+
+    /// The first event of a repository created with `name`.
+    let created (name: string) = Created(RepositoryName name, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
+
+    /// Runs the check the Repository grain applies before answering a request by name.
+    let matches (events: RepositoryEventType list) (name: string) = Grace.Actors.Repository.createdWithName events name
+
+    /// The created name answers.
+    [<Test>]
+    member _.``the created name matches``() = Assert.That(matches [ created "alpha-repo" ] "alpha-repo", Is.True)
+
+    /// A case-only variant of the created name answers, as the cold lookup's case-insensitive comparison does.
+    [<Test>]
+    member _.``a case-only variant of the created name matches``() = Assert.That(matches [ created "alpha-repo" ] "ALPHA-Repo", Is.True)
+
+    /// After a rename, the created (old) name still answers, as it does today through the cold lookup.
+    [<Test>]
+    member _.``a renamed repository still matches its created name``() =
+        Assert.That(
+            matches
+                [
+                    created "alpha-repo"
+                    NameSet(RepositoryName "beta-repo")
+                ]
+                "alpha-repo",
+            Is.True
+        )
+
+    /// After a rename, the current name doesn't answer by name, as it doesn't today through the cold lookup.
+    [<Test>]
+    member _.``a renamed repository does not match its current name``() =
+        Assert.That(
+            matches
+                [
+                    created "alpha-repo"
+                    NameSet(RepositoryName "beta-repo")
+                ]
+                "beta-repo",
+            Is.False
+        )
+
+    /// A repository that reuses an erased repository's ID under another name doesn't answer for the erased name.
+    [<Test>]
+    member _.``a repository created with another name does not match``() = Assert.That(matches [ created "new-repo" ] "old-repo", Is.False)
+
+    /// A record with no events, such as an erased one, never matches.
+    [<Test>]
+    member _.``a record with no events does not match``() = Assert.That(matches [] "old-repo", Is.False)
+
+    /// Only the first event counts, as the cold lookup reads only `State[0]`.
+    [<Test>]
+    member _.``a history that does not start with Created does not match``() =
+        Assert.That(
+            matches
+                [
+                    NameSet(RepositoryName "old-repo")
+                    created "old-repo"
+                ]
+                "old-repo",
+            Is.False
+        )

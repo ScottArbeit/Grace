@@ -362,12 +362,14 @@ type PhysicalDeletionAspireTests() =
         parameters.CorrelationId <- correlationId
         postAsync "/repository/get" parameters correlationId
 
-    /// Requires a `POST /repository/get` answer of 200 with the repository `repositoryId` recorded in `organization`.
+    /// Requires a `POST /repository/get` answer of 200 with the repository `repositoryId` recorded under the test owner
+    /// and `organization`, the scope the same caller asked for.
     let assertRepositoryAnswer (organization: string) (repositoryId: string) (status: HttpStatusCode, body: string) (situation: string) =
         Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{situation}. Body: {body}")
         use document = JsonDocument.Parse body
         let repository = document.RootElement.GetProperty("ReturnValue")
         Assert.That(repository.GetProperty("RepositoryId").GetString(), Is.EqualTo(repositoryId).IgnoreCase, $"{situation}. Body: {body}")
+        Assert.That(repository.GetProperty("OwnerId").GetString(), Is.EqualTo(ownerId).IgnoreCase, $"{situation}. Body: {body}")
 
         Assert.That(
             repository
@@ -417,6 +419,36 @@ type PhysicalDeletionAspireTests() =
             do! deliverReminderAsync state reminderId
             let! after = eventCountsAsync state repository repositoryId
             Assert.That(after, Is.Empty, "The reminder erased the repository's record.")
+        }
+
+    /// Requires a by-name `POST /repository/get` answer of 200 with `repositoryId` and the current name `currentName`.
+    let assertRepositoryNamed (organization: string) (repositoryId: string) (currentName: string) (answer: HttpStatusCode * string) (situation: string) =
+        assertRepositoryAnswer organization repositoryId answer situation
+        use document = JsonDocument.Parse(snd answer)
+
+        Assert.That(
+            document
+                .RootElement
+                .GetProperty("ReturnValue")
+                .GetProperty("RepositoryName")
+                .GetString(),
+            Is.EqualTo currentName,
+            $"{situation}. Body: {snd answer}"
+        )
+
+    /// Creates a repository named `oldName`, warms the server's name cache with a by-name read, erases it, and creates a
+    /// new repository with the same ID named `newName` in `newOrganization`. Returns the shared ID.
+    let eraseAndReuseIdAsync (state: TestHostState) (oldName: string) (newOrganization: string) (newName: string) =
+        task {
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId oldName
+
+            let! warm = getRepositoryAsync organizationId String.Empty oldName (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId oldName warm "A by-name read before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+            do! createRepositoryAsync newOrganization repositoryId newName
+            return repositoryId
         }
 
     /// Done when (#1155): after a right-organization `POST /repository/get` warms the server's cache and the
@@ -507,6 +539,117 @@ type PhysicalDeletionAspireTests() =
                 "reused-repository-id"
                 "repository"
                 "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 200; old organization get answers 400 like a missing ID; new organization get 200"
+        }
+
+    /// Done when (#1155, review): an erased repository's cached name can't answer for a new repository that reuses its
+    /// ID under another name in the same organization. The old name answers like a missing name, as a cold lookup
+    /// would, and the new name and the ID answer with the new repository.
+    [<Test>]
+    member _.``an erased repository's cached name can't answer for a new repository that reuses its ID under another name``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let oldName = $"erased-{Guid.NewGuid():N}"
+            let newName = $"reused-{Guid.NewGuid():N}"
+            let! repositoryId = eraseAndReuseIdAsync state oldName organizationId newName
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun name correlationId -> getRepositoryAsync organizationId String.Empty name correlationId)
+                    oldName
+                    $"erased-{Guid.NewGuid():N}"
+                    "old name, ID reused under another name, cache warm"
+
+            let! byNewName = getRepositoryAsync organizationId String.Empty newName (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId newName byNewName "The new repository answers by its own name"
+            let! byId = getRepositoryAsync organizationId repositoryId String.Empty (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId newName byId "The new repository answers by the reused ID"
+
+            writeReceipt
+                "reused-id-other-name"
+                "repository"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name 200; old name answers 400 like a missing name; new name 200; ID 200"
+        }
+
+    /// Done when (#1155, review): a new repository that reuses an erased repository's ID and name in the same
+    /// organization answers by that name, as a cold lookup would find it.
+    [<Test>]
+    member _.``a new repository that reuses an erased repository's ID and name answers by that name``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let name = $"reused-{Guid.NewGuid():N}"
+            let! repositoryId = eraseAndReuseIdAsync state name organizationId name
+
+            let! byName = getRepositoryAsync organizationId String.Empty name (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId name byName "The new repository answers by the reused name"
+
+            writeReceipt
+                "reused-id-same-name"
+                "repository"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the same ID and name 200; get by name 200 with the new repository"
+        }
+
+    /// Done when (#1155, review): a by-name answer stays inside the organization the caller named. A new repository
+    /// that reuses an erased repository's ID and name in another organization doesn't answer for the old organization,
+    /// and answers for its own.
+    [<Test>]
+    member _.``a name reused with the ID in another organization answers only for that organization``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let name = $"reused-{Guid.NewGuid():N}"
+            let! otherOrganizationId = organization.Create()
+            let! repositoryId = eraseAndReuseIdAsync state name otherOrganizationId name
+
+            do!
+                assertAnswersLikeMissingAsync
+                    (fun repositoryName correlationId -> getRepositoryAsync organizationId String.Empty repositoryName correlationId)
+                    name
+                    $"reused-{Guid.NewGuid():N}"
+                    "old organization, name and ID reused elsewhere, cache warm"
+
+            let! inOwnOrganization = getRepositoryAsync otherOrganizationId String.Empty name (generateCorrelationId ())
+            assertRepositoryNamed otherOrganizationId repositoryId name inOwnOrganization "The new repository answers in its own organization"
+
+            writeReceipt
+                "reused-id-name-other-organization"
+                "repository"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again in another organization with the same ID and name 200; old organization get by name answers 400 like a missing name; new organization get by name 200"
+        }
+
+    /// Done when (#1155, review): a renamed repository keeps today's by-name access. Its created name still answers,
+    /// with its current name in the answer, on a warm cache and after the cache's entry is bypassed by a new casing.
+    [<Test>]
+    member _.``a renamed repository still answers by its created name``() =
+        task {
+            let! _ = AspireTestHost.startAsync testUserId
+            let repositoryId = $"{Guid.NewGuid()}"
+            let createdName = $"created-{Guid.NewGuid():N}"
+            let currentName = $"renamed-{Guid.NewGuid():N}"
+            do! createRepositoryAsync organizationId repositoryId createdName
+
+            let! warm = getRepositoryAsync organizationId String.Empty createdName (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId createdName warm "A by-name read before the rename"
+
+            let! _ =
+                postOkAsync "/repository/setName" (fun correlationId ->
+                    let parameters = Parameters.Repository.SetRepositoryNameParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.NewName <- currentName
+                    parameters.CorrelationId <- correlationId
+                    parameters)
+
+            let! warmAfterRename = getRepositoryAsync organizationId String.Empty createdName (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId currentName warmAfterRename "The created name answers after the rename"
+
+            // The name caches are keyed by the name as sent, so an upper-case variant takes the cold lookup.
+            let! coldAfterRename = getRepositoryAsync organizationId String.Empty (createdName.ToUpperInvariant()) (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId currentName coldAfterRename "A case variant of the created name answers after the rename"
+
+            writeReceipt
+                "renamed-created-name"
+                "repository"
+                "created 200; get by name 200; renamed 200; get by created name 200 with current name; get by upper-case created name 200"
         }
 
     /// Done when: delete with force, undelete, then deliver the reminder the delete scheduled. The resource keeps all

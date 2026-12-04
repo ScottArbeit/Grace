@@ -797,9 +797,17 @@ module Repository =
                     let! parameters = context |> parse<RepositoryParameters>
                     let actorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
+                    // ValidateIds resolved a request without an ID by its name. Its name cache can outlive the repository,
+                    // so read the record only if it was created with that name, as a cold lookup requires.
+                    let readRepository () =
+                        if String.IsNullOrEmpty(parameters.RepositoryId) then
+                            actorProxy.GetIfCreatedAs parameters.RepositoryName correlationId
+                        else
+                            actorProxy.Get correlationId
+
                     let! result =
                         task {
-                            match! readRepositoryForRequest graceIds parameters.RepositoryId correlationId (fun () -> actorProxy.Get correlationId) with
+                            match! readRepositoryForRequest graceIds parameters.RepositoryId correlationId readRepository with
                             | Ok repository ->
                                 /// Answers with the record already read, so the route makes one Repository grain call.
                                 let query (_: HttpContext) (_: int) (_: IRepositoryActor) = Task.FromResult repository
