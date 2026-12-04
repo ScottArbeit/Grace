@@ -383,15 +383,21 @@ type RepositoryContractTests() =
 
         let targets =
             seq {
-                for candidate in pathToken.Matches(text) |> Seq.cast<Match> do
-                    yield candidate.Value
+                if Path
+                    .GetExtension(documentPath)
+                       .Equals(".toml", StringComparison.OrdinalIgnoreCase) then
+                    for candidate in pathToken.Matches(text) |> Seq.cast<Match> do
+                        yield candidate.Value
 
                 for pattern in patterns do
                     for candidate in pattern.Matches(text) |> Seq.cast<Match> do
                         yield candidate.Groups["target"].Value
             }
 
-        rootedGuide.IsMatch(text)
+        // Preserve the existing rooted literal-reference rule within each line.
+        // Relative Markdown references come from destinations, not titles or prose fragments.
+        (text.Split('\n')
+         |> Array.exists (fun line -> rootedGuide.IsMatch(line)))
         || (targets
             |> Seq.exists (fun raw ->
                 let pathAndSuffix =
@@ -618,7 +624,7 @@ type RepositoryContractTests() =
     [<TestCase("src/docs/ENVIRONMENT.md", "[old](../Grace.Server/AGENTS.md)", true)>]
     [<TestCase("src/docs/ENVIRONMENT.md", "[old](../AGENTS.md)", true)>]
     [<TestCase("src/docs/ENVIRONMENT.md", "[old](../../skills/grace/SKILL.md)", true)>]
-    [<TestCase("src/docs/ENVIRONMENT.md", "old = '..\\Grace.Server\\AGENTS.md'", true)>]
+    [<TestCase("src/docs/settings.toml", "old = '..\\Grace.Server\\AGENTS.md'", true)>]
     [<TestCase("src/docs/ENVIRONMENT.md", "[root](../../AGENTS.md)", false)>]
     [<TestCase("AGENTS.md", "[guide](CONTRIBUTING.md)", false)>]
     [<TestCase("src/Grace.Server/README.md", "[old](AGENTS.md)", true)>]
@@ -630,6 +636,8 @@ type RepositoryContractTests() =
     [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n[old]:\n  AGENTS.md", true)>]
     [<TestCase("README.md", "[Guide][old]\n\n[old]:\n  AGENTS.md", false)>]
     [<TestCase("src/Grace.Server/README.md", "[Remote](https://example.org/AGENTS.md \"AGENTS.md\")", false)>]
+    [<TestCase("README.md", "The implementation is under src/.\n\n[Root instructions](./AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Remote](https://example.org/guide \"./AGENTS.md\")", false)>]
     member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
         Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
 
