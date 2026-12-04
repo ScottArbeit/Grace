@@ -1193,15 +1193,14 @@ module internal PhysicalDeletionRestartScenarios =
 
     /// While Grace.Server is stopped: in the fault scenario, puts back the workflow record the save left; in both, makes
     /// the reminder due so the reminder service delivers it after the restart. Never raises; the outcome is kept for the
-    /// scenario's own test.
-    let prepareWhileStoppedAsync (context: Context) =
+    /// scenario's own test. `state` is captured before the restart: the restart holds the shared host lock while this
+    /// runs, so nothing here may call `AspireTestHost.startAsync` or any other lock-taking host function.
+    let prepareWhileStoppedAsync (state: TestHostState) (context: Context) =
         task {
             match context.Prepared with
             | Error _ -> ()
             | Ok prepared ->
                 try
-                    let! state = AspireTestHost.startAsync testUserId
-
                     match prepared.Interruption with
                     | LostOk -> ()
                     | FailsBetweenCounterDecrementAndEdgeRemoval ->
@@ -1276,11 +1275,6 @@ module internal PhysicalDeletionRestartScenarios =
                     Assert.Fail($"Preparing the physical-deletion restart scenario failed before the restart: {ex}")
                     Unchecked.defaultof<Prepared>
 
-            match context.StoppedEdit with
-            | Some (Ok ()) -> ()
-            | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
-            | None -> Assert.Fail("The stopped-server edit did not run.")
-
             let! state = AspireTestHost.startAsync testUserId
             let before = prepared.CounterBeforePass
             let releaseOperationId = Grace.Actors.DirectoryVersion.manifestReleaseOperationId prepared.Edge
@@ -1294,27 +1288,11 @@ module internal PhysicalDeletionRestartScenarios =
                     Revision = before.Revision + 1L
                 }
 
-            // The interrupted pass, observed before the restart.
+            // The interrupted pass, observed before the restart. The outcome under test is checked first, and before the
+            // stopped-server edit's own result, so a pass that was not interrupted fails here rather than on that edit.
             do!
                 task {
                     use _ = Assert.EnterMultipleScope()
-                    Assert.That(isCleared prepared.RecordBeforePass, Is.False, "The saved DirectoryVersion had persisted events before the pass.")
-                    Assert.That(prepared.CounterAfterPass.Count, Is.EqualTo 0L, "The pass released the only holder.")
-                    Assert.That(prepared.CounterAfterPass.Revision, Is.EqualTo(before.Revision + 1L), "The release moved the revision once.")
-
-                    Assert.That(
-                        prepared.CounterAfterPass.LastCompletedChange,
-                        Is.EqualTo(Some crossing),
-                        "The release is the DirectoryVersion's own 1-to-0 crossing."
-                    )
-
-                    Assert.That(prepared.ReminderAfterPass.ReminderId, Is.EqualTo prepared.ReminderId, "The reminder is still stored.")
-
-                    Assert.That(
-                        prepared.ReminderAfterPass.ReminderTime,
-                        Is.EqualTo prepared.ReminderTimeAsCreated,
-                        "The reminder was not deferred, so the reminder service could not deliver it before the stopped-server edit."
-                    )
 
                     match prepared.Interruption with
                     | LostOk ->
@@ -1351,6 +1329,24 @@ module internal PhysicalDeletionRestartScenarios =
                         Assert.That(Some prepared.WorkflowAfterPass, Is.EqualTo prepared.StagedWorkflow, "The refused start changed no workflow state.")
                         Assert.That(isCleared prepared.RecordAfterPass, Is.False, "The DirectoryVersion's record was not cleared.")
 
+                    Assert.That(isCleared prepared.RecordBeforePass, Is.False, "The saved DirectoryVersion had persisted events before the pass.")
+                    Assert.That(prepared.CounterAfterPass.Count, Is.EqualTo 0L, "The pass released the only holder.")
+                    Assert.That(prepared.CounterAfterPass.Revision, Is.EqualTo(before.Revision + 1L), "The release moved the revision once.")
+
+                    Assert.That(
+                        prepared.CounterAfterPass.LastCompletedChange,
+                        Is.EqualTo(Some crossing),
+                        "The release is the DirectoryVersion's own 1-to-0 crossing."
+                    )
+
+                    Assert.That(prepared.ReminderAfterPass.ReminderId, Is.EqualTo prepared.ReminderId, "The reminder is still stored.")
+
+                    Assert.That(
+                        prepared.ReminderAfterPass.ReminderTime,
+                        Is.EqualTo prepared.ReminderTimeAsCreated,
+                        "The reminder was not deferred, so the reminder service could not deliver it before the stopped-server edit."
+                    )
+
                     Assert.That(prepared.CounterAfterInterveningAdd.Count, Is.EqualTo 1L, "The intervening add holds the manifest again.")
 
                     Assert.That(
@@ -1361,19 +1357,34 @@ module internal PhysicalDeletionRestartScenarios =
                     )
                 }
 
+            match context.StoppedEdit with
+            | Some (Ok ()) -> ()
+            | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
+            | None -> Assert.Fail("The stopped-server edit did not run.")
+
             // The retry is Grace.Server's own reminder service, which polls every minute and deletes a reminder only when
-            // its delivery answers Ok. Waits at most four minutes; each check is bounded.
+            // its delivery answers Ok. Waits at most four minutes; each check is bounded by the time left, at least one
+            // second, so the wait can overrun by at most one poll delay plus one second.
             let! retryCompleted, counterFinal, workflowFinal =
                 withClusterClientAsync state (fun client ->
                     task {
                         let reminderActor = client.GetGrain<IReminderActor>(prepared.ReminderId)
                         let deadline = DateTime.UtcNow.AddMinutes(4.0)
-                        let! first = bounded (reminderActor.Exists(generateCorrelationId ()))
+
+                        /// Bounds one existence check to the time left before the deadline.
+                        let existsAsync () =
+                            let remaining = (deadline - DateTime.UtcNow).TotalSeconds
+
+                            reminderActor
+                                .Exists(generateCorrelationId ())
+                                .WaitAsync(TimeSpan.FromSeconds(Math.Clamp(remaining, 1.0, 30.0)))
+
+                        let! first = existsAsync ()
                         let mutable exists = first
 
                         while exists && DateTime.UtcNow < deadline do
                             do! Task.Delay(TimeSpan.FromSeconds(2.0))
-                            let! next = bounded (reminderActor.Exists(generateCorrelationId ()))
+                            let! next = existsAsync ()
                             exists <- next
 
                         let edge = prepared.Edge
@@ -1590,13 +1601,17 @@ type SharedGraceServerRestartScenarios() =
 
             failedPassContext <- Some preparedFailedPass
 
+            // Captured before the restart: the restart holds the shared host lock while the stopped-server callback runs,
+            // so the callback must not ask `AspireTestHost.startAsync` for it.
+            let! hostState = AspireTestHost.startAsync testUserId
+
             /// Edits expiry, visibility-gap, workflow and reminder documents only after observing Grace.Server stopped.
             let prepareWhileStopped () =
                 task {
                     do! expiry.PrepareWhileStoppedAsync()
                     do! gap.PrepareWhileStoppedAsync()
-                    do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync preparedLostOk
-                    do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync preparedFailedPass
+                    do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync hostState preparedLostOk
+                    do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync hostState preparedFailedPass
                 }
 
             let! observedRestart =

@@ -499,14 +499,33 @@ type ManifestCounterCapacityAspireTests() =
     /// Formats an elapsed time for a sample.
     let milliseconds (elapsed: TimeSpan) = $"{elapsed.TotalMilliseconds:F1} ms"
 
-    /// Runs one optional probe; a failure is reported as an unavailable sample and never raised.
-    let trySampleAsync (sample: string) (probe: unit -> Task<string * string>) =
+    /// Runs one sample's probe, which returns what later samples need plus the reported value and what it measures. A
+    /// failure is reported as an unavailable sample and never raised, and later samples that need its result are skipped.
+    let trySampleAsync (sample: string) (probe: unit -> Task<'T * string * string>) =
         task {
             try
-                let! value, measures = probe ()
+                let! result, value, measures = probe ()
                 reportSample sample value measures
+                return Some result
             with
-            | ex -> reportSample sample $"sample unavailable: {ex.GetType().Name}: {ex.Message}" "nothing; the probe failed"
+            | ex ->
+                reportSample sample $"sample unavailable: {ex.GetType().Name}: {ex.Message}" "nothing; the probe failed"
+                return None
+        }
+
+    /// Posts one Library request for a sample without asserting: a non-success status raises an ordinary exception that
+    /// names it, so the sample reports itself unavailable instead of failing a test.
+    let postForSampleAsync (path: string) (parameters: obj) : Task<'T> =
+        task {
+            use! response = Client.PostAsync(path, createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+
+            if not response.IsSuccessStatusCode then
+                invalidOp $"{path} answered {int response.StatusCode} {response.StatusCode}"
+
+            return
+                (deserialize<GraceReturnValue<'T>> body)
+                    .ReturnValue
         }
 
     /// Reads one manifest counter's stored item from its own partition (the repository, keyed `{repositoryId:N}`) and
@@ -890,106 +909,139 @@ type ManifestCounterCapacityAspireTests() =
                         else
                             Task.FromResult None
 
-                    let sinceStaged = Diagnostics.Stopwatch.StartNew()
+                    let sinceSaturated = Diagnostics.Stopwatch.StartNew()
                     let! boundary = startBootstrapAsync repositoryId
                     let submit = createFileSubmit repositoryId libraryPath operationId prepared.UploadSessionId $"{label}.bin"
 
                     if fill then
                         reportSample
-                            $"{label}: elapsed since the full pending list was staged"
-                            (milliseconds sinceStaged.Elapsed)
-                            "test-clock time from writing the 128th withheld removal to the submit; not entry age or backlog age"
+                            $"{label}: elapsed since the saturation helper completed"
+                            (milliseconds sinceSaturated.Elapsed)
+                            "test-clock time from the saturation helper's return (after it verified the full list and closed its Orleans client) to the submit, including one bootstrap request; not entry age or backlog age"
 
                     let clock = Diagnostics.Stopwatch.StartNew()
-                    let! receipt, _ = LibraryHttp.post<Grace.Types.Library.LibraryOperationReceiptDto> "/libraries/changes/submit" submit
-                    reportSample $"{label}: submit" (milliseconds clock.Elapsed) "one POST /libraries/changes/submit round trip"
-                    let item = receipt.Change.Value.Item
-                    let content = item.Content.Value
-                    let counterOperationId = Grace.Actors.LibraryTransfer.counterOperationId operationId content.ContentVersionId
 
-                    let isComplete (counter: RepositoryContentCounterDto) =
-                        counter.PendingTrackedAdd.IsNone
-                        && counter.LastCompletedChange
-                           |> Option.exists (fun change -> change.OperationId = counterOperationId)
-
-                    let deadline = DateTime.UtcNow.AddMinutes(1.0)
-                    let! first = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
-                    let mutable counter = first
-
-                    while not (isComplete counter)
-                          && DateTime.UtcNow < deadline do
-                        do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
-                        let! next = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
-                        counter <- next
-
-                    let observed = counter
-
-                    reportSample
-                        $"{label}: counter add observed"
-                        (if isComplete observed then
-                             $"{milliseconds clock.Elapsed}, {observed.PendingRemovals.Length} pending removals"
-                         else
-                             "not observed within one minute")
-                        "from the submit's start until a 500 ms poll of the counter grain saw this add completed and its tracked add cleared (resolution: the poll plus one grain read)"
-
-                    let feedClock = Diagnostics.Stopwatch.StartNew()
-
-                    let! page, _ =
-                        LibraryHttp.post<Grace.Types.Library.LibraryChangePageDto> "/libraries/changes/get" (changesAfter repositoryId boundary.BoundaryCursor)
-
-                    reportSample
-                        $"{label}: change-feed read"
-                        $"{milliseconds feedClock.Elapsed}, {page.Changes.Length} changes"
-                        "one POST /libraries/changes/get round trip from the cursor issued before the submit"
-
-                    let readClock = Diagnostics.Stopwatch.StartNew()
-
-                    let! descriptor, _ =
-                        LibraryHttp.post<Grace.Types.Library.LibraryContentReadDto>
-                            "/libraries/content/read"
-                            (contentRead repositoryId item.ItemId content.ContentVersionId item.ContentRevision.Value)
-
-                    use! download = Client.GetAsync(descriptor.DownloadPath)
-                    let! downloaded = download.Content.ReadAsByteArrayAsync()
-
-                    reportSample
-                        $"{label}: content read"
-                        $"{milliseconds readClock.Elapsed}, {downloaded.Length} bytes"
-                        "POST /libraries/content/read, then GET of its download path, read to the end"
-
-                    do!
-                        trySampleAsync $"{label}: counter document" (fun () ->
+                    let! submitted =
+                        trySampleAsync $"{label}: submit" (fun () ->
                             task {
-                                let! itemBytes, stateBytes = counterDocumentBytesAsync state repositoryGuid manifest.ManifestAddress
-                                return $"{itemBytes} item bytes, {stateBytes} State bytes, {observed.PendingRemovals.Length} pending removals", documentMeasures
+                                let! (receipt: Grace.Types.Library.LibraryOperationReceiptDto) = postForSampleAsync "/libraries/changes/submit" submit
+                                let elapsed = clock.Elapsed
+                                let item = receipt.Change.Value.Item
+                                return (item, item.Content.Value), milliseconds elapsed, "one POST /libraries/changes/submit round trip"
                             })
 
-                    match saturation with
+                    match submitted with
                     | None -> ()
-                    | Some saturation ->
-                        do!
-                            trySampleAsync $"{label}: one confirmation" (fun () ->
+                    | Some (item, content) ->
+                        let counterOperationId = Grace.Actors.LibraryTransfer.counterOperationId operationId content.ContentVersionId
+
+                        let isComplete (counter: RepositoryContentCounterDto) =
+                            counter.PendingTrackedAdd.IsNone
+                            && counter.LastCompletedChange
+                               |> Option.exists (fun change -> change.OperationId = counterOperationId)
+
+                        let! observed =
+                            trySampleAsync $"{label}: counter add observed" (fun () ->
                                 task {
-                                    let confirmClock = Diagnostics.Stopwatch.StartNew()
+                                    let deadline = DateTime.UtcNow.AddMinutes(1.0)
+                                    let! first = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+                                    let mutable counter = first
 
-                                    let! confirmed =
-                                        (ManifestCounterFixtures.withCounterAsync
-                                            state
-                                            repositoryGuid
-                                            manifest.StoragePoolId
-                                            manifest.ManifestAddress
-                                            (fun counter ->
-                                                counter.CompleteRelationshipChange saturation.WithheldRemovals.Head (ManifestCounterFixtures.metadata ())))
-                                            .WaitAsync(TimeSpan.FromSeconds(30.0))
+                                    while not (isComplete counter)
+                                          && DateTime.UtcNow < deadline do
+                                        do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
+                                        let! next = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+                                        counter <- next
 
-                                    let elapsed = confirmClock.Elapsed
-                                    let reply = if Result.isOk confirmed then "Ok" else "Error"
-                                    let! after = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+                                    if not (isComplete counter) then
+                                        invalidOp "the add was not observed within one minute"
 
                                     return
-                                        $"{milliseconds elapsed}, {reply}, pending removals {observed.PendingRemovals.Length} -> {after.PendingRemovals.Length}",
-                                        "one CompleteRelationshipChange round trip from a test Orleans client to the counter grain, including the client's connection"
+                                        counter,
+                                        $"{milliseconds clock.Elapsed}, {counter.PendingRemovals.Length} pending removals",
+                                        "from the submit's start until a 500 ms poll of the counter grain saw this add completed and its tracked add cleared; each poll read opens and closes its own Orleans client connection, so the resolution is the poll interval plus one connection and one grain read"
                                 })
+
+                        let! _ =
+                            trySampleAsync $"{label}: change-feed read" (fun () ->
+                                task {
+                                    let feedClock = Diagnostics.Stopwatch.StartNew()
+
+                                    let! (page: Grace.Types.Library.LibraryChangePageDto) =
+                                        postForSampleAsync "/libraries/changes/get" (changesAfter repositoryId boundary.BoundaryCursor)
+
+                                    return
+                                        (),
+                                        $"{milliseconds feedClock.Elapsed}, {page.Changes.Length} changes",
+                                        "one POST /libraries/changes/get round trip from the cursor issued before the submit"
+                                })
+
+                        let! _ =
+                            trySampleAsync $"{label}: content read" (fun () ->
+                                task {
+                                    let readClock = Diagnostics.Stopwatch.StartNew()
+
+                                    let! (descriptor: Grace.Types.Library.LibraryContentReadDto) =
+                                        postForSampleAsync
+                                            "/libraries/content/read"
+                                            (contentRead repositoryId item.ItemId content.ContentVersionId item.ContentRevision.Value)
+
+                                    use! download = Client.GetAsync(descriptor.DownloadPath)
+
+                                    if not download.IsSuccessStatusCode then
+                                        invalidOp $"the download answered {int download.StatusCode} {download.StatusCode}"
+
+                                    let! downloaded = download.Content.ReadAsByteArrayAsync()
+
+                                    return
+                                        (),
+                                        $"{milliseconds readClock.Elapsed}, {downloaded.Length} bytes",
+                                        "POST /libraries/content/read, then a successful GET of its download path, read to the end"
+                                })
+
+                        let pendingText =
+                            observed
+                            |> Option.map (fun counter -> string counter.PendingRemovals.Length)
+                            |> Option.defaultValue "unknown"
+
+                        let! _ =
+                            trySampleAsync $"{label}: counter document" (fun () ->
+                                task {
+                                    let! itemBytes, stateBytes = counterDocumentBytesAsync state repositoryGuid manifest.ManifestAddress
+                                    return (), $"{itemBytes} item bytes, {stateBytes} State bytes, {pendingText} pending removals", documentMeasures
+                                })
+
+                        match saturation with
+                        | None -> ()
+                        | Some saturation ->
+                            let! _ =
+                                trySampleAsync $"{label}: one confirmation" (fun () ->
+                                    task {
+                                        let confirmClock = Diagnostics.Stopwatch.StartNew()
+
+                                        let! confirmed =
+                                            (ManifestCounterFixtures.withCounterAsync
+                                                state
+                                                repositoryGuid
+                                                manifest.StoragePoolId
+                                                manifest.ManifestAddress
+                                                (fun counter ->
+                                                    counter.CompleteRelationshipChange saturation.WithheldRemovals.Head (ManifestCounterFixtures.metadata ())))
+                                                .WaitAsync(TimeSpan.FromSeconds(30.0))
+
+                                        let elapsed = confirmClock.Elapsed
+                                        let reply = if Result.isOk confirmed then "Ok" else "Error"
+
+                                        let! after =
+                                            ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+
+                                        return
+                                            (),
+                                            $"{milliseconds elapsed}, {reply}, pending removals {pendingText} -> {after.PendingRemovals.Length}",
+                                            "one CompleteRelationshipChange round trip from a test Orleans client to the counter grain, including the client's connection"
+                                    })
+
+                            ()
                 }
 
             reportSample
