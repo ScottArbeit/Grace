@@ -17,6 +17,11 @@ on:
 # main, each push waits five minutes on its own, a tip check drops pushes that a newer one has superseded, and the
 # main-hosted job group decides what waits for the hosted slot. A workflow-level group that cancels would override
 # that job-level group.
+#
+# A manual run uses the workflow file from the branch picked in "Use workflow from", so start hosted runs by hand only
+# on main or on a branch that already contains this file. An older branch runs its own older workflow, which doesn't
+# wait for main-hosted. A re-run reuses the original event's commit and ref, so it can't show that a later workflow
+# change works; use a new push to main or a new manual run on main. CONTRIBUTING.md says how to check a run.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('validate-{0}', github.event.pull_request.number) || format('validate-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
