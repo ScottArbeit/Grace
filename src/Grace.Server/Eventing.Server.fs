@@ -294,28 +294,34 @@ module EventingPublisher =
                     Option.None
             | _ -> Option.None
         | WorkItemEvent workItemEvent ->
-            let eventType =
-                match workItemEvent.Event with
-                | WorkItemEventType.ArtifactLinked _ -> AutomationEventType.AgentSummaryAdded
-                | _ -> AutomationEventType.ReviewNotesUpdated
+            match workItemEvent.Event with
+            | WorkItemEventType.Created (_, _, _, _, _, _, Some _)
+            | WorkItemEventType.DescriptionSet _
+            | WorkItemEventType.DescriptionCleared _ -> Option.None
+            | _ ->
+                let eventType =
+                    match workItemEvent.Event with
+                    | WorkItemEventType.ArtifactLinked _ -> AutomationEventType.AgentSummaryAdded
+                    | _ -> AutomationEventType.ReviewNotesUpdated
 
-            if not (metadataAllowsPublicProjection workItemEvent.Metadata) then
-                Option.None
-            else
-                envelope
-                    eventType
-                    workItemEvent.Metadata
-                    OwnerId.Empty
-                    OrganizationId.Empty
-                    (tryGetRepositoryId workItemEvent.Metadata
-                     |> Option.defaultValue RepositoryId.Empty)
-                    (tryGetActorId workItemEvent.Metadata "WorkItem")
-                    (serialize workItemEvent)
-                |> Some
+                if not (metadataAllowsPublicProjection workItemEvent.Metadata) then
+                    Option.None
+                else
+                    envelope
+                        eventType
+                        workItemEvent.Metadata
+                        OwnerId.Empty
+                        OrganizationId.Empty
+                        (tryGetRepositoryId workItemEvent.Metadata
+                         |> Option.defaultValue RepositoryId.Empty)
+                        (tryGetActorId workItemEvent.Metadata "WorkItem")
+                        (serialize workItemEvent)
+                    |> Some
         | PolicyEvent _
         | ApprovalRequestEvent _
         | OwnerEvent _
         | BranchEvent _
         | DirectoryVersionEvent _
         | OrganizationEvent _
+        | LibraryContentAvailableEvent _
         | RepositoryEvent _ -> Option.None

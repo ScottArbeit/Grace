@@ -1,13 +1,167 @@
 namespace Grace.Server.TestDiagnostics
 
+open Aspire.Hosting.ApplicationModel
+open Aspire.Hosting.Testing
 open Grace.Server.Tests
 open Grace.Shared
 open NUnit.Framework
 open System
+open System.Collections.Generic
+open System.Linq
+open System.Threading.Tasks
+
+/// What a hosted test run's silo should advertise, read from Grace.Server's launch settings the way Grace.Server reads
+/// them.
+module OrleansPortExpectations =
+
+    /// Returns the (silo, gateway) ports Grace.Server listens on under these launch settings: the ones a hosted test run
+    /// sets, or Orleans' default ports when neither is set.
+    let expectedOrleansPorts (launchSettings: (string * string) seq) =
+        let configuration =
+            Microsoft
+                .Extensions
+                .Configuration
+                .MemoryConfigurationBuilderExtensions
+                .AddInMemoryCollection(
+                    Microsoft.Extensions.Configuration.ConfigurationBuilder(),
+                    launchSettings
+                    |> Seq.map (fun (name, value) -> KeyValuePair<string, string>(Utilities.getConfigKey name, value))
+                )
+                .Build()
+
+        Grace.Server.Program.tryGetOrleansPorts configuration
+        |> Option.defaultValue (Orleans.Configuration.EndpointOptions.DEFAULT_SILO_PORT, Orleans.Configuration.EndpointOptions.DEFAULT_GATEWAY_PORT)
+
+    /// Reads the Orleans port settings the AppHost gave a running application's Grace.Server, and nothing else from
+    /// its launch settings, so a test never leases ports of its own to learn what the silo should use.
+    let graceServerOrleansPortSettingsAsync (app: Aspire.Hosting.DistributedApplication) =
+        task {
+            let model = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<DistributedApplicationModel>(app.Services)
+
+            let resource =
+                model.Resources
+                |> Seq.find (fun resource -> resource.Name = "grace-server")
+
+            let logger =
+                Microsoft
+                    .Extensions
+                    .DependencyInjection
+                    .ServiceProviderServiceExtensions
+                    .GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>(app.Services)
+                    .CreateLogger("OrleansPortExpectations")
+
+            let! configuration =
+                ExecutionConfigurationBuilder
+                    .Create(resource)
+                    .WithEnvironmentVariablesConfig()
+                    .BuildAsync(
+                        Aspire.Hosting.DistributedApplicationExecutionContext(Aspire.Hosting.DistributedApplicationOperation.Run),
+                        logger,
+                        Threading.CancellationToken.None
+                    )
+
+            if not (isNull configuration.Exception) then raise configuration.Exception
+
+            return
+                configuration.EnvironmentVariables
+                |> Seq.filter (fun setting ->
+                    setting.Key = Constants.EnvironmentVariables.OrleansSiloPort
+                    || setting.Key = Constants.EnvironmentVariables.OrleansGatewayPort)
+                |> Seq.map (fun setting -> setting.Key, string setting.Value)
+                |> Seq.toList
+        }
 
 /// Covers aspire test host diagnostics scenarios.
 [<TestFixture>]
 type AspireTestHostDiagnosticsTests() =
+
+    /// Recovers the server after offline preparation fails and retains the preparation error for reporting after readiness.
+    [<Test>]
+    member _.OfflinePreparationFailureStillStartsServer() =
+        task {
+            let calls = ResizeArray<string>()
+
+            /// Injects a missing-document failure at the offline edit boundary.
+            let prepare () =
+                task {
+                    calls.Add("prepare")
+                    return invalidOp "missing document"
+                }
+
+            /// Records the required recovery attempt after the failed edit.
+            let start () = task { calls.Add("start") }
+            let! error = AspireTestHost.prepareStoppedServerAndRecoverAsync prepare start
+            Assert.That(calls, Is.EqualTo(box [| "prepare"; "start" |]))
+            Assert.That(error.Value.Message, Is.EqualTo("missing document"))
+        }
+
+    /// Reports both failures when offline preparation and the subsequent server start fail.
+    [<Test>]
+    member _.OfflinePreparationAndStartFailuresAreBothReported() =
+        /// Injects the original offline failure.
+        let prepare () = task { return invalidOp "offline failed" }
+        /// Injects failure of the recovery attempt.
+        let start () = task { return invalidOp "start failed" }
+
+        task {
+            let! error = Assert.ThrowsAsync<AggregateException>(Func<Task>(fun () -> AspireTestHost.prepareStoppedServerAndRecoverAsync prepare start :> Task))
+
+            Assert.That(
+                error.InnerExceptions
+                |> Seq.map (fun failure -> failure.Message),
+                Is.EqualTo(
+                    box [| "offline failed"
+                           "start failed" |]
+                )
+            )
+        }
+
+    /// Verifies isolated lifecycle cleanup attempts every step and preserves both failures.
+    [<Test>]
+    member _.IsolatedLifecycleCleanupAttemptsEveryStepAndPreservesFailures() =
+        let calls = ResizeArray<string>()
+
+        let disposeAsync () =
+            task {
+                calls.Add("dispose")
+                invalidOp "dispose failed"
+            }
+
+        let cleanupAsync () =
+            task {
+                calls.Add("docker")
+                invalidOp "docker cleanup failed"
+            }
+
+        let operation = Func<Task>(fun () -> AspireTestHost.FixtureLifecycle.cleanupAsync disposeAsync cleanupAsync :> Task)
+
+        task {
+            let! error = Assert.ThrowsAsync<AggregateException>(operation)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(String.Join("|", calls), Is.EqualTo("dispose|docker"))
+                    Assert.That(error.InnerExceptions, Has.Count.EqualTo(2))
+                    Assert.That(error.InnerExceptions[0].Message, Is.EqualTo("dispose failed"))
+                    Assert.That(error.InnerExceptions[1].Message, Is.EqualTo("docker cleanup failed")))
+            )
+        }
+
+    /// Verifies a nonzero Docker command result is rejected as a cleanup failure.
+    [<Test>]
+    member _.DockerCleanupCommandFailureIsRejected() =
+        let result: AspireTestHost.ProcessResult = { ExitCode = Some 17; StdOut = ""; StdErr = "daemon rejected cleanup"; TimedOut = false; Error = None }
+
+        let error =
+            Assert.Throws<InvalidOperationException>(
+                Action(fun () -> AspireTestHost.FixtureLifecycle.requireProcessSuccess "docker rm -f test-container" result)
+            )
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(error.Message, Does.Contain("docker rm -f test-container exited with 17"))
+                Assert.That(error.Message, Does.Contain("daemon rejected cleanup")))
+        )
 
     /// Verifies the redacts connection string secrets but keeps actionable endpoints scenario.
     [<Test>]
@@ -20,8 +174,8 @@ type AspireTestHostDiagnosticsTests() =
                 "DefaultEndpointsProtocol=http;AccountName=gracevcsdevelopment;AccountKey=storage-secret;BlobEndpoint=http://127.0.0.1:10000/gracevcsdevelopment;"
 
         let serviceBus =
-            AspireTestHost.FixtureDiagnostics.redactServiceBusConnectionString
-                "Endpoint=sb://localhost:5672;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=service-bus-secret;UseDevelopmentEmulator=true;"
+            AspireTestHost.FixtureDiagnostics.describeServiceBusEndpoint
+                "Endpoint=sb://grace-validation.servicebus.windows.net/; SharedAccessKeyName=validation; SharedAccessKey=service-bus-secret;"
 
         Assert.Multiple(
             Action (fun () ->
@@ -31,8 +185,7 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(storage, Does.Contain("BlobEndpoint=http://127.0.0.1:10000/gracevcsdevelopment"))
                 Assert.That(storage, Does.Contain("AccountKey=***"))
                 Assert.That(storage, Does.Not.Contain("storage-secret"))
-                Assert.That(serviceBus, Does.Contain("Endpoint=sb://localhost:5672"))
-                Assert.That(serviceBus, Does.Contain("SharedAccessKey=***"))
+                Assert.That(serviceBus, Is.EqualTo("sb://grace-validation.servicebus.windows.net"))
                 Assert.That(serviceBus, Does.Not.Contain("service-bus-secret")))
         )
 
@@ -44,7 +197,8 @@ type AspireTestHostDiagnosticsTests() =
                 Constants.EnvironmentVariables.GraceLogDirectory, "C:\\Temp\\GraceLogs"
                 Constants.EnvironmentVariables.AzureCosmosDBConnectionString, "AccountEndpoint=https://localhost:8081/;AccountKey=cosmos-secret;"
                 Constants.EnvironmentVariables.AzureStorageConnectionString, "DefaultEndpointsProtocol=http;AccountName=grace;AccountKey=storage-secret;"
-                Constants.EnvironmentVariables.AzureServiceBusConnectionString, "Endpoint=sb://localhost:5672;SharedAccessKey=service-bus-secret;"
+                Constants.EnvironmentVariables.AzureServiceBusConnectionString,
+                "Endpoint=sb://grace-validation.servicebus.windows.net/; SharedAccessKeyName=validation; SharedAccessKey=service-bus-secret;"
                 "unrelated_secret", "must-not-appear"
             ]
             |> Map.ofList
@@ -67,10 +221,7 @@ type AspireTestHostDiagnosticsTests() =
                     )
                 )
 
-                Assert.That(
-                    diagnostics,
-                    Does.Contain($"{Constants.EnvironmentVariables.AzureServiceBusConnectionString}=Endpoint=sb://localhost:5672;SharedAccessKey=***")
-                )
+                Assert.That(diagnostics, Does.Contain("ServiceBusEndpoint=sb://grace-validation.servicebus.windows.net"))
 
                 Assert.That(diagnostics, Does.Not.Contain("cosmos-secret"))
                 Assert.That(diagnostics, Does.Not.Contain("storage-secret"))
@@ -91,14 +242,13 @@ type AspireTestHostDiagnosticsTests() =
             ]
             |> Map.ofList
 
-        let missing = AspireTestHost.FixtureDiagnostics.getMissingStartupKeys false env
+        let missing = AspireTestHost.FixtureDiagnostics.getMissingStartupKeys env
         let diagnostics = AspireTestHost.FixtureDiagnostics.formatEnvDiagnostics env
 
         let expectedMissing =
             [|
                 Constants.EnvironmentVariables.AzureCosmosDBContainerName
                 Constants.EnvironmentVariables.AzureServiceBusConnectionString
-                Constants.EnvironmentVariables.AzureServiceBusOperationalFactsTopic
                 Constants.EnvironmentVariables.AzureServiceBusSubscription
             |]
 
@@ -110,14 +260,1135 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(diagnostics, Does.Not.Contain("storage-secret")))
         )
 
-    /// Verifies the service bus skip mode is classified unsupported for shared server setup scenario.
+    /// Verifies ordinary resource health progress keeps the startup wording scenario.
     [<Test>]
-    member _.ServiceBusSkipModeIsClassifiedUnsupportedForSharedServerSetup() =
-        let message = AspireTestHost.FixtureDiagnostics.serviceBusSkipModeMessage
+    member _.ResourceHealthProgressKeepsOrdinaryStartupWording() =
+        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "azurite" None
+        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "azurite" None
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(message, Does.Contain("GRACE_TEST_SKIP_SERVICEBUS=1"))
-                Assert.That(message, Does.Contain("unsupported for Grace.Server.Tests"))
-                Assert.That(message, Does.Contain("Owner Created event")))
+                Assert.That(startMessage, Is.EqualTo("waiting for resource 'azurite' to become healthy."))
+                Assert.That(healthyMessage, Is.EqualTo("resource 'azurite' is healthy."))
+                Assert.That(startMessage, Does.Not.Contain("restart"))
+                Assert.That(healthyMessage, Does.Not.Contain("restart")))
         )
+
+    /// Verifies deliberate Grace.Server restart progress identifies the test operation scenario.
+    [<Test>]
+    member _.ResourceHealthProgressNamesIntentionalGraceServerRestartContext() =
+        let context = "RestartDurabilityServer.DurableActorStateRehydratesAcrossGraceServerProjectRestart"
+        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "grace-server" (Some context)
+        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "grace-server" (Some context)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(startMessage, Does.Contain("intentional Grace.Server restart"))
+                Assert.That(startMessage, Does.Contain(context))
+                Assert.That(startMessage, Does.Contain("waiting for resource 'grace-server' to become healthy"))
+                Assert.That(healthyMessage, Does.Contain("recovered after intentional Grace.Server restart"))
+                Assert.That(healthyMessage, Does.Contain(context)))
+        )
+
+    /// Verifies restart context does not relabel non Grace.Server resource waits scenario.
+    [<Test>]
+    member _.ResourceHealthProgressDoesNotRelabelNonGraceServerResourcesAsRestarts() =
+        let startMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitStartMessage "azurite" (Some "RestartDurability")
+        let healthyMessage = AspireTestHost.FixtureDiagnostics.formatResourceHealthWaitHealthyMessage "azurite" (Some "RestartDurability")
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(startMessage, Is.EqualTo("waiting for resource 'azurite' to become healthy."))
+                Assert.That(healthyMessage, Is.EqualTo("resource 'azurite' is healthy."))
+                Assert.That(startMessage, Does.Not.Contain("Grace.Server restart"))
+                Assert.That(healthyMessage, Does.Not.Contain("Grace.Server restart")))
+        )
+
+/// Covers how a test run keeps its containers, host ports, and local state apart from other runs on the same machine.
+[<TestFixture>]
+[<NonParallelizable>]
+type TestRunIsolationTests() =
+
+    /// The process-id space of the test host doing the cleanup, and the one a test host in WSL would have.
+    let localScope = "aaaaaaaa"
+    let otherScope = "bbbbbbbb"
+
+    /// Names a run's owner.
+    let owner scope processId : AspireTestHost.TestRunResources.RunOwner = { ProcessScope = scope; ProcessId = processId }
+
+    /// Names what a run id says about its run.
+    let identity owner startedAt : AspireTestHost.TestRunResources.RunIdentity = { Owner = owner; StartedAt = startedAt }
+    /// When cleanup runs, and when the recent runs started.
+    let now = DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero)
+    let recently = now.AddHours(-1.0)
+
+    /// Builds a run id; `fill` picks the GUID, so each run's id differs.
+    let runId scope processId (startedAt: DateTimeOffset) (fill: char) =
+        AspireTestHost.TestRunResources.newRunId (owner scope processId) startedAt (Guid(String(fill, 32)))
+
+    let liveProcessId = 100
+    let liveRunId = runId localScope liveProcessId recently '1'
+    let exitedRunId = runId localScope 200 recently '2'
+    let olderFormatRunId = "33333333333333333333333333333333"
+
+    /// A live run from another process-id space whose process id isn't in use in this one.
+    let otherSpaceRunId = runId otherScope 200 recently '4'
+
+    /// A run from another process-id space that started two days ago, such as one from before WSL restarted.
+    let staleOtherSpaceRunId = runId otherScope 300 (now.AddDays(-2.0)) '5'
+
+    /// A run older than a day whose process id the OS has since given to a running process.
+    let staleReusedProcessIdRunId = runId localScope liveProcessId (now.AddHours(-25.0)) '6'
+
+    /// A run from another process-id space that started exactly `maxRunAge` ago.
+    let dayOldOtherSpaceRunId = runId otherScope 400 (now - AspireTestHost.TestRunResources.maxRunAge) '7'
+
+    /// Treats only the live run's test host as running in this process-id space.
+    let isProcessAlive processId = processId = liveProcessId
+
+    /// Judges owners the way the test host in `localScope` does.
+    let mayBeRunning = AspireTestHost.TestRunResources.mayBeRunning localScope isProcessAlive
+
+    /// Judges runs the way the test host in `localScope` does at `now`.
+    let hasFinished = AspireTestHost.TestRunResources.hasFinished mayBeRunning now
+
+    /// The runs startup should remove: one whose owner exited, and two older than a day.
+    let finishedRunIds =
+        [
+            exitedRunId
+            staleOtherSpaceRunId
+            staleReusedProcessIdRunId
+        ]
+
+    /// Names every emulator container the AppHost creates for one run.
+    let containersFor runId =
+        AspireTestHost.TestRunResources.containerPrefixes
+        |> List.map (fun prefix -> $"{prefix}-{runId}")
+
+    /// What `docker ps -a` lists while another worktree's run is live: three runs' emulators, DebugLocal's
+    /// unsuffixed containers, and containers Grace doesn't own.
+    let dockerContainers =
+        containersFor liveRunId
+        @ containersFor exitedRunId
+          @ containersFor olderFormatRunId
+            @ containersFor otherSpaceRunId
+              @ containersFor staleOtherSpaceRunId
+                @ containersFor staleReusedProcessIdRunId
+                  @ containersFor dayOldOtherSpaceRunId
+                    @ [
+                        "redis"
+                        "azurite"
+                        "redis-cache"
+                        "tunnel-proxy-b36a24e1"
+                    ]
+
+    /// The container ports of the emulators that DebugLocal publishes on fixed host ports.
+    let emulatorTargetPorts =
+        set [ 6379
+              10000
+              10001
+              10002
+              8081
+              1234
+              5672
+              5300 ]
+
+    /// Builds the AppHost model, without starting it, under the given environment, and reads it with `read`.
+    let readAppHostModelAsync (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
+        task {
+            let originals =
+                environment
+                |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+
+            try
+                environment
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+
+                use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+                return read builder
+            finally
+                originals
+                |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
+        }
+
+    /// Returns each emulator endpoint's host port by name, with the run id left out of the name.
+    let emulatorHostPortsAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.collect (fun resource ->
+                resource.Annotations.OfType<EndpointAnnotation>()
+                |> Seq.filter (fun endpoint ->
+                    endpoint.TargetPort.HasValue
+                    && emulatorTargetPorts.Contains endpoint.TargetPort.Value)
+                |> Seq.map (fun endpoint ->
+                    resource.Name.Replace("-" + liveRunId, String.Empty)
+                    + "/"
+                    + endpoint.Name,
+                    (if endpoint.Port.HasValue then Some endpoint.Port.Value else None)))
+            |> Map.ofSeq)
+
+    /// Returns each Grace.Server and Grace.Cache resource's endpoints as (name, target port), by resource name.
+    let serverAndCacheEndpointsAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.filter (fun resource ->
+                resource.Name = "grace-server"
+                || resource.Name = "grace-cache")
+            |> Seq.map (fun resource ->
+                resource.Name,
+                resource.Annotations.OfType<EndpointAnnotation>()
+                |> Seq.map (fun endpoint -> endpoint.Name, (if endpoint.TargetPort.HasValue then Some endpoint.TargetPort.Value else None))
+                |> Seq.sortBy fst
+                |> Seq.toList)
+            |> Map.ofSeq)
+
+    /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values. Callbacks
+    /// that wait for endpoint allocation never finish in a model that hasn't started, so this reads what the others set
+    /// and then cancels the waiting ones.
+    let graceServerLaunchEnvironmentAsync (environment: (string * string) list) (names: string list) =
+        task {
+            let! callbacks =
+                readAppHostModelAsync environment (fun builder ->
+                    let resource =
+                        builder.Resources
+                        |> Seq.find (fun resource -> resource.Name = "grace-server")
+
+                    builder.ExecutionContext,
+                    resource,
+                    resource.Annotations.OfType<EnvironmentCallbackAnnotation>()
+                    |> Seq.toList)
+
+            let executionContext, resource, annotations = callbacks
+            use cancellation = new System.Threading.CancellationTokenSource()
+            let variables = Dictionary<string, obj>()
+            let context = EnvironmentCallbackContext(executionContext, resource, variables, cancellation.Token)
+
+            for annotation in annotations do
+                annotation.Callback.Invoke(context) |> ignore
+
+            let values =
+                names
+                |> List.map (fun name ->
+                    name,
+                    (match variables.TryGetValue name with
+                     | true, value -> Some(string value)
+                     | _ -> None))
+                |> Map.ofList
+
+            cancellation.Cancel()
+            return values
+        }
+
+    /// The endpoints DebugLocal gives Grace.Server: http on 5000 and https on 5001.
+    let graceServerDebugLocalEndpoints =
+        [
+            "http", Some 5000
+            "https", Some 5001
+        ]
+
+    /// Returns the host folder bound to Azurite's /data.
+    let azuriteDataFolderAsync (environment: (string * string) list) =
+        readAppHostModelAsync environment (fun builder ->
+            builder.Resources
+            |> Seq.filter (fun resource -> resource.Name.StartsWith("azurite", StringComparison.Ordinal))
+            |> Seq.collect (fun resource -> resource.Annotations.OfType<ContainerMountAnnotation>())
+            |> Seq.filter (fun mount -> mount.Target = "/data")
+            |> Seq.exactlyOne
+            |> fun mount -> mount.Source)
+
+    /// The environment the DebugLocal launch profile sets: GRACE_TESTING for local authentication, fixed ports, and no
+    /// run id.
+    let debugLocalProfile =
+        [
+            "GRACE_TESTING", "1"
+            "GRACE_TEST_RUN_ID", null
+            "GRACE_TEST_FIXED_PORTS", "1"
+            "ASPIRE_RESOURCE_MODE", "Local"
+        ]
+
+    /// The host port DebugLocal gives each emulator endpoint, which the AppHost wires into Grace.Server by name.
+    let debugLocalHostPorts =
+        Map.ofList [ "redis/tcp", Some 6379
+                     "azurite/blob", Some 10000
+                     "azurite/queue", Some 10001
+                     "azurite/table", Some 10002
+                     "cosmos/emulator", Some 8081
+                     "cosmos/data-explorer", Some 1234 ]
+
+    /// The Orleans port settings Grace.Server reads.
+    let orleansPortSettings =
+        [
+            Constants.EnvironmentVariables.OrleansSiloPort
+            Constants.EnvironmentVariables.OrleansGatewayPort
+        ]
+
+    /// Reads a launch's Orleans ports as (silo, gateway).
+    let orleansPortsOf (launch: Map<string, string option>) =
+        launch[Constants.EnvironmentVariables.OrleansSiloPort]
+        |> Option.map int,
+        launch[Constants.EnvironmentVariables.OrleansGatewayPort]
+        |> Option.map int
+
+    /// Finds a small pool of port pairs below the dynamic port range and outside the hosted-run pool, whose ports no
+    /// listener uses and no other process has claimed, so a test can lease from it without meeting a real run's lease.
+    /// Returns the pool and its guard: a claim on a port no pair uses, which keeps every other test process, such as
+    /// another worktree running these diagnostics at the same time, off the pool until the test disposes it.
+    let freeTestPool () =
+        let pairCount = 4
+
+        let isUnused port =
+            Program.IsPortFreeToBind port
+            && (match Program.TryClaimPortToken port with
+                | null -> false
+                | token ->
+                    token.Dispose()
+                    true)
+
+        seq { 20000..100..28900 }
+        |> Seq.pick (fun siloPortBase ->
+            // Claim the guard first, so no other test process checks or uses this pool until the guard is disposed.
+            match Program.TryClaimPortToken(siloPortBase + 99) with
+            | null -> None
+            | guard ->
+                let pool = Program.OrleansPortPool(siloPortBase, siloPortBase + 50, pairCount)
+
+                if [ 0 .. pairCount - 1 ]
+                   |> List.forall (fun pair ->
+                       isUnused (pool.SiloPortBase + pair)
+                       && isUnused (pool.GatewayPortBase + pair)) then
+                    TestContext.Out.WriteLine(
+                        $"Scratch pool: silo ports from {pool.SiloPortBase}, gateway ports from {pool.GatewayPortBase}, guard port {siloPortBase + 99}."
+                    )
+
+                    Some(pool, guard)
+                else
+                    guard.Dispose()
+                    None)
+
+    /// Reads a lease as (silo, gateway), or None when no pair was free.
+    let portsOf (lease: Program.OrleansPortLease) = if isNull (box lease) then None else Some(lease.SiloPort, lease.GatewayPort)
+
+    /// Reads the pool's pair `pair` as (silo, gateway).
+    let pairOf (pool: Program.OrleansPortPool) pair = Some(pool.SiloPortBase + pair, pool.GatewayPortBase + pair)
+
+    /// Starts another process that claims port numbers the way another test run's lease does, and returns once it
+    /// holds them all. If the process can't claim every port, or doesn't say it holds them within 30 seconds, this
+    /// stops it and fails.
+    let claimPortsInAnotherProcess (ports: int list) =
+        let startInfo = System.Diagnostics.ProcessStartInfo("pwsh")
+        startInfo.ArgumentList.Add "-NoProfile"
+        startInfo.ArgumentList.Add "-NonInteractive"
+        startInfo.ArgumentList.Add "-Command"
+
+        startInfo.ArgumentList.Add(
+            // A failed bind skips the rest of the try block, so 'held' is written only once every port is bound.
+            $"try {{ $tokens = foreach ($port in @({String.Join(',', ports)})) {{ "
+            + "$token = [System.Net.Sockets.Socket]::new('InterNetwork', 'Dgram', 'Udp'); "
+            + "$token.Bind([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, $port)); $token }; "
+            + "[Console]::Out.WriteLine('held'); [Console]::Out.Flush() } catch { exit 3 }; "
+            + "[Console]::In.ReadLine() | Out-Null"
+        )
+
+        startInfo.RedirectStandardInput <- true
+        startInfo.RedirectStandardOutput <- true
+        startInfo.UseShellExecute <- false
+        let holder = System.Diagnostics.Process.Start startInfo
+        let readiness = holder.StandardOutput.ReadLineAsync()
+
+        if
+            not (readiness.Wait(TimeSpan.FromSeconds 30.0))
+            || readiness.Result <> "held"
+        then
+            if not holder.HasExited then holder.Kill()
+            holder.WaitForExit(5000) |> ignore
+            let exitCode = if holder.HasExited then string holder.ExitCode else "none, still running"
+            holder.Dispose()
+            invalidOp $"The other process didn't claim ports %A{ports}; its exit code is {exitCode}."
+
+        holder
+
+    /// Listens on an IPv4 loopback port with SO_REUSEADDR, as an Orleans silo does.
+    let listenWithReuseAddress (port: int) =
+        let socket =
+            new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetwork,
+                System.Net.Sockets.SocketType.Stream,
+                System.Net.Sockets.ProtocolType.Tcp
+            )
+
+        socket.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.ReuseAddress, true)
+        socket.Bind(System.Net.IPEndPoint(System.Net.IPAddress.Loopback, port))
+        socket.Listen()
+        socket
+
+    /// Listens on the IPv6 loopback port only, which doesn't stop a process from binding the same IPv4 port.
+    let listenOnIPv6Only (port: int) =
+        let socket =
+            new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetworkV6,
+                System.Net.Sockets.SocketType.Stream,
+                System.Net.Sockets.ProtocolType.Tcp
+            )
+
+        socket.DualMode <- false
+        socket.Bind(System.Net.IPEndPoint(System.Net.IPAddress.IPv6Loopback, port))
+        socket.Listen()
+        socket
+
+    /// Returns the port of a socket bound to port 0.
+    let boundPort (socket: System.Net.Sockets.Socket) =
+        (socket.LocalEndPoint :?> System.Net.IPEndPoint)
+            .Port
+
+    /// Reads a launch's set values as (name, value) launch settings.
+    let launchSettingsOf (launch: Map<string, string option>) =
+        launch
+        |> Map.toSeq
+        |> Seq.choose (fun (name, value) -> value |> Option.map (fun value -> name, value))
+
+    /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
+    [<Test>]
+    member _.TeardownRemovesOnlyTheRunsOwnContainers() =
+        Assert.That(AspireTestHost.TestRunResources.ownedBy liveRunId dockerContainers, Is.EqualTo(containersFor liveRunId))
+
+    /// Startup removes only containers whose run has finished: its test host exited, or it started more than a day ago.
+    /// A recent run's containers stay when it's live or from another process-id space, and so do containers named in
+    /// the older format, which can't say whether their run is still going.
+    [<Test>]
+    member _.StartupRemovesOnlyContainersWhoseRunFinished() =
+        Assert.That(AspireTestHost.TestRunResources.orphanedContainers hasFinished dockerContainers, Is.EqualTo(finishedRunIds |> List.collect containersFor))
+
+    /// Startup sweeps both kinds of run folder, the run's disposable state and its Grace.Server logs, and removes only
+    /// the folders of runs that have finished.
+    [<Test>]
+    member _.StartupRemovesOnlyRunFoldersWhoseRunFinished() =
+        let scratch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-run-folders-{Guid.NewGuid():N}")
+        let stateRoot = System.IO.Path.Combine(scratch, "test-runs")
+        let logsRoot = System.IO.Path.Combine(scratch, "logs")
+
+        let runIds =
+            [
+                liveRunId
+                exitedRunId
+                olderFormatRunId
+                otherSpaceRunId
+                staleOtherSpaceRunId
+                staleReusedProcessIdRunId
+                dayOldOtherSpaceRunId
+            ]
+
+        try
+            for root in [ stateRoot; logsRoot ] do
+                for runId in runIds do
+                    System.IO.Directory.CreateDirectory(System.IO.Path.Combine(root, runId))
+                    |> ignore
+
+            let orphaned =
+                AspireTestHost.orphanedRunFolders
+                    hasFinished
+                    [
+                        stateRoot
+                        logsRoot
+                        System.IO.Path.Combine(scratch, "missing")
+                    ]
+
+            let roots = AspireTestHost.runFolderRoots ()
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        orphaned,
+                        Is.EquivalentTo(
+                            [
+                                for root in [ stateRoot; logsRoot ] do
+                                    for finished in finishedRunIds -> System.IO.Path.Combine(root, finished)
+                            ]
+                        )
+                    )
+
+                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunStateRoot liveRunId)))
+                    Assert.That(roots, Does.Contain(System.IO.Path.GetDirectoryName(Program.GetTestRunLogDirectory liveRunId))))
+            )
+        finally
+            System.IO.Directory.Delete(scratch, true)
+
+    /// A run from another process-id space, such as a WSL test host seen from Windows, is never judged by a process id
+    /// that means something else here, even when that process id isn't in use locally.
+    [<Test>]
+    member _.StartupLeavesRunsFromAnotherProcessIdSpace() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished otherSpaceRunId, Is.False)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished exitedRunId, Is.True))
+        )
+
+    /// A run older than a day counts as finished even when its owner can't be checked, because it's from another
+    /// process-id space or its process id now belongs to a running process. A run exactly a day old doesn't yet.
+    [<Test>]
+    member _.RunsOlderThanADayCountAsFinished() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleOtherSpaceRunId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished staleReusedProcessIdRunId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished dayOldOtherSpaceRunId, Is.False)
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned hasFinished liveRunId, Is.False))
+        )
+
+    /// A run id names its test host's process id, process-id space, and start time; any other shape names no run.
+    [<Test>]
+    member _.RunIdNamesItsOwnerAndStartTime() =
+        let noRun: AspireTestHost.TestRunResources.RunIdentity option = None
+
+        /// The run id format before the start time was added.
+        let withoutStartTime = $"{liveProcessId}-{localScope}-1111111111111111"
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity liveRunId, Is.EqualTo(Some(identity (owner localScope liveProcessId) recently)))
+
+                Assert.That(
+                    AspireTestHost.TestRunResources.tryIdentity staleOtherSpaceRunId,
+                    Is.EqualTo(Some(identity (owner otherScope 300) (now.AddDays(-2.0))))
+                )
+
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity olderFormatRunId, Is.EqualTo(noRun))
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity withoutStartTime, Is.EqualTo(noRun))
+                Assert.That(AspireTestHost.TestRunResources.tryIdentity $"cache-{olderFormatRunId}", Is.EqualTo(noRun)))
+        )
+
+    /// The longest container name a run gets, from the longest prefix and process id, stays within Aspire's 64-character
+    /// resource name limit.
+    [<Test>]
+    member _.LongestRunIdFitsAspireResourceNames() =
+        let longestRunId = AspireTestHost.TestRunResources.newRunId (owner localScope Int32.MaxValue) now (Guid.NewGuid())
+
+        let longestName =
+            AspireTestHost.TestRunResources.containerPrefixes
+            |> List.map (fun prefix -> $"{prefix}-{longestRunId}")
+            |> List.maxBy String.length
+
+        Assert.That(longestName.Length, Is.LessThanOrEqualTo(64))
+
+    /// This test host names itself in its run id, and from here it counts as running.
+    [<Test>]
+    member _.ThisTestHostOwnsTheRunsItStarts() =
+        let current = AspireTestHost.TestRunResources.currentOwner ()
+        let startedAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+
+        let parsed =
+            AspireTestHost.TestRunResources.newRunId current startedAt (Guid.NewGuid())
+            |> AspireTestHost.TestRunResources.tryIdentity
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(current.ProcessScope, Does.Match("^[0-9a-f]{8}$"))
+                Assert.That(parsed, Is.EqualTo(Some(identity current startedAt)))
+
+                Assert.That(
+                    parsed
+                    |> Option.exists AspireTestHost.TestRunResources.localRunHasFinished,
+                    Is.False
+                ))
+        )
+
+    /// The test host's own process counts as running, and a process id that isn't in use counts as exited.
+    [<Test>]
+    member _.ProcessLivenessReflectsTheOperatingSystem() =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Environment.ProcessId, Is.True)
+                Assert.That(AspireTestHost.TestRunResources.isProcessAlive Int32.MaxValue, Is.False))
+        )
+
+    /// A test run lets Aspire choose every emulator's host port, so it can't collide with another run or DebugLocal.
+    [<Test>]
+    member _.TestRunEmulatorsUseAspireAssignedHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(
+                hostPorts,
+                Is.EqualTo(
+                    debugLocalHostPorts
+                    |> Map.map (fun _ _ -> (None: int option))
+                )
+            )
+        }
+
+    /// GRACE_TEST_FIXED_PORTS keeps DebugLocal's fixed host ports for a test run started by hand.
+    [<Test>]
+    member _.FixedTestPortsKeepTheDebugLocalHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", "1"
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
+        }
+
+    /// DebugLocal, which is not a test run, keeps every emulator on its fixed host port.
+    [<Test>]
+    member _.DebugLocalKeepsItsFixedHostPorts() =
+        task {
+            let! hostPorts =
+                emulatorHostPortsAsync [ "GRACE_TESTING", null
+                                         "GRACE_TEST_RUN_ID", null
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(hostPorts, Is.EqualTo(debugLocalHostPorts))
+        }
+
+    /// A hosted test run hands Grace.Server no port: it has no Aspire endpoint, whose proxy would need a port chosen
+    /// before Grace.Server starts, its first launch binds port 0 and records the port in the run's address file, and
+    /// the run hosts no Grace.Cache.
+    [<Test>]
+    member _.TestRunGivesGraceServerNoPortChosenAheadOfBinding() =
+        task {
+            let hostedRun =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", liveRunId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let addressFile = Program.GetGraceServerListenAddressFile liveRunId
+
+            if System.IO.File.Exists addressFile then System.IO.File.Delete addressFile
+
+            let! model = serverAndCacheEndpointsAsync hostedRun
+
+            let! launch =
+                graceServerLaunchEnvironmentAsync
+                    hostedRun
+                    [
+                        "ASPNETCORE_URLS"
+                        Constants.EnvironmentVariables.GraceListenAddressFile
+                    ]
+
+            let noEndpoints: (string * int option) list = []
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(model, Is.EqualTo(Map.ofList [ "grace-server", noEndpoints ]))
+
+                    Assert.That(
+                        launch,
+                        Is.EqualTo(
+                            Map.ofList [ "ASPNETCORE_URLS", Some "http://127.0.0.1:0"
+                                         Constants.EnvironmentVariables.GraceListenAddressFile, Some addressFile ]
+                        )
+                    ))
+            )
+        }
+
+    /// GRACE_TEST_FIXED_PORTS keeps Grace.Server on DebugLocal's ports for a test run started by hand, and keeps its
+    /// hosted Grace.Cache.
+    [<Test>]
+    member _.FixedTestPortsKeepGraceServerOnTheDebugLocalPorts() =
+        task {
+            let! model =
+                serverAndCacheEndpointsAsync [ "GRACE_TESTING", "1"
+                                               "GRACE_TEST_RUN_ID", liveRunId
+                                               "GRACE_TEST_FIXED_PORTS", "1"
+                                               "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(model["grace-server"], Is.EqualTo(graceServerDebugLocalEndpoints))
+
+                    Assert.That(
+                        model.TryFind "grace-cache"
+                        |> Option.exists (List.exists (fun (name, targetPort) -> name = "http" && targetPort.IsSome)),
+                        Is.True
+                    ))
+            )
+        }
+
+    /// The DebugLocal profile keeps Grace.Server on ports 5000 and 5001 and hosts Grace.Cache with an http port.
+    [<Test>]
+    member _.DebugLocalKeepsGraceServerAndCachePorts() =
+        task {
+            let! model = serverAndCacheEndpointsAsync debugLocalProfile
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(model["grace-server"], Is.EqualTo(graceServerDebugLocalEndpoints))
+
+                    Assert.That(
+                        model["grace-cache"]
+                        |> List.exists (fun (name, targetPort) -> name = "http" && targetPort.IsSome),
+                        Is.True
+                    ))
+            )
+        }
+
+    /// A test run's Grace.Server asks for port 0 until it records the port it bound, and then asks for that port again,
+    /// so a restart keeps the address the test host uses.
+    [<Test>]
+    member _.TestRunGraceServerBindsPortZeroThenKeepsItsPort() =
+        let folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-listen-address-{Guid.NewGuid():N}")
+        let addressFile = System.IO.Path.Combine(folder, "grace-server.address")
+
+        try
+            let firstLaunch = Program.GetGraceServerTestListenUrl addressFile
+
+            Utilities.writeListenAddressFile
+                addressFile
+                [
+                    "https://127.0.0.1:44321"
+                    "http://127.0.0.1:54321"
+                ]
+
+            let restart = Program.GetGraceServerTestListenUrl addressFile
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(firstLaunch, Is.EqualTo("http://127.0.0.1:0"))
+                    Assert.That(restart, Is.EqualTo("http://127.0.0.1:54321"))
+                    Assert.That(Utilities.tryReadListenAddress addressFile, Is.EqualTo(Some(Uri("http://127.0.0.1:54321"))))
+
+                    Assert.That(
+                        Program.GetGraceServerListenAddressFile liveRunId,
+                        Is.EqualTo(System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "grace-server.address"))
+                    ))
+            )
+        finally
+            if System.IO.Directory.Exists folder then
+                System.IO.Directory.Delete(folder, true)
+
+    /// Two hosted test runs get different Orleans silo and gateway ports from the run pool, and a run that launches
+    /// Grace.Server again, as a restart does, gets the same ports, so its membership row keeps the run's address. The
+    /// ports a hosted test expects the silo to advertise come from those launch settings.
+    [<Test>]
+    member _.HostedTestRunsGetTheirOwnOrleansPortsAndKeepThemAcrossLaunches() =
+        task {
+            let hostedRun runId =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            let! firstLaunch = graceServerLaunchEnvironmentAsync (hostedRun liveRunId) orleansPortSettings
+            let! restart = graceServerLaunchEnvironmentAsync (hostedRun liveRunId) orleansPortSettings
+            let! otherRun = graceServerLaunchEnvironmentAsync (hostedRun exitedRunId) orleansPortSettings
+
+            let siloPort, gatewayPort = orleansPortsOf firstLaunch
+            let otherSiloPort, otherGatewayPort = orleansPortsOf otherRun
+            let pool = Program.OrleansTestPortPool
+
+            let inPool first port =
+                port
+                |> Option.exists (fun port -> port >= first && port < first + pool.PairCount)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(inPool pool.SiloPortBase siloPort, Is.True, $"silo port {siloPort}")
+                    Assert.That(inPool pool.GatewayPortBase gatewayPort, Is.True, $"gateway port {gatewayPort}")
+                    Assert.That(restart, Is.EqualTo firstLaunch, "A second launch of the run keeps its ports.")
+                    Assert.That(otherSiloPort, Is.Not.EqualTo siloPort, "Another run gets another silo port.")
+                    Assert.That(otherGatewayPort, Is.Not.EqualTo gatewayPort, "Another run gets another gateway port.")
+                    Assert.That(inPool pool.SiloPortBase otherSiloPort, Is.True, $"other silo port {otherSiloPort}")
+                    Assert.That(inPool pool.GatewayPortBase otherGatewayPort, Is.True, $"other gateway port {otherGatewayPort}")
+
+                    Assert.That(
+                        OrleansPortExpectations.expectedOrleansPorts (launchSettingsOf firstLaunch),
+                        Is.EqualTo((Option.get siloPort, Option.get gatewayPort)),
+                        "A hosted test expects the ports in the run's launch settings."
+                    ))
+            )
+        }
+
+    /// DebugLocal and a GRACE_TEST_FIXED_PORTS test run set no Orleans ports, so their silo keeps Orleans' defaults,
+    /// and a hosted test of a fixed-port run expects those defaults.
+    [<Test>]
+    member _.DebugLocalAndFixedPortTestRunsKeepOrleansDefaultPorts() =
+        task {
+            let! debugLocal = graceServerLaunchEnvironmentAsync debugLocalProfile orleansPortSettings
+
+            let! fixedPortRun =
+                graceServerLaunchEnvironmentAsync
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                    ]
+                    orleansPortSettings
+
+            let noPorts: int option * int option = None, None
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(orleansPortsOf debugLocal, Is.EqualTo noPorts)
+                    Assert.That(orleansPortsOf fixedPortRun, Is.EqualTo noPorts)
+
+                    Assert.That(
+                        OrleansPortExpectations.expectedOrleansPorts (launchSettingsOf fixedPortRun),
+                        Is.EqualTo((11111, 30000)),
+                        "A hosted test of a fixed-port run expects Orleans' default ports."
+                    ))
+            )
+        }
+
+    /// A pair whose silo or gateway port another process has claimed, as another test run's lease does, isn't leased,
+    /// nor is one this process holds, and the pairs are free once that process exits, even without releasing them, as
+    /// when a run crashes.
+    [<Test>]
+    member _.APortPairAnotherProcessHoldsIsSkippedUntilThatProcessExits() =
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+
+        let holder =
+            claimPortsInAnotherProcess [ pool.SiloPortBase
+                                         pool.GatewayPortBase + 1 ]
+
+        try
+            let whileHeld = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
+            let besideIt = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
+            let heldPorts = portsOf whileHeld
+            let besidePorts = portsOf besideIt
+            whileHeld.Dispose()
+            besideIt.Dispose()
+
+            holder.Kill()
+            holder.WaitForExit()
+            use afterExit = Program.TryLeaseOrleansPorts(pool, (fun _ -> true))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(heldPorts, Is.EqualTo(pairOf pool 2), "Pairs with a silo or gateway port another process holds are skipped.")
+                    Assert.That(besidePorts, Is.EqualTo(pairOf pool 3), "A pair this process holds is skipped too.")
+                    Assert.That(portsOf afterExit, Is.EqualTo(pairOf pool 0), "The pair is free once the process holding it exits."))
+            )
+        finally
+            if not holder.HasExited then holder.Kill()
+            holder.Dispose()
+
+    /// A port with a listener on any address isn't free, which is the rule Grace.Server checks at startup: an IPv4
+    /// listener with SO_REUSEADDR, as an Orleans silo has, and an IPv6-only listener, neither of which stops a plain
+    /// IPv4 bind. A lease skips pairs with such a port, and a pair with a port this machine won't bind, and finds no
+    /// pair when no port is free.
+    [<Test>]
+    member _.ALeaseSkipsPortsAnotherListenerUsesOrThisMachineWontBind() =
+        Assume.That(System.Net.Sockets.Socket.OSSupportsIPv6, Is.True, "This machine has no IPv6.")
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+        let siloSharer = listenWithReuseAddress pool.SiloPortBase
+        let gatewaySharer = listenOnIPv6Only (pool.GatewayPortBase + 1)
+        let reuseOnly = listenWithReuseAddress 0
+        let ipv6Only = listenOnIPv6Only 0
+
+        try
+            let reusePort = boundPort reuseOnly
+            let ipv6Port = boundPort ipv6Only
+            let reuseBusy = Program.IsPortFreeToBind reusePort
+            let ipv6Busy = Program.IsPortFreeToBind ipv6Port
+            use skipping = Program.TryLeaseOrleansPorts(pool, Func<int, bool> Program.IsPortFreeToBind)
+            let skippingPorts = portsOf skipping
+            skipping.Dispose()
+            use unbindable = Program.TryLeaseOrleansPorts(pool, (fun port -> port <> pool.SiloPortBase))
+            let none = Program.TryLeaseOrleansPorts(pool, (fun _ -> false))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(reuseBusy, Is.False, "A port an SO_REUSEADDR listener holds isn't free.")
+                    Assert.That(ipv6Busy, Is.False, "A port an IPv6-only listener holds isn't free.")
+                    Assert.That(skippingPorts, Is.EqualTo(pairOf pool 2), "Pairs with a port another listener uses are skipped.")
+                    Assert.That(portsOf unbindable, Is.EqualTo(pairOf pool 1), "A pair with a port this machine won't bind is skipped.")
+                    Assert.That(portsOf none, Is.EqualTo(None: (int * int) option)))
+            )
+        finally
+            [
+                siloSharer
+                gatewaySharer
+                reuseOnly
+                ipv6Only
+            ]
+            |> List.iter (fun socket -> socket.Dispose())
+
+    /// A port with no listener that this machine lets a process bind is free.
+    [<Test>]
+    member _.APortWithNoListenerIsFree() =
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+        Assert.That(Program.IsPortFreeToBind pool.SiloPortBase, Is.True)
+
+    /// A scratch pool's guard keeps every other test process off the pool, so two test processes running these
+    /// diagnostics at once, such as two worktrees', never lease from the same pool. A second pool asked for while the
+    /// first is held is a different one.
+    [<Test>]
+    member _.ScratchPoolsHeldAtTheSameTimeAreDifferent() =
+        let first, firstGuard = freeTestPool ()
+        use _firstGuard = firstGuard
+        let second, secondGuard = freeTestPool ()
+        use _secondGuard = secondGuard
+        Assert.That(second.SiloPortBase, Is.Not.EqualTo first.SiloPortBase, "A held scratch pool isn't handed out again.")
+
+    /// Another process that can't claim every port it's asked to doesn't report that it holds them, so a test can't
+    /// mistake it for another run's lease. The first port is free and the second is taken, so the process gets as far
+    /// as one bind before it fails.
+    [<Test>]
+    member _.AnotherProcessThatCannotClaimEveryPortDoesNotReportHoldingThem() =
+        let pool, poolGuard = freeTestPool ()
+        use _poolGuard = poolGuard
+        use taken = Program.TryClaimPortToken pool.SiloPortBase
+        Assert.That(taken, Is.Not.Null, "This test must hold the port first.")
+
+        Assert.Throws<InvalidOperationException> (fun () ->
+            claimPortsInAnotherProcess [ pool.GatewayPortBase
+                                         pool.SiloPortBase ]
+            |> ignore)
+        |> ignore
+
+    /// Grace.Server uses the Orleans ports a hosted test run sets, keeps Orleans' defaults when neither is set, and
+    /// stops at startup when only one is set or a value isn't a usable port.
+    [<Test>]
+    member _.GraceServerReadsBothOrleansPortsOrNeither() =
+        let configuration (settings: (string * string) list) =
+            Microsoft
+                .Extensions
+                .Configuration
+                .MemoryConfigurationBuilderExtensions
+                .AddInMemoryCollection(
+                    Microsoft.Extensions.Configuration.ConfigurationBuilder(),
+                    settings
+                    |> List.map (fun (name, value) -> KeyValuePair<string, string>(Utilities.getConfigKey name, value))
+                )
+                .Build()
+            :> Microsoft.Extensions.Configuration.IConfiguration
+
+        let read settings = Grace.Server.Program.tryGetOrleansPorts (configuration settings)
+        let silo = Constants.EnvironmentVariables.OrleansSiloPort
+        let gateway = Constants.EnvironmentVariables.OrleansGatewayPort
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(read [ silo, "11112"; gateway, "30001" ], Is.EqualTo(Some(11112, 30001)))
+                Assert.That(read [], Is.EqualTo(None: (int * int) option))
+
+                for settings in
+                    [
+                        [ silo, "11112" ]
+                        [ gateway, "30001" ]
+                        [ silo, "eleven"; gateway, "30001" ]
+                        [ silo, "0"; gateway, "30001" ]
+                        [ silo, "11112"; gateway, "65536" ]
+                        [ silo, "30001"; gateway, "30001" ]
+                    ] do
+                    Assert.Throws<InvalidOperationException>((fun () -> read settings |> ignore), $"%A{settings}")
+                    |> ignore)
+        )
+
+    /// Grace.Server finds an Orleans port that another listener on this machine also holds, which is how a second silo
+    /// on the same port looks once Orleans has bound it, and finds nothing when each port has one listener.
+    [<Test>]
+    member _.GraceServerFindsAnOrleansPortAnotherListenerShares() =
+        let advertised = System.Net.IPAddress.Parse "100.64.0.1"
+        let endpoint (address: System.Net.IPAddress) (port: int) = System.Net.IPEndPoint(address, port)
+        let other = endpoint (System.Net.IPAddress.Parse "127.0.0.1") 5000
+
+        let alone =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint advertised 30001
+                    other
+                ]
+                11112
+                30001
+
+        let sharedGateway =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint advertised 30001
+                    endpoint advertised 30001
+                ]
+                11112
+                30001
+
+        let sharedOnAnotherAddress =
+            Grace.Server.Program.describeSharedOrleansPorts
+                [
+                    endpoint advertised 11112
+                    endpoint System.Net.IPAddress.IPv6Any 11112
+                    endpoint advertised 30001
+                ]
+                11112
+                30001
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(alone, Is.Empty)
+                Assert.That(sharedGateway.Length, Is.EqualTo 1, $"%A{sharedGateway}")
+
+                Assert.That(
+                    sharedGateway
+                    |> List.forall (fun message -> message.Contains "30001"),
+                    Is.True,
+                    $"%A{sharedGateway}"
+                )
+
+                Assert.That(sharedOnAnotherAddress.Length, Is.EqualTo 1, $"%A{sharedOnAnotherAddress}")
+
+                Assert.That(
+                    sharedOnAnotherAddress
+                    |> List.forall (fun message -> message.Contains "11112"),
+                    Is.True,
+                    $"%A{sharedOnAnotherAddress}"
+                ))
+        )
+
+    /// A silo set up by Grace.Server's useOrleansPorts starts when it holds its ports alone, and stops at startup,
+    /// naming the port, when another listener shares its gateway port. It runs a real silo in this process on loopback
+    /// with in-memory membership and no Grace storage.
+    [<Test>]
+    member _.ASiloSetUpWithGraceServerPortsStopsWhenAnotherListenerSharesItsPort() =
+        task {
+            Assume.That(System.Net.Sockets.Socket.OSSupportsIPv6, Is.True, "This machine has no IPv6.")
+            let pool, poolGuard = freeTestPool ()
+            use _poolGuard = poolGuard
+
+            /// Starts a silo on the pair's ports with Grace.Server's port setup, then stops it, and returns the
+            /// startup failure, if any.
+            let startSiloAsync (siloPort: int) (gatewayPort: int) =
+                task {
+                    let host =
+                        Microsoft
+                            .Extensions
+                            .Hosting
+                            .OrleansSiloGenericHostExtensions
+                            .UseOrleans(
+                                Microsoft.Extensions.Hosting.Host.CreateDefaultBuilder(),
+                                Action<Orleans.Hosting.ISiloBuilder> (fun siloBuilder ->
+                                    Orleans.Hosting.CoreHostingExtensions.UseDevelopmentClustering(
+                                        siloBuilder,
+                                        System.Net.IPEndPoint(System.Net.IPAddress.Loopback, siloPort)
+                                    )
+                                    |> ignore
+
+                                    Microsoft.Extensions.DependencyInjection.OptionsServiceCollectionExtensions.Configure<Orleans.Configuration.EndpointOptions>(
+                                        siloBuilder.Services,
+                                        Action<Orleans.Configuration.EndpointOptions> (fun options ->
+                                            options.AdvertisedIPAddress <- System.Net.IPAddress.Loopback)
+                                    )
+                                    |> ignore
+
+                                    Microsoft.Extensions.DependencyInjection.OptionsServiceCollectionExtensions.Configure<Orleans.Configuration.ClusterOptions>(
+                                        siloBuilder.Services,
+                                        Action<Orleans.Configuration.ClusterOptions> (fun options ->
+                                            options.ClusterId <- $"grace-port-check-{gatewayPort}"
+                                            options.ServiceId <- "grace-port-check")
+                                    )
+                                    |> ignore
+
+                                    Grace.Server.Program.useOrleansPorts siloBuilder siloPort gatewayPort)
+                            )
+                            .Build()
+
+                    try
+                        try
+                            do! host.StartAsync()
+                            do! host.StopAsync()
+                            return None
+                        with
+                        | ex -> return Some ex
+                    finally
+                        host.Dispose()
+                }
+
+            let! alone = startSiloAsync pool.SiloPortBase pool.GatewayPortBase
+            let sharer = listenOnIPv6Only (pool.GatewayPortBase + 1)
+
+            let! shared =
+                task {
+                    try
+                        return! startSiloAsync (pool.SiloPortBase + 1) (pool.GatewayPortBase + 1)
+                    finally
+                        sharer.Dispose()
+                }
+
+            let failure =
+                shared
+                |> Option.map (fun ex -> ex.ToString())
+                |> Option.defaultValue ""
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(alone |> Option.map (fun ex -> ex.ToString()), Is.EqualTo(None: string option), "A silo that holds its ports alone starts.")
+                    Assert.That(shared.IsSome, Is.True, "A silo whose gateway port another listener shares must not start.")
+                    Assert.That(failure, Does.Contain $"Orleans gateway port {pool.GatewayPortBase + 1} has 2 listeners", failure))
+            )
+        }
+
+    /// The DebugLocal profile reuses one Azurite data folder across launches, so a restart keeps its blobs.
+    [<Test>]
+    member _.DebugLocalProfileKeepsItsAzuriteDataAcrossLaunches() =
+        task {
+            let! firstLaunch = azuriteDataFolderAsync debugLocalProfile
+            let! secondLaunch = azuriteDataFolderAsync debugLocalProfile
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(firstLaunch, Is.EqualTo(System.IO.Path.Combine(Program.LocalStateRoot, "azurite")))
+                    Assert.That(secondLaunch, Is.EqualTo(firstLaunch)))
+            )
+        }
+
+    /// A hosted test run keeps its Azurite data in its own run folder, apart from DebugLocal and other runs.
+    [<Test>]
+    member _.TestRunKeepsItsAzuriteDataInItsRunFolder() =
+        task {
+            let! dataFolder =
+                azuriteDataFolderAsync [ "GRACE_TESTING", "1"
+                                         "GRACE_TEST_RUN_ID", liveRunId
+                                         "GRACE_TEST_FIXED_PORTS", null
+                                         "ASPIRE_RESOURCE_MODE", "Local" ]
+
+            Assert.That(dataFolder, Is.EqualTo(System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "azurite")))
+        }
+
+    /// Startup keeps going when it can't remove an orphan, for example because another run's startup is removing the
+    /// same one, and still tries every other orphan.
+    [<Test>]
+    member _.StartupKeepsGoingWhenAnotherRunIsRemovingTheSameOrphan() =
+        task {
+            let attempted = List<string>()
+
+            /// Fails one Redis removal the way Docker does when another client's removal of it is in progress.
+            let remove (name: string) : Task<AspireTestHost.ProcessResult> =
+                task {
+                    attempted.Add name
+
+                    if name = $"redis-{exitedRunId}" then
+                        return
+                            {
+                                ExitCode = Some 1
+                                StdOut = ""
+                                StdErr = $"Error response from daemon: removal of container {name} is already in progress"
+                                TimedOut = false
+                                Error = None
+                            }
+                    else
+                        return { ExitCode = Some 0; StdOut = name; StdErr = ""; TimedOut = false; Error = None }
+                }
+
+            let! failures = AspireTestHost.TestRunResources.removeOrphanedContainersAsync remove hasFinished dockerContainers
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(attempted, Is.EqualTo(finishedRunIds |> List.collect containersFor))
+                    Assert.That(failures, Has.Length.EqualTo(1))
+                    Assert.That(failures[0], Does.Contain("already in progress")))
+            )
+        }

@@ -22,6 +22,12 @@ open MessagePack
 /// Contains common helpers.
 module Common =
 
+    /// Distinguishes files from directories without carrying a versioned directory-entry payload.
+    [<RequireQualifiedAccess>]
+    type ItemKind =
+        | File
+        | Directory
+
     // Domain nouns
     /// The Id of the branch.
     type BranchId = Guid
@@ -108,6 +114,12 @@ module Common =
 
     /// The Id of an artifact.
     type ArtifactId = Guid
+
+    /// The opaque identity of one immutable repository-scoped text object.
+    type TextContentId = Guid
+
+    /// The identity of one immutable work-item description event payload.
+    type DescriptionId = Guid
 
     /// The text of the reference, generally submitted as the -m parameter in `grace save/checkpoint/commit/etc.`.
     type ReferenceText = string
@@ -232,6 +244,13 @@ module Common =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<OwnerType>()
 
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof OwnerType.Public
+                nameof OwnerType.Private
+            |]
+
     /// Represents organization type.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type OrganizationType =
@@ -244,6 +263,13 @@ module Common =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<OrganizationType>()
 
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof OrganizationType.Public
+                nameof OrganizationType.Private
+            |]
+
     /// Represents search visibility.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type SearchVisibility =
@@ -255,6 +281,13 @@ module Common =
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<SearchVisibility>()
+
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof SearchVisibility.Visible
+                nameof SearchVisibility.NotVisible
+            |]
 
     /// Defines the different types of references that can exist in a branch.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -275,6 +308,18 @@ module Common =
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ReferenceType>()
+
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof ReferenceType.Promotion
+                nameof ReferenceType.Commit
+                nameof ReferenceType.Checkpoint
+                nameof ReferenceType.Save
+                nameof ReferenceType.Tag
+                nameof ReferenceType.External
+                nameof ReferenceType.Rebase
+            |]
 
     // Records
 
@@ -309,11 +354,11 @@ module Common =
     [<CLIMutable; MessagePackObject; GenerateSerializer>]
     type ManifestEligibilityPolicy =
         {
-            [<Key(0)>]
+            [<Key(0); Id(0u)>]
             Class: string
-            [<Key(1)>]
+            [<Key(1); Id(1u)>]
             ThresholdBytes: int64
-            [<Key(2)>]
+            [<Key(2); Id(2u)>]
             BinaryScanBytes: int
         }
 
@@ -324,13 +369,13 @@ module Common =
     [<CLIMutable; MessagePackObject; GenerateSerializer>]
     type ContentBlock =
         {
-            [<Key(0)>]
+            [<Key(0); Id(0u)>]
             Class: string
-            [<Key(1)>]
+            [<Key(1); Id(1u)>]
             Address: ContentBlockAddress
-            [<Key(2)>]
+            [<Key(2); Id(2u)>]
             Offset: int64
-            [<Key(3)>]
+            [<Key(3); Id(3u)>]
             Size: int64
         }
 
@@ -349,19 +394,19 @@ module Common =
     [<CLIMutable; MessagePackObject; GenerateSerializer; CustomEquality; NoComparison>]
     type FileManifest =
         {
-            [<Key(0)>]
+            [<Key(0); Id(0u)>]
             Class: string
-            [<Key(1)>]
+            [<Key(1); Id(1u)>]
             ManifestAddress: ManifestAddress
-            [<Key(2)>]
+            [<Key(2); Id(2u)>]
             Size: int64
-            [<Key(3)>]
+            [<Key(3); Id(3u)>]
             Blocks: List<ContentBlock>
-            [<Key(4)>]
+            [<Key(4); Id(4u)>]
             ChunkingSuiteId: ChunkingSuiteId
-            [<Key(5)>]
+            [<Key(5); Id(5u)>]
             FileContentHash: FileContentHash
-            [<Key(6)>]
+            [<Key(6); Id(6u)>]
             StoragePoolId: StoragePoolId
         }
 
@@ -513,19 +558,8 @@ module Common =
             fileVersion.ContentReference <- FileContentReference.WholeFileContent
             fileVersion
 
-        /// Builds the contract value from required caller inputs and generated defaults used by this surface.
-        static member Create
-            //(repositoryId: RepositoryId)
-            (relativePath: RelativePath)
-            (sha256Hash: Sha256Hash)
-            (blobUri: string)
-            (isBinary: bool)
-            (size: int64)
-            =
-            FileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash String.Empty) blobUri isBinary size
-
         /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default = FileVersion.Create String.Empty String.Empty String.Empty false 0L
+        static member Default = FileVersion()
 
         /// Converts a FileVersion to a LocalFileVersion.
         member this.ToLocalFileVersion lastWriteTimeUtc =
@@ -621,19 +655,6 @@ module Common =
                 LastWriteTimeUtc = lastWriteTimeUtc
             }
 
-        /// Builds the contract value from required caller inputs and generated defaults used by this surface.
-        static member Create
-            //(repositoryId: RepositoryId)
-            (relativePath: RelativePath)
-            (sha256Hash: Sha256Hash)
-            (isBinary: bool)
-            (size: int64)
-            (createdAt: Instant)
-            (uploadedToObjectStorage: bool)
-            (lastWriteTimeUtc: DateTime)
-            =
-            LocalFileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash String.Empty) isBinary size createdAt uploadedToObjectStorage lastWriteTimeUtc
-
         /// Converts a LocalFileVersion to a FileVersion. NOTE: at this point, we don't know the BlobUri.
         [<IgnoreMember>]
         member this.ToFileVersion = FileVersion.CreateWithHashes this.RelativePath this.Sha256Hash this.Blake3Hash String.Empty this.IsBinary this.Size
@@ -725,30 +746,6 @@ module Common =
             directoryVersion.CreatedAt <- getCurrentInstant ()
             directoryVersion.HashesValidated <- false
             directoryVersion
-
-        /// Builds the contract value from required caller inputs and generated defaults used by this surface.
-        static member Create
-            (directoryVersionId: DirectoryVersionId)
-            (ownerId: OwnerId)
-            (organizationId: OrganizationId)
-            (repositoryId: RepositoryId)
-            (relativePath: RelativePath)
-            (sha256Hash: Sha256Hash)
-            (directories: List<DirectoryVersionId>)
-            (files: List<FileVersion>)
-            (size: int64)
-            =
-            DirectoryVersion.CreateWithHashes
-                directoryVersionId
-                ownerId
-                organizationId
-                repositoryId
-                relativePath
-                sha256Hash
-                (Blake3Hash String.Empty)
-                directories
-                files
-                size
 
         /// Projects a directory-version DTO into the local index shape cached by Grace clients.
         member this.ToLocalDirectoryVersion lastWriteTimeUtc =
@@ -887,32 +884,6 @@ module Common =
             directoryVersion.LastWriteTimeUtc <- lastWriteTimeUtc
             directoryVersion
 
-        /// Builds the contract value from required caller inputs and generated defaults used by this surface.
-        static member Create
-            (directoryVersionId: DirectoryVersionId)
-            (ownerId: OwnerId)
-            (organizationId: OrganizationId)
-            (repositoryId: RepositoryId)
-            (relativePath: RelativePath)
-            (sha256Hash: Sha256Hash)
-            (directories: List<DirectoryVersionId>)
-            (files: List<LocalFileVersion>)
-            (size: int64)
-            (lastWriteTimeUtc: DateTime)
-            =
-            LocalDirectoryVersion.CreateWithHashes
-                directoryVersionId
-                ownerId
-                organizationId
-                repositoryId
-                relativePath
-                sha256Hash
-                (Blake3Hash String.Empty)
-                directories
-                files
-                size
-                lastWriteTimeUtc
-
         /// Converts a LocalDirectoryVersion to a DirectoryVersion.
         [<IgnoreMember>]
         member this.ToDirectoryVersion =
@@ -1010,6 +981,13 @@ module Common =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<RepositoryType>()
 
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof RepositoryType.Private
+                nameof RepositoryType.Public
+            |]
+
     /// Specifies the current operational status of a repository.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type RepositoryStatus =
@@ -1020,6 +998,15 @@ module Common =
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<RepositoryStatus>()
+
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof RepositoryStatus.Active
+                nameof RepositoryStatus.Suspended
+                nameof RepositoryStatus.Closed
+                nameof RepositoryStatus.Deleted
+            |]
 
     // /// Defines the type of the list of validations used in server endpoints.
     // type Validations<'T, 'U> = 'T -> Result<bool, 'U> list
@@ -1387,6 +1374,14 @@ module Common =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<BranchPromotionMode>()
 
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof BranchPromotionMode.IndividualOnly
+                nameof BranchPromotionMode.GroupOnly
+                nameof BranchPromotionMode.Hybrid
+            |]
+
         /// Returns the display representation for this value.
         override this.ToString() = getDiscriminatedUnionFullName this
 
@@ -1398,6 +1393,13 @@ module Common =
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ConflictResolutionPolicy>()
+
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof ConflictResolutionPolicy.NoConflicts
+                nameof ConflictResolutionPolicy.ConflictsAllowed
+            |]
 
         /// Returns the display representation for this value.
         override this.ToString() = getDiscriminatedUnionFullName this
@@ -1464,6 +1466,15 @@ module Common =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ReminderTypes>()
 
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof ReminderTypes.Maintenance
+                nameof ReminderTypes.PhysicalDeletion
+                nameof ReminderTypes.DeleteCachedState
+                nameof ReminderTypes.DeleteZipFile
+            |]
+
         /// Returns the display representation for this value.
         override this.ToString() = getDiscriminatedUnionFullName this
 
@@ -1508,6 +1519,14 @@ module Common =
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ServerApiVersions>()
+
+        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
+        static member Names =
+            [|
+                nameof ServerApiVersions.``V2022-02-01``
+                nameof ServerApiVersions.Latest
+                nameof ServerApiVersions.Edge
+            |]
 
         /// Returns the display representation for this value.
         override this.ToString() = getDiscriminatedUnionFullName this

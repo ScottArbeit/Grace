@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFramework>net11.0</TargetFramework>
         <LangVersion>Preview</LangVersion>
         <PublishReadyToRun>true</PublishReadyToRun>
         <Description>The shared types module for Grace.</Description>
@@ -15,17 +15,18 @@
     </ItemGroup>
 
     <ItemGroup>
-        <None Include="instructions.md" />
         <Compile Include="..\Grace.Shared\Constants.Shared.fs" Link="Constants.Shared.fs" />
         <Compile Include="..\Grace.Shared\ApiContractVersion.Shared.fs" Link="ApiContractVersion.Shared.fs" />
         <Compile Include="..\Grace.Shared\Utilities.Shared.fs" Link="Utilities.Shared.fs" />
         <Compile Include="Common.Types.fs" />
+        <Compile Include="ArtifactGrant.Types.fs" />
         <Compile Include="ContentBlockMetadata.Types.fs" />
         <Compile Include="Authorization.Types.fs" />
         <Compile Include="Auth.Types.fs" />
         <Compile Include="PersonalAccessToken.Types.fs" />
         <Compile Include="Owner.Types.fs" />
         <Compile Include="Organization.Types.fs" />
+        <Compile Include="Library.Types.fs" />
         <Compile Include="Repository.Types.fs" />
         <Compile Include="Visibility.Types.fs" />
         <Compile Include="Reference.Types.fs" />
@@ -34,6 +35,7 @@
         
         <Compile Include="PromotionSet.Types.fs" />
         <Compile Include="Webhooks.Types.fs" />
+        <Compile Include="TextContent.Types.fs" />
         <Compile Include="WorkItem.Types.fs" />
         <Compile Include="Policy.Types.fs" />
         <Compile Include="RequiredAction.Types.fs" />
@@ -45,6 +47,7 @@
         <Compile Include="Diff.Types.fs" />
         <Compile Include="DirectoryVersion.Types.fs" />
         <Compile Include="UploadSession.Types.fs" />
+        <Compile Include="ManifestContributionAccounting.Types.fs" />
         <Compile Include="RepositoryContentCounter.Types.fs" />
         <Compile Include="Usage.Types.fs" />
         <Compile Include="ManifestContributionWorkflow.Types.fs" />
@@ -58,25 +61,24 @@
         <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
         <PackageReference Include="FSharp.SystemTextJson" Version="1.4.36" />
         <PackageReference Include="FSharpPlus" Version="1.9.1" />
-        <PackageReference Include="MessagePack" Version="3.1.7" />
-        <PackageReference Include="MessagePack.Annotations" Version="3.1.7" />
+        <PackageReference Include="MessagePack" Version="3.1.12" />
+        <PackageReference Include="MessagePack.Annotations" Version="3.1.12" />
         <PackageReference Include="MessagePack.FSharpExtensions" Version="4.0.0" />
-        <PackageReference Include="MessagePack.NodaTime" Version="3.5.4" />
-        <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="10.0.9" />
-        <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.0.9" />
-        <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.9" />
+        <PackageReference Include="MessagePack.NodaTime" Version="3.5.12" />
+        <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.0" />
+        <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="11.0.0" />
         <PackageReference Include="MimeTypeMapOfficial" Version="1.0.17" />
         <PackageReference Include="MimeTypes" Version="2.5.2" />
         <PackageReference Include="Nanoid" Version="3.1.0" />
-        <PackageReference Include="NodaTime" Version="3.3.2" />
+        <PackageReference Include="NodaTime" Version="3.3.7" />
         <PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />
         <PackageReference Include="Orleans.Serialization.NodaTime" Version="1.0.0" />
-        <PackageReference Include="Polly" Version="8.7.0" />
+        <PackageReference Include="Polly" Version="8.9.1" />
         <PackageReference Include="Polly.Contrib.WaitAndRetry" Version="1.1.1" />
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Update="FSharp.Core" Version="10.1.301" />
+        <PackageReference Update="FSharp.Core" Version="11.0.101" />
     </ItemGroup>
 
 </Project>

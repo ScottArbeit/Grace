@@ -361,9 +361,9 @@ type DirectoryVersionServer() =
             )
         }
 
-    /// Verifies the get by SHA returns default sentinel when no directory version matches scenario.
+    /// Verifies the get by SHA returns Grace's normal not-found error when no directory version matches.
     [<Test>]
-    member _.GetByShaReturnsDefaultSentinelWhenNoDirectoryVersionMatches() =
+    member _.GetByShaReturnsNotFoundErrorWhenNoDirectoryVersionMatches() =
         task {
             let repositoryId = repositoryIds[0]
             let missingDirectoryId = Guid.NewGuid()
@@ -371,12 +371,11 @@ type DirectoryVersionServer() =
             let getByShaParameters = DirectoryVersionServerTestHelpers.getBySha256HashParameters repositoryId missingDirectoryId missingSha256Hash
 
             let! getByShaResponse = Client.PostAsync("/directory/getBySha256Hash", createJsonContent getByShaParameters)
-            do! DirectoryVersionServerTestHelpers.assertOk getByShaResponse
-            let! getBySha = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> getByShaResponse
 
-            Assert.That(getBySha.ReturnValue.DirectoryVersionId, Is.EqualTo(DirectoryVersion.Default.DirectoryVersionId))
-            Assert.That(getBySha.ReturnValue.Sha256Hash, Is.EqualTo(DirectoryVersion.Default.Sha256Hash))
-            Assert.That(getBySha.ReturnValue.Blake3Hash, Is.EqualTo(DirectoryVersion.Default.Blake3Hash))
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
+                    getByShaResponse
         }
 
     /// Verifies the get by SHA rejects malformed prefixes before lookup scenario.
@@ -736,4 +735,38 @@ type DirectoryVersionServer() =
             let! visibleSharedPrefix = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> visibleSharedPrefixResponse
 
             DirectoryVersionServerTestHelpers.assertDirectoryVersion visibleRoot visibleSharedPrefix.ReturnValue
+        }
+
+    /// Verifies a rejected save names the DirectoryVersions entry and field that failed, and saves nothing from the request.
+    [<Test>]
+    member _.SaveDirectoryVersionsNamesTheEntryAndFieldOfAnEmptyRepositoryId() =
+        task {
+            let repositoryId = repositoryIds[2]
+            let childId = Guid.NewGuid()
+            let rootId = Guid.NewGuid()
+
+            let child = DirectoryVersionServerTestHelpers.createDirectoryVersion childId repositoryId "src" []
+
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "." [ child ]
+            root.RepositoryId <- RepositoryId.Empty
+
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ child; root ])
+                )
+
+            let invalidRepositoryId = DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidRepositoryId
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    $"DirectoryVersions[1].RepositoryId (RelativePath \".\", DirectoryVersionId {rootId}): {invalidRepositoryId}"
+                    saveResponse
+
+            let! childResponse = Client.PostAsync("/directory/get", createJsonContent (DirectoryVersionServerTestHelpers.getParameters repositoryId childId))
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
+                    childResponse
         }

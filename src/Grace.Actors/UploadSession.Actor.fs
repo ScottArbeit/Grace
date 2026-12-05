@@ -410,10 +410,10 @@ module UploadSession =
         finalizedManifestContentBlockAddresses manifest
         |> HashSet<ContentBlockAddress>
 
-    /// Coordinates finalized manifest contribution ranges logic for the UploadSession actor.
-    let finalizedManifestContributionRanges (ranges: ContentBlockMetadataRange array) =
+    /// Keeps finalized physical ranges reclaimable until repository contribution accounting activates them.
+    let finalizedManifestPhysicalRanges (ranges: ContentBlockMetadataRange array) =
         ranges
-        |> Array.map (fun range -> { range with ActiveManifestCount = 1 })
+        |> Array.map (fun range -> { range with ActiveManifestCount = 0 })
 
     /// Coordinates block was uploaded logic for the UploadSession actor.
     let private blockWasUploaded (session: UploadSessionDto) (block: ContentBlock) =
@@ -876,7 +876,7 @@ module UploadSession =
                                             ContentBlockAddress = firstClaimedRange.ContentBlockAddress
                                             BlockFormatVersion = authoritativeMetadata.BlockFormatVersion
                                             StoragePlacement = authoritativeMetadata.StoragePlacement
-                                            Ranges = finalizedManifestContributionRanges (physicalRanges.ToArray())
+                                            Ranges = finalizedManifestPhysicalRanges (physicalRanges.ToArray())
                                             ExpectedMetadataVersion = None
                                             RequireMissingMetadata = false
                                             ExpectedRanges = expectedRanges.ToArray()
@@ -903,7 +903,7 @@ module UploadSession =
                             ContentBlockAddress = confirmedBlock.ContentBlockAddress
                             BlockFormatVersion = 1s
                             StoragePlacement = confirmedBlock.StoragePlacement
-                            Ranges = finalizedManifestContributionRanges confirmedBlock.Ranges
+                            Ranges = finalizedManifestPhysicalRanges confirmedBlock.Ranges
                             ExpectedMetadataVersion = None
                             RequireMissingMetadata = false
                             ExpectedRanges = Array.empty
@@ -968,7 +968,7 @@ module UploadSession =
                 { merge with
                     BlockFormatVersion = authoritativeMetadata.BlockFormatVersion
                     StoragePlacement = authoritativeMetadata.StoragePlacement
-                    Ranges = finalizedManifestContributionRanges activeCurrentRanges
+                    Ranges = finalizedManifestPhysicalRanges activeCurrentRanges
                     ExpectedRanges = Array.empty
                 }
 
@@ -1060,7 +1060,7 @@ module UploadSession =
                                         ContentBlockAddress = firstClaimedRange.ContentBlockAddress
                                         BlockFormatVersion = authoritativeMetadata.BlockFormatVersion
                                         StoragePlacement = authoritativeMetadata.StoragePlacement
-                                        Ranges = finalizedManifestContributionRanges (physicalRanges.ToArray())
+                                        Ranges = finalizedManifestPhysicalRanges (physicalRanges.ToArray())
                                         ExpectedMetadataVersion = None
                                         RequireMissingMetadata = false
                                         ExpectedRanges = expectedRanges.ToArray()
@@ -1243,7 +1243,7 @@ module UploadSession =
                 | Ok _ ->
                     let events =
                         [
-                            { Event = UploadSessionEventType.Finalized(finalize.OperationId, finalize.Manifest.ManifestAddress); Metadata = metadata }
+                            { Event = UploadSessionEventType.Finalized(finalize.OperationId, finalize.Manifest); Metadata = metadata }
                         ]
                         @ cleanupEvents session finalize.OperationId metadata
 
@@ -1478,6 +1478,9 @@ module UploadSession =
         let mutable uploadSessionDto = UploadSessionDto.Default
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
+
+        /// Requests deactivation without exposing the inherited protected call to a task state machine.
+        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -1850,6 +1853,8 @@ module UploadSession =
                 :> Task
 
             /// Handles receive reminder async callbacks for the UploadSession actor.
+            /// Cleanup reminders delete only temporary upload coordination state after finalization, abandon or expiration.
+            /// They must not delete accepted manifests, content blocks, block metadata or contribution accounting.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     this.correlationId <- reminder.CorrelationId
@@ -1869,7 +1874,7 @@ module UploadSession =
                                 if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
 
                                 do! this.CompactPhysicalStateEvents()
-                                this.DeactivateOnIdle()
+                                this.DeactivateActorOnIdle()
                                 return Ok()
                         | Error error -> return Error error
                     | reminderType, reminderState ->
@@ -1999,7 +2004,7 @@ module UploadSession =
                                         metadata.CorrelationId
                             | UploadSessionCommand.DeletePhysicalState _ ->
                                 do! this.CompactPhysicalStateEvents()
-                                this.DeactivateOnIdle()
+                                this.DeactivateActorOnIdle()
                             | _ -> ()
 
                             let returnValue =

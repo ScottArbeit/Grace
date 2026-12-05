@@ -7,6 +7,7 @@ open Grace.Shared
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
 open Grace.Types.Repository
+open Grace.Types.Library
 open Grace.Types.UploadSession
 open NUnit.Framework
 open System
@@ -14,6 +15,7 @@ open System.IO
 open Microsoft.AspNetCore.Http
 open System.Reflection
 open System.Text
+open System.Threading
 open System.Threading.Tasks
 
 /// Covers storage Content Block Sdk Contract behavior in no-Aspire server unit tests.
@@ -68,6 +70,11 @@ type StorageContentBlockSdkContract() =
             context.Request.Body <- new MemoryStream(bytes json)
             return! StorageDownloadRequestBinding.bindGetDownloadUriParameters context "unit-test-correlation"
         }
+
+    /// Builds one valid immutable manifest for Library upload-completion tests.
+    let libraryManifest () =
+        let payload = bytes "Library upload payload"
+        buildManifest "fastcdc-v1" payload [| contentBlockPayload 0L payload |]
 
     /// Asserts the content Block Parameter Shape condition so failures identify the violated server unit storage invariant.
     let assertContentBlockParameterShape typeName =

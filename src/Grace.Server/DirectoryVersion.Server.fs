@@ -22,6 +22,7 @@ open Grace.Types.Visibility
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
+open Grace.Shared.Validation.Library
 open Grace.Shared.Validation.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
@@ -34,6 +35,9 @@ open System.Text.Json
 open System.Threading.Tasks
 open Giraffe.ViewEngine.HtmlElements
 open System.IO
+open Grace.Shared.Parameters.Repository
+open Grace.Types.Usage
+open NodaTime
 
 /// Contains Grace Server directory version behavior and supporting helpers.
 module DirectoryVersion =
@@ -284,6 +288,9 @@ module DirectoryVersion =
                 |> resolveVisibleHashPrefix $"{blake3Hash}" (fun directoryVersion -> $"{directoryVersion.Blake3Hash}")
         }
 
+    /// Quotes caller text as a JSON string, escaping only quotes, backslashes, and control characters.
+    let private relaxedJsonStringOptions = JsonSerializerOptions(Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
+
     /// Implements directory save depth for the server request pipeline.
     let private directorySaveDepth (relativePath: RelativePath) =
         let trimmedPath = $"{relativePath}".Trim().TrimEnd('/', '\\')
@@ -299,17 +306,20 @@ module DirectoryVersion =
                 )
                 .Length
 
-    /// Coordinates process command processing for Grace Server.
-    let processCommand<'T when 'T :> DirectoryVersionParameters>
+    /// Coordinates command processing for Grace Server. Each validation carries where its input came from, and only the
+    /// first failed validation, in order, is described in the error.
+    let private processCommandWithValidationOrigins<'T, 'Origin when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
-        (validations: Validations<'T>)
+        (validations: 'T -> ('Origin * ValueTask<Result<unit, DirectoryVersionError>>) array)
+        (describeFailure: 'Origin -> DirectoryVersionError -> string)
         (command: 'T -> HttpContext -> Task<GraceResult<string>>)
         =
         task {
             try
                 use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
-                let validationResults = validations parameters
+                let validationsWithOrigins = validations parameters
+                let validationResults = validationsWithOrigins |> Array.map snd
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
@@ -319,9 +329,25 @@ module DirectoryVersion =
                     | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
                     | Error graceError -> return! context |> result400BadRequest graceError
                 else
-                    let! error = validationResults |> getFirstError
+                    let mutable errorMessage = None
+                    let mutable index = 0
 
-                    let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) (getCorrelationId context)
+                    while errorMessage.IsNone
+                          && index < validationsWithOrigins.Length do
+                        let origin, validation = validationsWithOrigins[index]
+                        let! result = validation
+
+                        match result with
+                        | Error error -> errorMessage <- Some(describeFailure origin error)
+                        | Ok () -> ()
+
+                        index <- index + 1
+
+                    let errorMessage =
+                        errorMessage
+                        |> Option.defaultWith (fun () -> DirectoryVersionError.getErrorMessage (None: DirectoryVersionError option))
+
+                    let graceError = GraceError.Create errorMessage (getCorrelationId context)
 
                     graceError.Properties.Add("Path", context.Request.Path.Value)
                     return! context |> result400BadRequest graceError
@@ -332,6 +358,20 @@ module DirectoryVersion =
                 graceError.Properties.Add("Path", context.Request.Path.Value)
                 return! context |> result500ServerError graceError
         }
+
+    /// Coordinates process command processing for Grace Server.
+    let processCommand<'T when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (validations: Validations<'T>)
+        (command: 'T -> HttpContext -> Task<GraceResult<string>>)
+        =
+        processCommandWithValidationOrigins
+            context
+            (fun parameters ->
+                validations parameters
+                |> Array.map (fun validation -> (), validation))
+            (fun () error -> DirectoryVersionError.getErrorMessage error)
+            command
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
@@ -396,6 +436,7 @@ module DirectoryVersion =
                         String.isNotEmpty $"{parameters.DirectoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
                         String.isValidSha256Hash $"{parameters.DirectoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.DirectoryVersion.RepositoryId}"
                             parameters.CorrelationId
@@ -405,7 +446,7 @@ module DirectoryVersion =
                 /// Implements command for the server request pipeline.
                 let command (parameters: CreateParameters) (context: HttpContext) =
                     task {
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId (getCorrelationId context)
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId (getCorrelationId context)
 
                         let! repositoryDto = repositoryActorProxy.Get(getCorrelationId context)
 
@@ -431,6 +472,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -473,6 +515,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -515,6 +558,7 @@ module DirectoryVersion =
                     [|
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -571,6 +615,7 @@ module DirectoryVersion =
                             String.isNotEmpty parameters.Sha256Hash DirectoryVersionError.Sha256HashIsRequired
                             String.isValidSha256HashPrefix parameters.Sha256Hash DirectoryVersionError.InvalidSha256Hash
                             Repository.repositoryIdExists
+                                graceIds.OwnerId
                                 graceIds.OrganizationId
                                 $"{parameters.RepositoryId}"
                                 parameters.CorrelationId
@@ -591,14 +636,12 @@ module DirectoryVersion =
 
                         match resolution with
                         | NoMatches ->
-                            let graceReturnValue = GraceReturnValue.Create DirectoryVersion.Default correlationId
-
-                            graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
-                            graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
-                            graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
-                            graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
-
-                            return! context |> result200Ok graceReturnValue
+                            let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist) correlationId
+                            graceError.Properties[ nameof OwnerId ] <- graceIds.OwnerId
+                            graceError.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
+                            graceError.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
+                            graceError.Properties[ nameof BranchId ] <- graceIds.BranchId
+                            return! context |> result400BadRequest graceError
                         | UniqueMatch directoryVersion ->
                             let graceReturnValue = GraceReturnValue.Create directoryVersion correlationId
 
@@ -658,6 +701,7 @@ module DirectoryVersion =
                             String.isNotEmpty parameters.Blake3Hash DirectoryVersionError.Blake3HashIsRequired
                             String.isValidBlake3HashPrefix parameters.Blake3Hash DirectoryVersionError.InvalidBlake3Hash
                             Repository.repositoryIdExists
+                                graceIds.OwnerId
                                 graceIds.OrganizationId
                                 $"{parameters.RepositoryId}"
                                 parameters.CorrelationId
@@ -725,6 +769,7 @@ module DirectoryVersion =
                         Guid.isValidAndNotEmptyGuid $"{parameters.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
                         Guid.isValidAndNotEmptyGuid $"{parameters.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
                         Repository.repositoryIdExists
+                            graceIds.OwnerId
                             graceIds.OrganizationId
                             $"{parameters.RepositoryId}"
                             parameters.CorrelationId
@@ -763,30 +808,44 @@ module DirectoryVersion =
                 let graceIds = getGraceIds context
                 let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
 
-                /// Implements validations for the server request pipeline.
+                /// Runs each DirectoryVersions entry's validations in the route's order, paired with the entry index, the
+                /// field checked, and the entry itself.
                 let validations (parameters: SaveDirectoryVersionsParameters) =
-                    let mutable allValidations: ValueTask<Result<unit, DirectoryVersionError>> array = Array.Empty()
+                    parameters.DirectoryVersions
+                    |> Seq.mapi (fun index directoryVersion ->
+                        let origin field = struct (index, field, directoryVersion)
 
-                    for directoryVersion in parameters.DirectoryVersions do
-                        let validations =
-                            [|
-                                String.isNotEmpty $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                                Guid.isValidAndNotEmptyGuid $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
-                                String.isNotEmpty $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                                Guid.isValidAndNotEmptyGuid $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
-                                String.isNotEmpty $"{directoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
-                                String.isValidSha256Hash $"{directoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
-                                String.isNotEmpty $"{directoryVersion.RelativePath}" DirectoryVersionError.RelativePathMustNotBeEmpty
-                                Repository.repositoryIdExists
-                                    graceIds.OrganizationId
-                                    $"{directoryVersion.RepositoryId}"
-                                    parameters.CorrelationId
-                                    DirectoryVersionError.RepositoryDoesNotExist
-                            |]
+                        [|
+                            origin (nameof directoryVersion.DirectoryVersionId),
+                            String.isNotEmpty $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
+                            origin (nameof directoryVersion.DirectoryVersionId),
+                            Guid.isValidAndNotEmptyGuid $"{directoryVersion.DirectoryVersionId}" DirectoryVersionError.InvalidDirectoryVersionId
+                            origin (nameof directoryVersion.RepositoryId),
+                            String.isNotEmpty $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
+                            origin (nameof directoryVersion.RepositoryId),
+                            Guid.isValidAndNotEmptyGuid $"{directoryVersion.RepositoryId}" DirectoryVersionError.InvalidRepositoryId
+                            origin (nameof directoryVersion.Sha256Hash),
+                            String.isNotEmpty $"{directoryVersion.Sha256Hash}" DirectoryVersionError.Sha256HashIsRequired
+                            origin (nameof directoryVersion.Sha256Hash),
+                            String.isValidSha256Hash $"{directoryVersion.Sha256Hash}" DirectoryVersionError.InvalidSha256Hash
+                            origin (nameof directoryVersion.RelativePath),
+                            String.isNotEmpty $"{directoryVersion.RelativePath}" DirectoryVersionError.RelativePathMustNotBeEmpty
+                            origin (nameof directoryVersion.RepositoryId),
+                            Repository.repositoryIdExists
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                $"{directoryVersion.RepositoryId}"
+                                parameters.CorrelationId
+                                DirectoryVersionError.RepositoryDoesNotExist
+                        |])
+                    |> Seq.concat
+                    |> Seq.toArray
 
-                        allValidations <- Array.append allValidations validations
-
-                    allValidations
+                /// Names the entry index and field that failed first, then the entry's caller-supplied path (JSON-quoted,
+                /// so quotes or newlines in it stay readable) and DirectoryVersionId.
+                let describeFailure (struct (index: int, field: string, directoryVersion: DirectoryVersion)) (error: DirectoryVersionError) =
+                    let relativePath = JsonSerializer.Serialize($"{directoryVersion.RelativePath}", relaxedJsonStringOptions)
+                    $"DirectoryVersions[{index}].{field} (RelativePath {relativePath}, DirectoryVersionId {directoryVersion.DirectoryVersionId}): {DirectoryVersionError.getErrorMessage error}"
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SaveDirectoryVersionsParameters) (context: HttpContext) =
@@ -794,45 +853,71 @@ module DirectoryVersion =
                         let correlationId = getCorrelationId context
                         let results = ConcurrentQueue<GraceResult<string>>()
 
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
-                        let! repositoryDto = repositoryActorProxy.Get(correlationId)
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+
+                        let! repositoryDto = repositoryActorProxy.Get correlationId
 
                         let orderedDirectoryVersions =
                             parameters.DirectoryVersions
                             |> Seq.sortByDescending (fun directoryVersion -> directorySaveDepth directoryVersion.RelativePath)
                             |> Seq.toArray
 
+                        let candidatePaths =
+                            orderedDirectoryVersions
+                            |> Seq.collect (fun directoryVersion ->
+                                seq {
+                                    yield string directoryVersion.RelativePath
+
+                                    yield!
+                                        directoryVersion.Files
+                                        |> Seq.map (fun file -> string file.RelativePath)
+                                })
+
+                        let! libraryPath = Services.tryFindLibraryPath graceIds.RepositoryId correlationId candidatePaths
+
+                        match libraryPath with
+                        | Some path ->
+                            results.Enqueue(
+                                Error(
+                                    GraceError.Create
+                                        $"Path '{path}' belongs to the current Library policy and cannot be saved as version-controlled content."
+                                        correlationId
+                                )
+                            )
+                        | None -> ()
+
                         for directoryVersion in orderedDirectoryVersions do
-                            try
-                                // Check if the directory version exists. If it doesn't, create it.
-                                let directoryVersionActor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
+                            if libraryPath.IsNone then
+                                try
+                                    // Check if the directory version exists. If it doesn't, create it.
+                                    let directoryVersionActor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
-                                let! exists = directoryVersionActor.Exists parameters.CorrelationId
-                                //logToConsole $"In SaveDirectoryVersions: {dv.DirectoryId} exists: {exists}"
-                                if not <| exists then
-                                    if String.IsNullOrWhiteSpace $"{directoryVersion.Blake3Hash}" then
-                                        results.Enqueue(
-                                            Error(
-                                                GraceError.Create
-                                                    $"DirectoryVersion '{directoryVersion.RelativePath}' must include DirectoryVersion.Blake3Hash before Save."
-                                                    correlationId
+                                    let! exists = directoryVersionActor.Exists parameters.CorrelationId
+                                    //logToConsole $"In SaveDirectoryVersions: {dv.DirectoryId} exists: {exists}"
+                                    if not <| exists then
+                                        if String.IsNullOrWhiteSpace $"{directoryVersion.Blake3Hash}" then
+                                            results.Enqueue(
+                                                Error(
+                                                    GraceError.Create
+                                                        $"DirectoryVersion '{directoryVersion.RelativePath}' must include DirectoryVersion.Blake3Hash before Save."
+                                                        correlationId
+                                                )
                                             )
-                                        )
-                                    else
-                                        let! createResult =
-                                            directoryVersionActor.Handle
-                                                (DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
-                                                (createMetadata context)
+                                        else
+                                            let! createResult =
+                                                directoryVersionActor.Handle
+                                                    (DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
+                                                    (createMetadata context)
 
-                                        results.Enqueue(createResult)
-                            with
-                            | ex ->
-                                let exceptionResponse = Utilities.ExceptionResponse.Create ex
+                                            results.Enqueue(createResult)
+                                with
+                                | ex ->
+                                    let exceptionResponse = Utilities.ExceptionResponse.Create ex
 
-                                logToConsole
-                                    $"****Error in SaveDirectoryVersions: directoryVersion.Directories.Count: {directoryVersion.Directories.Count}; directoryVersion.Files.Count: {directoryVersion.Files.Count}."
+                                    logToConsole
+                                        $"****Error in SaveDirectoryVersions: directoryVersion.Directories.Count: {directoryVersion.Directories.Count}; directoryVersion.Files.Count: {directoryVersion.Files.Count}."
 
-                                logToConsole $"{exceptionResponse}"
+                                    logToConsole $"{exceptionResponse}"
 
                         let firstError =
                             results
@@ -857,5 +942,102 @@ module DirectoryVersion =
                                 stringBuilderPool.Return(sb)
                     }
 
-                return! processCommand context validations command
+                return! processCommandWithValidationOrigins context validations describeFailure command
+            }
+
+    /// Binds a completed declaration count to the requested repository and its non-atomic read window.
+    type DirectoryVersionSizeDiagnostic =
+        {
+            Scope: UsageScope
+            DeclaredLogicalBytes: int64
+            DistinctContentCount: int64
+            EnumerationStartedAt: Instant
+            EnumerationFinishedAt: Instant
+        }
+
+    /// Rejects name resolution and incomplete identifiers before reading repository state.
+    let internal validateSizeDiagnosticParameters (parameters: GetRepositoryParameters) =
+        /// Accepts only explicit, non-empty repository scope identifiers.
+        let parseId (value: string) =
+            match Guid.TryParse value with
+            | true, id when id <> Guid.Empty -> Some id
+            | _ -> None
+
+        if isNull (box parameters) then
+            Error "A repository scope is required."
+        elif
+            [
+                parameters.OwnerName
+                parameters.OrganizationName
+                parameters.RepositoryName
+            ]
+            |> List.exists (String.IsNullOrEmpty >> not)
+        then
+            Error "Use explicit owner, organization and repository IDs; name selectors are not supported."
+        else
+            match parseId parameters.OwnerId, parseId parameters.OrganizationId, parseId parameters.RepositoryId with
+            | Some owner, Some organization, Some repository -> Ok { OwnerId = owner; OrganizationId = organization; RepositoryId = repository }
+            | _ -> Error "OwnerId, OrganizationId and RepositoryId must be non-empty GUIDs."
+
+    /// Requires an existing repository in the supplied scope before returning a completed read-only diagnostic.
+    let DiagnoseSize: HttpHandler =
+        fun next context ->
+            task {
+                let correlationId = Grace.Server.Services.getCorrelationId context
+
+                try
+                    let! parameters = context.BindJsonAsync<GetRepositoryParameters>()
+
+                    match validateSizeDiagnosticParameters parameters with
+                    | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
+                    | Ok scope ->
+                        let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
+
+                        let! repository =
+                            (repositoryActor.Get correlationId)
+                                .WaitAsync(context.RequestAborted)
+
+                        if repository.RepositoryId <> scope.RepositoryId
+                           || repository.UpdatedAt.IsNone
+                           || repository.OwnerId <> scope.OwnerId
+                           || repository.OrganizationId <> scope.OrganizationId then
+                            return!
+                                RequestErrors.BAD_REQUEST
+                                    (GraceError.Create "Repository does not exist in the requested owner and organization scope." correlationId)
+                                    next
+                                    context
+                        else
+                            let! total, distinctCount, started, finished =
+                                readDirectoryVersionSize
+                                    Grace.Actors.DirectoryVersion.validateManifestBackedFileForSaveBoundary
+                                    scope
+                                    correlationId
+                                    context.RequestAborted
+
+                            let result =
+                                {
+                                    Scope = scope
+                                    DeclaredLogicalBytes = total
+                                    DistinctContentCount = distinctCount
+                                    EnumerationStartedAt = started
+                                    EnumerationFinishedAt = finished
+                                }
+
+                            return! json (GraceReturnValue.Create result correlationId) next context
+                with
+                | :? System.Text.Json.JsonException ->
+                    return! RequestErrors.BAD_REQUEST (GraceError.Create "The request body must be valid repository-scope JSON." correlationId) next context
+                | :? InvalidDataException as error -> return! RequestErrors.BAD_REQUEST (GraceError.Create error.Message correlationId) next context
+                | :? OperationCanceledException ->
+                    return!
+                        ServerErrors.SERVICE_UNAVAILABLE
+                            (GraceError.Create "DirectoryVersion enumeration was cancelled; no quantity was produced." correlationId)
+                            next
+                            context
+                | _ ->
+                    return!
+                        ServerErrors.SERVICE_UNAVAILABLE
+                            (GraceError.Create "DirectoryVersion enumeration failed; no quantity was produced." correlationId)
+                            next
+                            context
             }

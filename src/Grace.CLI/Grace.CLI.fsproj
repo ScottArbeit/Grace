@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk">
 	<PropertyGroup>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<LangVersion>preview</LangVersion>
 		<PublishReadyToRun>true</PublishReadyToRun>
 		<OutputType>Exe</OutputType>
@@ -22,19 +22,32 @@
 		<AssemblyName>grace</AssemblyName>
 	</PropertyGroup>
 	<ItemGroup>
-		<None Include="instructions.md" />
 		<Compile Include="Log.CLI.fs" />
 		<Compile Include="Text.CLI.fs" />
+		<Compile Include="Command\WorkingDirectoryUpdateContracts.CLI.fs" />
+		<Compile Include="Command\ConnectZipStaging.CLI.fs" />
+		<Compile Include="Command\WorkingDirectoryUpdate.Transition.CLI.fs" />
 		<Compile Include="LocalStateDb.CLI.fs" />
+		<Compile Include="Library\LibraryOperation.CLI.fs" />
+		<Compile Include="Library\LibraryLocalState.CLI.fs" />
 		<Compile Include="SelectProjection.CLI.fs" />
 		<Compile Include="Command\Services.CLI.fs" />
 		<Compile Include="Command\Common.CLI.fs" />
+		<Compile Include="Command\WorkingDirectoryUpdate.Coordination.CLI.fs" />
+		<Compile Include="Command\WorkingDirectoryUpdate.CLI.fs" />
 		<Compile Include="Command\Auth.CLI.fs" />
 		<Compile Include="Command\Config.CLI.fs" />
 		<Compile Include="Command\Owner.CLI.fs" />
+		<Compile Include="Command\ConnectCache.CLI.fs" />
 		<Compile Include="Command\Connect.CLI.fs" />
 		<Compile Include="Command\Organization.CLI.fs" />
 		<Compile Include="Command\Repository.CLI.fs" />
+		<Compile Include="Library\LibraryFilesystem.Windows.CLI.fs" />
+		<Compile Include="Library\LibraryManifestUpload.CLI.fs" />
+		<Compile Include="Library\LibraryBaseline.CLI.fs" />
+		<Compile Include="Library\LibrarySynchronization.CLI.fs" />
+		<Compile Include="Library\LibraryWatch.CLI.fs" />
+		<Compile Include="Command\Library.CLI.fs" />
 		<Compile Include="Command\Diff.CLI.fs" />
 		<Compile Include="Command\Branch.CLI.fs" />
 		<Compile Include="Command\Reference.CLI.fs" />
@@ -60,31 +73,30 @@
 	</ItemGroup>
 	<ItemGroup>
 		<PackageReference Include="Ben.Demystifier" Version="0.4.1" />
-		<PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.9" />
-		<PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />
-		<PackageReference Include="MessagePack" Version="3.1.7" />
-		<PackageReference Include="MessagePack.Annotations" Version="3.1.7" />
+		<PackageReference Include="Microsoft.Data.Sqlite.Core" Version="11.0.0" />
+		<PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
+		<PackageReference Include="MessagePack" Version="3.1.12" />
+		<PackageReference Include="MessagePack.Annotations" Version="3.1.12" />
 		<PackageReference Include="MessagePack.FSharpExtensions" Version="4.0.0" />
-		<PackageReference Include="MessagePack.NodaTime" Version="3.5.4" />
-		<PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.9" />
-		<PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="10.0.9" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Configuration" Version="10.0.9" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.9" />
-		<PackageReference Include="Microsoft.Identity.Client" Version="4.84.2" />
-		<PackageReference Include="Microsoft.Identity.Client.Extensions.Msal" Version="4.84.2" />
-		<PackageReference Include="NodaTime" Version="3.3.2" />
+		<PackageReference Include="MessagePack.NodaTime" Version="3.5.12" />
+		<PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.0" />
+		<PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="11.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Configuration" Version="11.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
+		<PackageReference Include="Microsoft.Identity.Client" Version="4.92.0" />
+		<PackageReference Include="Microsoft.Identity.Client.Extensions.Msal" Version="4.92.0" />
+		<PackageReference Include="NodaTime" Version="3.3.7" />
 		<PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />
-		<PackageReference Include="OpenTelemetry" Version="1.16.0" />
-		<PackageReference Include="OpenTelemetry.Api" Version="1.16.0" />
-		<PackageReference Include="OpenTelemetry.Exporter.Console" Version="1.16.0" />
-		<PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.16.0" />
-		<PackageReference Include="OpenTelemetry.Exporter.Zipkin" Version="1.16.0" />
-		<PackageReference Include="Polly" Version="8.7.0" />
-		<PackageReference Include="Spectre.Console" Version="0.57.0" />
-		<PackageReference Include="Spectre.Console.ImageSharp" Version="0.57.0" />
-		<PackageReference Include="Spectre.Console.Json" Version="0.57.0" />
-		<PackageReference Include="System.CommandLine" Version="2.0.9" />
-		<PackageReference Include="System.Reactive" Version="6.1.0" />
+		<PackageReference Include="OpenTelemetry" Version="1.21.0" />
+		<PackageReference Include="OpenTelemetry.Api" Version="1.21.0" />
+		<PackageReference Include="OpenTelemetry.Exporter.Console" Version="1.21.0" />
+		<PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.21.0" />
+		<PackageReference Include="OpenTelemetry.Exporter.Zipkin" Version="1.21.0" />
+		<PackageReference Include="Polly" Version="8.9.1" />
+		<PackageReference Include="Spectre.Console" Version="0.57.2" />
+		<PackageReference Include="Spectre.Console.Json" Version="0.57.2" />
+		<PackageReference Include="System.CommandLine" Version="3.0.0" />
+		<PackageReference Include="System.Reactive" Version="7.0.0" />
 	</ItemGroup>
 	<ItemGroup>
 		<ProjectReference Include="..\Grace.SDK\Grace.SDK.fsproj" />
@@ -92,9 +104,10 @@
 		<ProjectReference Include="..\Grace.Types\Grace.Types.fsproj" />
 	</ItemGroup>
   <ItemGroup>
-    <PackageReference Update="FSharp.Core" Version="10.1.301" />
+    <PackageReference Update="FSharp.Core" Version="11.0.101" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Grace.CLI.Tests" />
+    <InternalsVisibleTo Include="Grace.Server.Tests" />
   </ItemGroup>
 </Project>

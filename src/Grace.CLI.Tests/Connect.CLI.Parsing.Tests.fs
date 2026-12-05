@@ -17,7 +17,7 @@ module ConnectParsingTests =
     /// Verifies that connect retrieve default branch defaults to true.
     [<Test>]
     let ``connect retrieve default branch defaults to true`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "connect" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "connect" |])
 
         parseResult.GetValue<bool>(OptionName.RetrieveDefaultBranch)
         |> should equal true
@@ -26,7 +26,7 @@ module ConnectParsingTests =
     [<Test>]
     let ``connect retrieve default branch parses explicit false`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "connect"
                     OptionName.RetrieveDefaultBranch
@@ -37,6 +37,42 @@ module ConnectParsingTests =
         parseResult.GetValue<bool>(OptionName.RetrieveDefaultBranch)
         |> should equal false
 
+    /// Verifies that Cache-required retrieval is selected by a valueless option.
+    [<Test>]
+    let ``connect cache required parses as a valueless option`` () =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "connect"
+                    OptionName.CacheRequired
+                |]
+            )
+
+        parseResult.Errors |> should be Empty
+
+        parseResult.GetValue<bool>(OptionName.CacheRequired)
+        |> should equal true
+
+    /// Verifies that Connect accepts an explicit Cache endpoint for Cache-required retrieval.
+    [<Test>]
+    let ``connect cache uri parses an explicit loopback endpoint`` () =
+        let cacheUri = "http://127.0.0.1:5341/"
+
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "connect"
+                    OptionName.CacheRequired
+                    OptionName.CacheUri
+                    cacheUri
+                |]
+            )
+
+        parseResult.Errors |> should be Empty
+
+        parseResult.GetValue<string>(OptionName.CacheUri)
+        |> should equal cacheUri
+
     /// Verifies that connect directory version selection precedence uses directory version id.
     [<Test>]
     let ``connect directory version selection precedence uses directory version id`` () =
@@ -44,7 +80,7 @@ module ConnectParsingTests =
         let referenceId = Guid.NewGuid()
 
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "connect"
                     OptionName.DirectoryVersionId
@@ -72,7 +108,7 @@ module ConnectParsingTests =
     /// Verifies that connect repository shortcut populates owner organization repository.
     [<Test>]
     let ``connect repository shortcut populates owner organization repository`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "connect"; "owner/org/repo" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "connect"; "owner/org/repo" |])
         let graceIds = GraceIds.Default
 
         match Connect.applyRepositoryShortcut parseResult graceIds with
@@ -91,7 +127,7 @@ module ConnectParsingTests =
     /// Verifies that connect repository shortcut rejects missing segments.
     [<Test>]
     let ``connect repository shortcut rejects missing segments`` () =
-        let parseResult = GraceCommand.rootCommand.Parse([| "connect"; "owner/repo" |])
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "connect"; "owner/repo" |])
         let graceIds = GraceIds.Default
 
         match Connect.applyRepositoryShortcut parseResult graceIds with
@@ -104,7 +140,7 @@ module ConnectParsingTests =
     [<Test>]
     let ``connect repository shortcut conflicts with explicit options`` () =
         let parseResult =
-            GraceCommand.rootCommand.Parse(
+            GraceCommand.fullRootCommand.Value.Parse(
                 [|
                     "connect"
                     "owner/org/repo"

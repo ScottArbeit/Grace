@@ -42,6 +42,12 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/authorize/upsert-path-permission" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/admin/deleteAllFromCosmosDB" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/deleteAllRemindersFromCosmosDB" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/manifest-contribution/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/directory-version-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/text-content-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/artifact-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/library-content-size/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/manifest-contribution/repair" (Authorized(SystemAdmin, System))
             endpoint "POST" "/approval/policy/create" (Authorized(ApprovalPolicyManage, Repository))
             endpoint "POST" "/approval/policy/list" (Authorized(ApprovalPolicyManage, Repository))
             endpoint "POST" "/approval/policy/show" (Authorized(ApprovalPolicyManage, Repository))
@@ -123,6 +129,9 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/branch/getCommits" Authenticated
             endpoint "POST" "/branch/getDiffsForReferenceType" Authenticated
             endpoint "POST" "/branch/getEvents" Authenticated
+            endpoint "POST" "/branch/getReferenceMaterializationBoundary" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/resolveReferenceEventBoundary" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/replayReferenceEvents" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/getExternals" Authenticated
             endpoint "POST" "/branch/getParentBranch" Authenticated
             endpoint "POST" "/branch/getPromotions" Authenticated
@@ -151,6 +160,9 @@ module EndpointAuthorizationManifest =
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
             endpoint "POST" "/branch/updateParentBranch" Authenticated
+            endpoint "GET" "/cache/artifact-grant-validation-key" AllowAnonymous
+            endpoint "POST" "/cache/prepareDirectoryVersionZip" Authenticated
+            endpoint "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous
             endpoint
                 "POST"
                 "/promotion-set/create"
@@ -203,6 +215,18 @@ module EndpointAuthorizationManifest =
                 (AnyOf [ Authorized(RepositoryAdmin, Repository)
                          Authorized(RepositoryWrite, Repository) ])
             endpoint "GET" "/healthz" AllowAnonymous
+            endpoint "POST" "/libraries/catalog/get" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/libraries/list" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/add" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/libraries/remove" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/libraries/bootstrap/start" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/bootstrap/continue" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/changes/get" (Authorized(LibraryRead, Repository))
+            endpoint "POST" "/libraries/changes/submit" (Authorized(LibraryWrite, Repository))
+            endpoint "POST" "/libraries/content/prepare" (Authorized(LibraryWrite, Repository))
+            endpoint "POST" "/libraries/content/read" (Authorized(LibraryRead, Repository))
+            endpoint "GET" "/libraries/content/%s" AllowAnonymous
+            endpoint "POST" "/libraries/status/get" (Authorized(LibraryRead, Repository))
             endpoint
                 "POST"
                 "/organization/create"
@@ -279,6 +303,7 @@ module EndpointAuthorizationManifest =
                 "/branch/revealReference"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
+            endpoint "GET" "/usage/storage" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/review/checkpoint" Authenticated
             endpoint "POST" "/review/candidate/attestations" Authenticated
             endpoint "POST" "/review/candidate/cancel" Authenticated
@@ -308,6 +333,8 @@ module EndpointAuthorizationManifest =
                 "/work/create"
                 (AnyOf [ Authorized(RepositoryAdmin, Repository)
                          Authorized(RepositoryWrite, Repository) ])
+            endpoint "POST" "/work/description/set" (Authorized(RepositoryWrite, Repository))
+            endpoint "POST" "/work/description/clear" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/add-summary" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/work/link/artifact" (Authorized(RepositoryWrite, Repository))
@@ -317,6 +344,8 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/work/attachments/list" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/work/attachments/show" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/work/attachments/download" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/work/attachments/delete" (Authorized(RepositoryWrite, Repository))
+            endpoint "POST" "/work/attachments/undelete" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/links/remove/artifact" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/links/remove/artifact-type" (Authorized(RepositoryWrite, Repository))
             endpoint "POST" "/work/links/remove/promotion-set" (Authorized(RepositoryWrite, Repository))

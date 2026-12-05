@@ -1,103 +1,91 @@
-
 # Grace Code Review Instructions
 
-This file guides automated and human code review for Grace pull requests. Repository-local `AGENTS.md`, nested guidance,
-issue text, and PR body evidence remain authoritative for the specific change.
+This is the review rubric for Grace pull requests, for human and automated reviewers. The linked issue's goal and "Done
+when" checks say what the change must do; this file says how to judge it. Review in three steps, in order, in one
+pass.
 
-## Review priority
+## 1. Evidence
 
-Review should favor correctness, contract alignment, and proof quality over style nits. Do not comment on formatting that
-Fantomas, MarkdownLint, compiler warnings, or existing validation tooling will catch unless the relevant tool is not part
-of the PR validation path.
+For each "Done when" item, the PR shows a result on the current head. Also check that:
 
-## F# standards
+- each new or changed test was shown red without the change and green with it (red-on-revert);
+- a user-visible CLI, HTTP route, or SDK change includes a demo: the real command and its output;
+- the proof matches the kind of change (the Verification table in `CONTRIBUTING.md`);
+- Fantomas (F#), markdownlint (Markdown), and OpenAPI/SDK metadata checks passed (enforced by Validate's lint job);
+- nothing under "Not verified" is something the issue's goal depends on; if it is, the evidence is missing.
 
-### Use `task { }`; do not introduce `async { }`
+Missing, stale, or unconvincing evidence is the first finding. Spot-check doubtful evidence; you don't need to rerun
+everything.
 
-Grace code should use the F# `task { }` computation expression for asynchronous code. New `async { }` code should be
-considered an error unless a local file-level instruction explicitly requires it.
+When the proof is the "Logic or contract types" or "Durable state" row of that table, also mutate. Choose up to five
+changed conditions or values where a plausible wrong version exists: a flipped comparison, a bound off by one, the other
+branch's value, a skipped step. In a scratch worktree at the reviewed SHA, apply one at a time, run the tests the PR
+names, and report each as killed or survived. A survivor is an evidence finding; say which wrong behavior the tests
+accept.
 
-### Preserve correlation IDs for actor calls
+## 2. What can go
 
-Actor calls should preserve `CorrelationId` through `RequestContext.Set`. Prefer the ActorProxy extension helpers such as
-`Branch.CreateActorProxy` and `Repository.CreateActorProxy`; inspect direct `IGrainFactory.GetGrain<'T>` usage carefully.
+Ask what in the diff could be deleted while every "Done when" check still passes. A new abstraction, type, option,
+setting, fallback, retry, or defensive branch needs a "Done when" item or a defect scenario (below) that requires it;
+without one, recommend removing it. Flag scope too: half-wired flags, fields, routes, or timers, and work the issue
+left out. An accepted input is implemented, rejected, or documented as informational.
 
-## Spec and issue alignment
+## 3. Defects
 
-For every PR, compare the diff with the linked issue or spec:
+A defect finding needs all of:
 
-- required behavior implemented
-- non-goals and forbidden implementation shapes respected
-- owned paths respected or path expansion recorded
-- public behavior under test actually proven
-- residual risk stated honestly
+1. **A realistic trigger:** a supported client, workflow, dependency behavior, ordinary retry, restart, redelivery,
+   cancellation, or normal operator action that produces the problem. Technical reachability is not enough.
+2. **A concrete sequence:** the shortest path from that trigger to the failure.
+3. **A real impact:** wrong state, wrong result, a security or isolation failure, lost data, or a test that proves
+   nothing.
+4. **Proof:** a failing test or reproduction, or static evidence when the code establishes the defect directly. Without
+   one, it's a note, not a finding.
 
-Flag accepted inputs, flags, DTO fields, events, or parameters that are accepted but not implemented, not rejected, and
-not explicitly classified as informational.
+Skip scenarios that need deliberate protocol misuse, hand-corrupted state, an unsupported caller, or a chain of
+unlikely independent failures. One exception: an uncommon but plausible trigger still counts when it would cause an
+authorization or isolation failure, unrecoverable data loss, or an irreversible external effect. Say so when you use it.
 
-## Contract propagation
+Where defects hide in Grace:
 
-When any public or durable contract changes, verify all applicable surfaces are updated or waived:
+- **Types and data shape:** states that should be impossible, two stored facts where one could be derived, values that
+  must change together matched up by position, booleans or nulls standing in for real cases, wire or persisted shapes
+  that don't match the in-memory change.
+- **Authority and ordering:** state not re-read after a wait before a consequential write, materialization, SAS
+  issuance, or publication; content materialized or a resource revealed before authorization; retries, replays, and
+  partial failures that aren't safe.
+- **Contract propagation:** surfaces that a contract change reaches (types, parameters, server routes/authorization/manifest,
+  actors, SDK, CLI options/help/JSON output contract, OpenAPI and generated SDK metadata, and tests) but the diff
+  misses.
+- **Tests:** tests that observe an intermediate state instead of the outcome, wait with sleeps instead of deterministic
+  signals, or build states no supported producer can create.
+- **Free ports:** a port found free, released, then bound later by another process. Bind port 0 and read it back.
+- **F#:** new `async { }` where `task { }` belongs; actor calls that drop `CorrelationId` (use `RequestContext.Set` and
+  the `CreateActorProxy` helpers rather than raw `IGrainFactory.GetGrain`).
 
-- `Grace.Types` DTOs, commands, events, discriminated unions, serializers, and defaults
-- `Grace.Shared` parameters and helpers
-- server route parsing, validation, authorization, error shape, and route metadata
-- CLI parser, JSON output, stdout/stderr, help, schema, and examples
-- SDK or facade client
-- static OpenAPI and generated clients
-- events, webhooks, SignalR, watch, search, and projections
-- tests, docs, ADRs, and agent guidance
+Grace is pre-production: don't ask for migration or compatibility with data that doesn't exist. Review is not where
+product decisions get made; a concern that needs a new state machine, authority, public contract, retry policy, or
+capability is a decision for Scott. A concern outside the issue's goal is a suggested follow-up issue.
 
-Stale generated artifacts or stale client contracts are review findings even when runtime tests pass.
+## Review passes
 
-## Authority, lifecycle, and ordering
+- **First review:** read the whole change once, including the callers, consumers, and tests it affects. Return a
+  verdict (pass, pass with accepted risk, needs repair, needs Scott's decision, or too big: split it) and a finite list
+  of findings. Stop when the change has been reviewed once.
+- **Fix check:** after accepted findings are fixed, check only those findings, the repair diff, anything it directly
+  affects, and the current-head CI. Don't reopen untouched code. If you happen to see a new blocker outside that scope,
+  report it and stop. For each fixed defect, confirm the PR names the rule it broke and that the other callers of that
+  rule now hold; those callers are in scope.
 
-Give extra attention to Grace's repeated high-risk surfaces:
+## Finding format
 
-- current request body versus durable stored authority
-- current configuration versus recorded placement/route evidence
-- stale status/cache snapshots versus re-read state at mutation time
-- terminal lifecycle states versus retained retry evidence
-- idempotent replay after cleanup, partial success, or process restart
-- authorization before materialization, SAS issuance, publication, search projection, or webhook delivery
-- cleanup/rollback safety when a side effect succeeds but an actor or durable write rejects
-- hidden or unauthorized resources as no-oracle behavior
+```md
+### [P1|P2|P3] [evidence|remove|defect] Short imperative title
 
-If a PR makes a decision before a mutation/materialization/publication window, look for a revalidation point immediately
-before the side effect.
+**Location:** `path:line`
+**Trigger and sequence:** ... (defects only)
+**Impact:** ...
+**Proof or fix:** ...
+```
 
-## Testing and proof
-
-Prefer findings that identify missing false-positive-resistant proof:
-
-- positive, negative, regression, boundary, replay/retry, and stale-authority coverage
-- tests that would fail if the old unsafe behavior returned
-- authorization and non-observability tests for hidden, missing, or cross-scope resources
-- deterministic runtime tests instead of arbitrary sleeps
-- generated-contract and docs freshness checks when public surfaces change
-- final validation evidence on the current head
-
-## Repeated review cycles
-
-If a PR reaches three substantive review cycles, or two cycles in the same invariant family, recommend stabilization
-rather than another one-off patch. Ask for a review timeline, invariant family, stabilization ledger, focused proof, and
-updates to the linked issue or future sibling issues.
-
-Use these root-cause lanes in review comments or PR evidence:
-
-- product-decision gap
-- contract-propagation gap
-- authority-source gap
-- stale-snapshot / interleaving gap
-- lifecycle / retry gap
-- authorization / materialization ordering gap
-- negative-proof gap
-- validation freshness gap
-- slice-boundary gap
-- ordinary implementation mistake
-
-## Tone
-
-Be specific and actionable. Name the path, the invariant, why it matters, and the smallest proof or code change that
-would close the finding. Avoid speculative rewrites when the issue can be fixed by clarifying the invariant or adding a
-focused guard.
+Be specific and brief. A clean review says there are no blocking findings; don't invent work to look thorough.

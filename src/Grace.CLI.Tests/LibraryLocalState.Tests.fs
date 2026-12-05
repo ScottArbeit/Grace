@@ -1,0 +1,2926 @@
+namespace Grace.CLI.Tests
+
+open Grace.CLI
+open Grace.CLI.Command
+open Grace.CLI.LibraryOperation
+open Grace.CLI.LibraryLocalState
+open Grace.Shared.Utilities
+open Grace.Types.Library
+open Microsoft.Data.Sqlite
+open NUnit.Framework
+open System
+open System.IO
+open System.Runtime.InteropServices
+open Microsoft.Win32.SafeHandles
+
+/// Turns an ordinary file into a reparse point, which Windows lets any user do with a third-party tag. Tests use it
+/// where a symbolic link would need a privilege the test account may not hold.
+module internal ReparseFixture =
+
+    [<DllImport("kernel32.dll", SetLastError = true)>]
+    extern bool private DeviceIoControl(SafeFileHandle device, uint32 controlCode, byte [] input, int inputSize, nativeint output, int outputSize, int& returned, nativeint overlapped)
+
+    /// Adds a third-party reparse tag to an existing file. Its data stream, and so its bytes, stay as they were.
+    let tag (path: string) =
+        let backupSemantics = 0x02000000u
+        let genericWrite = 0x40000000u
+        let setReparsePoint = 0x000900A4u
+        let data = [| 1uy; 2uy; 3uy; 4uy |]
+        let buffer = Array.zeroCreate<byte> (24 + data.Length)
+
+        BitConverter
+            .GetBytes(0x00000123u)
+            .CopyTo(buffer, 0)
+
+        BitConverter
+            .GetBytes(uint16 data.Length)
+            .CopyTo(buffer, 4)
+
+        Guid.NewGuid().ToByteArray().CopyTo(buffer, 8)
+        data.CopyTo(buffer, 24)
+
+        use handle =
+            LibraryWin32.CreateFileW(
+                LibraryWin32.extendedPath path,
+                genericWrite,
+                0u,
+                0n,
+                LibraryWin32.OpenExisting,
+                LibraryWin32.OpenReparsePoint ||| backupSemantics,
+                0n
+            )
+
+        if handle.IsInvalid then
+            raise (ComponentModel.Win32Exception(Marshal.GetLastWin32Error()))
+
+        let mutable returned = 0
+
+        if not (DeviceIoControl(handle, setReparsePoint, buffer, buffer.Length, 0n, 0, &returned, 0n)) then
+            raise (ComponentModel.Win32Exception(Marshal.GetLastWin32Error()))
+
+/// Exercises the real Library SQLite completion boundary and Windows filesystem guards.
+[<NonParallelizable>]
+module LibraryLocalStateTests =
+
+    /// Selects the NUnit Action overload without the deprecated TestDelegate conversion.
+    let private throws<'T when 'T :> exn> action = Assert.Throws<'T>(Action action) |> ignore
+
+    /// Allocates a disposable existing-database location for one focused scenario.
+    let private location () =
+        let root = Path.Combine(Path.GetTempPath(), $"grace-library-local-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(root) |> ignore
+        root, Path.Combine(root, "grace-local.db")
+
+    /// Supplies the small nonempty payload used by SQLite-only accepted-operation fixtures.
+    let private sampleBytes = [| 0uy; 127uy; 255uy |]
+
+    /// Builds an immutable content reference without writing objects in SQLite-only tests.
+    let private objectReference bytes =
+        let content = LibraryFilesystem.content bytes
+        { ObjectPath = "fixture-object"; Content = { Size = content.Size; Sha256Hash = content.Sha256Hash; Blake3Hash = content.Blake3Hash } }
+
+    /// Constructs a prepared incoming record for tests of completion and echo authority.
+    let private incoming cursor source target previous echo (change: LibraryChangeDto) =
+        let checkpoint =
+            {
+                ExpectedCursor = cursor
+                ExpectedAncestry = previous |> Option.toArray
+                ExpectedTarget = TargetObservation.Absent
+                SourcePath = source
+                TargetPath = target
+                Echo = echo
+            }
+
+        {
+            OperationId = change.OperationId
+            CreatedAtTicks = 1L
+            Work = OperationWork.Incoming(change, source, previous, ApplicationProgress.Prepared checkpoint)
+        }
+
+    /// Gives a selected rename a receipt and prepared checkpoint without duplicating the accepted change.
+    let private acceptedRename cursor (change: LibraryChangeDto) (operation: PendingOperation) =
+        let checkpoint =
+            {
+                ExpectedCursor = cursor
+                ExpectedAncestry = operation.MaterializedBase |> Option.toArray
+                ExpectedTarget = TargetObservation.Absent
+                SourcePath = operation.SourcePath
+                TargetPath = operation.TargetPath
+                Echo = EchoState.Pending
+            }
+
+        match operation.Work with
+        | OperationWork.ExplicitRename (intent, _) ->
+            { operation with
+                Work =
+                    OperationWork.ExplicitRename(
+                        intent,
+                        RenameProgress.Accepted("frozen namespace request", { RequestHash = "hash"; Change = change }, ApplicationProgress.Prepared checkpoint)
+                    )
+            }
+        | _ -> invalidOp "Expected a selected rename."
+
+    /// Supplies one exact accepted create with opaque cursors and independent content identity.
+    let private prepared () =
+        let repositoryId = Guid.NewGuid()
+        let parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }
+
+        let state =
+            {
+                RepositoryId = repositoryId
+                Catalog =
+                    {
+                        RepositoryId = repositoryId
+                        Version = Guid.NewGuid()
+                        Libraries = [| "Library" |]
+                        CreatedAt = getCurrentInstant ()
+                        CreatedBy = "library-test"
+                        PreviousVersion = None
+                    }
+                AppliedCursor = "opaque-before"
+                BaselinePageToken = None
+                State = "catchingUp"
+                Paused = false
+                Baseline = None
+            }
+
+        let bytes = sampleBytes
+        let source = LibraryFilesystem.content bytes
+
+        let item =
+            {
+                ItemId = Guid.NewGuid()
+                ItemKind = ItemKind.File
+                LastChangeCursor = "opaque-after"
+                Namespace = Some { Parent = parent; Name = "item.bin"; NamespaceVersion = Guid.NewGuid() }
+                Content =
+                    Some
+                        {
+                            ContentVersionId = Guid.NewGuid()
+                            Blake3Hash = source.Blake3Hash
+                            Sha256Hash = source.Sha256Hash
+                            Size = source.Size
+                            CreatedAt = getCurrentInstant ()
+                        }
+                ContentRevision = Some "opaque-after"
+                Tombstone = None
+            }
+
+        let change =
+            {
+                OperationId = Guid.NewGuid()
+                ChangeKind = ChangeKind.CreateFile
+                AcceptedAt = getCurrentInstant ()
+                AcceptedBy = "library-test"
+                LibraryCatalogVersion = state.Catalog.Version
+                Item = item
+                Conflict = None
+            }
+
+        let pending =
+            {
+                OperationId = change.OperationId
+                Work =
+                    OperationWork.SavedFile(
+                        { SourcePath = "Library/item.bin"; Object = objectReference bytes; Base = SavedBase.NewFile { Parent = parent; Name = "item.bin" } },
+                        SavedFileProgress.Accepted(
+                            "exact-submitted-request",
+                            { RequestHash = "hash"; Change = change },
+                            ApplicationProgress.Prepared
+                                {
+                                    ExpectedCursor = state.AppliedCursor
+                                    ExpectedAncestry = [||]
+                                    ExpectedTarget = TargetObservation.Absent
+                                    SourcePath = "Library/item.bin"
+                                    TargetPath = "Library/item.bin"
+                                    Echo = EchoState.Clear
+                                }
+                        )
+                    )
+                CreatedAtTicks = 1L
+            }
+
+        state, pending
+
+    /// Creates actual materialized SQLite state and clean Windows bytes for explicit rename admission.
+    let private renameCopy () =
+        task {
+            let root, db = location ()
+
+            Directory.CreateDirectory(Path.Combine(root, "Library"))
+            |> ignore
+
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- root
+            configuration.ObjectDirectory <- Path.Combine(root, ".grace", "objects")
+            configuration.GraceStatusFile <- db
+            do! initialize db
+            let initial, first = prepared ()
+            configuration.RepositoryId <- initial.RepositoryId
+            enable db initial
+            insertOperation db initial.RepositoryId first
+            File.WriteAllBytes(Path.Combine(root, first.SourcePath), sampleBytes)
+            complete db initial first
+            setState db (readRepository db initial.RepositoryId).Value "current"
+            return configuration, (readRepository db initial.RepositoryId).Value, first.Accepted.Value.Item
+        }
+
+    /// Checks persisted pause against real saved/terminal rows, capture, classification and stale completion callers.
+    [<Test>]
+    let ``pause preserves progress and exact work while stale callers cannot complete`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db, repository = configuration.GraceStatusFile, configuration.RepositoryId
+            let retained = readOperations db repository
+            let! paused = LibrarySynchronization.pause configuration System.Threading.CancellationToken.None
+            Assert.That(paused.Enabled && paused.Paused, Is.True)
+            Assert.That(readRepository db repository, Is.EqualTo(Some { before with Paused = true }))
+            let! _ = LibrarySynchronization.pause configuration System.Threading.CancellationToken.None
+            File.WriteAllText(Path.Combine(configuration.RootDirectory, "Library", "latest.txt"), "paused save")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+
+            do!
+                LibrarySynchronization.classifyWatchObservations
+                    configuration
+                    [|
+                        Path.Combine(configuration.RootDirectory, "Library", "item.bin")
+                    |]
+                    System.Threading.CancellationToken.None
+
+            Assert.That(readOperations db repository, Is.EqualTo<PendingOperation>(retained))
+            throws<InvalidOperationException> (fun () -> setState db before "blocked")
+            throws<InvalidOperationException> (fun () -> setPaused db before false)
+            let! _ = LibrarySynchronization.changePause configuration false System.Threading.CancellationToken.None
+            Assert.That(readRepository db repository, Is.EqualTo(Some before))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            Assert.That((readOperations db repository).Length, Is.EqualTo(retained.Length + 1))
+        }
+
+    /// An interrupted SQLite pause commit retains the old value and exact operation rows.
+    [<Test>]
+    let ``pause update failure rolls back without changing retained work`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db = configuration.GraceStatusFile
+            let operations = readOperations db configuration.RepositoryId
+            use connection = openConnection db
+            use command = connection.CreateCommand()
+
+            command.CommandText <-
+                "CREATE TRIGGER fail_pause BEFORE UPDATE OF paused ON library_repository_state BEGIN SELECT RAISE(ABORT,'pause interruption'); END;"
+
+            command.ExecuteNonQuery() |> ignore
+
+            try
+                let! _ = LibrarySynchronization.pause configuration System.Threading.CancellationToken.None
+                Assert.Fail("Injected pause commit unexpectedly succeeded.")
+            with
+            | :? SqliteException -> ()
+
+            Assert.That(readRepository db configuration.RepositoryId, Is.EqualTo(Some before))
+            Assert.That(readOperations db configuration.RepositoryId, Is.EqualTo<PendingOperation>(operations))
+        }
+
+    /// Verifies cancellation while waiting changes nothing and a stale Watch tick rereads pause under exclusion.
+    [<Test>]
+    let ``pause cancellation and competing stale Watch run honor root lease`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            let! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope System.Threading.CancellationToken.None
+            use cancellation = new System.Threading.CancellationTokenSource()
+            let waiting = LibrarySynchronization.pause configuration cancellation.Token
+            cancellation.Cancel()
+
+            try
+                let! _ = waiting
+                Assert.Fail("Canceled pause unexpectedly committed.")
+            with
+            | :? OperationCanceledException -> ()
+
+            Assert.That(readRepository configuration.GraceStatusFile configuration.RepositoryId, Is.EqualTo(Some before))
+            let stale = LibrarySynchronization.runFromWatch configuration "stale-watch" System.Threading.CancellationToken.None
+            setPaused configuration.GraceStatusFile before true
+            (held :> IDisposable).Dispose()
+            do! stale
+
+            Assert.That(
+                (readRepository configuration.GraceStatusFile configuration.RepositoryId)
+                    .Value
+                    .Paused,
+                Is.True
+            )
+        }
+
+    /// Rejects toggles before onboarding and rejects non-Boolean SQLite values without adding another table.
+    [<TestCase(false); TestCase(true)>]
+    let ``pause requires completed participation and constrained SQLite value`` incomplete =
+        task {
+            let root, db = location ()
+            do! initialize db
+            let current, _ = prepared ()
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- root
+            configuration.RepositoryId <- current.RepositoryId
+            configuration.GraceStatusFile <- db
+
+            let! disabled = LibrarySynchronization.status configuration
+            let decoded = deserialize<LibrarySynchronization.LibrarySynchronizationStatus> (serialize disabled)
+            Assert.That(decoded.Enabled, Is.False)
+
+            if incomplete then
+                enable
+                    db
+                    { current with Baseline = Some { BootstrapId = Guid.NewGuid(); BoundaryCursor = "boundary"; MetadataComplete = true; Applied = true } }
+
+            for paused in [ true; false ] do
+                try
+                    let! _ = LibrarySynchronization.changePause configuration paused System.Threading.CancellationToken.None
+                    Assert.Fail("Incomplete participation admitted a toggle.")
+                with
+                | :? InvalidOperationException -> ()
+
+            if incomplete then
+                use connection = openConnection db
+                use command = connection.CreateCommand()
+                command.CommandText <- "UPDATE library_repository_state SET paused=2;"
+                throws<SqliteException> (fun () -> command.ExecuteNonQuery() |> ignore)
+        }
+
+    /// Retains one selected ID across interruption without changing files or replacing it with another requested name.
+    [<Test>]
+    let ``explicit rename intent survives interruption and exact same invocation resumes`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, item = renameCopy ()
+
+            throws<OperationCanceledException> (fun () ->
+                LibrarySynchronization.selectRenameWith (fun () -> raise (OperationCanceledException())) configuration "Library/item.bin" "ne\u0301w.bin"
+                |> ignore)
+
+            let selected = LibrarySynchronization.selectRenameWith ignore configuration "Library\\item.bin" "n\u00e9w.bin"
+            Assert.That(selected.Rename, Is.True)
+
+            Assert.That(
+                selected.RequestJson.IsNone
+                && selected.SourceObject.IsNone
+                && not selected.Uploaded,
+                Is.True
+            )
+
+            Assert.That(selected.MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(selected.Placement.Name, Is.EqualTo("n\u00e9w.bin"))
+
+            throws<InvalidOperationException> (fun () ->
+                LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "other.bin"
+                |> ignore)
+
+            let resumed = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "n\u00e9w.bin"
+            Assert.That(serialize resumed, Is.EqualTo(serialize selected))
+            Assert.That(readRepository configuration.GraceStatusFile before.RepositoryId, Is.EqualTo(Some before))
+            Assert.That(File.Exists(Path.Combine(configuration.RootDirectory, "Library/item.bin")), Is.True)
+            Assert.That(File.Exists(Path.Combine(configuration.RootDirectory, selected.TargetPath)), Is.False)
+        }
+
+    /// Observes an interrupted rename after root exclusion is released, suppressing exact publication while capturing real saved and untracked bytes.
+    [<Test>]
+    let ``prepared rename publication is not uploaded and positive saved observations remain capturable`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, item = renameCopy ()
+            let selected = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+
+            let change =
+                {
+                    OperationId = selected.OperationId
+                    ChangeKind = ChangeKind.Rename
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "test"
+                    LibraryCatalogVersion = before.Catalog.Version
+                    Item =
+                        { item with
+                            Namespace = Some { item.Namespace.Value with Name = "new.bin"; NamespaceVersion = Guid.NewGuid() }
+                            LastChangeCursor = "rename-after"
+                        }
+                    Conflict = None
+                }
+
+            let prepared = acceptedRename before.AppliedCursor change selected
+            let source = Path.Combine(configuration.RootDirectory, "Library/item.bin")
+            let destination = Path.Combine(configuration.RootDirectory, "Library/new.bin")
+
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            do!
+                task {
+                    use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope Threading.CancellationToken.None
+                    updateOperation configuration.GraceStatusFile before.RepositoryId selected prepared
+                    File.Copy(source, destination)
+                }
+
+            do! LibrarySynchronization.classifyWatchObservations configuration [| destination |] Threading.CancellationToken.None
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+
+            Assert.That(
+                (readOperations configuration.GraceStatusFile before.RepositoryId
+                 |> Array.find (fun operation -> operation.OperationId = selected.OperationId))
+                    .EchoPending,
+                Is.True
+            )
+
+            File.WriteAllText(destination, "saved positive target")
+            File.WriteAllText(Path.Combine(configuration.RootDirectory, "Library/untracked.bin"), "positive untracked")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let saved =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal && not operation.Rename)
+
+            Assert.That(saved.Length, Is.EqualTo(2))
+
+            Assert.That(
+                (saved
+                 |> Array.find (fun operation -> operation.SourcePath.EndsWith("new.bin")))
+                    .MaterializedBase,
+                Is.EqualTo(Some item)
+            )
+
+            Assert.That(
+                (saved
+                 |> Array.find (fun operation -> operation.SourcePath.EndsWith("untracked.bin")))
+                    .MaterializedBase
+                    .IsNone,
+                Is.True
+            )
+
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            Assert.That(readRepository configuration.GraceStatusFile before.RepositoryId, Is.EqualTo(Some before))
+        }
+
+    /// Rejects unsupported file states before a durable namespace operation can exist.
+    [<TestCase("dirty");
+      TestCase("zero");
+      TestCase("absent");
+      TestCase("directory");
+      TestCase("occupied");
+      TestCase("case");
+      TestCase("cross-parent");
+      TestCase("catalog");
+      TestCase("reparse")>]
+    let ``explicit rename admission preserves unsupported sources and destinations`` obstruction =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let path = Path.Combine(configuration.RootDirectory, "Library/item.bin")
+            let mutable name = "new.bin"
+
+            match obstruction with
+            | "dirty" -> File.WriteAllText(path, "new saved bytes")
+            | "zero" -> File.WriteAllBytes(path, [||])
+            | "absent" -> File.Delete(path)
+            | "directory" ->
+                File.Delete(path)
+                Directory.CreateDirectory(path) |> ignore
+            | "occupied" -> File.WriteAllText(Path.Combine(configuration.RootDirectory, "Library/new.bin"), "occupied")
+            | "case" -> name <- "ITEM.BIN"
+            | "cross-parent" -> name <- "other/new.bin"
+            | "catalog" -> setState configuration.GraceStatusFile before "blocked"
+            | "reparse" ->
+                let link = Path.Combine(configuration.RootDirectory, "Library")
+                let destination = Path.Combine(configuration.RootDirectory, "junction-target")
+                Directory.Move(link, destination)
+                let start = Diagnostics.ProcessStartInfo("pwsh", UseShellExecute = false, CreateNoWindow = true)
+                start.Environment[ "GRACE_REPARSE_TEST_LINK" ] <- link
+                start.Environment[ "GRACE_REPARSE_TEST_TARGET" ] <- destination
+
+                [|
+                    "-NoProfile"
+                    "-NonInteractive"
+                    "-Command"
+                    "New-Item -ItemType Junction -Path $env:GRACE_REPARSE_TEST_LINK -Target $env:GRACE_REPARSE_TEST_TARGET | Out-Null"
+                |]
+                |> Array.iter start.ArgumentList.Add
+
+                use junctionProcess = Diagnostics.Process.Start(start)
+                junctionProcess.WaitForExit()
+                Assert.That(junctionProcess.ExitCode, Is.Zero)
+            | _ -> invalidOp "Unknown admission case."
+
+            let previous = readOperations configuration.GraceStatusFile before.RepositoryId
+
+            Assert.That(
+                Action (fun () ->
+                    LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" name
+                    |> ignore),
+                Throws.Exception
+            )
+
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(previous))
+        }
+
+    /// Separates all four command outcomes while retiring only receipt-backed unprepared namespace work.
+    [<Test>]
+    let ``rename rejection retirement retains receipt without item cursor or echo effects`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db = configuration.GraceStatusFile
+            let selected = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            let request = LibraryOperation.freezeRequest "frozen namespace request" selected
+            updateOperation db before.RepositoryId selected request
+
+            let receipt =
+                {
+                    OperationId = selected.OperationId
+                    RequestHash = "exact hash"
+                    Outcome = "rejected"
+                    Change = None
+                    ReasonCode = Some "NamespaceVersionMismatch"
+                    CurrentLibraryCatalog = None
+                }
+
+            let rejected = LibraryOperation.receive receipt request
+            updateOperation db before.RepositoryId request rejected
+            let items = readItems db before.RepositoryId
+            use connection = openConnection db
+            use command = connection.CreateCommand()
+
+            command.CommandText <-
+                "CREATE TRIGGER fail_rename_retirement BEFORE UPDATE OF terminal ON library_operations BEGIN SELECT RAISE(ABORT, 'retirement interrupted'); END;"
+
+            command.ExecuteNonQuery() |> ignore
+            throws<SqliteException> (fun () -> retireRejectedRename db before.RepositoryId rejected)
+
+            Assert.That(
+                readOperations db before.RepositoryId
+                |> Array.find (fun operation -> operation.OperationId = selected.OperationId),
+                Is.EqualTo(rejected)
+            )
+
+            Assert.That(readRepository db before.RepositoryId, Is.EqualTo(Some before))
+            command.CommandText <- "DROP TRIGGER fail_rename_retirement;"
+            command.ExecuteNonQuery() |> ignore
+            retireRejectedRename db before.RepositoryId rejected
+
+            let terminal =
+                readOperations db before.RepositoryId
+                |> Array.find (fun operation -> operation.OperationId = selected.OperationId)
+
+            Assert.That(terminal.Terminal && not terminal.EchoPending, Is.True)
+            Assert.That(terminal.Receipt, Is.EqualTo(Some receipt))
+            Assert.That(readItems db before.RepositoryId, Is.EqualTo<LibraryItemDto>(items))
+            Assert.That(readRepository db before.RepositoryId, Is.EqualTo(Some before))
+
+            Assert.That(
+                (LibrarySynchronization.renameResult terminal None)
+                    .Outcome,
+                Is.EqualTo(LibrarySynchronization.RenameOutcome.Rejected(RejectionCode.Unknown "NamespaceVersionMismatch"))
+            )
+
+            Assert.That(
+                (LibrarySynchronization.renameResult selected None)
+                    .Outcome,
+                Is.EqualTo(LibrarySynchronization.RenameOutcome.Ambiguous None)
+            )
+
+            let _, accepted = prepared ()
+
+            Assert.That(
+                (LibrarySynchronization.renameResult (acceptedRename before.AppliedCursor accepted.Accepted.Value selected) None)
+                    .Outcome,
+                Is.EqualTo(LibrarySynchronization.RenameOutcome.AcceptedButObstructed None)
+            )
+
+            Assert.That(
+                (LibrarySynchronization.renameResult
+                    (acceptedRename before.AppliedCursor accepted.Accepted.Value selected
+                     |> LibraryOperation.complete)
+                    None)
+                    .Outcome,
+                Is.EqualTo(LibrarySynchronization.RenameOutcome.Completed)
+            )
+
+            throws<InvalidOperationException> (fun () -> retireRejectedRename db before.RepositoryId rejected)
+            pruneClassified db before.RepositoryId 0
+
+            Assert.That(
+                readOperations db before.RepositoryId
+                |> Array.exists (fun operation -> operation.OperationId = selected.OperationId),
+                Is.False
+            )
+
+            let saved = { accepted with OperationId = Guid.NewGuid() }
+            insertOperation db before.RepositoryId saved
+            throws<InvalidOperationException> (fun () -> retireRejectedRename db before.RepositoryId saved)
+
+            Assert.That(
+                readOperations db before.RepositoryId
+                |> Array.find (fun operation -> operation.OperationId = saved.OperationId),
+                Is.EqualTo(saved)
+            )
+        }
+
+    /// Rolls back completion if repository or operation records change between the item write and progress commit.
+    [<TestCase("repository"); TestCase("operation")>]
+    let ``completion exact record changes roll back item operation and cursor`` changed =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, pending = prepared ()
+            enable db state
+            insertOperation db state.RepositoryId pending
+
+            throws<InvalidOperationException> (fun () ->
+                completeWith
+                    (fun connection transaction ->
+                        use command = connection.CreateCommand()
+                        command.Transaction <- transaction
+
+                        command.CommandText <-
+                            if changed = "repository" then
+                                "UPDATE library_repository_state SET lifecycle_state='changed';"
+                            else
+                                "UPDATE library_operations SET operation_json=$changed;"
+
+                        command.Parameters.AddWithValue("$changed", serialize (LibraryOperation.setEcho true pending))
+                        |> ignore
+
+                        command.ExecuteNonQuery() |> ignore)
+                    db
+                    state
+                    pending)
+
+            Assert.That(readItems db state.RepositoryId, Is.Empty)
+            Assert.That(readRepository db state.RepositoryId, Is.EqualTo(Some state))
+            Assert.That(readOperations db state.RepositoryId, Is.EqualTo<PendingOperation>([| pending |]))
+        }
+
+    /// Verifies the active Library connection, exact table count, and rollback after a real transaction statement fails.
+    [<Test>]
+    let ``completion rolls back item terminal and cursor after actual SQLite failure`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, pending = prepared ()
+            enable db state
+            insertOperation db state.RepositoryId pending
+            use connection = openConnection db
+            use command = connection.CreateCommand()
+
+            for pragma, expected in
+                [
+                    "synchronous", "2"
+                    "foreign_keys", "1"
+                    "journal_mode", "wal"
+                ] do
+                command.CommandText <- $"PRAGMA {pragma};"
+                Assert.That(string (command.ExecuteScalar()), Is.EqualTo(expected))
+
+            command.CommandText <- "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'library_%';"
+            Assert.That(Convert.ToInt32(command.ExecuteScalar()), Is.EqualTo(4))
+
+            let fail (connection: SqliteConnection) (transaction: SqliteTransaction) =
+                use invalid = connection.CreateCommand()
+                invalid.Transaction <- transaction
+                invalid.CommandText <- "INSERT INTO library_items(repository_id,item_id,item_json) VALUES('unknown','invalid','{}');"
+                invalid.ExecuteNonQuery() |> ignore
+
+            throws<SqliteException> (fun () -> completeWith fail db state pending)
+            |> ignore
+
+            Assert.That(
+                (readRepository db state.RepositoryId)
+                    .Value
+                    .AppliedCursor,
+                Is.EqualTo(state.AppliedCursor)
+            )
+
+            Assert.That((readItems db state.RepositoryId).Length, Is.Zero)
+
+            let operationsBefore = readOperations db state.RepositoryId
+            Assert.That(operationsBefore[0].Terminal, Is.False)
+
+            complete db state pending
+
+            Assert.That(
+                (readRepository db state.RepositoryId)
+                    .Value
+                    .AppliedCursor,
+                Is.EqualTo("opaque-after")
+            )
+
+            let itemsAfter = readItems db state.RepositoryId
+            Assert.That(itemsAfter[0].ContentRevision.Value, Is.EqualTo("opaque-after"))
+
+            let operationsAfter = readOperations db state.RepositoryId
+            Assert.That(operationsAfter[0].Terminal, Is.True)
+
+            throws<InvalidOperationException> (fun () -> complete db state pending)
+            |> ignore
+        }
+
+    /// Rejects stale predecessor/catalog and replacement of frozen saved bytes or request identity.
+    [<Test>]
+    let ``pending identity and completion authority remain exact`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, pending = prepared ()
+            enable db state
+            insertOperation db state.RepositoryId pending
+
+            let changedObject =
+                match pending.Work with
+                | OperationWork.SavedFile (intent, progress) ->
+                    { pending with Work = OperationWork.SavedFile({ intent with Object = objectReference [| 42uy |] }, progress) }
+                | _ -> invalidOp "Expected a saved file fixture."
+
+            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId pending changedObject)
+            |> ignore
+
+            let changedRequest =
+                match pending.Work with
+                | OperationWork.SavedFile (intent, SavedFileProgress.Accepted (_, receipt, progress)) ->
+                    { pending with Work = OperationWork.SavedFile(intent, SavedFileProgress.Accepted("replacement-request", receipt, progress)) }
+                | _ -> invalidOp "Expected an accepted saved file fixture."
+
+            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId pending changedRequest)
+            |> ignore
+
+            throws<InvalidOperationException> (fun () -> complete db { state with AppliedCursor = "unrelated-predecessor" } pending)
+            |> ignore
+
+            throws<InvalidOperationException> (fun () -> complete db { state with Catalog = { state.Catalog with Version = Guid.NewGuid() } } pending)
+            |> ignore
+
+            Assert.That((readItems db state.RepositoryId).Length, Is.Zero)
+
+            Assert.That(
+                (readRepository db state.RepositoryId)
+                    .Value
+                    .AppliedCursor,
+                Is.EqualTo(state.AppliedCursor)
+            )
+        }
+
+    /// Consumes the latest completed echo once even when earlier publications contain the same bytes.
+    [<Test>]
+    let ``terminal echoes follow completed publication rather than repeated byte ambiguity`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, first = prepared ()
+            let first = LibraryOperation.setEcho true first
+            enable db initial
+            insertOperation db initial.RepositoryId first
+            complete db initial first
+
+            let fingerprint =
+                first.Accepted.Value.Item.Content
+                |> Option.map (fun content -> $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}")
+
+            Assert.That(consumeEcho db initial.RepositoryId first.TargetPath (Some "different"), Is.False)
+            Assert.That(consumeEcho db initial.RepositoryId first.TargetPath fingerprint, Is.True)
+            Assert.That(consumeEcho db initial.RepositoryId first.TargetPath fingerprint, Is.False)
+            let mutable current = (readRepository db initial.RepositoryId).Value
+
+            for ordinal in [ 2L; 3L ] do
+                let operationId = Guid.NewGuid()
+
+                let nextChange =
+                    { first.Accepted.Value with
+                        OperationId = operationId
+                        Item = { first.Accepted.Value.Item with LastChangeCursor = $"opaque-{ordinal}"; ContentRevision = Some $"opaque-{ordinal}" }
+                    }
+
+                let next = { incoming current.AppliedCursor first.SourcePath first.TargetPath None EchoState.Pending nextChange with CreatedAtTicks = ordinal }
+
+                insertOperation db initial.RepositoryId next
+                complete db current next
+                current <- (readRepository db initial.RepositoryId).Value
+
+            Assert.That(consumeEcho db initial.RepositoryId first.TargetPath fingerprint, Is.True)
+            Assert.That(consumeEcho db initial.RepositoryId first.TargetPath fingerprint, Is.False)
+            pruneClassified db initial.RepositoryId 0
+            let retained = readOperations db initial.RepositoryId
+            Assert.That(retained.Length, Is.EqualTo(1))
+            Assert.That(retained[0].Accepted.Value.Item.LastChangeCursor, Is.EqualTo(current.AppliedCursor))
+
+            Assert.That(
+                retained
+                |> Array.forall (fun operation -> not operation.EchoPending),
+                Is.True
+            )
+        }
+
+    /// Exercises more than 128 coalesced Y/X pairs through actual SQLite completion and echo classification.
+    [<Test>]
+    let ``coalesced publications bound terminal history while preserving pending origins and the applied tip`` () =
+        task {
+            let root, db = location ()
+
+            Directory.CreateDirectory(Path.Combine(root, "Library"))
+            |> ignore
+
+            let target = Path.Combine(root, "Library", "item.bin")
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- root
+            configuration.ObjectDirectory <- Path.Combine(root, ".grace", "objects")
+            configuration.GraceStatusFile <- db
+            do! initialize db
+            let initial, first = prepared ()
+            let first = { LibraryOperation.setEcho true first with CreatedAtTicks = -1000000L }
+            configuration.RepositoryId <- initial.RepositoryId
+            enable db initial
+            insertOperation db initial.RepositoryId first
+            complete db initial first
+
+            let dependent =
+                { first with
+                    OperationId = Guid.NewGuid()
+                    Work =
+                        OperationWork.SavedFile(
+                            {
+                                SourcePath = first.SourcePath
+                                Object = objectReference [| 99uy |]
+                                Base = SavedBase.PendingCreate(first.OperationId, first.Placement)
+                            },
+                            SavedFileProgress.Captured
+                        )
+                    CreatedAtTicks = 1000000L
+                }
+
+            insertOperation db initial.RepositoryId dependent
+            let mutable current = (readRepository db initial.RepositoryId).Value
+            let otherId = Guid.NewGuid()
+
+            let otherChange =
+                { first.Accepted.Value with
+                    OperationId = otherId
+                    Item =
+                        { first.Accepted.Value.Item with
+                            ItemId = Guid.NewGuid()
+                            LastChangeCursor = Guid.NewGuid().ToString("N")
+                            Namespace = Some { first.Accepted.Value.Item.Namespace.Value with Name = "other.bin" }
+                        }
+                }
+
+            let other =
+                { incoming current.AppliedCursor "Library/other.bin" "Library/other.bin" None EchoState.Pending otherChange with CreatedAtTicks = -999999L }
+
+            insertOperation db initial.RepositoryId other
+            complete db current other
+            File.WriteAllBytes(Path.Combine(root, "Library", "other.bin"), sampleBytes)
+            current <- (readRepository db initial.RepositoryId).Value
+            let mutable last = first
+
+            for ordinal in 1..260 do
+                let bytes =
+                    [|
+                        if ordinal % 2 = 0 then 88uy else 89uy
+                    |]
+
+                let content = LibraryFilesystem.content bytes
+                let operationId = Guid.NewGuid()
+                let cursor = Guid.NewGuid().ToString("N")
+
+                let item =
+                    { first.Accepted.Value.Item with
+                        LastChangeCursor = cursor
+                        ContentRevision = Some cursor
+                        Content =
+                            Some
+                                { first.Accepted.Value.Item.Content.Value with
+                                    Blake3Hash = content.Blake3Hash
+                                    Sha256Hash = content.Sha256Hash
+                                    Size = content.Size
+                                }
+                    }
+
+                let next =
+                    { incoming
+                          current.AppliedCursor
+                          first.SourcePath
+                          first.TargetPath
+                          None
+                          EchoState.Pending
+                          { first.Accepted.Value with OperationId = operationId; Item = item } with
+                        CreatedAtTicks = -(int64 ordinal)
+                    }
+
+                insertOperation db initial.RepositoryId next
+                File.WriteAllBytes(target, bytes)
+                complete db current next
+                current <- (readRepository db initial.RepositoryId).Value
+                last <- next
+
+                if ordinal % 2 = 0 then
+                    let fingerprint = Some $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
+
+                    if OperatingSystem.IsWindows() then
+                        do! LibrarySynchronization.classifyWatchObservations configuration [| target |] Threading.CancellationToken.None
+
+                        Assert.That(
+                            (readOperations db initial.RepositoryId
+                             |> Array.find (fun operation -> operation.OperationId = next.OperationId))
+                                .EchoPending,
+                            Is.False
+                        )
+                    else
+                        Assert.That(consumeEcho db initial.RepositoryId next.TargetPath fingerprint, Is.True)
+
+                    pruneClassified db initial.RepositoryId 128
+
+            let retained = readOperations db initial.RepositoryId
+
+            Assert.That(
+                retained
+                |> Array.filter (fun operation -> operation.Terminal)
+                |> Array.length,
+                Is.LessThanOrEqualTo(131)
+            )
+
+            Assert.That(
+                retained
+                |> Array.find (fun operation -> operation.OperationId = dependent.OperationId),
+                Is.EqualTo(dependent)
+            )
+
+            Assert.That(
+                retained
+                |> Array.exists (fun operation ->
+                    operation.OperationId = first.OperationId
+                    && operation.Terminal),
+                Is.True
+            )
+
+            Assert.That(
+                retained
+                |> Array.exists (fun operation ->
+                    operation.OperationId = last.OperationId
+                    && operation.Terminal),
+                Is.True
+            )
+
+            Assert.That(
+                retained
+                |> Array.filter (fun operation -> operation.Terminal && operation.EchoPending)
+                |> Array.map (fun operation -> operation.OperationId),
+                Is.EqualTo<Guid>([| otherId |])
+            )
+
+            if OperatingSystem.IsWindows() then
+                let laterBytes = [| 89uy |]
+                File.WriteAllBytes(target, laterBytes)
+                Assert.That(consumeEcho db initial.RepositoryId last.TargetPath (LibraryFilesystem.fingerprint target), Is.False)
+                Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+                Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+
+                let captured =
+                    readOperations db initial.RepositoryId
+                    |> Array.find (fun operation ->
+                        not operation.Terminal
+                        && operation.OperationId <> dependent.OperationId)
+
+                Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte>(laterBytes))
+                Assert.That(captured.MaterializedBase, Is.EqualTo(Some last.Accepted.Value.Item))
+                Assert.That(captured.RequestJson.IsNone, Is.True)
+
+                Assert.That(
+                    readOperations db initial.RepositoryId
+                    |> Array.find (fun operation -> operation.OperationId = dependent.OperationId),
+                    Is.EqualTo(dependent)
+                )
+        }
+
+    /// Retires echoes only with committed item progress and carries matching observable evidence through a no-rewrite completion.
+    [<Test>]
+    let ``echo retirement rolls back with completion and preserves an observable no rewrite result`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, first = prepared ()
+            let first = LibraryOperation.setEcho true first
+            enable db initial
+            insertOperation db initial.RepositoryId first
+            complete db initial first
+            let current = (readRepository db initial.RepositoryId).Value
+            let id = Guid.NewGuid()
+            let change = { first.Accepted.Value with OperationId = id; Item = { first.Accepted.Value.Item with LastChangeCursor = "not-sortable-next" } }
+
+            let next = { incoming current.AppliedCursor first.SourcePath first.TargetPath None EchoState.Clear change with CreatedAtTicks = -1L }
+
+            insertOperation db initial.RepositoryId next
+            use connection = openConnection db
+            use command = connection.CreateCommand()
+
+            command.CommandText <-
+                "CREATE TRIGGER fail_echo_cursor BEFORE UPDATE OF applied_cursor ON library_repository_state BEGIN SELECT RAISE(ABORT, 'echo rollback'); END;"
+
+            command.ExecuteNonQuery() |> ignore
+            throws<SqliteException> (fun () -> complete db current next)
+
+            Assert.That(
+                (readOperations db initial.RepositoryId
+                 |> Array.find (fun operation -> operation.OperationId = first.OperationId))
+                    .EchoPending,
+                Is.True
+            )
+
+            Assert.That(
+                (readOperations db initial.RepositoryId
+                 |> Array.find (fun operation -> operation.OperationId = id))
+                    .Terminal,
+                Is.False
+            )
+
+            Assert.That(readRepository db initial.RepositoryId, Is.EqualTo(Some current))
+            command.CommandText <- "DROP TRIGGER fail_echo_cursor;"
+            command.ExecuteNonQuery() |> ignore
+            complete db current next
+
+            let terminal =
+                readOperations db initial.RepositoryId
+                |> Array.find (fun operation -> operation.OperationId = id)
+
+            Assert.That(terminal.EchoPending, Is.True)
+
+            Assert.That(
+                (readOperations db initial.RepositoryId
+                 |> Array.find (fun operation -> operation.OperationId = first.OperationId))
+                    .EchoPending,
+                Is.False
+            )
+
+            pruneClassified db initial.RepositoryId 0
+            Assert.That((readOperations db initial.RepositoryId).Length, Is.EqualTo(1))
+            let descriptor = change.Item.Content.Value
+
+            Assert.That(
+                consumeEcho db initial.RepositoryId next.TargetPath (Some $"{descriptor.Blake3Hash}:{descriptor.Sha256Hash}:{descriptor.Size}"),
+                Is.True
+            )
+
+            Assert.That(
+                consumeEcho db initial.RepositoryId next.TargetPath (Some $"{descriptor.Blake3Hash}:{descriptor.Sha256Hash}:{descriptor.Size}"),
+                Is.False
+            )
+        }
+
+    /// Retires obsolete directory and descendant placements while preserving an unrelated observable publication.
+    [<Test>]
+    let ``completed directory placement retires old subtree echoes without losing another path`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, template = prepared ()
+            enable db initial
+
+            let folder =
+                { template.Accepted.Value.Item with
+                    ItemKind = ItemKind.Directory
+                    Namespace = Some { template.Accepted.Value.Item.Namespace.Value with Name = "old" }
+                    Content = None
+                    ContentRevision = None
+                }
+
+            let directory =
+                incoming
+                    initial.AppliedCursor
+                    "Library/old"
+                    "Library/old"
+                    None
+                    EchoState.Pending
+                    { template.Accepted.Value with ChangeKind = ChangeKind.CreateDirectory; Item = folder }
+
+            insertOperation db initial.RepositoryId directory
+            complete db initial directory
+            let mutable current = (readRepository db initial.RepositoryId).Value
+            let childId = Guid.NewGuid()
+
+            let childItem =
+                { template.Accepted.Value.Item with
+                    ItemId = Guid.NewGuid()
+                    Namespace =
+                        Some { template.Accepted.Value.Item.Namespace.Value with Parent = { Kind = "item"; LibraryPath = None; ItemId = Some folder.ItemId } }
+                    LastChangeCursor = "child-cursor"
+                }
+
+            let child =
+                incoming
+                    current.AppliedCursor
+                    "Library/old/item.bin"
+                    "Library/old/item.bin"
+                    None
+                    EchoState.Pending
+                    { template.Accepted.Value with OperationId = childId; Item = childItem }
+
+            insertOperation db initial.RepositoryId child
+            complete db current child
+            current <- (readRepository db initial.RepositoryId).Value
+            let unrelatedId = Guid.NewGuid()
+
+            let unrelatedItem =
+                { template.Accepted.Value.Item with
+                    ItemId = Guid.NewGuid()
+                    Namespace = Some { template.Accepted.Value.Item.Namespace.Value with Name = "unrelated.bin" }
+                    LastChangeCursor = "unrelated-cursor"
+                }
+
+            let unrelated =
+                incoming
+                    current.AppliedCursor
+                    "Library/unrelated.bin"
+                    "Library/unrelated.bin"
+                    None
+                    EchoState.Pending
+                    { template.Accepted.Value with OperationId = unrelatedId; Item = unrelatedItem }
+
+            insertOperation db initial.RepositoryId unrelated
+            complete db current unrelated
+            current <- (readRepository db initial.RepositoryId).Value
+            let moveId = Guid.NewGuid()
+
+            let moved =
+                { folder with
+                    Namespace = Some { folder.Namespace.Value with Name = "new"; NamespaceVersion = Guid.NewGuid() }
+                    LastChangeCursor = "moved-cursor"
+                }
+
+            let move =
+                incoming
+                    current.AppliedCursor
+                    "Library/old"
+                    "Library/new"
+                    (Some folder)
+                    EchoState.Pending
+                    { directory.Accepted.Value with OperationId = moveId; ChangeKind = ChangeKind.Rename; Item = moved }
+
+            insertOperation db initial.RepositoryId move
+            complete db current move
+            pruneClassified db initial.RepositoryId 0
+            let remaining = readOperations db initial.RepositoryId
+            Assert.That(remaining.Length, Is.EqualTo(2))
+
+            Assert.That(
+                remaining
+                |> Array.exists (fun operation ->
+                    operation.OperationId = unrelatedId
+                    && operation.EchoPending),
+                Is.True
+            )
+
+            Assert.That(
+                remaining
+                |> Array.exists (fun operation ->
+                    operation.OperationId = moveId
+                    && operation.EchoPending),
+                Is.True
+            )
+
+            Assert.That(
+                (readItems db initial.RepositoryId
+                 |> Array.find (fun item -> item.ItemId = childItem.ItemId))
+                    .Namespace,
+                Is.EqualTo(childItem.Namespace)
+            )
+
+            Assert.That(consumeEcho db initial.RepositoryId "Library/new" (Some "directory"), Is.True)
+            Assert.That(consumeEcho db initial.RepositoryId "Library/old" None, Is.False)
+        }
+
+    /// Proves Library and Branch-style work share the same root exclusion without a Library WDU completion.
+    [<Test>]
+    let ``Library shares the existing working root lease`` () =
+        task {
+            let root, _ = location ()
+
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create (Guid.NewGuid()) root
+                |> Result.defaultWith invalidOp
+
+            use! library = WorkingDirectoryUpdateCoordination.Lease.acquire scope System.Threading.CancellationToken.None
+            use cancellation = new System.Threading.CancellationTokenSource(TimeSpan.FromMilliseconds(80.0))
+            let branch = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellation.Token
+
+            try
+                use! unexpected = branch
+                Assert.Fail("Branch entered the Library publication exclusion.")
+            with
+            | :? OperationCanceledException -> ()
+
+            (library :> IDisposable).Dispose()
+            use! restarted = WorkingDirectoryUpdateCoordination.Lease.acquire scope System.Threading.CancellationToken.None
+            Assert.That(restarted, Is.Not.Null)
+        }
+
+    /// Keeps the shared payload-free kind explicit while leaving existing Library wire strings unchanged.
+    [<TestCase("file"); TestCase("directory")>]
+    let ``shared item kind adapters preserve Library wire values`` wire =
+        let kind = LibraryOperation.kindFromWire wire
+        Assert.That(LibraryOperation.kindToWire kind, Is.EqualTo(wire))
+        Assert.That((kind = Grace.Types.Common.ItemKind.File), Is.EqualTo((wire = "file")))
+        throws<InvalidOperationException> (fun () -> LibraryOperation.kindFromWire "unknown" |> ignore)
+
+    /// Rejects changing operation families or advancing without genuine acceptance, and keeps receipt replay idempotent.
+    [<Test>]
+    let ``typed operation transitions preserve intent checkpoint and retained receipt`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, accepted = prepared ()
+            enable db state
+            insertOperation db state.RepositoryId accepted
+            let checkpoint = LibraryOperation.checkpoint accepted |> Option.get
+
+            let changed =
+                { accepted with Work = OperationWork.Incoming(accepted.Accepted.Value, accepted.SourcePath, None, ApplicationProgress.Prepared checkpoint) }
+
+            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId accepted changed)
+
+            let drifted =
+                match accepted.Work with
+                | OperationWork.SavedFile (intent, SavedFileProgress.Accepted (request, receipt, _)) ->
+                    { accepted with
+                        Work =
+                            OperationWork.SavedFile(
+                                intent,
+                                SavedFileProgress.Accepted(request, receipt, ApplicationProgress.Prepared { checkpoint with ExpectedCursor = "changed" })
+                            )
+                    }
+                | _ -> invalidOp "Expected an accepted saved file."
+
+            throws<InvalidOperationException> (fun () -> updateOperation db state.RepositoryId accepted drifted)
+            Assert.That(LibraryOperation.receive accepted.Receipt.Value accepted, Is.EqualTo(accepted))
+
+            throws<InvalidOperationException> (fun () ->
+                LibraryOperation.receive { accepted.Receipt.Value with Outcome = "rejected" } accepted
+                |> ignore)
+
+            throws<InvalidOperationException> (fun () ->
+                LibraryOperation.freezeRequest "replacement" accepted
+                |> ignore)
+
+            Assert.That(readOperations db state.RepositoryId, Is.EqualTo<PendingOperation>([| accepted |]))
+        }
+
+    /// Serializes only envelope and typed work, with one accepted change and derived SQLite indexes on insert.
+    [<Test>]
+    let ``typed operations serialize one source and derive terminal indexes on insertion`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, accepted = prepared ()
+            enable db state
+
+            let terminal =
+                accepted
+                |> LibraryOperation.setEcho true
+                |> LibraryOperation.complete
+
+            let intent =
+                match accepted.Work with
+                | OperationWork.SavedFile (intent, _) -> intent
+                | _ -> invalidOp "Expected a saved file."
+
+            let captured = { accepted with Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+
+            let uploaded =
+                captured
+                |> LibraryOperation.freezeRequest "frozen"
+                |> LibraryOperation.uploaded
+
+            let rejection =
+                {
+                    OperationId = uploaded.OperationId
+                    RequestHash = "hash"
+                    Outcome = OutcomeKind.Rejected
+                    Change = None
+                    ReasonCode = Some RejectionReason.PreparedContentExpired
+                    CurrentLibraryCatalog = None
+                }
+
+            let rejected = LibraryOperation.receive rejection uploaded
+
+            for operation in
+                [
+                    captured
+                    uploaded
+                    rejected
+                    accepted
+                    terminal
+                ] do
+                let json = serialize operation
+                use document = System.Text.Json.JsonDocument.Parse json
+
+                Assert.That(
+                    document.RootElement.EnumerateObject()
+                    |> Seq.map (fun property -> property.Name)
+                    |> Seq.toArray,
+                    Is.EquivalentTo(
+                        [|
+                            "OperationId"
+                            "CreatedAtTicks"
+                            "Work"
+                        |]
+                    )
+                )
+
+                Assert.That(deserialize<PendingOperation> json, Is.EqualTo(operation))
+                Assert.That(json, Does.Not.Contain("SourceBytes"))
+
+                if operation.Accepted.IsSome then
+                    Assert.That(
+                        System
+                            .Text
+                            .RegularExpressions
+                            .Regex
+                            .Matches(
+                                json,
+                                "\"AcceptedAt\""
+                            )
+                            .Count,
+                        Is.EqualTo(1)
+                    )
+
+            Assert.That(rejected.Terminal, Is.False)
+            Assert.That(rejected.SourceObject, Is.EqualTo(captured.SourceObject))
+            insertOperation db state.RepositoryId terminal
+            Assert.That(readOperations db state.RepositoryId, Is.EqualTo<PendingOperation>([| terminal |]))
+            use connection = openConnection db
+            use command = connection.CreateCommand()
+            command.CommandText <- "SELECT direction || ':' || terminal || ':' || echo_pending FROM library_operations;"
+            Assert.That(command.ExecuteScalar(), Is.EqualTo("local:1:1"))
+            command.CommandText <- "UPDATE library_operations SET echo_pending=0;"
+            command.ExecuteNonQuery() |> ignore
+            throws<InvalidOperationException> (fun () -> readOperations db state.RepositoryId |> ignore)
+        }
+
+    /// Restarts capture from SQLite alone after the insert committed, then keeps a later save distinct.
+    [<Test>]
+    let ``saved object capture restart finds committed operation without caller identity`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            configuration.ObjectDirectory <- Path.Combine(configuration.RootDirectory, "configured-object-store")
+            let source = Path.Combine(configuration.RootDirectory, "Library/item.bin")
+            File.WriteAllBytes(source, Array.init 196609 (fun index -> byte (index % 251)))
+
+            throws<OperationCanceledException> (fun () ->
+                LibrarySynchronization.captureSavedWith (fun _ -> raise (OperationCanceledException())) configuration
+                |> ignore)
+
+            let pending =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+
+            Assert.That(pending.Length, Is.EqualTo(1))
+            let saved = pending[0].SourceObject.Value
+            let locator = LibraryFilesystem.objectPath configuration saved
+            let lastWrite = File.GetLastWriteTimeUtc locator
+            Assert.That(locator.StartsWith(configuration.ObjectDirectory, StringComparison.OrdinalIgnoreCase), Is.True)
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+
+            Assert.That(
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal),
+                Is.EqualTo<PendingOperation>(pending)
+            )
+
+            Assert.That(File.GetLastWriteTimeUtc locator, Is.EqualTo(lastWrite))
+            File.WriteAllText(source, "a distinct later save")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let later =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+
+            Assert.That(later.Length, Is.EqualTo(2))
+            Assert.That(later[0], Is.EqualTo(pending[0]))
+            Assert.That(later[1].SourceObject, Is.Not.EqualTo(later[0].SourceObject))
+            Assert.That((FileInfo(locator)).Length, Is.EqualTo(196609L))
+            Assert.That((serialize later[0]).Length, Is.LessThan(10000))
+        }
+
+    /// Reuses a published object after interruption and keeps its locator independent of a renamed working file.
+    [<Test>]
+    let ``object publication interruption reuses complete content without rewriting shared object`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let relative = "Library/item.bin"
+            let source = Path.Combine(configuration.RootDirectory, relative)
+            let identity = LibraryFilesystem.stableIdentity source
+
+            throws<OperationCanceledException> (fun () ->
+                LibraryFilesystem.captureObjectWith (fun _ -> raise (OperationCanceledException())) configuration relative identity
+                |> ignore)
+
+            let reference = LibraryFilesystem.captureObject configuration relative identity
+            let locator = LibraryFilesystem.objectPath configuration reference
+            let timestamp = File.GetLastWriteTimeUtc locator
+            Assert.That(LibraryFilesystem.captureObject configuration relative identity, Is.EqualTo(reference))
+            Assert.That(File.GetLastWriteTimeUtc locator, Is.EqualTo(timestamp))
+            File.Move(source, Path.Combine(configuration.RootDirectory, "Library/renamed.bin"))
+            use verified = LibraryFilesystem.openObject configuration reference
+            Assert.That(verified.Length, Is.EqualTo(identity.Size))
+            throws<IOException> (fun () -> File.WriteAllText(locator, "must not replace leased content"))
+            pruneClassified configuration.GraceStatusFile before.RepositoryId 0
+            Assert.That(File.Exists(locator), Is.True)
+            Assert.That(Directory.GetFiles(configuration.ObjectDirectory, "library-capture-*.tmp"), Is.Empty)
+        }
+
+    /// Never repairs a committed content reference from newer working bytes, including a partial existing object.
+    [<TestCase("missing"); TestCase("corrupt")>]
+    let ``missing or corrupt saved object cannot recapture changed working bytes`` failure =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let source = Path.Combine(configuration.RootDirectory, "Library/item.bin")
+            File.WriteAllText(source, "frozen saved content")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let pending =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.find (fun operation -> not operation.Terminal)
+
+            let locator = LibraryFilesystem.objectPath configuration pending.SourceObject.Value
+
+            if failure = "missing" then
+                File.Delete(locator)
+            else
+                File.WriteAllText(locator, "partial")
+
+            File.WriteAllText(source, "new working content")
+            Assert.That(Action(fun () -> use stream = LibraryFilesystem.openObject configuration pending.SourceObject.Value in ()), Throws.Exception)
+
+            Assert.That(
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.find (fun operation -> not operation.Terminal),
+                Is.EqualTo(pending)
+            )
+
+            Assert.That(File.ReadAllText(source), Is.EqualTo("new working content"))
+
+            if failure = "corrupt" then
+                File.WriteAllText(source, "frozen saved content")
+
+                throws<InvalidOperationException> (fun () ->
+                    LibraryFilesystem.captureObject configuration "Library/item.bin" pending.SourceObject.Value.Content
+                    |> ignore)
+
+                Assert.That(File.ReadAllText(locator), Is.EqualTo("partial"))
+        }
+
+    /// Detects a stable-read interleaving and refuses to publish over bytes changed after preparation.
+    [<Test>]
+    let ``Windows source and publication guards preserve changed bytes`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let target = Path.Combine(root, "item.bin")
+        let staged = Path.Combine(root, "staged.tmp")
+        File.WriteAllBytes(target, [| 1uy |])
+
+        throws<InvalidOperationException> (fun () ->
+            LibraryFilesystem.stableReadWith (fun () -> File.WriteAllBytes(target, [| 2uy |])) target
+            |> ignore)
+        |> ignore
+
+        let expected = LibraryFilesystem.fingerprint target
+
+        throws<InvalidOperationException> (fun () ->
+            LibraryFilesystem.publishAtomic (fun () -> File.WriteAllBytes(target, [| 3uy |])) (Guid.NewGuid()) staged target expected [| 4uy |])
+        |> ignore
+
+        Assert.That(File.ReadAllBytes(target)[0], Is.EqualTo(3uy))
+        Assert.That(File.Exists(staged), Is.False)
+
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) [| 0uy; 255uy |]
+
+        Assert.That(
+            File
+                .ReadAllBytes(target)
+                .AsSpan()
+                .SequenceEqual([| 0uy; 255uy |]),
+            Is.True
+        )
+
+    /// Runs an action with an editor's save landing just after sync's last check of a path and just before sync displaces
+    /// it, the window #1122 closes, then restores the seam.
+    let private withSaveBeforeDisplace (text: string) action =
+        let previous = LibraryFilesystem.beforeDisplace
+        LibraryFilesystem.beforeDisplace <- fun path -> File.WriteAllText(path, text)
+
+        try
+            action ()
+        finally
+            LibraryFilesystem.beforeDisplace <- previous
+
+    /// Allocates an empty Library folder and the staging path sync publishes from.
+    let private libraryFolder () =
+        let root, _ = location ()
+        let folder = Path.Combine(root, "Library")
+        Directory.CreateDirectory(folder) |> ignore
+        folder, Path.Combine(root, "staged.tmp")
+
+    /// Lists the file names in a folder, sorted, so a test can say exactly what's left in it.
+    let private namesIn folder =
+        Directory.GetFiles(folder)
+        |> Array.map Path.GetFileName
+        |> Array.sort
+
+    /// #1122: a file that appears where an incoming create expected nothing, after sync's last check, stops the
+    /// publication and keeps the file.
+    [<Test>]
+    let ``an incoming create doesn't overwrite a file that appeared after the last check`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let target = Path.Combine(folder, "plan.txt")
+
+        withSaveBeforeDisplace "saved by an editor" (fun () ->
+            throws<InvalidOperationException> (fun () -> LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target None "incoming"B))
+
+        Assert.That(File.ReadAllText(target), Is.EqualTo("saved by an editor"))
+        Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
+        Assert.That(File.Exists(staged), Is.False)
+
+    /// #1122: when an editor saves a file just after sync's last check and before sync replaces it, the incoming bytes
+    /// take the path and the save is kept next to it under the conflict-copy name.
+    [<Test>]
+    let ``an incoming replace keeps a save that landed after the last check as a conflict copy`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let target = Path.Combine(folder, "plan.txt")
+        File.WriteAllText(target, "materialized")
+        let operationId = Guid.NewGuid()
+        let copy = Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0
+
+        withSaveBeforeDisplace "saved by an editor" (fun () ->
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B)
+
+        Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
+        Assert.That(File.ReadAllText(Path.Combine(folder, copy)), Is.EqualTo("saved by an editor"))
+        Assert.That(namesIn folder, Is.EquivalentTo([| "plan.txt"; copy |]))
+        Assert.That(File.Exists(staged), Is.False)
+
+    /// #1122: a replace whose displaced file is exactly what sync expected leaves nothing behind, and one whose displaced
+    /// file an editor still has open keeps it, because the editor could still write to it.
+    [<Test>]
+    let ``an incoming replace leaves nothing behind unless an editor still has the old file open`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let target = Path.Combine(folder, "plan.txt")
+        File.WriteAllText(target, "materialized")
+
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "first"B
+        Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
+
+        let operationId = Guid.NewGuid()
+        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0)
+        let expected = LibraryFilesystem.fingerprint target
+
+        // The editor opens the file after sync's last check; sync's check itself can't read a file open for writing.
+        let editor = ref None
+        let previous = LibraryFilesystem.beforeDisplace
+
+        LibraryFilesystem.beforeDisplace <-
+            fun path -> editor.Value <- Some(new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite ||| FileShare.Delete))
+
+        try
+            LibraryFilesystem.publishAtomic ignore operationId staged target expected "second"B
+        finally
+            LibraryFilesystem.beforeDisplace <- previous
+
+            editor.Value
+            |> Option.iter (fun stream -> stream.Dispose())
+
+        Assert.That(File.ReadAllText(target), Is.EqualTo("second"))
+        Assert.That(File.ReadAllText(copy), Is.EqualTo("first"))
+
+    /// #1122: when an editor saves a file just after sync's last check and before sync deletes it, for an incoming
+    /// delete or a rename's old path, the save goes back to its path instead of being deleted. Without a save, the file
+    /// is deleted and nothing is left behind.
+    [<Test>]
+    let ``removing a Library file puts back a save that landed after the last check`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, _ = libraryFolder ()
+        let target = Path.Combine(folder, "plan.txt")
+        File.WriteAllText(target, "materialized")
+        let materialized = LibraryFilesystem.fingerprint target
+
+        let kept = withSaveBeforeDisplace "saved by an editor" (fun () -> LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized)
+
+        Assert.That(kept, Is.True)
+        Assert.That(File.ReadAllText(target), Is.EqualTo("saved by an editor"))
+        Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
+
+        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target), Is.False)
+        Assert.That(namesIn folder, Is.Empty)
+
+    /// #1122 review: while sync checks a file it displaced, another program can't rename that file and put a different
+    /// one at its name for sync to delete. The file sync deletes is the file it hashed.
+    [<Test>]
+    let ``the file sync deletes after its check is the file it checked`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let target = Path.Combine(folder, "plan.txt")
+        File.WriteAllText(target, "materialized")
+        let operationId = Guid.NewGuid()
+        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0)
+        let renamed = Path.Combine(folder, "renamed by another program.txt")
+        let previous = LibraryFilesystem.afterDiscardCheck
+
+        // Another program renames the checked file away and saves a new file under its name.
+        LibraryFilesystem.afterDiscardCheck <-
+            fun path ->
+                try
+                    File.Move(path, renamed, false)
+                    File.WriteAllText(path, "saved by another program")
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> ()
+
+        try
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B
+        finally
+            LibraryFilesystem.afterDiscardCheck <- previous
+
+        Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
+        Assert.That(File.Exists(copy) || not (File.Exists(renamed)), Is.True, "Sync deleted a file it never checked.")
+        Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
+
+    /// #1123 review: sync checks and deletes a displaced file through Win32 directly, so a path over 260 characters must
+    /// work even when Windows long paths are off. A clean replace and a clean removal leave nothing behind there too.
+    [<Test>]
+    let ``a displaced file deep in a Library is checked and removed like any other`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let deep = Path.Combine(folder, String('d', 120), String('e', 120))
+        Directory.CreateDirectory(deep) |> ignore
+        let target = Path.Combine(deep, "plan.txt")
+        Assert.That(target.Length, Is.GreaterThan(260))
+        File.WriteAllText(target, "materialized")
+
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "incoming"B
+
+        Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
+        Assert.That(namesIn deep, Is.EqualTo([| "plan.txt" |]))
+        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target), Is.False)
+        Assert.That(namesIn deep, Is.Empty)
+
+    /// #1123 review: a file swapped for a reparse point just before sync removes it is kept and put back, even when its
+    /// bytes are exactly what sync expected, because sync doesn't follow or remove links anywhere in a Library.
+    [<Test>]
+    let ``removing a Library file keeps it when it became a reparse point after the last check`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, _ = libraryFolder ()
+        let target = Path.Combine(folder, "plan.txt")
+        File.WriteAllText(target, "materialized")
+        let materialized = LibraryFilesystem.fingerprint target
+        let previous = LibraryFilesystem.beforeDisplace
+        LibraryFilesystem.beforeDisplace <- ReparseFixture.tag
+
+        let kept =
+            try
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized
+            finally
+                LibraryFilesystem.beforeDisplace <- previous
+
+        Assert.That(kept, Is.True)
+        Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
+
+        Assert.That(
+            File
+                .GetAttributes(target)
+                .HasFlag(FileAttributes.ReparsePoint),
+            Is.True
+        )
+
+    /// #1123 review: a Library file swapped for a symbolic link just before sync removes it can't lead sync to delete
+    /// the file the link points to, outside the Library. Creating a file link needs Developer Mode or an elevated
+    /// account, so this test is ignored without one.
+    [<Test>]
+    let ``removing a Library file never deletes the file a link put in its place points to`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, _ = libraryFolder ()
+        let outside = Path.Combine(Path.GetDirectoryName(folder), "outside.txt")
+        File.WriteAllText(outside, "materialized")
+        let probe = Path.Combine(Path.GetDirectoryName(folder), "probe.txt")
+
+        try
+            File.CreateSymbolicLink(probe, outside) |> ignore
+            File.Delete(probe)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> Assert.Ignore("Creating a file symbolic link needs Developer Mode or elevation.")
+
+        let target = Path.Combine(folder, "plan.txt")
+        File.WriteAllText(target, "materialized")
+        let materialized = LibraryFilesystem.fingerprint target
+        let previous = LibraryFilesystem.beforeDisplace
+
+        // Someone moves the file out of the Library and leaves a link to it, after sync's last check.
+        LibraryFilesystem.beforeDisplace <-
+            fun path ->
+                File.Delete(path)
+                File.CreateSymbolicLink(path, outside) |> ignore
+
+        let kept =
+            try
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized
+            finally
+                LibraryFilesystem.beforeDisplace <- previous
+
+        Assert.That(File.ReadAllText(outside), Is.EqualTo("materialized"), "Sync deleted the file a link pointed to.")
+        Assert.That(kept, Is.True)
+        Assert.That(File.ResolveLinkTarget(target, false), Is.Not.Null)
+
+        // The same swap before an incoming replace: sync may keep the link as a conflict copy or stop, but the file it
+        // points to stays untouched.
+        File.Delete(target)
+        File.WriteAllText(target, "materialized")
+        let staged = Path.Combine(Path.GetDirectoryName(folder), "staged.tmp")
+
+        LibraryFilesystem.beforeDisplace <-
+            fun path ->
+                File.Delete(path)
+                File.CreateSymbolicLink(path, outside) |> ignore
+
+        try
+            try
+                LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target materialized "incoming"B
+            with
+            | :? InvalidOperationException
+            | :? IOException -> ()
+        finally
+            LibraryFilesystem.beforeDisplace <- previous
+
+        Assert.That(File.ReadAllText(outside), Is.EqualTo("materialized"), "Sync changed or deleted the file a link pointed to.")
+
+    /// #1123 review: the extended-length form of each Windows path form sync can meet.
+    [<TestCase(@"C:\repo\Library\plan.txt", @"\\?\C:\repo\Library\plan.txt")>]
+    [<TestCase(@"C:\repo\Library\..\Library\plan.txt", @"\\?\C:\repo\Library\plan.txt")>]
+    [<TestCase(@"\\server\share\Library\plan.txt", @"\\?\UNC\server\share\Library\plan.txt")>]
+    [<TestCase(@"\\.\C:\repo\Library\plan.txt", @"\\?\C:\repo\Library\plan.txt")>]
+    [<TestCase(@"\\?\C:\repo\Library\plan.txt", @"\\?\C:\repo\Library\plan.txt")>]
+    let ``a displaced file is opened by the extended-length form of its path`` (path: string) (expected: string) =
+        if not (OperatingSystem.IsWindows()) then Assert.Ignore("Windows path forms.")
+
+        Assert.That(LibraryWin32.extendedPath path, Is.EqualTo(expected))
+
+    /// Returns a catalog that adds the named Libraries to the one this copy selected.
+    let private adding (current: RepositoryState) (libraries: string array) =
+        { current.Catalog with
+            Version = Guid.NewGuid()
+            Libraries =
+                Array.append current.Catalog.Libraries libraries
+                |> Array.sort
+            PreviousVersion = Some current.Catalog.Version
+        }
+
+    /// Runs the catalog switch against a fixed server catalog.
+    let private adopt afterSwitch configuration (latest: LibraryCatalogDto) =
+        LibrarySynchronization.adoptCatalogWith afterSwitch (fun () -> System.Threading.Tasks.Task.FromResult latest) configuration
+
+    /// Requires the switch to stop with a typed failure and returns it.
+    let private stopsWith (operation: System.Threading.Tasks.Task) =
+        task {
+            let mutable failure = None
+
+            try
+                do! operation
+            with
+            | :? LibrarySynchronization.LibrarySyncFailureException as ex -> failure <- Some ex
+
+            Assert.That(failure.IsSome, Is.True, "The catalog switch must stop with a failure that status can show.")
+            return failure.Value
+        }
+
+    /// #1081: a copy switches to a catalog that added a Library, keeps every saved operation, applied cursor and item, and
+    /// creates the new folder. A crash after the switch commits but before the folder exists finishes on the next run.
+    [<Test>]
+    let ``a copy switches to an added Library and creates its folder across a crash`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db, repository = configuration.GraceStatusFile, configuration.RepositoryId
+            File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "Library", "saved.bin"), [| 7uy; 8uy |])
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            let operations = readOperations db repository
+            let items = readItems db repository
+            let latest = adding before [| "Added" |]
+            let folder = Path.Combine(configuration.RootDirectory, "Added")
+
+            let! crashed =
+                task {
+                    try
+                        do! adopt (fun () -> raise (OperationCanceledException())) configuration latest
+                        return false
+                    with
+                    | :? OperationCanceledException -> return true
+                }
+
+            Assert.That(crashed, Is.True)
+            Assert.That((readRepository db repository).Value, Is.EqualTo({ before with Catalog = latest }))
+            Assert.That(Directory.Exists(folder), Is.False)
+
+            do! adopt ignore configuration latest
+            do! adopt ignore configuration latest
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That((readRepository db repository).Value, Is.EqualTo({ before with Catalog = latest }))
+                    Assert.That(Directory.Exists(folder), Is.True)
+                    Assert.That(readOperations db repository, Is.EqualTo(box operations))
+                    Assert.That(readItems db repository, Is.EqualTo(box items)))
+            )
+        }
+
+    /// An added Library whose folder already holds the user's own files isn't adopted: status gets a next step that
+    /// names the folder, and the files are never touched or captured. Once the folder is empty, the switch goes ahead.
+    [<Test>]
+    let ``an added Library whose folder already has files waits and keeps them`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db, repository = configuration.GraceStatusFile, configuration.RepositoryId
+            let folder = Directory.CreateDirectory(Path.Combine(configuration.RootDirectory, "Added"))
+            let mine = Path.Combine(folder.FullName, "mine.txt")
+            File.WriteAllText(mine, "not a Library file")
+            let latest = adding before [| "Added" |]
+
+            let! failure = stopsWith (adopt ignore configuration latest)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(failure.Path, Is.EqualTo(Some "Added"))
+                    Assert.That(failure.NextStep, Does.Contain("Move the files out of 'Added'"))
+                    Assert.That((readRepository db repository).Value, Is.EqualTo(before))
+                    Assert.That(File.ReadAllText(mine), Is.EqualTo("not a Library file")))
+            )
+
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            File.Delete(mine)
+            do! adopt ignore configuration latest
+            Assert.That((readRepository db repository).Value.Catalog, Is.EqualTo(latest))
+        }
+
+    /// A removed or moved Library is a catalog change a copy can't follow yet: it stops with the existing next step and
+    /// keeps its state.
+    [<Test>]
+    let ``a removed Library stops the switch and keeps state`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+
+            let moved = { before.Catalog with Version = Guid.NewGuid(); Libraries = [| "Elsewhere" |] }
+
+            let! failure = stopsWith (adopt ignore configuration moved)
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.catalogChangedNextStep))
+
+            Assert.That(
+                (readRepository configuration.GraceStatusFile configuration.RepositoryId)
+                    .Value,
+                Is.EqualTo(before)
+            )
+        }
+
+    /// A missing Library folder that still holds synced files isn't recreated empty, because the next pass would then
+    /// delete those files on every copy. A missing folder with nothing synced in it is recreated.
+    [<Test>]
+    let ``a missing Library folder is recreated only when nothing synced was in it`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let latest = adding before [| "Added" |]
+            do! adopt ignore configuration latest
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let added = Path.Combine(configuration.RootDirectory, "Added")
+            Directory.Delete(added)
+            do! adopt ignore configuration latest
+            Assert.That(Directory.Exists(added), Is.True)
+
+            Directory.Delete(library, true)
+            let! failure = stopsWith (adopt ignore configuration latest)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(failure.Path, Is.EqualTo(Some "Library"))
+                    Assert.That(failure.NextStep, Does.Contain("Restore 'Library'"))
+                    Assert.That(Directory.Exists(library), Is.False))
+            )
+        }
+
+    /// An incoming change prepared before the copy switched catalogs still completes afterward: completion checks that
+    /// the selected catalog owns the target path, not that the catalog version is unchanged.
+    [<Test>]
+    let ``a change prepared before a catalog switch completes after it`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, pending = prepared ()
+            enable db state
+            insertOperation db state.RepositoryId pending
+            selectCatalogWith ignore db state (adding state [| "Added" |])
+            let switched = (readRepository db state.RepositoryId).Value
+            complete db switched pending
+
+            Assert.That(
+                readOperations db state.RepositoryId
+                |> Array.forall (fun operation -> operation.Terminal),
+                Is.True
+            )
+        }
+
+    /// The composed (NFC) and decomposed spellings of the same accented name, built from code points so a formatter or an
+    /// editor that normalizes text can't make them equal.
+    let private composedCafe, decomposedCafe = "caf" + string (char 0x00E9), "cafe" + string (char 0x0301)
+
+    /// Lists every entry name under a copy's Library folder, as written on disk.
+    let private libraryNames (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) =
+        Directory.GetFileSystemEntries(Path.Combine(configuration.RootDirectory, "Library"), "*", SearchOption.AllDirectories)
+        |> Array.map (fun path ->
+            Path
+                .GetRelativePath(configuration.RootDirectory, path)
+                .Replace('\\', '/'))
+        |> Array.sort
+
+    /// Creates an empty folder outside any working copy, for a junction to point at.
+    let private outsideFolder () =
+        let outside = Path.Combine(Path.GetTempPath(), $"grace-library-outside-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(outside) |> ignore
+        outside
+
+    /// Makes `link` a junction to `target`. mklink needs no special privilege for a junction.
+    let private junction (link: string) (target: string) =
+        use made = Diagnostics.Process.Start(Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"", UseShellExecute = false))
+        made.WaitForExit()
+
+        Assert.That(
+            File
+                .GetAttributes(link)
+                .HasFlag(FileAttributes.ReparsePoint),
+            Is.True
+        )
+
+    /// Removes a junction without following it, then the folder it pointed at. A link that never became a junction is
+    /// left alone, so a test that failed before making it reports its own failure.
+    let private removeJunction (link: string) (target: string) =
+        try
+            if
+                Directory.Exists(link)
+                && File
+                    .GetAttributes(link)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                Directory.Delete(link)
+        finally
+            if Directory.Exists(target) then Directory.Delete(target, true)
+
+    /// #1133: a crash after Grace gives a decomposed name its composed spelling, but before capture records anything,
+    /// leaves a name the next capture reads like any other. Nothing durable ever names the decomposed spelling.
+    [<Test>]
+    let ``a decomposed name is captured under its composed spelling after a crash between rename and capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            Assert.That(String.Equals(composedCafe, decomposedCafe, StringComparison.Ordinal), Is.False)
+            let! configuration, before, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+
+            Directory.CreateDirectory(Path.Combine(library, decomposedCafe))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(library, decomposedCafe + ".txt"), "saved with a decomposed name")
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+
+            throws<OperationCanceledException> (fun () -> LibrarySynchronization.composeNamesWith (fun _ -> raise (OperationCanceledException())) configuration)
+
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            Assert.That(
+                libraryNames configuration,
+                Is.EqualTo<string array>(
+                    Array.sort [| "Library/item.bin"
+                                  $"Library/{composedCafe}"
+                                  $"Library/{composedCafe}.txt" |]
+                )
+            )
+
+            let captured =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+                |> Array.map (fun operation -> operation.SourcePath, operation.Placement.Name)
+                |> Array.sort
+
+            Assert.That(
+                captured,
+                Is.EqualTo<(string * string) array>(
+                    Array.sort [| $"Library/{composedCafe}", composedCafe
+                                  $"Library/{composedCafe}.txt", composedCafe + ".txt" |]
+                )
+            )
+        }
+
+    /// #1133: an entry another program has open keeps its spelling, and capture stops with its path and a next step
+    /// instead of recording it under a name no other copy will show. Once it's closed, capture renames and records it.
+    [<TestCase(false); TestCase(true)>]
+    let ``a decomposed name another program has open stops capture until it is closed`` inFolder =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+
+            let entry, openPath =
+                if inFolder then
+                    let folder = Path.Combine(library, decomposedCafe)
+                    Directory.CreateDirectory(folder) |> ignore
+                    decomposedCafe, Path.Combine(folder, "cover.txt")
+                else
+                    decomposedCafe + ".txt", Path.Combine(library, decomposedCafe + ".txt")
+
+            File.WriteAllText(openPath, "open in an editor")
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+
+            // Editors commonly share read and write, but not delete, which a rename needs.
+            let held = new FileStream(openPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)
+
+            try
+                let failure =
+                    Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                        Action (fun () ->
+                            LibrarySynchronization.captureSaved configuration
+                            |> ignore)
+                    )
+
+                Assert.That(failure.Path, Is.EqualTo(Some $"Library/{entry}"))
+                Assert.That(failure.Message, Does.Contain("'cafe' + U+0301"))
+                Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.composeBlockedNextStep))
+                Assert.That(File.Exists(openPath), Is.True)
+                Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+            finally
+                held.Dispose()
+
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            let composedEntry = entry.Normalize(Text.NormalizationForm.FormC)
+            Assert.That(libraryNames configuration, Does.Contain($"Library/{composedEntry}"))
+
+            Assert.That(
+                libraryNames configuration
+                |> Array.exists (fun name -> name.Contains(decomposedCafe, StringComparison.Ordinal)),
+                Is.False
+            )
+        }
+
+    /// #1133: a message names each spelling so the two read differently, with every combining character written as a
+    /// code point, including one outside the Basic Multilingual Plane.
+    [<Test>]
+    let ``spellOut writes combining characters as code points`` () =
+        Assert.That(LibrarySynchronization.spellOut composedCafe, Is.EqualTo("'caf" + string (char 0x00E9) + "'"))
+        Assert.That(LibrarySynchronization.spellOut (decomposedCafe + ".txt"), Is.EqualTo("'cafe' + U+0301 + '.txt'"))
+        Assert.That(LibrarySynchronization.spellOut (string (char 0x212B) + ".txt"), Is.EqualTo("U+212B + '.txt'"))
+        Assert.That(LibrarySynchronization.spellOut ("x" + Text.Rune(0x1D165).ToString()), Is.EqualTo("'x' + U+1D165"))
+
+        Assert.That(
+            LibrarySynchronization.spellOut (
+                String(
+                    [|
+                        char 0x1112
+                        char 0x1161
+                        char 0x11AB
+                    |]
+                )
+            ),
+            Is.EqualTo("U+1112 + U+1161 + U+11AB")
+        )
+
+    /// #1133: the folder changes while Grace composes names. An entry removed after the listing is skipped, because there's
+    /// nothing left to rename. A composed name that appears after the listing stops capture as two spellings of one
+    /// name, not as a file another program has open.
+    [<TestCase(false); TestCase(true)>]
+    let ``composing names copes with entries that change after the listing`` composedAppears =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+
+            let resume =
+                "re"
+                + string (char 0x0301)
+                + "sume"
+                + string (char 0x0301)
+
+            for name in [ decomposedCafe; resume ] do
+                File.WriteAllText(Path.Combine(library, name + ".txt"), name)
+
+            // After the first rename, change whichever decomposed file is still waiting.
+            let changeTheOther (renamed: string) =
+                for name in [ decomposedCafe; resume ] do
+                    let waiting = Path.Combine(library, name + ".txt")
+
+                    if
+                        File.Exists(waiting)
+                        && not (
+                            String.Equals(
+                                Path.GetFileName(renamed),
+                                name.Normalize(Text.NormalizationForm.FormC)
+                                + ".txt",
+                                StringComparison.Ordinal
+                            )
+                        )
+                    then
+                        if composedAppears then
+                            File.WriteAllText(
+                                Path.Combine(
+                                    library,
+                                    name.Normalize(Text.NormalizationForm.FormC)
+                                    + ".txt"
+                                ),
+                                "made meanwhile"
+                            )
+                        else
+                            File.Delete(waiting)
+
+            if composedAppears then
+                let failure =
+                    Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                        Action(fun () -> LibrarySynchronization.composeNamesWith changeTheOther configuration)
+                    )
+
+                Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+                Assert.That(failure.Message, Does.Contain("two spellings of one name"))
+            else
+                LibrarySynchronization.composeNamesWith changeTheOther configuration
+                let names = libraryNames configuration
+                Assert.That(names, Has.Length.EqualTo(2), String.Join(", ", names))
+
+                Assert.That(
+                    names
+                    |> Array.forall (fun name -> name.IsNormalized(Text.NormalizationForm.FormC)),
+                    Is.True
+                )
+        }
+
+    /// #1133: a name that turns decomposed after composing runs, but before capture reads the folder, isn't recorded under
+    /// that spelling. The next capture composes it and records it once, under the composed path.
+    [<Test>]
+    let ``a save that turns decomposed after composing waits for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+
+            let composeThenSave configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllText(Path.Combine(library, decomposedCafe + ".txt"), "saved just after composing")
+
+            let deferred = LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration
+            Assert.That(deferred.Captured, Is.False)
+            // The run reads this to report catchingUp rather than current.
+            Assert.That(deferred.LeftForNextCapture, Is.True)
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+
+            let next = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+            Assert.That(next.Captured, Is.True)
+            Assert.That(next.LeftForNextCapture, Is.False)
+
+            let recorded =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+                |> Array.map (fun operation -> operation.SourcePath)
+
+            Assert.That(recorded, Is.EqualTo<string array>([| $"Library/{composedCafe}.txt" |]))
+        }
+
+    /// #1133 with #1039: an empty file stays untouched, so an empty decomposed file keeps its name and nothing is left for
+    /// the next capture. Its name still counts, so an empty file beside the other spelling stops sync. Once it holds
+    /// content, it's composed and captured like any other file.
+    [<Test>]
+    let ``an empty decomposed file keeps its name until it holds content`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+            let empty = Path.Combine(library, decomposedCafe + ".txt")
+            let composed = Path.Combine(library, composedCafe + ".txt")
+            File.WriteAllBytes(empty, [||])
+
+            let untouched = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+            Assert.That(untouched.Captured, Is.False)
+            Assert.That(untouched.LeftForNextCapture, Is.False)
+            Assert.That(libraryNames configuration, Does.Contain($"Library/{decomposedCafe}.txt"))
+            Assert.That(libraryNames configuration, Does.Not.Contain($"Library/{composedCafe}.txt"))
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+
+            File.WriteAllText(composed, "the other spelling")
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(empty), Is.True)
+            Assert.That(File.ReadAllText(composed), Is.EqualTo("the other spelling"))
+
+            File.Delete(composed)
+            File.WriteAllText(empty, "now it holds content")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            Assert.That(File.ReadAllText(composed), Is.EqualTo("now it holds content"))
+            Assert.That(libraryNames configuration, Does.Not.Contain($"Library/{decomposedCafe}.txt"))
+
+            let recorded =
+                readOperations configuration.GraceStatusFile before.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+                |> Array.map (fun operation -> operation.SourcePath)
+
+            Assert.That(recorded, Is.EqualTo<string array>([| $"Library/{composedCafe}.txt" |]))
+        }
+
+    /// #1133 with #1039: a file that becomes empty while earlier renames run keeps its name. Its size is read right
+    /// before its rename, not from the listing.
+    [<Test>]
+    let ``a file that becomes empty before its rename keeps its name`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+
+            let resume =
+                "re"
+                + string (char 0x0301)
+                + "sume"
+                + string (char 0x0301)
+
+            for name in [ decomposedCafe; resume ] do
+                File.WriteAllText(Path.Combine(library, name + ".txt"), name)
+
+            // After the first rename, empty whichever decomposed file is still waiting.
+            let emptied: string option ref = ref None
+
+            let emptyTheOther (_: string) =
+                for name in [ decomposedCafe; resume ] do
+                    let waiting = Path.Combine(library, name + ".txt")
+
+                    if emptied.Value.IsNone && File.Exists(waiting) then
+                        File.WriteAllBytes(waiting, [||])
+                        emptied.Value <- Some name
+
+            LibrarySynchronization.composeNamesWith emptyTheOther configuration
+            Assert.That(emptied.Value.IsSome, Is.True)
+            let name = emptied.Value.Value
+            let names = libraryNames configuration
+            Assert.That(names, Does.Contain($"Library/{name}.txt"), String.Join(", ", names))
+
+            Assert.That(names, Does.Not.Contain($"Library/{name.Normalize(Text.NormalizationForm.FormC)}.txt"), String.Join(", ", names))
+        }
+
+    /// #1133: an empty decomposed file that appears beside the composed spelling after composing ran is left for the next
+    /// capture, so the run doesn't report current. The next capture stops on the two spellings.
+    [<Test>]
+    let ``an empty file beside the other spelling is left for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let composed = Path.Combine(library, composedCafe + ".txt")
+            let empty = Path.Combine(library, decomposedCafe + ".txt")
+            File.WriteAllText(composed, "composed")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let composeThenEmpty configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllBytes(empty, [||])
+
+            let outcome = LibrarySynchronization.captureSavedAfter composeThenEmpty ignore configuration
+            Assert.That(outcome.Captured, Is.False)
+            Assert.That(outcome.LeftForNextCapture, Is.True)
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(empty), Is.True)
+            Assert.That(File.ReadAllText(composed), Is.EqualTo("composed"))
+        }
+
+    /// #1133: two empty files whose names both differ from their composed spelling, 'A' + U+030A and U+212B, are still two
+    /// spellings of 'Å'. When the second appears after composing ran, capture leaves it for the next capture, which stops.
+    [<Test>]
+    let ``two empty spellings that are neither composed are left for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let combining = Path.Combine(library, "A" + string (char 0x030A) + ".txt")
+            let angstrom = Path.Combine(library, string (char 0x212B) + ".txt")
+            File.WriteAllBytes(combining, [||])
+
+            let composeThenEmpty configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllBytes(angstrom, [||])
+
+            let outcome = LibrarySynchronization.captureSavedAfter composeThenEmpty ignore configuration
+            Assert.That(outcome.Captured, Is.False)
+            Assert.That(outcome.LeftForNextCapture, Is.True)
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(combining) && File.Exists(angstrom), Is.True)
+        }
+
+    /// #1164: a copy whose `Library/Archive/notes.txt` was deleted by another copy after this copy saved it. The save was
+    /// captured at `savedAt`, before the delete arrived, and the delete kept the file. `saves` are the item's pending
+    /// saves, oldest first, and the file holds the first one. With `arriving`, the copy's `Archive/other.txt` is being
+    /// renamed onto `Archive/notes.txt`, and the pull stopped after preparing that rename and before writing it.
+    let private keptSaveCopy (savedAt: string) (saves: string list) (arriving: bool) =
+        task {
+            let root, db = location ()
+            let archive = Path.Combine(root, "Library", "Archive")
+            Directory.CreateDirectory(archive) |> ignore
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- root
+            configuration.ObjectDirectory <- Path.Combine(root, ".grace", "objects")
+            configuration.GraceStatusFile <- db
+            do! initialize db
+            let initial, template = prepared ()
+            configuration.RepositoryId <- initial.RepositoryId
+            enable db initial
+            let accepted = template.Accepted.Value
+            let bytes (text: string) = Text.Encoding.UTF8.GetBytes(text)
+
+            /// Completes one incoming change, as a pull that applied it would.
+            let apply (item: LibraryItemDto) changeKind path =
+                let current = (readRepository db initial.RepositoryId).Value
+
+                let operation =
+                    incoming
+                        current.AppliedCursor
+                        path
+                        path
+                        None
+                        EchoState.Clear
+                        { accepted with OperationId = Guid.NewGuid(); ChangeKind = changeKind; Item = item }
+
+                insertOperation db initial.RepositoryId operation
+                complete db current operation
+
+            let folder =
+                { accepted.Item with
+                    ItemId = Guid.NewGuid()
+                    ItemKind = ItemKind.Directory
+                    LastChangeCursor = "folder-created"
+                    Namespace = Some { accepted.Item.Namespace.Value with Name = "Archive"; NamespaceVersion = Guid.NewGuid() }
+                    Content = None
+                    ContentRevision = None
+                }
+
+            let inFolder = { Kind = "item"; LibraryPath = None; ItemId = Some folder.ItemId }
+
+            /// A file in Archive holding exactly these bytes.
+            let file name (text: string) cursor =
+                let content = LibraryFilesystem.content (bytes text)
+
+                { accepted.Item with
+                    ItemId = Guid.NewGuid()
+                    LastChangeCursor = cursor
+                    Namespace = Some { Parent = inFolder; Name = name; NamespaceVersion = Guid.NewGuid() }
+                    Content =
+                        Some
+                            { accepted.Item.Content.Value with
+                                ContentVersionId = Guid.NewGuid()
+                                Blake3Hash = content.Blake3Hash
+                                Sha256Hash = content.Sha256Hash
+                                Size = content.Size
+                            }
+                    ContentRevision = Some cursor
+                }
+
+            let notes = file "notes.txt" "notes before the delete" "notes-created"
+            let other = file "other.txt" "the arriving file" "other-created"
+            apply folder ChangeKind.CreateDirectory "Library/Archive"
+            apply notes ChangeKind.CreateFile "Library/Archive/notes.txt"
+            apply other ChangeKind.CreateFile "Library/Archive/other.txt"
+
+            let deleted =
+                { notes with
+                    LastChangeCursor = "notes-deleted"
+                    Namespace = None
+                    Tombstone =
+                        Some
+                            {
+                                DeletedAt = getCurrentInstant ()
+                                DeletedBy = "library-test"
+                                DeleteCursor = "notes-deleted"
+                                LastNamespace = notes.Namespace.Value
+                                LastContentVersionId =
+                                    notes.Content
+                                    |> Option.map (fun content -> content.ContentVersionId)
+                            }
+                }
+
+            apply deleted ChangeKind.Delete "Library/Archive/notes.txt"
+
+            saves
+            |> List.iteri (fun index text ->
+                insertOperation
+                    db
+                    initial.RepositoryId
+                    {
+                        OperationId = Guid.NewGuid()
+                        Work =
+                            OperationWork.SavedFile(
+                                { SourcePath = savedAt; Object = objectReference (bytes text); Base = SavedBase.MaterializedItem notes },
+                                SavedFileProgress.Captured
+                            )
+                        CreatedAtTicks = 10L + int64 index
+                    })
+
+            let kept = Path.Combine(archive, "notes.txt")
+            File.WriteAllBytes(kept, bytes saves.Head)
+            File.WriteAllBytes(Path.Combine(archive, "other.txt"), bytes "the arriving file")
+
+            if arriving then
+                let items = readItems db initial.RepositoryId
+                let stored id = items |> Array.find (fun item -> item.ItemId = id)
+                let current = (readRepository db initial.RepositoryId).Value
+
+                let renamed =
+                    { other with
+                        LastChangeCursor = "other-renamed"
+                        Namespace = Some { other.Namespace.Value with Name = "notes.txt"; NamespaceVersion = Guid.NewGuid() }
+                    }
+
+                insertOperation
+                    db
+                    initial.RepositoryId
+                    {
+                        OperationId = Guid.NewGuid()
+                        CreatedAtTicks = 100L
+                        Work =
+                            OperationWork.Incoming(
+                                { accepted with OperationId = Guid.NewGuid(); ChangeKind = ChangeKind.Rename; Item = renamed },
+                                "Library/Archive/other.txt",
+                                Some(stored other.ItemId),
+                                ApplicationProgress.Prepared
+                                    {
+                                        ExpectedCursor = current.AppliedCursor
+                                        ExpectedAncestry =
+                                            [|
+                                                stored other.ItemId
+                                                stored folder.ItemId
+                                            |]
+                                        ExpectedTarget = LibraryOperation.targetObservation (LibraryFilesystem.fingerprint kept)
+                                        SourcePath = "Library/Archive/other.txt"
+                                        TargetPath = "Library/Archive/notes.txt"
+                                        Echo = EchoState.Pending
+                                    }
+                            )
+                    }
+
+            return configuration
+        }
+
+    /// #1164: another copy deleted `notes.txt`, this copy saved it, and the save was captured and kept. Then another file
+    /// is renamed onto `notes.txt`, and this copy's pull stops after preparing it and before writing it. Capture still
+    /// finds the kept save, so it doesn't capture the save again as an edit of the arriving file, which would replace
+    /// that file's bytes on every copy. With the save captured at `Drafts/notes.txt`, a folder rename has moved it since,
+    /// and on main capture took it as an edit of the arriving file. With the save captured where it sits, main already
+    /// found it by its path.
+    /// Without an arriving file, the kept save is found where the folder rename moved it, as #1143 found it.
+    [<TestCase("Library/Drafts/notes.txt", true); TestCase("Library/Archive/notes.txt", true); TestCase("Library/Drafts/notes.txt", false)>]
+    let ``a kept save isn't captured again as an edit of a file arriving at its path`` (savedAt: string) (arriving: bool) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration = keptSaveCopy savedAt [ "saved on this copy" ] arriving
+            let before = readOperations configuration.GraceStatusFile configuration.RepositoryId
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+
+            Assert.That(readOperations configuration.GraceStatusFile configuration.RepositoryId, Is.EqualTo<PendingOperation>(before))
+        }
+
+    /// #1164: only the latest save of a deleted file counts as kept. A file reverted to an earlier save's bytes is a new
+    /// save, so capture records it.
+    [<Test>]
+    let ``a kept file reverted to an earlier save is captured`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration = keptSaveCopy "Library/Drafts/notes.txt" [ "first save"; "second save" ] false
+            let before = readOperations configuration.GraceStatusFile configuration.RepositoryId
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let captured =
+                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.filter (fun operation ->
+                    not (
+                        before
+                        |> Array.exists (fun prior -> prior.OperationId = operation.OperationId)
+                    ))
+                |> Array.exactlyOne
+
+            Assert.That(captured.SourcePath, Is.EqualTo("Library/Archive/notes.txt"))
+
+            Assert.That(
+                captured.SourceObject.Value.Content,
+                Is.EqualTo(
+                    (objectReference (Text.Encoding.UTF8.GetBytes("first save")))
+                        .Content
+                )
+            )
+        }
+
+    /// #1151: a rename or move of a file finds this copy's accepted save of it by its item, even where a folder rename has
+    /// moved the save away from the path it was captured at. The save still has to hold exactly the source bytes, be
+    /// accepted with those bytes, and be unfinished. On main, a save captured at `Drafts/notes.txt` wasn't found once the
+    /// file sat at `Archive/notes.txt`, and sync stopped on every run.
+    [<Test>]
+    let ``a moved file's accepted save is found by its item wherever it was captured`` () =
+        let _, template = prepared ()
+        let accepted = template.Accepted.Value
+        let saved = Text.Encoding.UTF8.GetBytes("saved on B")
+        let reference = objectReference saved
+        let actual = Some(LibraryOperation.fingerprint reference.Content)
+
+        let original = { accepted.Item with Namespace = Some { accepted.Item.Namespace.Value with Name = "notes.txt" } }
+
+        let savedItem =
+            { original with
+                Content =
+                    Some
+                        { original.Content.Value with
+                            ContentVersionId = Guid.NewGuid()
+                            Blake3Hash = reference.Content.Blake3Hash
+                            Sha256Hash = reference.Content.Sha256Hash
+                            Size = reference.Content.Size
+                        }
+            }
+
+        /// This copy's save of `original`, captured at `Drafts/notes.txt`, in the given progress.
+        let save progress =
+            {
+                OperationId = template.OperationId
+                CreatedAtTicks = 1L
+                Work =
+                    OperationWork.SavedFile(
+                        { SourcePath = "Library/Drafts/notes.txt"; Object = reference; Base = SavedBase.MaterializedItem original },
+                        progress
+                    )
+            }
+
+        let checkpoint =
+            {
+                ExpectedCursor = "opaque-before"
+                ExpectedAncestry = [| original |]
+                ExpectedTarget = TargetObservation.Absent
+                SourcePath = "Library/Drafts/notes.txt"
+                TargetPath = "Library/Drafts/notes.txt"
+                Echo = EchoState.Clear
+            }
+
+        let acceptedWith item application =
+            SavedFileProgress.Accepted(
+                "exact-submitted-request",
+                { RequestHash = "hash"; Change = { accepted with ChangeKind = ChangeKind.UpdateContent; Item = item } },
+                application
+            )
+
+        let acceptedSave = save (acceptedWith savedItem (ApplicationProgress.Prepared checkpoint))
+        Assert.That(acceptedSave.SourcePath, Is.EqualTo("Library/Drafts/notes.txt"))
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf original.ItemId actual acceptedSave, Is.True, "the accepted save, found by its item")
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf (Guid.NewGuid()) actual acceptedSave, Is.False, "another item")
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf
+                        original.ItemId
+                        (Some(LibraryOperation.fingerprint (objectReference sampleBytes).Content))
+                        acceptedSave,
+                    Is.False,
+                    "other bytes at the source"
+                )
+
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save SavedFileProgress.Captured), Is.False, "not yet submitted")
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save (SavedFileProgress.Uploaded "exact-submitted-request")),
+                    Is.False,
+                    "not yet accepted"
+                )
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save (acceptedWith original (ApplicationProgress.Prepared checkpoint))),
+                    Is.False,
+                    "accepted with other bytes"
+                )
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save (acceptedWith savedItem (ApplicationProgress.Completed checkpoint))),
+                    Is.False,
+                    "already applied"
+                )
+
+                let otherOperation =
+                    SavedFileProgress.Accepted(
+                        "exact-submitted-request",
+                        {
+                            RequestHash = "hash"
+                            Change = { accepted with OperationId = Guid.NewGuid(); ChangeKind = ChangeKind.UpdateContent; Item = savedItem }
+                        },
+                        ApplicationProgress.Prepared checkpoint
+                    )
+
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save otherOperation), Is.False, "accepted as another operation"))
+        )
+
+    /// #1133: a working copy opened through a junction at its root is refused before any rename, as publication refuses
+    /// it, so composing names never renames through it.
+    [<Test>]
+    let ``composing names refuses a working-copy root that is a junction`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let realRoot = configuration.RootDirectory
+            let decomposed = Path.Combine(realRoot, "Library", decomposedCafe + ".txt")
+            File.WriteAllText(decomposed, "behind the junction")
+            let link = Path.Combine(Path.GetTempPath(), $"grace-library-root-link-{Guid.NewGuid():N}")
+
+            try
+                junction link realRoot
+                configuration.RootDirectory <- link
+                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                Assert.That(File.Exists(decomposed), Is.True)
+                Assert.That(File.Exists(Path.Combine(realRoot, "Library", composedCafe + ".txt")), Is.False)
+            finally
+                configuration.RootDirectory <- realRoot
+
+                // Removes only the junction; the working copy it points at stays.
+                if
+                    Directory.Exists(link)
+                    && File
+                        .GetAttributes(link)
+                        .HasFlag(FileAttributes.ReparsePoint)
+                then
+                    Directory.Delete(link)
+        }
+
+    /// #1133: two spellings of one name inside a decomposed folder stop sync before anything is renamed, so every path,
+    /// the folder's included, is as the person left it.
+    [<Test>]
+    let ``two spellings inside a decomposed folder stop before anything is renamed`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+
+            let resume =
+                "re"
+                + string (char 0x0301)
+                + "sume"
+                + string (char 0x0301)
+
+            let folder = Path.Combine(configuration.RootDirectory, "Library", resume)
+            Directory.CreateDirectory(folder) |> ignore
+            File.WriteAllText(Path.Combine(folder, composedCafe + ".txt"), "composed")
+            File.WriteAllText(Path.Combine(folder, decomposedCafe + ".txt"), "decomposed")
+            let names = libraryNames configuration
+            let retained = readOperations configuration.GraceStatusFile before.RepositoryId
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(failure.Path, Is.EqualTo(Some $"Library/{resume}/{decomposedCafe}.txt"))
+            Assert.That(libraryNames configuration, Is.EqualTo<string array>(names))
+            Assert.That(readOperations configuration.GraceStatusFile before.RepositoryId, Is.EqualTo<PendingOperation>(retained))
+        }
+
+    /// #1133: a Library folder that has become a junction is refused before any rename, so composing names can't rename
+    /// files outside the working copy.
+    [<Test>]
+    let ``composing names never renames through a junction`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let outside = outsideFolder ()
+            let stranger = Path.Combine(outside, decomposedCafe + ".txt")
+            File.WriteAllText(stranger, "not Grace's")
+            Directory.Delete(library, true)
+
+            try
+                junction library outside
+                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                Assert.That(File.Exists(stranger), Is.True)
+
+                Assert.That(
+                    Directory.GetFiles(outside)
+                    |> Array.map Path.GetFileName,
+                    Is.EqualTo<string array>([| decomposedCafe + ".txt" |])
+                )
+            finally
+                removeJunction library outside
+        }
+
+    /// #1133: two spellings in one Library stop sync before a decomposed name in another Library is renamed, so a stop
+    /// leaves every Library as the person left it.
+    [<Test>]
+    let ``two spellings in one Library stop before another Library is renamed`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            do! adopt ignore configuration (adding before [| "Second" |])
+            let first = Path.Combine(configuration.RootDirectory, "Library", decomposedCafe + ".txt")
+            File.WriteAllText(first, "in the first Library")
+            let second = Path.Combine(configuration.RootDirectory, "Second")
+            File.WriteAllText(Path.Combine(second, composedCafe + ".txt"), "composed")
+            File.WriteAllText(Path.Combine(second, decomposedCafe + ".txt"), "decomposed")
+
+            let failure =
+                Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+            Assert.That(File.Exists(first), Is.True)
+            Assert.That(File.Exists(Path.Combine(configuration.RootDirectory, "Library", composedCafe + ".txt")), Is.False)
+        }
+
+    /// #1133: a junction that holds the composed name beside a decomposed folder still counts as a spelling of that name,
+    /// so sync stops before renaming anything inside the folder. Grace never walks into or renames the junction.
+    [<Test>]
+    let ``a junction with the composed name stops sync before anything is renamed`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let outside = outsideFolder ()
+            let folder = Path.Combine(library, decomposedCafe)
+            Directory.CreateDirectory(folder) |> ignore
+            let child = Path.Combine(folder, decomposedCafe + ".txt")
+            File.WriteAllText(child, "inside the decomposed folder")
+            let link = Path.Combine(library, composedCafe)
+
+            try
+                junction link outside
+
+                let failure =
+                    Assert.Throws<LibrarySynchronization.LibrarySyncFailureException>(
+                        Action(fun () -> LibrarySynchronization.composeNamesWith ignore configuration)
+                    )
+
+                Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
+                Assert.That(File.Exists(child), Is.True)
+            finally
+                removeJunction link outside
+        }
+
+    /// #1133: a Library that becomes a junction while Grace renames in another Library is refused right before its own
+    /// rename, so composing names can't rename a file outside the working copy.
+    [<Test>]
+    let ``a Library that becomes a junction during renames elsewhere is refused`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            do! adopt ignore configuration (adding before [| "Second" |])
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let second = Path.Combine(configuration.RootDirectory, "Second")
+            File.WriteAllText(Path.Combine(library, decomposedCafe + ".txt"), "in the first Library")
+            File.WriteAllText(Path.Combine(second, decomposedCafe + ".txt"), "in the second Library")
+            let outside = outsideFolder ()
+            let stranger = Path.Combine(outside, decomposedCafe + ".txt")
+            File.WriteAllText(stranger, "not Grace's")
+
+            // After the rename in the first Library, swap the second Library for a junction to a folder outside.
+            let swapSecond (renamed: string) =
+                if
+                    renamed.StartsWith(library, StringComparison.OrdinalIgnoreCase)
+                    && not (
+                        File
+                            .GetAttributes(second)
+                            .HasFlag(FileAttributes.ReparsePoint)
+                    )
+                then
+                    Directory.Delete(second, true)
+                    junction second outside
+
+            try
+                throws<InvalidOperationException> (fun () -> LibrarySynchronization.composeNamesWith swapSecond configuration)
+                Assert.That(File.Exists(stranger), Is.True)
+
+                Assert.That(
+                    File
+                        .GetAttributes(second)
+                        .HasFlag(FileAttributes.ReparsePoint),
+                    Is.True
+                )
+            finally
+                removeJunction second outside
+        }

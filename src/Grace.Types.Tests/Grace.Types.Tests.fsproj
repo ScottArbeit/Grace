@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <LangVersion>preview</LangVersion>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
@@ -23,10 +23,12 @@
     <Compile Include="Webhooks.Types.Tests.fs" />
     <Compile Include="Validation.Types.Tests.fs" />
     <Compile Include="Common.Types.Tests.fs" />
-    <Compile Include="Usage.Types.Tests.fs" />
+    <Compile Include="Library.Types.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Types.Tests.fs" />
+    <Compile Include="ManifestContributionAccounting.Types.Tests.fs" />
     <Compile Include="StorageKeys.Shared.Tests.fs" />
     <Compile Include="ContentAddress.Types.Tests.fs" />
+    <Compile Include="ArtifactGrant.Types.Tests.fs" />
     <Compile Include="DirectoryVersionPreimage.Shared.Tests.fs" />
     <Compile Include="ContentBlockFormat.Shared.Tests.fs" />
     <Compile Include="ManifestValidation.Shared.Tests.fs" />
@@ -34,22 +36,27 @@
     <Compile Include="RabinChunking.Shared.Tests.fs" />
     <Compile Include="Queue.Types.Tests.fs" />
     <Compile Include="WorkItem.Types.Tests.fs" />
+    <Compile Include="Usage.Types.Tests.fs" />
+    <Compile Include="OpenApiDiffStructure.Types.Tests.fs" />
+    <Compile Include="RepositoryContract.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="FsUnit" Version="7.1.1" />
-    <PackageReference Include="FsCheck" Version="3.3.3" />
-    <PackageReference Include="FsCheck.NUnit" Version="3.3.3" />
-    <PackageReference Include="Microsoft.Extensions.Configuration" Version="10.0.9" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.6.0" />
-    <PackageReference Include="NUnit" Version="4.6.1" />
-    <PackageReference Include="NUnit3TestAdapter" Version="6.2.0" />
-    <PackageReference Include="NUnit.Analyzers" Version="4.14.0">
+    <PackageReference Include="FsUnit" Version="8.0.0" />
+    <PackageReference Include="FsCheck" Version="3.6.0" />
+    <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
+    <PackageReference Include="Markdig" Version="1.6.0" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Extensions.Configuration" Version="11.0.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="NUnit" Version="5.0.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
+    <PackageReference Include="YamlDotNet" Version="16.3.0" />
+    <PackageReference Include="NUnit.Analyzers" Version="4.15.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="coverlet.collector" Version="10.0.1">
+    <PackageReference Include="coverlet.collector" Version="10.1.1">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
@@ -61,6 +68,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Update="FSharp.Core" Version="10.1.301" />
+    <PackageReference Update="FSharp.Core" Version="11.0.101" />
   </ItemGroup>
 </Project>

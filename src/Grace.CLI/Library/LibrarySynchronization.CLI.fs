@@ -1,0 +1,2232 @@
+namespace Grace.CLI.Command
+
+open Grace.CLI
+open Grace.CLI.LibraryLocalState
+open Grace.CLI.LibraryOperation
+open Grace.SDK
+open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Shared.Parameters.Library
+open Grace.Shared.Utilities
+open Grace.Shared.Validation.Library
+open Grace.Types.Common
+open Grace.Types.Library
+open System
+open System.IO
+open System.Threading
+
+/// Runs the Windows Library tracer using the existing SDK, local database, and shared root exclusion.
+/// Backs `grace library sync enable/run/pause/resume/status`, which owns Windows Library participation and sync health in
+/// four tables of the existing local database (see LibraryLocalState). Every run records its failure, with the affected
+/// path and a next step, or its success, so status can tell the user what happened.
+/// Pause invariants: pause is independent from progress. Under the shared root lease, reread pause before capture,
+/// synchronization, echo classification or pruning. Only explicit resume clears pause; a racing Watch tick skips pause
+/// without hiding other failures. Catalog classification and version-control exclusion still apply while paused.
+/// Keep frozen requests, materialized edit bases, filesystem guards and completion transactions in the Library modules.
+/// Never acquire the root lease again inside a helper that already holds it. Library work must never create a WDU
+/// completion. Watch consumes `LibraryContentAvailable.v1` only as a pull hint.
+module internal LibrarySynchronization =
+
+    /// Exposes local participation, completed progress and the latest failure through the ordinary CLI result envelope.
+    [<CLIMutable>]
+    type LibrarySynchronizationStatus =
+        {
+            Enabled: bool
+            Paused: bool
+            State: string
+            LibraryCatalogVersion: Guid option
+            AppliedCursor: string option
+            PendingOperationCount: int
+            /// What failed most recently, until a later success shows it no longer applies.
+            LastError: string option
+            LastErrorAt: NodaTime.Instant option
+            /// The repository-relative Library path the failure affected, when known.
+            LastErrorPath: string option
+            LastErrorOperationId: Guid option
+            /// What the user can do about the failure.
+            NextStep: string option
+            LastSuccessfulSyncAt: NodaTime.Instant option
+        }
+
+    /// A Library sync failure that knows the affected path and the next step a user can take.
+    type LibrarySyncFailureException(message: string, path: string option, operationId: Guid option, nextStep: string) =
+        inherit InvalidOperationException(message)
+
+        /// The repository-relative Library path the failure affected, when known.
+        member _.Path = path
+
+        /// The local operation the failure affected, when known.
+        member _.OperationId = operationId
+
+        /// What the user can do about the failure.
+        member _.NextStep = nextStep
+
+    /// Next step for a failure Grace knows nothing more about; Watch retries it on a backoff.
+    let internal retryNextStep = "Grace Watch retries automatically. Run 'grace library sync run' to retry now and see the full error."
+
+    /// Next step when the server refuses this copy's applied cursor, because it's ahead of the server or from elsewhere.
+    let internal cursorMismatchNextStep =
+        "This copy's Library state doesn't match the server, and Grace can't reset a copy yet, so Library sync is stopped here. Your saved work is kept. Version-control work isn't affected."
+
+    /// Explains an accepted rename that one run didn't finish applying because earlier changes were still arriving.
+    let internal renameCatchingUpDiagnostic =
+        "Library sync is still applying earlier changes and stopped at its per-run page limit. Nothing is obstructed; rerun the same command to finish applying this rename."
+
+    /// Next step when a Library was removed or moved, which a copy can't follow yet. Added Libraries are followed
+    /// automatically.
+    let internal catalogChangedNextStep =
+        "A Library was removed from this repository or moved, and this copy can't follow that yet, so Library sync is stopped here. Your saved work is kept. Version-control work isn't affected."
+
+    /// Next step when an added Library's folder already holds files on this copy.
+    let internal occupiedRootNextStep (root: string) =
+        $"Move the files out of '{root}', or delete the folder. Grace Watch then adds the Library on this copy automatically. Until then Library sync waits, and nothing in that folder is changed. Version-control work isn't affected."
+
+    /// Next step when a Library folder that holds synced files is missing on this copy.
+    let internal missingRootNextStep (root: string) =
+        $"Restore '{root}'. Library sync is stopped here instead of deleting those files on every copy. Your saved work is kept. Version-control work isn't affected."
+
+    /// Applies the validated local repository locator to one SDK request.
+    let private scoped (configuration: GraceConfiguration) correlationId (parameters: #LibraryParameters) =
+        parameters.OwnerId <- configuration.OwnerId.ToString("D")
+        parameters.OwnerName <- configuration.OwnerName
+        parameters.OrganizationId <- configuration.OrganizationId.ToString("D")
+        parameters.OrganizationName <- configuration.OrganizationName
+        parameters.RepositoryId <- configuration.RepositoryId.ToString("D")
+        parameters.RepositoryName <- configuration.RepositoryName
+        parameters.CorrelationId <- correlationId
+        parameters
+
+    /// Keeps SDK error details visible at the command boundary.
+    let private value result =
+        result
+        |> Result.defaultWith (fun error -> invalidOp error.Error)
+        |> fun result -> result.ReturnValue
+
+    /// Reads the sole persisted participation record after initialization.
+    let private state (configuration: GraceConfiguration) =
+        readRepository configuration.GraceStatusFile configuration.RepositoryId
+        |> Option.defaultWith (fun () -> invalidOp "Library synchronization is not enabled for this working copy.")
+
+    /// Distinguishes an ordinary paused timer tick from synchronization failures that Watch must report.
+    type private LibraryPausedException() =
+        inherit InvalidOperationException("Library synchronization is paused. Run 'grace library sync resume' to continue.")
+
+    /// Raised when the server's catalog only added Libraries since this copy selected its catalog. The run switches to
+    /// the new catalog and continues; it isn't a failure.
+    type private LibraryCatalogAddedException() =
+        inherit InvalidOperationException("The repository gained a Library; Grace is adding it on this copy.")
+
+    /// How many times one run switches to a newer catalog before leaving the rest to the next run.
+    [<Literal>]
+    let private MaximumCatalogSwitchesPerRun = 3
+
+    /// Rejects active commands after their lease-protected participation read observes pause.
+    let private requireActive (current: RepositoryState) = if current.Paused then raise (LibraryPausedException())
+
+    /// Maps an accepted relative path into the configured working root.
+    let private fullPath (configuration: GraceConfiguration) relative =
+        let normalized =
+            normalizeRepositoryRelativePath relative
+            |> Result.defaultWith invalidOp
+
+        let root =
+            Path
+                .GetFullPath(configuration.RootDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar)
+            + string Path.DirectorySeparatorChar
+
+        let result = Path.GetFullPath(Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar)))
+
+        if not (result.StartsWith(root, StringComparison.OrdinalIgnoreCase)) then
+            invalidOp "Library path escaped the working root."
+
+        result
+
+    /// Returns the Library root a parent edge belongs to, following materialized live directories, or None when the
+    /// chain doesn't reach a root. A path alone can't say this: a removed Library's item can flatten to the path of a
+    /// Library added later.
+    let rec private rootOf (items: LibraryItemDto array) (parent: LibraryParentDto) =
+        match parent.Kind, parent.LibraryPath, parent.ItemId with
+        | "root", Some root, None -> Some root
+        | "item", None, Some id ->
+            items
+            |> Array.tryFind (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+            |> Option.bind (fun item -> item.Namespace)
+            |> Option.bind (fun ns -> rootOf items ns.Parent)
+        | _ -> None
+
+    /// Resolves current item paths through materialized parent/name identity rather than duplicated descendant paths.
+    let rec private parentPath (items: LibraryItemDto array) (parent: LibraryParentDto) =
+        match parent.Kind, parent.LibraryPath, parent.ItemId with
+        | "root", Some path, None -> path
+        | "item", None, Some id ->
+            let item =
+                items
+                |> Array.find (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+
+            let ns =
+                item.Namespace
+                |> Option.defaultWith (fun () -> invalidOp "Materialized Library parent has no namespace.")
+
+            parentPath items ns.Parent + "/" + ns.Name
+        | _ -> invalidOp "Library parent does not identify a configured root or materialized directory."
+
+    /// Resolves a live item's current parent/name path.
+    let private itemPath items (item: LibraryItemDto) =
+        let ns =
+            item.Namespace
+            |> Option.defaultWith (fun () -> invalidOp "Library item has no live namespace.")
+
+        parentPath items ns.Parent + "/" + ns.Name
+
+    /// Resolves a parent's current path, or None when a folder on the way isn't live on this copy.
+    let rec private tryParentPath (items: LibraryItemDto array) (parent: LibraryParentDto) =
+        match parent.Kind, parent.LibraryPath, parent.ItemId with
+        | "root", Some path, None -> Some path
+        | "item", None, Some id ->
+            items
+            |> Array.tryFind (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+            |> Option.bind (fun item -> item.Namespace)
+            |> Option.bind (fun ns ->
+                tryParentPath items ns.Parent
+                |> Option.map (fun path -> path + "/" + ns.Name))
+        | _ -> None
+
+    /// #1143: where a deleted item's kept save sits now. A delete leaves a captured save's file in place, and a later
+    /// rename of its folder moves it, so it's the item's last name under its parent's current path.
+    let private keptPath items (item: LibraryItemDto) =
+        item.Tombstone
+        |> Option.bind (fun tombstone ->
+            tryParentPath items tombstone.LastNamespace.Parent
+            |> Option.map (fun path -> path + "/" + tombstone.LastNamespace.Name))
+
+    /// Captures the exact materialized item and parent chain used to choose an effect.
+    let private ancestry (items: LibraryItemDto array) (item: LibraryItemDto) =
+        /// Retains every materialized parent whose namespace determines the target path.
+        let rec parents (parent: LibraryParentDto) =
+            match parent.ItemId with
+            | None -> []
+            | Some id ->
+                let previous =
+                    items
+                    |> Array.find (fun value -> value.ItemId = id)
+
+                previous
+                :: parents previous.Namespace.Value.Parent
+
+        let prior =
+            items
+            |> Array.tryFind (fun value -> value.ItemId = item.ItemId)
+            |> Option.toList
+
+        let ns =
+            item.Namespace
+            |> Option.orElseWith (fun () ->
+                item.Tombstone
+                |> Option.map (fun value -> value.LastNamespace))
+
+        List.append
+            prior
+            (ns
+             |> Option.map (fun value -> parents value.Parent)
+             |> Option.defaultValue [])
+        |> List.toArray
+
+    /// Builds a complete-byte comparison key from an accepted content descriptor.
+    let private contentFingerprint (content: LibraryContentVersionDto) = $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
+
+    /// Reads truthful local status without treating received metadata as completed work.
+    let status (configuration: GraceConfiguration) =
+        task {
+            do! initialize configuration.GraceStatusFile
+            let health = readHealth configuration.GraceStatusFile configuration.RepositoryId
+            let failure = health.LastFailure
+
+            let withHealth (value: LibrarySynchronizationStatus) =
+                { value with
+                    LastError = failure |> Option.map (fun value -> value.Message)
+                    LastErrorAt =
+                        failure
+                        |> Option.map (fun value -> NodaTime.Instant.FromUnixTimeTicks value.AtUnixTicks)
+                    LastErrorPath = failure |> Option.bind (fun value -> value.Path)
+                    LastErrorOperationId =
+                        failure
+                        |> Option.bind (fun value -> value.OperationId)
+                    NextStep =
+                        failure
+                        |> Option.map (fun value -> value.NextStep)
+                    LastSuccessfulSyncAt =
+                        health.LastSuccessAtUnixTicks
+                        |> Option.map NodaTime.Instant.FromUnixTimeTicks
+                }
+
+            let empty =
+                {
+                    Enabled = false
+                    Paused = false
+                    State = "disabled"
+                    LibraryCatalogVersion = None
+                    AppliedCursor = None
+                    PendingOperationCount = 0
+                    LastError = None
+                    LastErrorAt = None
+                    LastErrorPath = None
+                    LastErrorOperationId = None
+                    NextStep = None
+                    LastSuccessfulSyncAt = None
+                }
+
+            match readRepository configuration.GraceStatusFile configuration.RepositoryId with
+            | None -> return withHealth empty
+            | Some current ->
+                let count =
+                    readOperations configuration.GraceStatusFile configuration.RepositoryId
+                    |> Array.filter (fun op -> not op.Terminal)
+                    |> Array.length
+
+                return
+                    withHealth
+                        { empty with
+                            Enabled = true
+                            Paused = current.Paused
+                            State = current.State
+                            LibraryCatalogVersion = Some current.Catalog.Version
+                            AppliedCursor = if current.AppliedCursor = "" then None else Some current.AppliedCursor
+                            PendingOperationCount = count
+                        }
+        }
+
+    /// Converts any Library failure into the record status shows, keeping a typed failure's path and next step.
+    let internal describeFailure source (fallbackPath: string option) (fallbackOperationId: Guid option) (ex: exn) =
+        match ex with
+        | :? LibrarySyncFailureException as failure ->
+            {
+                Source = source
+                Message = ex.Message
+                Path = failure.Path |> Option.orElse fallbackPath
+                OperationId =
+                    failure.OperationId
+                    |> Option.orElse fallbackOperationId
+                NextStep = failure.NextStep
+                AtUnixTicks = getCurrentInstant().ToUnixTimeTicks()
+            }
+        | _ ->
+            {
+                Source = source
+                Message = ex.Message
+                Path = fallbackPath
+                OperationId = fallbackOperationId
+                NextStep = retryNextStep
+                AtUnixTicks = getCurrentInstant().ToUnixTimeTicks()
+            }
+
+    /// Binds baseline acquisition to existing SDK routes and retained immutable content reads.
+    let private baselineRemote configuration correlationId : LibraryBaseline.Remote =
+        {
+            Catalog =
+                fun () ->
+                    task {
+                        let! result = Libraries.GetCatalog(scoped configuration correlationId (GetLibraryCatalogParameters()))
+                        return value result
+                    }
+            Start =
+                fun () ->
+                    task {
+                        let! result = Libraries.StartBootstrap(scoped configuration correlationId (StartLibraryBootstrapParameters()))
+                        return value result
+                    }
+            Continue =
+                fun id token ->
+                    task {
+                        let parameters = scoped configuration correlationId (ContinueLibraryBootstrapParameters())
+                        parameters.BootstrapId <- id
+                        parameters.PageToken <- token
+                        let! result = Libraries.ContinueBootstrap parameters
+
+                        match result with
+                        | Error error when
+                            (match error.Properties.TryGetValue "StatusCode" with
+                             | true, status -> string status = "Gone"
+                             | _ -> false)
+                            ->
+                            return None
+                        | _ -> return Some(value result)
+                    }
+            Read =
+                fun item ->
+                    task {
+                        let parameters = scoped configuration correlationId (PrepareLibraryContentReadParameters())
+                        parameters.ItemId <- item.ItemId
+                        parameters.ContentVersionId <- item.Content.Value.ContentVersionId
+                        parameters.ContentRevision <- item.ContentRevision.Value
+                        let! result = Libraries.PrepareContentRead parameters
+                        let grant = value result
+                        let prefix = "/libraries/content/"
+
+                        if not (grant.DownloadPath.StartsWith(prefix, StringComparison.Ordinal)) then
+                            invalidOp "Library read descriptor has an unexpected route."
+
+                        let! result = Libraries.DownloadContent(Uri.UnescapeDataString(grant.DownloadPath.Substring(prefix.Length)), correlationId)
+                        return value result
+                    }
+        }
+
+    /// Selects a baseline only when every Library folder is absent or empty, preserving existing participation on retry.
+    let private enableParticipation (configuration: GraceConfiguration) correlationId cancellationToken =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                invalidOp "Library synchronization requires Windows 11."
+
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellationToken
+            do! initialize configuration.GraceStatusFile
+
+            readRepository configuration.GraceStatusFile configuration.RepositoryId
+            |> Option.iter requireActive
+
+            if (readRepository configuration.GraceStatusFile configuration.RepositoryId)
+                .IsNone then
+                do! LibraryBaseline.startWith ignore (baselineRemote configuration correlationId) configuration
+
+            return! status configuration
+        }
+
+    /// Reads the authoritative catalog for a Watch lifetime or a synchronization decision.
+    let catalog configuration correlationId =
+        task {
+            let! result = Libraries.GetCatalog(scoped configuration correlationId (GetLibraryCatalogParameters()))
+            return value result
+        }
+
+    /// Classifies actual Watch observations against terminal publication evidence under shared exclusion.
+    let classifyWatchObservations (configuration: GraceConfiguration) (paths: string array) cancellationToken =
+        task {
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellationToken
+
+            match readRepository configuration.GraceStatusFile configuration.RepositoryId with
+            | None -> ()
+            | Some current when current.Paused -> ()
+            | Some current ->
+                for path in paths do
+                    let relative =
+                        Path
+                            .GetRelativePath(configuration.RootDirectory, path)
+                            .Replace('\\', '/')
+
+                    if current.Catalog.Libraries
+                       |> Array.exists (fun root -> relative.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase)) then
+                        consumeEcho configuration.GraceStatusFile configuration.RepositoryId relative (LibraryFilesystem.fingerprint path)
+                        |> ignore
+
+                pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
+        }
+
+    /// Rereads the server catalog while the shared root lease protects local decision state.
+    let private checkCatalog configuration correlationId (expected: RepositoryState) =
+        task {
+            let! result = Libraries.GetCatalog(scoped configuration correlationId (GetLibraryCatalogParameters()))
+            let catalog = value result
+
+            if catalog <> expected.Catalog then
+                if catalogOnlyAdds expected.Catalog catalog then
+                    raise (LibraryCatalogAddedException())
+
+                raise (
+                    LibrarySyncFailureException(
+                        "A Library was removed from this repository or moved; synchronization has stopped before local effects.",
+                        None,
+                        None,
+                        catalogChangedNextStep
+                    )
+                )
+
+            if state configuration <> expected then
+                invalidOp "Library catalog or applied predecessor changed; synchronization has stopped before local effects."
+        }
+
+    /// Requires every existing directory from the working root down to a Library folder to be an ordinary directory,
+    /// so creating or using that folder can't follow a junction or land beside a file.
+    let private requireOrdinaryAncestry (configuration: GraceConfiguration) (library: string) =
+        let workingRoot =
+            Path
+                .GetFullPath(configuration.RootDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar)
+
+        let mutable current = Path.GetDirectoryName(fullPath configuration library)
+
+        while current.Length > workingRoot.Length do
+            if File.Exists(current) then
+                invalidOp $"A file is in the way of the Library folder '{library}'."
+
+            if
+                Directory.Exists(current)
+                && File
+                    .GetAttributes(current)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp $"Library synchronization does not follow reparse points above '{library}'."
+
+            current <- Path.GetDirectoryName(current)
+
+    /// Requires an added Library's folder to be absent or an empty ordinary directory. Anything else stops sync with a
+    /// next step and leaves the folder alone, so files that were there before it became a Library never sync.
+    let private requireAddableRoot (configuration: GraceConfiguration) (library: string) =
+        requireOrdinaryAncestry configuration library
+        let path = fullPath configuration library
+
+        let occupied =
+            File.Exists(path)
+            || (Directory.Exists(path)
+                && (File
+                        .GetAttributes(path)
+                        .HasFlag(FileAttributes.ReparsePoint)
+                    || not (
+                        Directory.EnumerateFileSystemEntries(path)
+                        |> Seq.isEmpty
+                    )))
+
+        if occupied then
+            raise (
+                LibrarySyncFailureException(
+                    $"The repository added the Library '{library}', but that folder already has files on this copy.",
+                    Some library,
+                    None,
+                    occupiedRootNextStep library
+                )
+            )
+
+    /// Creates each selected Library folder that's missing. A missing folder that still holds synced or prepared work
+    /// stops sync instead, because recreating it empty would delete those files on every copy.
+    let private createMissingRoots (configuration: GraceConfiguration) (current: RepositoryState) =
+        let items = readItems configuration.GraceStatusFile configuration.RepositoryId
+        let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
+
+        current.Catalog.Libraries
+        |> Array.iter (fun library ->
+            let path = fullPath configuration library
+
+            if not (Directory.Exists(path)) then
+                /// Reports whether a repository-relative path is this Library's folder or inside it.
+                let owns (relative: string) =
+                    pathsEqual relative library
+                    || relative.StartsWith(library + "/", StringComparison.OrdinalIgnoreCase)
+
+                let holdsWork =
+                    items
+                    |> Array.exists (fun item ->
+                        item.Tombstone.IsNone
+                        && owns (itemPath items item))
+                    || operations
+                       |> Array.exists (fun operation ->
+                           operation.Prepared
+                           && not operation.Terminal
+                           && (owns operation.SourcePath
+                               || owns operation.TargetPath))
+
+                if holdsWork then
+                    raise (
+                        LibrarySyncFailureException($"The Library folder '{library}' is missing on this copy.", Some library, None, missingRootNextStep library)
+                    )
+
+                requireAddableRoot configuration library
+                Directory.CreateDirectory(path) |> ignore)
+
+    /// Switches this copy to the server's catalog when it only added Libraries, then creates every selected Library
+    /// folder that's missing. Runs under the root lease, before capture and pulls, and after the baseline is applied.
+    /// The switch commits before any folder is created, so a crash in between leaves a selected Library whose folder the
+    /// next run creates. getCatalog reads the server's catalog; afterSwitch lets tests stop the run at that point.
+    let internal adoptCatalogWith afterSwitch (getCatalog: unit -> System.Threading.Tasks.Task<LibraryCatalogDto>) (configuration: GraceConfiguration) =
+        task {
+            let current = state configuration
+
+            if current.Baseline
+               |> Option.forall (fun baseline -> baseline.Applied) then
+                let! latest = getCatalog ()
+
+                if latest <> current.Catalog then
+                    if not (catalogOnlyAdds current.Catalog latest) then
+                        raise (
+                            LibrarySyncFailureException(
+                                "A Library was removed from this repository or moved; synchronization has stopped before local effects.",
+                                None,
+                                None,
+                                catalogChangedNextStep
+                            )
+                        )
+
+                    normalizeLibraries latest.Libraries
+                    |> Result.defaultWith invalidOp
+                    |> ignore
+
+                    let added =
+                        latest.Libraries
+                        |> Array.filter (fun library ->
+                            not (
+                                current.Catalog.Libraries
+                                |> Array.exists (pathsEqual library)
+                            ))
+
+                    let requireAddable () =
+                        added
+                        |> Array.iter (requireAddableRoot configuration)
+
+                    selectCatalogWith requireAddable configuration.GraceStatusFile current latest
+                    afterSwitch ()
+
+                createMissingRoots configuration (state configuration)
+        }
+
+    /// Separates completed filenames, retained rejection and uncertain or obstructed progress.
+    [<RequireQualifiedAccess>]
+    type RenameOutcome =
+        | Completed
+        | Rejected of RejectionCode
+        | Ambiguous of string option
+        | AcceptedButObstructed of string option
+
+    /// Reports the selected rename using a typed internal outcome until the CLI output boundary.
+    type RenameResult = { OperationId: Guid; SourcePath: string; TargetPath: string; Outcome: RenameOutcome }
+
+    /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent.
+    let internal selectRenameWith afterIntent (configuration: GraceConfiguration) sourcePath newName =
+        let source =
+            normalizeRepositoryRelativePath sourcePath
+            |> Result.defaultWith invalidOp
+
+        let name =
+            normalizeName newName
+            |> Result.defaultWith invalidOp
+
+        let current = state configuration
+        requireActive current
+        let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
+
+        let matching =
+            operations
+            |> Array.tryFindBack (fun operation ->
+                operation.Rename
+                && pathsEqual operation.SourcePath source
+                && operation.Placement.Name = name)
+
+        match matching with
+        | Some operation when not operation.Terminal -> operation
+        | Some operation when
+            operation.Receipt
+            |> Option.exists (fun receipt -> receipt.Outcome = OutcomeKind.Rejected)
+            ->
+            operation
+        | Some operation when not (File.Exists(fullPath configuration source)) -> operation
+        | _ ->
+            if current.Baseline.IsSome
+               || current.State <> "current"
+               || operations
+                  |> Array.exists (fun operation -> not operation.Terminal) then
+                invalidOp "Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first."
+
+            let items = readItems configuration.GraceStatusFile configuration.RepositoryId
+
+            let item =
+                items
+                |> Array.tryFind (fun item ->
+                    item.Tombstone.IsNone
+                    && pathsEqual (itemPath items item) source)
+                |> Option.defaultWith (fun () -> invalidOp "Library rename requires a materialized file.")
+
+            if item.ItemKind <> ItemKind.File
+               || item.Content.IsNone then
+                invalidOp "Library rename accepts files only."
+
+            let ns = item.Namespace.Value
+
+            if pathsEqual ns.Name name then
+                invalidOp "Library rename requires a different normalized name; case-only renames are excluded."
+
+            let target = parentPath items ns.Parent + "/" + name
+            let sourceFull = fullPath configuration source
+            let targetFull = fullPath configuration target
+            let mutable parent = Path.GetDirectoryName(sourceFull)
+
+            let root =
+                Path
+                    .GetFullPath(configuration.RootDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar)
+
+            while parent.Length >= root.Length do
+                if
+                    not (Directory.Exists(parent))
+                    || File
+                        .GetAttributes(parent)
+                        .HasFlag(FileAttributes.ReparsePoint)
+                then
+                    invalidOp "Library rename requires ordinary materialized directories."
+
+                parent <- Path.GetDirectoryName(parent)
+
+            let actual = LibraryFilesystem.stableIdentity sourceFull
+
+            if actual.Size <= 0L
+               || Some $"{actual.Blake3Hash}:{actual.Sha256Hash}:{actual.Size}"
+                  <> (item.Content |> Option.map contentFingerprint) then
+                invalidOp "Library rename requires a clean synchronized nonempty file."
+
+            if File.Exists(targetFull)
+               || Directory.Exists(targetFull)
+               || items
+                  |> Array.exists (fun candidate ->
+                      candidate.Tombstone.IsNone
+                      && pathsEqual (itemPath items candidate) target) then
+                invalidOp "Library rename destination must be absent in the same parent."
+
+            let operation =
+                {
+                    OperationId = Guid.NewGuid()
+                    Work = OperationWork.ExplicitRename({ SourcePath = source; TargetPath = target; MaterializedItem = item }, RenameProgress.Selected)
+                    CreatedAtTicks = DateTime.UtcNow.Ticks
+                }
+
+            insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
+            afterIntent ()
+            operation
+
+    /// Distinguishes server rejection, unresolved receipt, accepted obstruction, and completed local filenames.
+    let internal renameResult (operation: PendingOperation) reason =
+        let outcome =
+            if operation.Terminal && operation.Accepted.IsSome then
+                RenameOutcome.Completed
+            elif (LibraryOperation.rejection operation).IsSome then
+                RenameOutcome.Rejected(
+                    (LibraryOperation.rejection operation)
+                        .Value
+                        .ReasonCode
+                )
+            elif operation.Accepted.IsSome then
+                RenameOutcome.AcceptedButObstructed reason
+            else
+                RenameOutcome.Ambiguous reason
+
+        { OperationId = operation.OperationId; SourcePath = operation.SourcePath; TargetPath = operation.TargetPath; Outcome = outcome }
+
+    /// Quotes a name for a message with its combining characters, and any character composing would change, written as
+    /// code points ('cafe' + U+0301, U+212B + '.txt'), so two spellings that look the same read differently.
+    let internal spellOut (name: string) =
+        let spelled = stringBuilderPool.Get()
+
+        try
+            let mutable inQuote = false
+
+            // Walk by code point, so a mark outside the Basic Multilingual Plane is spelled out too.
+            for rune in name.EnumerateRunes() do
+                let combining =
+                    match Text.Rune.GetUnicodeCategory rune with
+                    | Globalization.UnicodeCategory.NonSpacingMark
+                    | Globalization.UnicodeCategory.SpacingCombiningMark
+                    | Globalization.UnicodeCategory.EnclosingMark -> true
+                    // Decomposed Hangul is a run of conjoining jamo, from the Hangul Jamo block and its two extensions.
+                    | _ ->
+                        (rune.Value >= 0x1100 && rune.Value <= 0x11FF)
+                        || (rune.Value >= 0xA960 && rune.Value <= 0xA97F)
+                        || (rune.Value >= 0xD7B0 && rune.Value <= 0xD7FF)
+                        // A character that composes into another on its own, such as U+212B ANGSTROM SIGN into U+00C5.
+                        || not (
+                            rune
+                                .ToString()
+                                .IsNormalized(Text.NormalizationForm.FormC)
+                        )
+
+                if combining then
+                    if inQuote then spelled.Append("'") |> ignore
+                    if spelled.Length > 0 then spelled.Append(" + ") |> ignore
+                    spelled.Append($"U+{rune.Value:X4}") |> ignore
+                    inQuote <- false
+                else
+                    if not inQuote then
+                        if spelled.Length > 0 then spelled.Append(" + ") |> ignore
+                        spelled.Append("'") |> ignore
+                        inQuote <- true
+
+                    spelled.Append(rune.ToString()) |> ignore
+
+            if inQuote then spelled.Append("'") |> ignore
+            spelled.ToString()
+        finally
+            stringBuilderPool.Return(spelled)
+
+    /// Returns a name's composed (NFC) spelling when it differs from the name, or None when the name is already composed
+    /// or holds text that has no composed form.
+    let private composedSpelling (name: string) =
+        try
+            if name.IsNormalized(Text.NormalizationForm.FormC) then
+                None
+            else
+                Some(name.Normalize(Text.NormalizationForm.FormC))
+        with
+        | :? ArgumentException -> None
+
+    /// Next step when a folder holds two spellings of one name, so Grace can't tell which one the person means.
+    let internal twoSpellingsNextStep = "Rename or remove one of them. Library sync waits until then and changes neither. Version-control work isn't affected."
+
+    /// Next step when a local entry holds another spelling of a name an incoming change would add.
+    let internal incomingSpellingNextStep =
+        "Rename or remove the local entry. Library sync waits until then and leaves it as it is. Version-control work isn't affected."
+
+    /// Next step when Grace can't give an entry its composed spelling, usually because another program has it open.
+    let internal composeBlockedNextStep =
+        "Close any program that has it open. Grace Watch retries automatically; run 'grace library sync run' to retry now. Version-control work isn't affected."
+
+    /// #1133: Renames every entry under the participating Library roots whose name isn't composed (NFC) to its composed
+    /// spelling, which looks the same and is what the server stores and every other copy shows. Windows treats
+    /// 'cafe' + U+0301 and 'café' as different names, so without this a decomposed entry never matches its item and the
+    /// files inside it never sync. Grace records only composed paths, so a rename never leaves a pending operation's path
+    /// stale, and a crash after any rename leaves names the next capture reads like any other.
+    /// The pass checks every folder before it renames anything, and stops with every path as it was when a folder holds
+    /// two spellings of one name. It then renames the deepest entries first, so each rename's parent path still holds.
+    /// It stops, renaming nothing more, when an entry can't be renamed. It never walks through a reparse point, and it
+    /// leaves reparse points inside a Library for capture to refuse. `afterRename` runs after each rename, for tests.
+    let internal composeNamesWith afterRename (configuration: GraceConfiguration) =
+        let current = state configuration
+
+        let relative (path: string) =
+            Path
+                .GetRelativePath(configuration.RootDirectory, path)
+                .Replace('\\', '/')
+
+        /// Stops because a folder holds two spellings of one name; `entry` is the one that isn't composed.
+        let twoSpellings (entry: string) (otherName: string) =
+            LibrarySyncFailureException(
+                $"'{relative (Path.GetDirectoryName(entry))}' holds two spellings of one name: {spellOut otherName} and {spellOut (Path.GetFileName(entry))}. Windows keeps them apart, but Grace treats them as one name, so it can't tell which one you mean.",
+                Some(relative entry),
+                None,
+                twoSpellingsNextStep
+            )
+
+        /// Requires every existing folder from `folder` up through the working-copy root, that root included, to be an
+        /// ordinary directory, so a rename can't follow a junction out of the working copy. Publication checks the same
+        /// folders.
+        let requireOrdinaryUpTo (libraryRoot: string) (folder: string) =
+            requireOrdinaryAncestry configuration libraryRoot
+
+            let workingRoot =
+                Path
+                    .GetFullPath(configuration.RootDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar)
+
+            let mutable current = folder
+
+            while not (isNull current)
+                  && current.Length >= workingRoot.Length do
+                if
+                    Directory.Exists(current)
+                    && File
+                        .GetAttributes(current)
+                        .HasFlag(FileAttributes.ReparsePoint)
+                then
+                    invalidOp "Library synchronization does not follow reparse points."
+
+                current <- Path.GetDirectoryName(current)
+
+        if not (current.Paused || current.Baseline.IsSome) then
+            // Each planned rename, across every Library: the entry's path now, its composed name, whether it's a folder,
+            // its depth below its root, and its Library. Every Library is checked before any rename, so a stop in one
+            // leaves the others as they were too.
+            let renames = Collections.Generic.List<struct (string * string * bool * int * string)>()
+
+            for libraryRoot in current.Catalog.Libraries do
+                let root = fullPath configuration libraryRoot
+                // A rename must never land outside the working copy, so the root and the folders above it must be ordinary.
+                requireOrdinaryUpTo libraryRoot root
+
+                if Directory.Exists(root) then
+                    let directories = Collections.Generic.Stack<struct (string * int)>()
+                    directories.Push(struct (root, 0))
+
+                    while directories.Count > 0 do
+                        let struct (directory, depth) = directories.Pop()
+
+                        // The listing carries each entry's attributes, so the walk reads no file on its own. A folder
+                        // removed since its parent was listed has nothing left to compose.
+                        let entries =
+                            try
+                                DirectoryInfo(directory).GetFileSystemInfos()
+                            with
+                            | :? DirectoryNotFoundException -> [||]
+
+                        // Each composed name in this folder and the entry that has it, matched the way Grace matches names.
+                        // Reparse points take their names here too, though the pass never walks into or renames them.
+                        let seen = Collections.Generic.Dictionary<string, FileSystemInfo>(StringComparer.OrdinalIgnoreCase)
+
+                        for info in entries do
+                            let composed = composedSpelling info.Name
+                            let key = composed |> Option.defaultValue info.Name
+
+                            match seen.TryGetValue key with
+                            | true, other when composed.IsSome -> raise (twoSpellings info.FullName other.Name)
+                            | true, other when (composedSpelling other.Name).IsSome -> raise (twoSpellings other.FullName info.Name)
+                            | true, _ -> ()
+                            | false, _ -> seen[key] <- info
+
+                            if not (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) then
+                                let isDirectory = info.Attributes.HasFlag(FileAttributes.Directory)
+
+                                composed
+                                |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth, libraryRoot)))
+
+                                if isDirectory then directories.Push(struct (info.FullName, depth + 1))
+
+            let ordered =
+                renames
+                |> Seq.sortByDescending (fun struct (_, _, _, depth, _) -> depth)
+                |> Seq.toArray
+
+            for struct (entry, composed, directory, _, libraryRoot) in ordered do
+                // Earlier renames take time, so check the folders this one goes through again, right before it.
+                requireOrdinaryUpTo libraryRoot (Path.GetDirectoryName(entry))
+                let target = Path.Combine(Path.GetDirectoryName(entry), composed)
+
+                let blocked (ex: exn) =
+                    LibrarySyncFailureException(
+                        $"Grace couldn't rename {spellOut (Path.GetFileName(entry))} in '{relative (Path.GetDirectoryName(entry))}' to its composed spelling {spellOut composed}: {ex.Message}",
+                        Some(relative entry),
+                        None,
+                        composeBlockedNextStep
+                    )
+
+                // Zero-byte files stay untouched (#1039), so an empty file keeps its name until it holds content. Its size
+                // is read now, not from the listing, because earlier renames take time and the file may have changed.
+                let empty =
+                    not directory
+                    && (let file = FileInfo(entry) in file.Exists && file.Length = 0L)
+
+                let moved =
+                    try
+                        if empty then
+                            false
+                        else
+                            if directory then Directory.Move(entry, target) else File.Move(entry, target)
+                            true
+                    with
+                    // Removed since the listing, so there's nothing left to rename.
+                    | :? FileNotFoundException
+                    | :? DirectoryNotFoundException -> false
+                    // The composed name appeared since the listing.
+                    | :? IOException when File.Exists(target) || Directory.Exists(target) -> raise (twoSpellings entry composed)
+                    | :? IOException as ex -> raise (blocked ex)
+                    | :? UnauthorizedAccessException as ex -> raise (blocked ex)
+
+                if moved then afterRename target
+
+    /// The entry beside `path` that holds another spelling of its name, if any (#1133): one Windows keeps apart from
+    /// `path` but Grace treats as the same name. A spelling that differs only in case is `path` itself to Windows.
+    let private anotherSpelling (path: string) =
+        let name = Path.GetFileName(path)
+        let key = composedSpelling name |> Option.defaultValue name
+
+        try
+            DirectoryInfo(Path.GetDirectoryName(path))
+                .EnumerateFileSystemInfos()
+            |> Seq.tryFind (fun entry ->
+                not (String.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase))
+                && String.Equals(
+                    composedSpelling entry.Name
+                    |> Option.defaultValue entry.Name,
+                    key,
+                    StringComparison.OrdinalIgnoreCase
+                ))
+        with
+        | :? DirectoryNotFoundException -> None
+
+    /// What one capture did: whether it recorded new work, and whether it left a decomposed name that turned up after
+    /// composing ran for the next capture (#1133). That's a folder or a file with content, which the next capture
+    /// composes, or an empty file beside the other spelling, which the next capture stops on. Either way, the copy isn't
+    /// current yet.
+    type internal CaptureOutcome = { Captured: bool; LeftForNextCapture: bool }
+
+    /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
+    /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
+    /// and protected; already-captured positive sources and exact submitted requests are retained. A save of a deleted
+    /// file stays on disk and is captured as an edit that brings the item back (#1143), and is never captured again as an
+    /// edit of another file arriving at its path (#1164). `compose` gives decomposed names
+    /// their composed spelling first (#1133); tests pass one that changes the folder after it runs.
+    let internal captureSavedAfter compose afterInsert (configuration: GraceConfiguration) =
+        compose configuration
+        let current = state configuration
+        let items = readItems configuration.GraceStatusFile configuration.RepositoryId
+        let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
+        let mutable captured = false
+        let mutable leftForNextCapture = false
+
+        // A directory move can reach the filesystem before its SQLite completion. Resolve observations
+        // through that exact prepared placement while continuing to capture the original materialized item as the edit base.
+        let pathItems =
+            items
+            |> Array.map (fun item ->
+                operations
+                |> Array.tryPick (fun operation ->
+                    if operation.Prepared
+                       && not operation.Terminal
+                       && operation.ExpectedCursor = current.AppliedCursor then
+                        operation.Accepted
+                        |> Option.bind (fun change ->
+                            if
+                                change.Item.ItemId = item.ItemId
+                                && item.ItemKind = ItemKind.Directory
+                                && change.Item.Tombstone.IsNone
+                                && ancestry items change.Item = operation.ExpectedAncestry
+                                && not (Directory.Exists(fullPath configuration (itemPath items item)))
+                                && Directory.Exists(fullPath configuration operation.TargetPath)
+                            then
+                                Some { item with Namespace = change.Item.Namespace }
+                            else
+                                None)
+                    else
+                        None)
+                |> Option.defaultValue item)
+
+        /// Resolves only filesystem observation placement, leaving the materialized edit-base record untouched.
+        let observedPath (item: LibraryItemDto) =
+            itemPath
+                pathItems
+                (pathItems
+                 |> Array.find (fun current -> current.ItemId = item.ItemId))
+
+        // #1164: each deleted item's latest pending save, by where its kept file sits now (#1143). Built once per scan,
+        // with items looked up by ID, so each scanned file costs one lookup in a map that's usually empty.
+        let keptSaves =
+            let latest = Collections.Generic.Dictionary<Guid, PendingOperation>()
+
+            for operation in operations do
+                if operation.Direction = "local"
+                   && not operation.Terminal
+                   && operation.SourceObject.IsSome then
+                    operation.MaterializedBase
+                    |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+
+            let byPath = Collections.Generic.Dictionary<string, ResizeArray<PendingOperation>>(StringComparer.OrdinalIgnoreCase)
+
+            if latest.Count > 0 then
+                let byId = Collections.Generic.Dictionary<Guid, LibraryItemDto>()
+
+                for item in pathItems do
+                    byId[item.ItemId] <- item
+
+                /// Resolves a parent's current path through live folders, or None when one on the way isn't live.
+                let rec livePath (parent: LibraryParentDto) =
+                    match parent.Kind, parent.LibraryPath, parent.ItemId with
+                    | "root", Some path, None -> Some path
+                    | "item", None, Some id ->
+                        match byId.TryGetValue(id) with
+                        | true, folder when folder.Tombstone.IsNone ->
+                            folder.Namespace
+                            |> Option.bind (fun ns ->
+                                livePath ns.Parent
+                                |> Option.map (fun path -> path + "/" + ns.Name))
+                        | _ -> None
+                    | _ -> None
+
+                for KeyValue (itemId, save) in latest do
+                    match byId.TryGetValue(itemId) with
+                    | true, item when item.Tombstone.IsSome ->
+                        let last = item.Tombstone.Value.LastNamespace
+
+                        livePath last.Parent
+                        |> Option.iter (fun parent ->
+                            let kept = parent + "/" + last.Name
+
+                            match byPath.TryGetValue(kept) with
+                            | true, saves -> saves.Add(save)
+                            | _ -> byPath[kept] <- ResizeArray [ save ])
+                    | _ -> ()
+
+            byPath
+
+        for libraryRoot in
+            (if current.Paused || current.Baseline.IsSome then
+                 [||]
+             else
+                 current.Catalog.Libraries) do
+            let root = fullPath configuration libraryRoot
+
+            if not (Directory.Exists(root)) then
+                invalidOp "A participating Library root is missing."
+
+            let paths =
+                Directory.GetFileSystemEntries(root, "*", SearchOption.AllDirectories)
+                |> Array.sortBy (fun path -> path.Length, path)
+
+            for path in paths do
+                if File
+                    .GetAttributes(path)
+                       .HasFlag(FileAttributes.ReparsePoint) then
+                    invalidOp "Library synchronization does not follow reparse points."
+
+                let relative =
+                    Path
+                        .GetRelativePath(configuration.RootDirectory, path)
+                        .Replace('\\', '/')
+
+                let parentRelative =
+                    Path
+                        .GetRelativePath(configuration.RootDirectory, Path.GetDirectoryName(path))
+                        .Replace('\\', '/')
+
+                let parent =
+                    // A name that turned decomposed after composing ran waits for the next capture to compose it, so no
+                    // work is ever recorded under a spelling the server doesn't use.
+                    if (composedSpelling relative).IsSome then
+                        // An empty file stays as it is (#1039), so it's left over only beside the other spelling, which the
+                        // next capture stops on. A file whose own name is composed is inside a folder left over already.
+                        let file = FileInfo(path)
+
+                        let besideOtherSpelling () =
+                            (composedSpelling (Path.GetFileName(path))).IsSome
+                            && (anotherSpelling path).IsSome
+
+                        if
+                            Directory.Exists(path)
+                            || (file.Exists
+                                && (file.Length > 0L || besideOtherSpelling ()))
+                        then
+                            leftForNextCapture <- true
+
+                        None
+                    elif pathsEqual parentRelative libraryRoot then
+                        Some { Kind = "root"; LibraryPath = Some libraryRoot; ItemId = None }
+                    else
+                        items
+                        |> Array.tryFind (fun item ->
+                            item.ItemKind = ItemKind.Directory
+                            && item.Tombstone.IsNone
+                            && pathsEqual (observedPath item) parentRelative)
+                        |> Option.map (fun item -> { Kind = "item"; LibraryPath = None; ItemId = Some item.ItemId })
+
+                match parent with
+                | None -> ()
+                | Some parent ->
+                    let prior =
+                        items
+                        |> Array.tryFind (fun item ->
+                            item.Tombstone.IsNone
+                            && pathsEqual (observedPath item) relative)
+                        |> Option.orElseWith (fun () ->
+                            let prepared =
+                                operations
+                                |> Array.choose (fun operation ->
+                                    if operation.Prepared
+                                       && not operation.Terminal
+                                       && operation.ExpectedCursor = current.AppliedCursor
+                                       && pathsEqual operation.TargetPath relative then
+                                        operation.Accepted
+                                        |> Option.bind (fun change ->
+                                            if change.Item.ItemKind = ItemKind.File
+                                               && change.Item.Tombstone.IsNone
+                                               && ancestry items change.Item = operation.ExpectedAncestry then
+                                                items
+                                                |> Array.tryFind (fun item ->
+                                                    item.ItemId = change.Item.ItemId
+                                                    && item.Tombstone.IsNone)
+                                            else
+                                                None)
+                                    else
+                                        None)
+
+                            if prepared.Length = 1 then Some prepared[0] else None)
+
+                    let itemKind =
+                        if Directory.Exists(path) then
+                            Grace.Types.Common.ItemKind.Directory
+                        else
+                            Grace.Types.Common.ItemKind.File
+
+                    let observed =
+                        if itemKind = Grace.Types.Common.ItemKind.File then
+                            Some(LibraryFilesystem.stableIdentity path)
+                        else
+                            None
+
+                    let unchanged =
+                        match prior, observed with
+                        | Some item, None -> item.ItemKind = ItemKind.Directory
+                        | Some item, Some captured ->
+                            item.Content
+                            |> Option.exists (fun content ->
+                                content.Blake3Hash = captured.Blake3Hash
+                                && content.Sha256Hash = captured.Sha256Hash
+                                && content.Size = captured.Size)
+                        | _ -> false
+
+                    let pendingSource =
+                        let pending =
+                            operations
+                            |> Array.filter (fun operation ->
+                                operation.Direction = "local"
+                                && not operation.Terminal)
+
+                        let samePath =
+                            pending
+                            |> Array.filter (fun operation -> pathsEqual operation.SourcePath relative)
+
+                        /// Whether these are exactly the bytes the operation saved.
+                        let savedBytes (operation: PendingOperation) =
+                            (operation.SourceObject
+                             |> Option.map (fun value -> value.Content)) = observed
+
+                        // A deleted item's kept save is found where it sits now, whether or not another item is live
+                        // or arriving at that path, so a sync that stopped before writing the arriving file never
+                        // captures the save again as an edit of it (#1164). Only the latest save counts, so a file
+                        // reverted to an older save's bytes is still captured.
+                        let kept =
+                            observed.IsSome
+                            && (match keptSaves.TryGetValue(relative) with
+                                | true, saves -> saves |> Seq.exists savedBytes
+                                | _ -> false)
+
+                        // A live item's save is found by its item, not only by the path it was captured at, because a
+                        // folder rename moves it.
+                        kept
+                        || (if samePath.Length > 0 then
+                                samePath
+                            else
+                                match prior with
+                                | Some prior ->
+                                    pending
+                                    |> Array.filter (fun operation ->
+                                        operation.MaterializedBase
+                                        |> Option.exists (fun materialized -> materialized.ItemId = prior.ItemId))
+                                | None -> [||])
+                           |> Array.tryLast
+                           |> Option.exists savedBytes
+
+                    let publishedPending =
+                        operations
+                        |> Array.filter (fun operation ->
+                            operation.Prepared
+                            && not operation.Terminal
+                            && operation.ExpectedCursor = current.AppliedCursor
+                            && pathsEqual operation.TargetPath relative
+                            && operation.Accepted
+                               |> Option.exists (fun change ->
+                                   ancestry items change.Item = operation.ExpectedAncestry
+                                   && (if change.Item.ItemKind = ItemKind.Directory then
+                                           Directory.Exists(path)
+                                       else
+                                           change.Item.Content
+                                           |> Option.exists (fun descriptor ->
+                                               observed
+                                               |> Option.exists (fun source ->
+                                                   descriptor.Blake3Hash = source.Blake3Hash
+                                                   && descriptor.Sha256Hash = source.Sha256Hash
+                                                   && descriptor.Size = source.Size)))))
+
+                    // Before publication, this selected destination belongs to neither the renamed item nor a new local create.
+                    // Keep any arriving bytes as an obstruction until the user resolves it or the intent is rejected.
+                    let unpreparedRenameTarget =
+                        operations
+                        |> Array.exists (fun operation ->
+                            operation.Rename
+                            && not operation.Prepared
+                            && not operation.Terminal
+                            && pathsEqual operation.TargetPath relative)
+
+                    if not (
+                        observed
+                        |> Option.exists (fun value -> value.Size = 0L)
+                       )
+                       && not unchanged
+                       && not pendingSource
+                       && not unpreparedRenameTarget
+                       && publishedPending.Length <> 1 then
+                        let origin =
+                            if prior.IsSome then
+                                None
+                            else
+                                operations
+                                |> Array.tryFind (fun operation ->
+                                    operation.Direction = "local"
+                                    && not operation.Terminal
+                                    && operation.MaterializedBase.IsNone
+                                    && operation.OriginatingCreateId.IsNone
+                                    && pathsEqual operation.SourcePath relative)
+                                |> Option.map (fun operation -> operation.OperationId)
+
+                        let placement = { Parent = parent; Name = Path.GetFileName(path) }
+
+                        let work =
+                            match observed with
+                            | None -> OperationWork.DirectoryCreate({ SourcePath = relative; Placement = placement }, DirectoryProgress.Selected)
+                            | Some observed ->
+                                let saved = LibraryFilesystem.captureObject configuration relative observed
+
+                                let sourceBase =
+                                    match prior, origin with
+                                    | Some item, _ -> SavedBase.MaterializedItem item
+                                    | _, Some id -> SavedBase.PendingCreate(id, placement)
+                                    | _ -> SavedBase.NewFile placement
+
+                                OperationWork.SavedFile({ SourcePath = relative; Object = saved; Base = sourceBase }, SavedFileProgress.Captured)
+
+                        let operation = { OperationId = Guid.NewGuid(); Work = work; CreatedAtTicks = DateTime.UtcNow.Ticks }
+
+                        insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
+                        afterInsert operation
+                        operations <- Array.append operations [| operation |]
+                        captured <- true
+
+        { Captured = captured; LeftForNextCapture = leftForNextCapture }
+
+    /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
+    /// anything for the next capture.
+    let private captureSavedOutcome configuration = captureSavedAfter (composeNamesWith ignore) ignore configuration
+
+    /// Captures saved changes after giving decomposed names their composed spelling (#1133).
+    let internal captureSavedWith afterInsert configuration =
+        (captureSavedAfter (composeNamesWith ignore) afterInsert configuration)
+            .Captured
+
+    /// Captures saved changes after complete object publication, without injecting an interruption.
+    let internal captureSaved configuration = captureSavedWith ignore configuration
+
+    /// Freezes saved content or an explicit namespace intent; create successors resolve only from their exact terminal originating create.
+    let private submitLocal (configuration: GraceConfiguration) correlationId (operation: PendingOperation) =
+        task {
+            let mutable operation = operation
+
+            use objectLease =
+                operation.SourceObject
+                |> Option.map (LibraryFilesystem.openObject configuration)
+                |> Option.toObj
+
+            if operation.Accepted.IsNone then
+                let prior =
+                    match operation.OriginatingCreateId with
+                    | None -> operation.MaterializedBase
+                    | Some id ->
+                        let origin =
+                            readOperations configuration.GraceStatusFile configuration.RepositoryId
+                            |> Array.find (fun value -> value.OperationId = id)
+
+                        if not origin.Terminal then
+                            invalidOp "The originating Library create must materialize before its saved successor can upload."
+
+                        Some origin.Accepted.Value.Item
+
+                let current = state configuration
+                do! checkCatalog configuration correlationId current
+
+                let mutable prepared = None
+
+                if operation.SourceObject.IsSome
+                   && not operation.Uploaded then
+                    let content = operation.SourceObject.Value.Content
+                    let parameters = scoped configuration correlationId (PrepareLibraryContentParameters())
+                    parameters.OperationId <- operation.OperationId
+                    parameters.Blake3Hash <- content.Blake3Hash
+                    parameters.Sha256Hash <- content.Sha256Hash
+                    parameters.Size <- content.Size
+                    let! result = Libraries.PrepareContent parameters
+                    prepared <- Some(value result)
+
+                let! request =
+                    task {
+                        match operation.RequestJson with
+                        | Some json -> return deserialize<SubmitLibraryChangeParameters> json
+                        | None ->
+                            let request = scoped configuration correlationId (SubmitLibraryChangeParameters())
+                            request.OperationId <- operation.OperationId
+                            request.ItemKind <- LibraryOperation.kindToWire operation.Kind
+
+                            match prior with
+                            | Some item when operation.Rename ->
+                                request.ChangeKind <- ChangeKind.Rename
+                                request.ItemId <- Nullable(item.ItemId)
+                                request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
+                                request.DestinationName <- operation.Placement.Name
+                            | Some item ->
+                                request.ChangeKind <- ChangeKind.UpdateContent
+                                request.ItemId <- Nullable(item.ItemId)
+
+                                request.ContentPrecondition <-
+                                    Some
+                                        {
+                                            ItemId = item.ItemId
+                                            ExpectedContentVersionId = item.Content.Value.ContentVersionId
+                                            ExpectedContentRevision = item.ContentRevision.Value
+                                        }
+                            | None ->
+                                request.ChangeKind <-
+                                    if operation.Kind = Grace.Types.Common.ItemKind.Directory then
+                                        ChangeKind.CreateDirectory
+                                    else
+                                        ChangeKind.CreateFile
+
+                                // The server settles a name another copy took first: it merges the same bytes and keeps
+                                // different ones as a conflict copy, so a create never needs to look at the name first.
+                                request.DestinationParent <- Some operation.Placement.Parent
+                                request.DestinationName <- operation.Placement.Name
+
+                            prepared
+                            |> Option.iter (fun value -> request.UploadSessionId <- Nullable(value.UploadSessionId))
+
+                            validateChangeShape request
+                            |> Result.defaultWith invalidOp
+
+                            let updated = LibraryOperation.freezeRequest (serialize request) operation
+                            updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
+                            operation <- updated
+                            return request
+                    }
+
+                match prepared with
+                | Some prepared ->
+                    if request.UploadSessionId.Value
+                       <> prepared.UploadSessionId then
+                        invalidOp "Prepared Library session changed after the request was frozen."
+
+                    let objectPath = LibraryFilesystem.objectPath configuration operation.SourceObject.Value
+
+                    let! uploaded =
+                        LibraryManifestUpload.uploadPrepared configuration operation.OperationId prepared operation.SourcePath objectPath correlationId
+
+                    value uploaded |> ignore
+                    let updated = LibraryOperation.uploaded operation
+                    updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
+                    operation <- updated
+                | None -> ()
+
+                do! checkCatalog configuration correlationId (state configuration)
+                let! result = Libraries.SubmitChange request
+                let receipt = value result
+
+                let expectedHash =
+                    match toChangeCommand configuration.RepositoryId request with
+                    | LibraryChangeCommand.CreateFile (_, hash, _, _, _)
+                    | LibraryChangeCommand.CreateDirectory (_, hash, _, _)
+                    | LibraryChangeCommand.UpdateContent (_, hash, _, _, _, _)
+                    | LibraryChangeCommand.Rename (_, hash, _, _, _) -> hash
+                    | _ -> invalidOp "Unexpected local Library request kind."
+
+                if receipt.OperationId <> operation.OperationId
+                   || receipt.RequestHash <> expectedHash then
+                    invalidOp "Library receipt does not match the frozen request."
+
+                let received = LibraryOperation.receive receipt operation
+                updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
+
+                match receipt.Change with
+                | Some _ -> ()
+                | None when operation.Rename && receipt.Outcome = "rejected" ->
+                    retireRejectedRename configuration.GraceStatusFile configuration.RepositoryId received
+
+                    raise (
+                        LibrarySyncFailureException(
+                            "Library rename was rejected; its receipt is retained and no local change was applied.",
+                            Some operation.SourcePath,
+                            Some operation.OperationId,
+                            "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
+                        )
+                    )
+                | None ->
+                    raise (
+                        LibrarySyncFailureException(
+                            $"Library submission returned {receipt.Outcome}: {receipt.ReasonCode}. Saved input remains pending.",
+                            Some operation.SourcePath,
+                            Some operation.OperationId,
+                            "The server rejected this change. Your saved file is kept. Library sync on this copy can't continue past it yet. Version-control work isn't affected."
+                        )
+                    )
+        }
+
+    /// Whether a pending operation is this item's accepted local save holding exactly the bytes at a moved file's
+    /// source. The save is matched by its item, not by the path it was captured at: a folder rename moves the saved file,
+    /// so a later rename or move of that file finds it under another path (#1151).
+    let internal isAcceptedSaveOf (itemId: Guid) (actual: string option) (pending: PendingOperation) =
+        pending.Direction = "local"
+        && not pending.Terminal
+        && pending.Uploaded
+        && pending.RequestJson.IsSome
+        && (pending.MaterializedBase
+            |> Option.exists (fun item -> item.ItemId = itemId))
+        && (pending.SourceObject
+            |> Option.exists (fun reference -> actual = Some(LibraryOperation.fingerprint reference.Content)))
+        && (pending.Accepted
+            |> Option.exists (fun accepted ->
+                accepted.OperationId = pending.OperationId
+                && (accepted.Item.Content
+                    |> Option.map contentFingerprint) = actual))
+
+    /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
+    let internal applyChangeWithCancellation
+        afterPublication
+        (cancellationToken: CancellationToken)
+        (configuration: GraceConfiguration)
+        correlationId
+        (expected: RepositoryState)
+        (change: LibraryChangeDto)
+        =
+        task {
+            cancellationToken.ThrowIfCancellationRequested()
+            do! checkCatalog configuration correlationId expected
+            captureSaved configuration |> ignore
+            let items = readItems configuration.GraceStatusFile configuration.RepositoryId
+
+            let previous =
+                items
+                |> Array.tryFind (fun item -> item.ItemId = change.Item.ItemId)
+
+            let targetRelative =
+                match change.Item.Namespace with
+                | Some ns -> parentPath items ns.Parent + "/" + ns.Name
+                | None -> let ns = change.Item.Tombstone.Value.LastNamespace in parentPath items ns.Parent + "/" + ns.Name
+
+            let target = fullPath configuration targetRelative
+
+            let priorPath =
+                previous
+                |> Option.filter (fun item -> item.Tombstone.IsNone)
+                |> Option.map (itemPath items)
+                |> Option.defaultValue targetRelative
+
+            let priorTarget = fullPath configuration priorPath
+
+            // Changes are pulled only after the copy has switched to the server's catalog, so a change whose Library root
+            // isn't selected belongs to a Library removed since. Stop before anything durable or on disk changes: applying
+            // it would write outside every Library, or into a Library added later at the same path.
+            let changeRoot =
+                change.Item.Namespace
+                |> Option.orElse (
+                    change.Item.Tombstone
+                    |> Option.map (fun tombstone -> tombstone.LastNamespace)
+                )
+                |> Option.bind (fun ns -> rootOf items ns.Parent)
+
+            let selectedRoot root =
+                expected.Catalog.Libraries
+                |> Array.exists (pathsEqual root)
+
+            let priorRoot =
+                previous
+                |> Option.filter (fun item -> item.Tombstone.IsNone)
+                |> Option.bind (fun item -> item.Namespace)
+                |> Option.map (fun ns -> rootOf items ns.Parent)
+
+            if
+                not (changeRoot |> Option.exists selectedRoot)
+                || (priorRoot
+                    |> Option.exists (fun root -> not (root |> Option.exists selectedRoot)))
+                || not (configurationOwnsPath expected.Catalog targetRelative)
+                || not (configurationOwnsPath expected.Catalog priorPath)
+            then
+                raise (
+                    LibrarySyncFailureException(
+                        "An incoming Library change is in a Library that was removed from this repository; synchronization has stopped before local effects.",
+                        Some targetRelative,
+                        Some change.OperationId,
+                        catalogChangedNextStep
+                    )
+                )
+
+            let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
+
+            let existing =
+                operations
+                |> Array.tryFind (fun operation -> operation.OperationId = change.OperationId)
+
+            let mutable operation =
+                existing
+                |> Option.defaultValue
+                    {
+                        OperationId = change.OperationId
+                        Work = OperationWork.Incoming(change, priorPath, previous, ApplicationProgress.AwaitingPreparation)
+                        CreatedAtTicks = DateTime.UtcNow.Ticks
+                    }
+
+            if existing.IsNone then
+                insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
+
+            if operation.Accepted.IsSome
+               && operation.Accepted <> Some change then
+                invalidOp "Library accepted operation identity changed."
+
+            if operation.Terminal then
+                if expected.AppliedCursor
+                   <> change.Item.LastChangeCursor then
+                    invalidOp "Library terminal operation is out of pull order."
+            else
+                let expectedContent =
+                    change.Item.Content
+                    |> Option.map contentFingerprint
+
+                /// Preserves excluded empty files both before preparation and immediately before later effects. Also keeps an
+                /// incoming file or folder out while a local entry holds another spelling of its name, so Grace never makes
+                /// the second spelling itself (#1133); the change stays unapplied and the cursor stays put. A removal adds
+                /// nothing, so it may go ahead.
+                let requireTargetUnobstructed () =
+                    if change.Item.ItemKind = ItemKind.File
+                       && File.Exists(target)
+                       && FileInfo(target).Length = 0L then
+                        invalidOp "Library synchronization preserves excluded empty files."
+
+                    if change.Item.Tombstone.IsNone then
+                        match anotherSpelling target with
+                        | Some entry ->
+                            let relative (path: string) =
+                                Path
+                                    .GetRelativePath(configuration.RootDirectory, path)
+                                    .Replace('\\', '/')
+
+                            raise (
+                                LibrarySyncFailureException(
+                                    $"'{relative (Path.GetDirectoryName(target))}' already holds {spellOut entry.Name}, another spelling of the incoming {spellOut (Path.GetFileName(target))}. Windows keeps them apart, but Grace treats them as one name, so it won't add the incoming one beside it.",
+                                    Some(relative entry.FullName),
+                                    None,
+                                    incomingSpellingNextStep
+                                )
+                            )
+                        | None -> ()
+
+                requireTargetUnobstructed ()
+                let actual = LibraryFilesystem.fingerprint target
+
+                let retainedSourceObjects = ResizeArray<FileStream>()
+
+                use retainedSources =
+                    { new IDisposable with
+                        /// Releases saved-object readers only after target publication and source removal finish.
+                        member _.Dispose() =
+                            retainedSourceObjects
+                            |> Seq.iter (fun stream -> stream.Dispose())
+                    }
+
+                // A captured save is found where it sits now, as capture finds it: at the path it was captured at, as
+                // a save of the changed item, or as a deleted item's kept save that a folder rename has moved since
+                // (#1143).
+                let savedHere (pending: PendingOperation) path =
+                    pending.Direction = "local"
+                    && not pending.Terminal
+                    && (pathsEqual pending.SourcePath path
+                        || pending.MaterializedBase
+                           |> Option.exists (fun materialized ->
+                               materialized.ItemId = change.Item.ItemId
+                               || items
+                                  |> Array.exists (fun item ->
+                                      item.ItemId = materialized.ItemId
+                                      && keptPath items item
+                                         |> Option.exists (pathsEqual path))))
+
+                let saved =
+                    operations
+                    |> Array.exists (fun pending ->
+                        savedHere pending targetRelative
+                        && pending.SourceObject
+                           |> Option.exists (fun reference ->
+                               if actual = Some(LibraryOperation.fingerprint reference.Content) then
+                                   retainedSourceObjects.Add(LibraryFilesystem.openObject configuration reference)
+                                   true
+                               else
+                                   false))
+
+                if not operation.Prepared then
+                    if operation.Rename && actual.IsSome then
+                        invalidOp "Library rename destination is occupied before preparation; preserve or move the obstruction before retrying."
+
+                    let materialized =
+                        previous
+                        |> Option.bind (fun item -> item.Content)
+                        |> Option.map contentFingerprint
+
+                    if change.Item.ItemKind = ItemKind.File
+                       && actual.IsSome
+                       && actual <> expectedContent
+                       && actual <> materialized
+                       && not saved then
+                        invalidOp "Library target contains uncaptured local bytes."
+
+                    let echoPending =
+                        if change.Item.Tombstone.IsSome then
+                            // A file kept for its captured save isn't removed, so there's no removal to echo. The delete
+                            // keeps only bytes that differ from the materialized ones, so the echo decides the same way.
+                            actual.IsSome
+                            && not (saved && actual <> materialized)
+                        elif change.Item.ItemKind = ItemKind.Directory then
+                            actual.IsNone || priorPath <> targetRelative
+                        else
+                            actual <> expectedContent
+                            || priorPath <> targetRelative
+
+                    let preparation =
+                        {
+                            ExpectedCursor = expected.AppliedCursor
+                            ExpectedAncestry = ancestry items change.Item
+                            ExpectedTarget = LibraryOperation.targetObservation actual
+                            SourcePath = priorPath
+                            TargetPath = targetRelative
+                            Echo = if echoPending then EchoState.Pending else EchoState.Clear
+                        }
+
+                    let prepared = LibraryOperation.prepare preparation operation
+
+                    updateOperation configuration.GraceStatusFile configuration.RepositoryId operation prepared
+                    operation <- prepared
+
+                /// Rejects changed durable authority or physical ancestry immediately before filesystem effects and completion.
+                let revalidate () =
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    if state configuration <> expected
+                       || expected.AppliedCursor <> operation.ExpectedCursor then
+                        invalidOp "Library catalog or predecessor changed before filesystem effects."
+
+                    if ancestry (readItems configuration.GraceStatusFile configuration.RepositoryId) change.Item
+                       <> operation.ExpectedAncestry then
+                        invalidOp "Library materialized ancestry changed before filesystem effects."
+
+                    let persisted =
+                        readOperations configuration.GraceStatusFile configuration.RepositoryId
+                        |> Array.find (fun value -> value.OperationId = operation.OperationId)
+
+                    if serialize persisted <> serialize operation then
+                        invalidOp "Library exact operation changed before filesystem effects."
+
+                    requireTargetUnobstructed ()
+
+                    let mutable parent = Path.GetDirectoryName(target)
+
+                    let root =
+                        Path
+                            .GetFullPath(configuration.RootDirectory)
+                            .TrimEnd(Path.DirectorySeparatorChar)
+
+                    while parent.Length >= root.Length do
+                        if
+                            not (Directory.Exists(parent))
+                            || File
+                                .GetAttributes(parent)
+                                .HasFlag(FileAttributes.ReparsePoint)
+                        then
+                            invalidOp "Library filesystem ancestry changed before publication."
+
+                        parent <- Path.GetDirectoryName(parent)
+
+                revalidate ()
+
+                /// Allows rename source removal only when changed positive bytes already have an exact accepted saved operation
+                /// of this item, wherever a folder rename has moved it since capture.
+                /// A file rename may remove changed source bytes only against their exact already-accepted pending content;
+                /// an empty source is excluded input and is always preserved. Returns the source content it accepted, which
+                /// is the only content the removal may then delete.
+                let requireMovedSource () =
+                    if
+                        change.Item.Tombstone.IsNone
+                        && change.Item.ItemKind = ItemKind.File
+                        && priorPath <> targetRelative
+                        && File.Exists(priorTarget)
+                    then
+                        let actual = LibraryFilesystem.fingerprint priorTarget
+
+                        let materialized =
+                            previous
+                            |> Option.bind (fun item -> item.Content)
+                            |> Option.map contentFingerprint
+
+                        if FileInfo(priorTarget).Length = 0L then
+                            invalidOp "Library rename preserves an excluded empty source."
+
+                        if actual <> materialized then
+                            let saved =
+                                readOperations configuration.GraceStatusFile configuration.RepositoryId
+                                |> Array.tryFind (fun pending ->
+                                    isAcceptedSaveOf change.Item.ItemId actual pending
+                                    && (pending.SourceObject
+                                        |> Option.exists (fun reference ->
+                                            use verified = LibraryFilesystem.openObject configuration reference
+                                            true)))
+
+                            match saved with
+                            | None -> invalidOp "Moved Library source has no exact accepted saved content."
+                            | Some saved ->
+                                // Keep the verified shared object alive through the caller's removal effect.
+                                let verified = LibraryFilesystem.openObject configuration saved.SourceObject.Value
+                                retainedSourceObjects.Add(verified)
+                                revalidate ()
+
+                                let persisted =
+                                    readOperations configuration.GraceStatusFile configuration.RepositoryId
+                                    |> Array.find (fun pending -> pending.OperationId = saved.OperationId)
+
+                                if serialize persisted <> serialize saved
+                                   || LibraryFilesystem.fingerprint priorTarget
+                                      <> actual then
+                                    invalidOp "Accepted Library source changed immediately before rename."
+
+                        actual
+                    else
+                        None
+
+                requireMovedSource () |> ignore
+
+                // A saved target can change after preparation. Preserve it first, then refresh only the
+                // filesystem precondition while retaining the original accepted result and exact edit base.
+                if change.Item.ItemKind = ItemKind.File
+                   && operation.Prepared
+                   && actual <> operation.ExpectedTarget
+                   && actual <> expectedContent then
+                    if not saved then
+                        invalidOp "Library target changed after preparation without a durable saved source."
+
+                    let refreshed = LibraryOperation.refreshTarget actual operation
+                    updateOperation configuration.GraceStatusFile configuration.RepositoryId operation refreshed
+                    operation <- refreshed
+                    revalidate ()
+
+                // #1143: a file an incoming delete would remove, but whose bytes are a captured save that hasn't
+                // applied yet, stays where it is. The delete completes, and the save's own submit brings the item back.
+                let mutable keptSave = None
+
+                if change.Item.Tombstone.IsSome then
+                    let materialized =
+                        previous
+                        |> Option.bind (fun item -> item.Content)
+                        |> Option.map contentFingerprint
+
+                    let current =
+                        if File.Exists(priorTarget) then
+                            LibraryFilesystem.fingerprint priorTarget
+                        else
+                            None
+
+                    let captured =
+                        current.IsSome
+                        && current <> materialized
+                        && readOperations configuration.GraceStatusFile configuration.RepositoryId
+                           |> Array.exists (fun pending ->
+                               savedHere pending priorPath
+                               && pending.SourceObject
+                                  |> Option.exists (fun reference -> current = Some(LibraryOperation.fingerprint reference.Content)))
+
+                    if captured then
+                        keptSave <- current
+                    elif File.Exists(priorTarget) then
+                        if current <> materialized then
+                            invalidOp "Library deletion would remove locally changed bytes."
+
+                        // A save after that check is put back, not deleted.
+                        if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized then
+                            invalidOp "Library deletion would remove locally changed bytes."
+                    elif Directory.Exists(priorTarget) then
+                        Directory.Delete(priorTarget, false)
+                elif change.Item.ItemKind = ItemKind.Directory then
+                    if
+                        priorPath <> targetRelative
+                        && Directory.Exists(priorTarget)
+                        && Directory.Exists(target)
+                    then
+                        invalidOp "Library directory move target is occupied."
+
+                    if not (Directory.Exists(target)) then
+                        if
+                            priorPath <> targetRelative
+                            && Directory.Exists(priorTarget)
+                        then
+                            Directory.Move(priorTarget, target)
+                        else
+                            Directory.CreateDirectory(target) |> ignore
+                else
+                    if LibraryFilesystem.fingerprint target
+                       <> expectedContent then
+                        let content = change.Item.Content.Value
+                        let readParameters = scoped configuration correlationId (PrepareLibraryContentReadParameters())
+                        readParameters.ItemId <- change.Item.ItemId
+                        readParameters.ContentVersionId <- content.ContentVersionId
+                        readParameters.ContentRevision <- change.Item.ContentRevision.Value
+                        let! readResult = Libraries.PrepareContentRead readParameters
+                        let grant = value readResult
+                        let prefix = "/libraries/content/"
+
+                        if not (grant.DownloadPath.StartsWith(prefix, StringComparison.Ordinal)) then
+                            invalidOp "Library read descriptor has an unexpected route."
+
+                        let token = Uri.UnescapeDataString(grant.DownloadPath.Substring(prefix.Length))
+                        let! downloaded = Libraries.DownloadContent(token, correlationId)
+                        let bytes = value downloaded
+                        let received = LibraryFilesystem.content bytes
+
+                        if received.Blake3Hash <> content.Blake3Hash
+                           || received.Sha256Hash <> content.Sha256Hash
+                           || received.Size <> content.Size then
+                            invalidOp "Downloaded Library bytes do not match accepted content."
+
+                        do! checkCatalog configuration correlationId expected
+                        let staged = Path.Combine(configuration.GraceDirectory, $"library-publish-{operation.OperationId:N}.tmp")
+
+                        // A save after the last check is kept under the conflict-copy name, and capture syncs it.
+                        LibraryFilesystem.publishAtomic
+                            (fun () ->
+                                revalidate ()
+                                requireMovedSource () |> ignore)
+                            operation.OperationId
+                            staged
+                            target
+                            operation.ExpectedTarget
+                            bytes
+
+                    if
+                        priorPath <> targetRelative
+                        && File.Exists(priorTarget)
+                    then
+                        let accepted = requireMovedSource ()
+
+                        // A save to the old path after that check is put back, not deleted.
+                        if LibraryFilesystem.removeFile operation.OperationId priorTarget accepted then
+                            invalidOp "Accepted Library source changed immediately before rename."
+
+                    if LibraryFilesystem.fingerprint target
+                       <> expectedContent then
+                        invalidOp "Library final bytes do not match accepted content."
+
+                afterPublication ()
+                do! checkCatalog configuration correlationId expected
+                revalidate ()
+
+                let finalExpected =
+                    if change.Item.Tombstone.IsSome then keptSave
+                    elif change.Item.ItemKind = ItemKind.Directory then Some "directory"
+                    else expectedContent
+
+                if LibraryFilesystem.fingerprint target
+                   <> finalExpected then
+                    invalidOp "Library final filesystem state changed before atomic local completion."
+
+                LibraryLocalState.complete configuration.GraceStatusFile expected operation
+        }
+
+    /// Keeps the existing deterministic interruption seam for callers without a cancellation request.
+    let internal applyChangeWith afterPublication configuration correlationId expected change =
+        applyChangeWithCancellation afterPublication CancellationToken.None configuration correlationId expected change
+
+    /// The most change pages one run pulls, across all its pulls. Each page asks the server for changes up to its latest
+    /// commit, so on a busy repository a run could otherwise keep pulling, and keep holding the working-directory lease,
+    /// indefinitely.
+    [<Literal>]
+    let internal MaximumPagesPerRun = 20
+
+    /// Pulls contiguous changes, always from the applied cursor, so an interrupted or long-paused pull resumes exactly
+    /// where local application stopped. An empty HasMore page remains incomplete and is retried by a later run, and so
+    /// does a pull that uses up the run's remaining page budget; the run then reports catchingUp. Each page is charged
+    /// to pagesLeft when it's requested, so a pull interrupted by an added Library still spends what it used. Returns
+    /// whether the pull caught up.
+    let private pull configuration correlationId (pagesLeft: int ref) (cancellationToken: CancellationToken) =
+        task {
+            let mutable continuePages = true
+            let mutable caughtUp = false
+
+            while continuePages && pagesLeft.Value > 0 do
+                cancellationToken.ThrowIfCancellationRequested()
+                let before = state configuration
+                do! checkCatalog configuration correlationId before
+                let parameters = scoped configuration correlationId (GetLibraryChangesParameters())
+                parameters.AfterCursor <- before.AppliedCursor
+                // Charged as the request goes out, so a catalog switch found just before it doesn't spend a page.
+                pagesLeft.Value <- pagesLeft.Value - 1
+                let! result = Libraries.GetChanges parameters
+
+                let page =
+                    match result with
+                    | Error error when
+                        error.Error = LibraryCursorError.AheadOfServer
+                        || error.Error = LibraryCursorError.NotIssuedHere
+                        ->
+                        raise (LibrarySyncFailureException(error.Error, None, None, cursorMismatchNextStep))
+                    | _ -> value result
+
+                let mutable index = 0
+
+                while index < page.Changes.Length do
+                    do! applyChangeWithCancellation ignore cancellationToken configuration correlationId (state configuration) page.Changes[index]
+                    index <- index + 1
+
+                if (state configuration).AppliedCursor
+                   <> page.LastCursor then
+                    invalidOp "Library page cursor does not describe completed local application."
+
+                caughtUp <- not page.HasMore
+                continuePages <- page.HasMore && page.Changes.Length > 0
+                do! checkCatalog configuration correlationId (state configuration)
+
+            return caughtUp
+        }
+
+    /// Records why a run stopped. A requested stop isn't a failure: it records nothing and leaves the state as it was.
+    /// Any other failure is recorded with the operation being submitted, when there is one, and blocks the copy.
+    let internal finishFailedRun (configuration: GraceConfiguration) (submitting: PendingOperation option) (cancellationToken: CancellationToken) (ex: exn) =
+        if
+            not
+                (
+                    ex :? OperationCanceledException
+                    && cancellationToken.IsCancellationRequested
+                )
+        then
+            try
+                let path =
+                    submitting
+                    |> Option.map (fun operation -> operation.SourcePath)
+
+                let operationId =
+                    submitting
+                    |> Option.map (fun operation -> operation.OperationId)
+
+                describeFailure SyncFailureSource.Sync path operationId ex
+                |> recordFailure configuration.GraceStatusFile configuration.RepositoryId
+            with
+            // The original failure is raised either way; a failed status write must not replace it.
+            | _ -> ()
+
+            setState configuration.GraceStatusFile (state configuration) "blocked"
+
+    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
+    /// whether the run stopped because it used up its page budget.
+    let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                invalidOp "Library synchronization requires Windows 11."
+
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellationToken
+            do! initialize configuration.GraceStatusFile
+            let original = state configuration
+            requireActive original
+
+            if original.Baseline.IsNone then
+                setState configuration.GraceStatusFile original "catchingUp"
+
+            // The local operation being submitted, so a failure without its own path still names what it affected.
+            let mutable submitting: PendingOperation option = None
+
+            try
+                do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
+
+                if (state configuration).Baseline.IsSome then
+                    do! LibraryBaseline.resumeWith ignore (baselineRemote configuration correlationId) configuration cancellationToken
+
+                let mutable again = true
+                let mutable caughtUp = false
+                let mutable leftForNextCapture = false
+                let pagesLeft = ref MaximumPagesPerRun
+                let mutable catalogSwitches = 0
+
+                while again do
+                    let mutable catalogAdded = false
+
+                    try
+                        cancellationToken.ThrowIfCancellationRequested()
+                        captureSaved configuration |> ignore
+                        let before = state configuration
+                        let pending = readOperations configuration.GraceStatusFile configuration.RepositoryId
+                        let mutable submitted = false
+                        let mutable index = 0
+
+                        while index < pending.Length do
+                            cancellationToken.ThrowIfCancellationRequested()
+                            let operation = pending[index]
+
+                            let originReady =
+                                operation.OriginatingCreateId
+                                |> Option.forall (fun id ->
+                                    pending
+                                    |> Array.exists (fun value -> value.OperationId = id && value.Terminal))
+
+                            if operation.Direction = "local"
+                               && not operation.Terminal
+                               && operation.Accepted.IsNone
+                               && originReady then
+                                submitting <- Some operation
+                                do! submitLocal configuration correlationId operation
+                                submitting <- None
+                                submitted <- true
+
+                            index <- index + 1
+
+                        cancellationToken.ThrowIfCancellationRequested()
+                        let! completePull = pull configuration correlationId pagesLeft cancellationToken
+                        caughtUp <- completePull
+
+                        if completePull
+                           && (state configuration).Baseline.IsSome then
+                            finishOnboarding configuration.GraceStatusFile (state configuration)
+
+                        let outcome = captureSavedOutcome configuration
+                        let captured = outcome.Captured
+                        leftForNextCapture <- outcome.LeftForNextCapture
+
+                        let remaining =
+                            readOperations configuration.GraceStatusFile configuration.RepositoryId
+                            |> Array.filter (fun operation -> not operation.Terminal)
+
+                        again <-
+                            completePull
+                            && pagesLeft.Value > 0
+                            && remaining.Length > 0
+                            && (submitted
+                                || captured
+                                || before.AppliedCursor
+                                   <> (state configuration).AppliedCursor)
+                    with
+                    | :? LibraryCatalogAddedException when catalogSwitches < MaximumCatalogSwitchesPerRun -> catalogAdded <- true
+
+                    // A Library was added while this run was working. Everything done so far is durable and idempotent,
+                    // so switch to the new catalog and go around again.
+                    if catalogAdded then
+                        catalogSwitches <- catalogSwitches + 1
+                        submitting <- None
+                        do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
+
+                let current = state configuration
+
+                let pendingCount =
+                    readOperations configuration.GraceStatusFile configuration.RepositoryId
+                    |> Array.filter (fun operation -> not operation.Terminal)
+                    |> Array.length
+
+                // A name the last capture left for the next one is work this run didn't record, so the copy isn't current.
+                setState
+                    configuration.GraceStatusFile
+                    current
+                    (if caughtUp
+                        && pendingCount = 0
+                        && not leftForNextCapture then
+                         "current"
+                     else
+                         "catchingUp")
+
+                pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
+                recordSyncSuccess configuration.GraceStatusFile configuration.RepositoryId (getCurrentInstant().ToUnixTimeTicks())
+                let! current = status configuration
+                return current, pagesLeft.Value = 0 && not caughtUp
+            with
+            | ex ->
+                finishFailedRun configuration submitting cancellationToken ex
+                return raise ex
+        }
+
+    /// Runs finite pending submissions and ordered pulls under the existing shared root lease.
+    let run configuration correlationId cancellationToken =
+        task {
+            let! current, _ = runCounted configuration correlationId cancellationToken
+            return current
+        }
+
+    /// Lets a racing pause skip a Watch tick without terminating Watch or hiding unrelated synchronization failures.
+    let runFromWatch configuration correlationId cancellationToken =
+        task {
+            try
+                let! _ = run configuration correlationId cancellationToken
+                return ()
+            with
+            | :? LibraryPausedException -> return ()
+        }
+
+    /// Enables or resumes populated-Library onboarding, then catches up through genuine accepted changes.
+    let enable configuration correlationId cancellationToken =
+        task {
+            let! selected = enableParticipation configuration correlationId cancellationToken
+
+            if (state configuration).Baseline.IsSome then
+                return! run configuration correlationId cancellationToken
+            else
+                return selected
+        }
+
+    /// Commits a local setting without network access or draining retained operations.
+    let internal changePause (configuration: GraceConfiguration) paused cancellationToken =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                invalidOp "Library synchronization requires Windows 11."
+
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellationToken
+            do! initialize configuration.GraceStatusFile
+            let current = state configuration
+
+            if current.Baseline.IsSome then
+                invalidOp "Library pause and resume require completed onboarding."
+
+            setPaused configuration.GraceStatusFile current paused
+            return! status configuration
+        }
+
+    /// Pauses this participating copy after its existing root lease holder finishes or stops.
+    let pause configuration cancellationToken = changePause configuration true cancellationToken
+
+    /// Commits active participation before a finite run whose fresh lease read honors any newer pause.
+    let resume configuration correlationId cancellationToken =
+        task {
+            let! _ = changePause configuration false cancellationToken
+            return! run configuration correlationId cancellationToken
+        }
+
+    /// Persists an explicit rename before submission and resumes it through genuine ordered synchronization.
+    /// `grace library rename <path> <new-name>` selects one clean nonempty materialized file in its existing parent. Keep
+    /// the selected intent, generated operation ID, frozen namespace-only request and genuine receipt in the existing
+    /// operation row. Acceptance applies through ordered pull; a definitive rejected unprepared rename retires and
+    /// returns before pulling. Preserve saved-content rejection, exact prepared Watch classification and the four
+    /// human/JSON outcomes (RenameOutcome).
+    let rename (configuration: GraceConfiguration) correlationId sourcePath newName cancellationToken =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                invalidOp "Library rename requires Windows 11."
+
+            let! selected =
+                task {
+                    let scope =
+                        WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
+                        |> Result.defaultWith invalidOp
+
+                    use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellationToken
+                    do! initialize configuration.GraceStatusFile
+                    requireActive (state configuration)
+                    // Pick up any added Library first, so a rename right after an addition isn't refused.
+                    do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
+                    do! checkCatalog configuration correlationId (state configuration)
+                    return selectRenameWith ignore configuration sourcePath newName
+                }
+
+            if selected.Terminal then
+                return renameResult selected None
+            else
+                let! reason, outOfPages =
+                    task {
+                        try
+                            let! _, outOfPages = runCounted configuration correlationId cancellationToken
+                            return None, outOfPages
+                        with
+                        | ex -> return Some ex.Message, false
+                    }
+
+                let persisted =
+                    readOperations configuration.GraceStatusFile configuration.RepositoryId
+                    |> Array.find (fun operation -> operation.OperationId = selected.OperationId)
+
+                // A run that used up its page budget while earlier changes were still arriving stopped before it reached
+                // the rename. Nothing is obstructed; another run continues.
+                let reason =
+                    match reason with
+                    | None when
+                        outOfPages
+                        && persisted.Accepted.IsSome
+                        && not persisted.Terminal
+                        ->
+                        Some renameCatchingUpDiagnostic
+                    | _ -> reason
+
+                return renameResult persisted reason
+        }

@@ -24,7 +24,7 @@ open System.Text
 open System.Text.RegularExpressions
 
 /// Groups shared helpers for restart durability helpers.
-module private RestartDurabilityHelpers =
+module RestartDurabilityHelpers =
     /// Requires ok and fails the test when missing.
     let requireOkAsync (response: HttpResponseMessage) =
         task {
@@ -73,24 +73,22 @@ module private RestartDurabilityHelpers =
                 App = app
                 Client = Client
                 GraceServerBaseAddress = graceServerBaseAddress
+                CosmosConnectionString = String.Empty
+                CosmosDatabaseName = String.Empty
+                CosmosContainerName = String.Empty
                 ServiceBusConnectionString = serviceBusConnectionString
                 ServiceBusTopic = serviceBusTopic
                 ServiceBusServerSubscription = serviceBusServerSubscription
                 ServiceBusTestSubscription = serviceBusTestSubscription
-                OperationalFactsTopic = operationalFactsTopic
-                OperationsSqlConnectionString = operationsSqlConnectionString
             }
         | None ->
             Assert.Fail("Aspire test host was not started by the shared setup fixture.")
             Unchecked.defaultof<TestHostState>
 
-    /// Restarts grace server to verify durability across process restarts.
-    let restartGraceServerAsync () = AspireTestHost.restartGraceServerAsync (getSharedHostState ())
-
-    /// Builds a deterministic repository for integration setup fixture for the server integration restart Durability assertions.
-    let createRepositoryAsync repositoryNamePrefix =
+    /// Creates a repository with the given id, for a test that needs the one repository the hosted server treats
+    /// specially.
+    let createRepositoryWithIdAsync (repositoryId: string) repositoryNamePrefix =
         task {
-            let repositoryId = $"{Guid.NewGuid()}"
             let parameters = Parameters.Repository.CreateRepositoryParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
@@ -111,6 +109,9 @@ module private RestartDurabilityHelpers =
 
             return repositoryId
         }
+
+    /// Builds a deterministic repository for integration setup fixture for the server integration restart Durability assertions.
+    let createRepositoryAsync repositoryNamePrefix = createRepositoryWithIdAsync $"{Guid.NewGuid()}" repositoryNamePrefix
 
     /// Gets owner from the running test server.
     let getOwnerAsync () =
@@ -243,13 +244,14 @@ module private RestartDurabilityHelpers =
             return response.Value.ETag.ToString()
         }
 
-    /// Builds a deterministic confirmed upload session for integration setup fixture for the server integration restart Durability assertions.
-    let createConfirmedUploadSessionAsync repositoryId =
+    /// Builds a deterministic confirmed upload session whose content starts with `firstByte`, so a test can upload two
+    /// files with different manifests.
+    let createConfirmedUploadSessionWithFirstByteAsync repositoryId (firstByte: byte) =
         task {
             let correlationId = generateCorrelationId ()
             let sessionId = Guid.NewGuid()
             let payload = pseudoRandomBytes 220000
-            payload[0] <- 11uy
+            payload[0] <- firstByte
             let block = encodeBlock payload
             let manifest = manifestFor payload block
 
@@ -306,6 +308,9 @@ module private RestartDurabilityHelpers =
 
             return correlationId, sessionId, block, manifest
         }
+
+    /// Builds a deterministic confirmed upload session for integration setup fixture for the server integration restart Durability assertions.
+    let createConfirmedUploadSessionAsync repositoryId = createConfirmedUploadSessionWithFirstByteAsync repositoryId 11uy
 
     /// Defines finalize manifest upload behavior for the surrounding tests used by the server integration restart Durability scenario.
     let finalizeManifestUploadAsync repositoryId correlationId sessionId manifest =
@@ -366,73 +371,243 @@ module private RestartDurabilityHelpers =
             return returnValue.ReturnValue
         }
 
-/// Covers restart durability server scenarios.
-[<NonParallelizable>]
-type RestartDurabilityServer() =
+/// Owns durable actor state carried across the shared Grace.Server restart fixture.
+module internal RestartDurabilityScenario =
 
-    /// Verifies the grace server project resource restarts and returns healthy responses scenario.
-    [<Test>]
-    [<Order(1)>]
-    member _.GraceServerProjectResourceRestartsAndReturnsHealthyResponses() =
-        task {
-            let! before = Client.GetAsync("/healthz")
-            Assert.That(before.StatusCode, Is.EqualTo(HttpStatusCode.OK))
-
-            do! RestartDurabilityHelpers.restartGraceServerAsync ()
-
-            let! after = Client.GetAsync("/healthz")
-            Assert.That(after.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+    /// Identifies the durable values that must remain usable after restart.
+    type Context =
+        {
+            RepositoryId: string
+            RepositoryBeforeRestart: Repository.RepositoryDto
+            FirstWorkItemId: string
+            FirstWorkItem: WorkItemDto
+            UploadCorrelationId: string
+            UploadSessionId: Guid
+            Block: ContentBlockFormat.EncodedContentBlock
+            Manifest: FileManifest
+            ReminderActorName: string
+            ReminderActorId: string
+            ReminderFireAt: Instant
+            ReminderId: Guid
         }
 
-    /// Verifies the durable actor state rehydrates across grace server project restart scenario.
-    [<Test>]
-    [<Order(2)>]
-    member _.DurableActorStateRehydratesAcrossGraceServerProjectRestart() =
+    /// Creates and observes durable actor state before the shared Grace.Server restart.
+    let prepareAsync () =
         task {
-            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-proof"
-            let! repositoryBeforeRestart = RestartDurabilityHelpers.getRepositoryAsync repositoryId
-            let! firstWorkItemId = RestartDurabilityHelpers.createWorkItemAsync repositoryId "before restart"
-            let! firstWorkItem = RestartDurabilityHelpers.getWorkItemAsync repositoryId firstWorkItemId
+            try
+                let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-proof"
+                let! repositoryBeforeRestart = RestartDurabilityHelpers.getRepositoryAsync repositoryId
+                let! firstWorkItemId = RestartDurabilityHelpers.createWorkItemAsync repositoryId "before restart"
+                let! firstWorkItem = RestartDurabilityHelpers.getWorkItemAsync repositoryId firstWorkItemId
 
-            let! uploadCorrelationId, uploadSessionId, block, manifest = RestartDurabilityHelpers.createConfirmedUploadSessionAsync repositoryId
+                let! uploadCorrelationId, uploadSessionId, block, manifest = RestartDurabilityHelpers.createConfirmedUploadSessionAsync repositoryId
 
-            let reminderActorName = "DirectoryVersionActor"
-            let reminderActorId = $"{Guid.NewGuid()}"
-            let reminderFireAt = Instant.FromUtc(2035, 6, 1, 12, 0, 0)
-            let! reminderId = RestartDurabilityHelpers.createReminderAsync reminderActorName reminderActorId reminderFireAt
+                let reminderActorName = "DirectoryVersionActor"
+                let reminderActorId = $"{Guid.NewGuid()}"
+                let reminderFireAt = Instant.FromUtc(2035, 6, 1, 12, 0, 0)
+                let! reminderId = RestartDurabilityHelpers.createReminderAsync reminderActorName reminderActorId reminderFireAt
 
-            do! RestartDurabilityHelpers.restartGraceServerAsync ()
+                return
+                    {
+                        RepositoryId = repositoryId
+                        RepositoryBeforeRestart = repositoryBeforeRestart
+                        FirstWorkItemId = firstWorkItemId
+                        FirstWorkItem = firstWorkItem
+                        UploadCorrelationId = uploadCorrelationId
+                        UploadSessionId = uploadSessionId
+                        Block = block
+                        Manifest = manifest
+                        ReminderActorName = reminderActorName
+                        ReminderActorId = reminderActorId
+                        ReminderFireAt = reminderFireAt
+                        ReminderId = reminderId
+                    }
+            with
+            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart durable actor preparation failed.", ex))
+        }
 
+    /// Confirms the prepared actor state rehydrates and continues correctly after restart.
+    let verifyAfterRestartAsync context =
+        task {
             let! ownerAfterRestart = RestartDurabilityHelpers.getOwnerAsync ()
             Assert.That(ownerAfterRestart.OwnerId, Is.EqualTo(Guid.Parse(ownerId)))
 
-            let! repositoryAfterRestart = RestartDurabilityHelpers.getRepositoryAsync repositoryId
-            Assert.That(repositoryAfterRestart.RepositoryId, Is.EqualTo(repositoryBeforeRestart.RepositoryId))
+            let! repositoryAfterRestart = RestartDurabilityHelpers.getRepositoryAsync context.RepositoryId
+            Assert.That(repositoryAfterRestart.RepositoryId, Is.EqualTo(context.RepositoryBeforeRestart.RepositoryId))
 
-            let! firstWorkItemAfterRestart = RestartDurabilityHelpers.getWorkItemAsync repositoryId firstWorkItemId
+            let! firstWorkItemAfterRestart = RestartDurabilityHelpers.getWorkItemAsync context.RepositoryId context.FirstWorkItemId
 
-            Assert.That(firstWorkItemAfterRestart.WorkItemId, Is.EqualTo(firstWorkItem.WorkItemId))
-            Assert.That(firstWorkItemAfterRestart.WorkItemNumber, Is.EqualTo(firstWorkItem.WorkItemNumber))
+            Assert.That(firstWorkItemAfterRestart.WorkItemId, Is.EqualTo(context.FirstWorkItem.WorkItemId))
+            Assert.That(firstWorkItemAfterRestart.WorkItemNumber, Is.EqualTo(context.FirstWorkItem.WorkItemNumber))
 
-            let! secondWorkItemId = RestartDurabilityHelpers.createWorkItemAsync repositoryId "after restart"
-            let! secondWorkItem = RestartDurabilityHelpers.getWorkItemAsync repositoryId secondWorkItemId
-            Assert.That(secondWorkItem.WorkItemNumber, Is.EqualTo(firstWorkItem.WorkItemNumber + 1L))
+            let! secondWorkItemId = RestartDurabilityHelpers.createWorkItemAsync context.RepositoryId "after restart"
+            let! secondWorkItem = RestartDurabilityHelpers.getWorkItemAsync context.RepositoryId secondWorkItemId
+            Assert.That(secondWorkItem.WorkItemNumber, Is.EqualTo(context.FirstWorkItem.WorkItemNumber + 1L))
 
-            let! finalizedSession = RestartDurabilityHelpers.finalizeManifestUploadAsync repositoryId uploadCorrelationId uploadSessionId manifest
+            let! finalizedSession =
+                RestartDurabilityHelpers.finalizeManifestUploadAsync context.RepositoryId context.UploadCorrelationId context.UploadSessionId context.Manifest
 
-            Assert.That(finalizedSession.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
+            Assert.That(finalizedSession.FinalizedManifestAddress, Is.EqualTo(Some context.Manifest.ManifestAddress))
             Assert.That(finalizedSession.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
 
             Assert.That(
                 finalizedSession.ConfirmedBlockUploads
-                |> Array.exists (fun confirmedBlock -> confirmedBlock.ContentBlockAddress = block.Address),
+                |> Array.exists (fun confirmedBlock -> confirmedBlock.ContentBlockAddress = context.Block.Address),
                 Is.True
             )
 
-            let! reminderAfterRestart = RestartDurabilityHelpers.getReminderAsync reminderId
-            Assert.That(reminderAfterRestart.ReminderId, Is.EqualTo(reminderId))
-            Assert.That(reminderAfterRestart.ActorName, Is.EqualTo(reminderActorName))
-            Assert.That(reminderAfterRestart.ActorId, Is.EqualTo(reminderActorId))
+            let! reminderAfterRestart = RestartDurabilityHelpers.getReminderAsync context.ReminderId
+            Assert.That(reminderAfterRestart.ReminderId, Is.EqualTo(context.ReminderId))
+            Assert.That(reminderAfterRestart.ActorName, Is.EqualTo(context.ReminderActorName))
+            Assert.That(reminderAfterRestart.ActorId, Is.EqualTo(context.ReminderActorId))
             Assert.That(reminderAfterRestart.ReminderType, Is.EqualTo(ReminderTypes.Maintenance))
-            Assert.That(reminderAfterRestart.ReminderTime, Is.EqualTo(reminderFireAt))
+            Assert.That(reminderAfterRestart.ReminderTime, Is.EqualTo(context.ReminderFireAt))
         }
+
+/// Exercises ordinary restart expectations around one deliberate Grace.Server stop/start window.
+[<TestFixture>]
+[<NonParallelizable>]
+[<FixtureLifeCycle(LifeCycle.SingleInstance)>]
+type SharedGraceServerRestartScenarios() =
+    let mutable agentSessionContext: AgentSessionRestartScenario.Context option = None
+    let mutable approvalContext: ApprovalRestartScenario.Context option = None
+    let mutable webhookContext: WebhookRestartScenario.Context option = None
+    let mutable durabilityContext: RestartDurabilityScenario.Context option = None
+    let mutable restartEvidence: GraceServerRestartEvidence option = None
+    let mutable libraryExpiry: LibraryRestartScenarios.Context option = None
+    let mutable libraryPending: LibraryRestartScenarios.Context option = None
+    let mutable libraryAccepted: LibraryRestartScenarios.Context option = None
+    let mutable libraryGap: LibraryRestartScenarios.Context option = None
+
+    /// Requires preparation state produced by this fixture's one-time setup.
+    let requireContext scenarioName context =
+        context
+        |> Option.defaultWith (fun () -> invalidOp $"Shared Grace.Server restart context was unavailable for {scenarioName} post-restart verification.")
+
+    /// Prepares every scenario against one server process, then performs the fixture's only restart.
+    [<OneTimeSetUp>]
+    member _.PrepareAndRestartAsync() =
+        task {
+            try
+                let! beforeRestartHealth = Client.GetAsync("/healthz")
+                let! beforeRestartHealthBody = beforeRestartHealth.Content.ReadAsStringAsync()
+                Assert.That(beforeRestartHealth.StatusCode, Is.EqualTo(HttpStatusCode.OK), beforeRestartHealthBody)
+            with
+            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart server-health preparation failed.", ex))
+
+            let! preparedAgentSession = AgentSessionRestartScenario.prepareAsync ()
+            agentSessionContext <- Some preparedAgentSession
+
+            let! preparedApproval = ApprovalRestartScenario.prepareAsync ()
+            approvalContext <- Some preparedApproval
+
+            let! preparedWebhook = WebhookRestartScenario.prepareAsync ()
+            webhookContext <- Some preparedWebhook
+
+            let! preparedDurability = RestartDurabilityScenario.prepareAsync ()
+            durabilityContext <- Some preparedDurability
+
+            let! expiryRepository = RestartDurabilityHelpers.createRepositoryAsync "restart-library-expiry"
+            let! expiry = LibraryRestartScenarios.prepareContentAsync expiryRepository LibraryRestartScenarios.Expiry
+            libraryExpiry <- Some expiry
+            let! acceptedRepository = RestartDurabilityHelpers.createRepositoryAsync "restart-library-accepted"
+            let! accepted = LibraryRestartScenarios.prepareContentAsync acceptedRepository LibraryRestartScenarios.AcceptedReplay
+            libraryAccepted <- Some accepted
+            let! gapRepository = RestartDurabilityHelpers.createRepositoryAsync "restart-library-gap"
+            let! gap = LibraryRestartScenarios.prepareVisibilityGapAsync gapRepository
+            libraryGap <- Some gap
+            let! pendingRepository = RestartDurabilityHelpers.createRepositoryAsync "restart-library-pending"
+            let! pending = LibraryRestartScenarios.prepareContentAsync pendingRepository LibraryRestartScenarios.PendingRecovery
+            libraryPending <- Some pending
+
+            /// Edits expiry and visibility-gap documents only after observing Grace.Server stopped.
+            let prepareWhileStopped () =
+                task {
+                    do! expiry.PrepareWhileStoppedAsync()
+                    do! gap.PrepareWhileStoppedAsync()
+                }
+
+            let! observedRestart =
+                task {
+                    try
+                        return!
+                            AspireTestHost.restartGraceServerWithOfflinePreparationAsync
+                                (RestartDurabilityHelpers.getSharedHostState ())
+                                "SharedGraceServerRestartScenarios.PrepareAndRestartAsync"
+                                prepareWhileStopped
+                    with
+                    | ex -> return raise (InvalidOperationException("Shared Grace.Server restart phase failed.", ex))
+                }
+
+            restartEvidence <- Some observedRestart
+        }
+
+    /// Verifies fresh restart transitions, HTTP readiness, and `/healthz` after the shared restart.
+    [<Test>]
+    member _.GraceServerRestartRetainsFreshReadinessAndHealthEvidence() =
+        task {
+            let restart = requireContext "server health" restartEvidence
+            use _ = Assert.EnterMultipleScope()
+
+            Assert.That(restart.CommandCompletedAt, Is.GreaterThanOrEqualTo(restart.CommandStartedAt))
+            Assert.That(restart.NonReadyEventObservedAt, Is.GreaterThan(restart.CommandCompletedAt))
+
+            Assert.That(
+                String.Equals(restart.NonReadyResourceState, "Running", StringComparison.OrdinalIgnoreCase)
+                && String.Equals(restart.NonReadyHealthStatus, "Healthy", StringComparison.OrdinalIgnoreCase),
+                Is.False,
+                $"Expected a fresh non-ready observation, got state={restart.NonReadyResourceState}; health={restart.NonReadyHealthStatus}."
+            )
+
+            Assert.That(restart.ResourceEventObservedAt, Is.GreaterThan(restart.NonReadyEventObservedAt))
+            Assert.That(restart.ResourceState, Is.EqualTo("Healthy"))
+            Assert.That(restart.HttpReadyObservedAt, Is.GreaterThan(restart.ResourceEventObservedAt))
+
+            let! afterRestartHealth = Client.GetAsync("/healthz")
+            let! afterRestartHealthBody = afterRestartHealth.Content.ReadAsStringAsync()
+            Assert.That(afterRestartHealth.StatusCode, Is.EqualTo(HttpStatusCode.OK), afterRestartHealthBody)
+        }
+
+    /// Verifies active Agent Sessions remain process-local across the shared restart.
+    [<Test>]
+    member _.ActiveAgentSessionsAreProcessLocalAcrossRestart() =
+        AgentSessionRestartScenario.verifyAfterRestartAsync (requireContext "Agent Session" agentSessionContext)
+
+    /// Verifies Approval policies are lost while generated requests remain actor-backed across the shared restart.
+    [<Test>]
+    member _.ApprovalPolicyStoreIsProcessLocalWhileGeneratedRequestsRemainActorBackedAcrossRestart() =
+        ApprovalRestartScenario.verifyAfterRestartAsync (requireContext "Approval" approvalContext)
+
+    /// Verifies Webhook rules and HTTP-observable deliveries remain process-local across the shared restart.
+    [<Test>]
+    member _.WebhookRuleAndHttpObservableDeliveriesAreProcessLocalAcrossRestart() =
+        WebhookRestartScenario.verifyAfterRestartAsync (requireContext "Webhook" webhookContext)
+
+    /// Verifies durable actor state rehydrates and continues across the shared restart.
+    [<Test>]
+    member _.DurableActorStateRehydratesAcrossGraceServerProjectRestart() =
+        RestartDurabilityScenario.verifyAfterRestartAsync (requireContext "durable actor state" durabilityContext)
+
+    /// Rejects expired preparations while replaying the already accepted operation unchanged.
+    [<Test>]
+    member _.LibraryPreparationExpiryPreservesRejectionAndAcceptedReplay() =
+        (requireContext "Library preparation expiry" libraryExpiry)
+            .VerifyAfterRestartAsync()
+
+    /// Recovers the retained decision after a real intervening counter add without repeating accounting.
+    [<Test>]
+    member _.LibraryPendingRecoveryPreservesInterveningCounterAndReceipt() =
+        (requireContext "Library pending recovery" libraryPending)
+            .VerifyAfterRestartAsync()
+
+    /// Replays accepted content and baseline continuation without changing durable accounting snapshots.
+    [<Test>]
+    member _.LibraryUploadAcceptReadAndRestartReplayUseOneTrackedManifestReference() =
+        (requireContext "Library accepted content" libraryAccepted)
+            .VerifyAfterRestartAsync()
+
+    /// Holds the change cursor at a missing document and resumes from the retained continuation token.
+    [<Test>]
+    member _.LibraryVisibilityGapPreservesChangePageContinuation() =
+        (requireContext "Library change-page visibility gap" libraryGap)
+            .VerifyAfterRestartAsync()

@@ -22,6 +22,7 @@ open Grace.Shared.Constants
 open Grace.Types.Branch
 open Grace.Types.DirectoryVersion
 open Grace.Types.Events
+open Grace.Types.Library
 open Grace.Types.Reference
 open Grace.Types.Reminder
 open Grace.Types.Repository
@@ -31,6 +32,7 @@ open Grace.Types.Common
 open Grace.Types.Validation
 open Grace.Types.UploadSession
 open Grace.Types.Visibility
+open Grace.Types.Usage
 open Grace.Shared.Utilities
 open Microsoft.Azure.Cosmos
 open Microsoft.Azure.Cosmos.Linq
@@ -315,6 +317,34 @@ module Services =
 
     let private serviceBusSender = lazy (serviceBusClient.Value.CreateSender(pubSubSettings.AzureServiceBus.Value.TopicName))
 
+    let private exactServiceBusSenders = ConcurrentDictionary<string, ServiceBusSender>(StringComparer.Ordinal)
+
+    /// Sends one Library wake with a stable message identity, so the broker can drop the duplicate a repair may send.
+    /// Wakes are advisory; clients poll anyway. Does nothing when Azure Service Bus isn't the configured transport.
+    let sendLibraryWake (messageId: string) (graceEvent: GraceEvent) (metadata: EventMetadata) (cancellationToken: CancellationToken) =
+        task {
+            match pubSubSettings.System, pubSubSettings.AzureServiceBus with
+            | GracePubSubSystem.AzureServiceBus, Some settings ->
+                let message = ServiceBusMessage(BinaryData(JsonSerializer.SerializeToUtf8Bytes(graceEvent, Constants.JsonSerializerOptions)))
+                message.ContentType <- "application/json"
+                message.Subject <- "GraceEvent"
+                message.CorrelationId <- metadata.CorrelationId
+                message.MessageId <- messageId
+                message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+
+                for property in
+                    metadata.Properties
+                    |> Seq.sortBy (fun property -> property.Key) do
+                    message.ApplicationProperties[ property.Key ] <- property.Value
+
+                let sender = exactServiceBusSenders.GetOrAdd(settings.TopicName, (fun topicName -> serviceBusClient.Value.CreateSender topicName))
+                do! sender.SendMessageAsync(message, cancellationToken)
+            | GracePubSubSystem.AzureServiceBus, None -> log.LogWarning("Azure Service Bus is selected without settings; the Library wake cannot be sent.")
+            | GracePubSubSystem.UnknownPubSubProvider, _ -> ()
+            | otherSystem, _ -> log.LogWarning("Grace pub-sub system {System} cannot send Library wakes.", getDiscriminatedUnionCaseName otherSystem)
+        }
+        :> Task
+
     /// Publishes a GraceEvent to the configured pub-sub system.
     let publishGraceEvent (graceEvent: GraceEvent) (metadata: EventMetadata) =
         task {
@@ -445,6 +475,18 @@ module Services =
                 )
 
             return blobContainerClient
+        }
+
+    /// Deletes one repository-scoped artifact blob idempotently and reports whether bytes existed.
+    let deleteArtifactBlobIfExists (repositoryDto: RepositoryDto) (blobPath: string) correlationId =
+        task {
+            try
+                let! containerClient = getContainerClient repositoryDto correlationId
+                let blobClient = containerClient.GetBlobClient(blobPath)
+                let! deleted = blobClient.DeleteIfExistsAsync()
+                return Ok deleted.Value
+            with
+            | ex -> return Error(GraceError.Create $"Artifact payload could not be deleted from object storage: {ex.Message}" correlationId)
         }
 
     /// Gets an Azure Blob Storage client instance for the given repository and file version.
@@ -1119,12 +1161,24 @@ module Services =
                         | MongoDB -> return None
         }
 
+    /// Reads the owner and organization Grace recorded for a repository, from the repository's own record. None means no
+    /// repository has this ID. A read that fails throws instead, so callers can tell it apart from "not found".
+    let getRecordedRepositoryScope (repositoryId: RepositoryId) correlationId =
+        task {
+            let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
+            let! repository = repositoryActorProxy.Get correlationId
+
+            match repository.UpdatedAt with
+            | Some _ -> return Some(repository.OwnerId, repository.OrganizationId)
+            | None -> return None
+        }
+
     /// Checks whether a repository has been deleted by querying the actor, and updates the MemoryCache with the result.
-    let repositoryIsDeleted organizationId (repositoryId: string) correlationId =
+    let repositoryIsDeleted (repositoryId: string) correlationId =
         task {
             // Call the Repository actor to check if the repository is deleted.
             let repositoryGuid = Guid.Parse(repositoryId)
-            let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryGuid correlationId
+            let repositoryActorProxy = Repository.CreateActorProxy repositoryGuid correlationId
 
             let! isDeleted = repositoryActorProxy.IsDeleted correlationId
 
@@ -1136,21 +1190,20 @@ module Services =
                 return None
         }
 
-    /// Checks whether a repository exists by querying the actor, and updates the MemoryCache with the result.
-    let repositoryExists organizationId (repositoryId: string) correlationId =
+    /// Checks whether a repository exists under this owner and organization, by comparing them with the ones Grace
+    /// recorded for it, and caches a match. A repository recorded elsewhere answers the same as one that doesn't exist.
+    let repositoryExists (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: string) correlationId =
         task {
-            // Call the Repository actor to check if the repository exists.
             let repositoryGuid = Guid.Parse(repositoryId)
-            let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryGuid correlationId
 
-            let! exists = repositoryActorProxy.Exists correlationId
-
-            if exists then
-                // Add this RepositoryId to the MemoryCache.
-                memoryCache.CreateRepositoryIdEntry repositoryGuid MemoryCache.Exists
+            match! getRecordedRepositoryScope repositoryGuid correlationId with
+            | Some (recordedOwnerId, recordedOrganizationId) when
+                recordedOwnerId = ownerId
+                && recordedOrganizationId = organizationId
+                ->
+                memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
                 return Some repositoryGuid
-            else
-                return None
+            | _ -> return None
         }
 
     /// Gets the RepositoryId by returning RepositoryId if provided, or searching by RepositoryName within the provided owner and organization.
@@ -1162,25 +1215,25 @@ module Services =
                 not <| String.IsNullOrEmpty(repositoryId)
                 && Guid.TryParse(repositoryId, &repositoryGuid)
             then
-                match memoryCache.GetRepositoryIdEntry repositoryGuid with
+                match memoryCache.GetRepositoryIdEntry ownerId organizationId repositoryGuid with
                 | Some value ->
                     match value with
                     | MemoryCache.Exists -> return Some repositoryGuid
                     | MemoryCache.DoesNotExist -> return None
-                    | _ -> return! repositoryExists organizationId repositoryId correlationId
-                | None -> return! repositoryExists organizationId repositoryId correlationId
+                    | _ -> return! repositoryExists ownerId organizationId repositoryId correlationId
+                | None -> return! repositoryExists ownerId organizationId repositoryId correlationId
             elif String.IsNullOrEmpty(repositoryName) then
                 // We don't have a RepositoryId or RepositoryName, so we can't resolve the RepositoryId.
                 return None
             else
-                match memoryCache.GetRepositoryNameEntry repositoryName with
+                match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
                 | Some repositoryGuid ->
                     if repositoryGuid.Equals(Constants.MemoryCache.EntityDoesNotExist) then
                         // We have already checked and the repository does not exist.
                         return None
                     else
                         // We have already checked and the repository exists.
-                        memoryCache.CreateRepositoryIdEntry repositoryGuid MemoryCache.Exists
+                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
                         return Some repositoryGuid
                 | None ->
                     // Check if we have an active RepositoryName actor with a cached result.
@@ -1188,8 +1241,8 @@ module Services =
 
                     match! repositoryNameActorProxy.GetRepositoryId correlationId with
                     | Some repositoryId ->
-                        memoryCache.CreateRepositoryNameEntry repositoryName repositoryId
-                        memoryCache.CreateRepositoryIdEntry repositoryId MemoryCache.Exists
+                        memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
+                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
                         return Some repositoryId
                     | None ->
                         // We have to call into Actor storage to get the RepositoryId.
@@ -1205,42 +1258,42 @@ module Services =
                                         AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                         AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                         AND c.GrainType = @grainType
-                                        AND c.PartitionKey = @partitionKey
                                    """
                                 )
                                     .WithParameter("@repositoryName", repositoryName)
                                     .WithParameter("@organizationId", organizationId)
                                     .WithParameter("@ownerId", ownerId)
                                     .WithParameter("@grainType", StateName.Repository)
-                                    .WithParameter("@partitionKey", organizationId)
 
                             let iterator = cosmosContainer.GetItemQueryIterator<RepositoryIdRecord>(queryDefinition)
+                            let mutable repositoryIdString = String.Empty
 
-                            if iterator.HasMoreResults then
+                            // The query searches every partition, and Cosmos can answer it with empty pages before the
+                            // page that holds the match, so read until a match or the last page.
+                            while String.IsNullOrEmpty(repositoryIdString)
+                                  && iterator.HasMoreResults do
                                 let! currentResultSet = iterator.ReadNextAsync()
 
-                                let repositoryIdString =
+                                repositoryIdString <-
                                     currentResultSet
                                         .FirstOrDefault(
                                             { repositoryId = String.Empty }
                                         )
                                         .repositoryId
 
-                                if String.IsNullOrEmpty(repositoryIdString) then
-                                    // We didn't find the RepositoryId, so add this RepositoryName to the MemoryCache and indicate that we have already checked.
-                                    memoryCache.CreateRepositoryNameEntry repositoryName MemoryCache.EntityDoesNotExistGuid
-                                    return None
-                                else
-                                    // Add this RepositoryName and RepositoryId to the MemoryCache.
-                                    let repositoryId = Guid.Parse(repositoryIdString)
-                                    memoryCache.CreateRepositoryNameEntry repositoryName repositoryId
-                                    memoryCache.CreateRepositoryIdEntry repositoryId MemoryCache.Exists
-
-                                    // Set the RepositoryId in the RepositoryName actor.
-                                    do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId
-                                    return Some repositoryId
-                            else
+                            if String.IsNullOrEmpty(repositoryIdString) then
+                                // We didn't find the RepositoryId, so add this RepositoryName to the MemoryCache and indicate that we have already checked.
+                                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName MemoryCache.EntityDoesNotExistGuid
                                 return None
+                            else
+                                // Add this RepositoryName and RepositoryId to the MemoryCache.
+                                let repositoryId = Guid.Parse(repositoryIdString)
+                                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
+                                memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
+
+                                // Set the RepositoryId in the RepositoryName actor.
+                                do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId
+                                return Some repositoryId
                         | MongoDB -> return None
         }
 
@@ -1533,67 +1586,88 @@ module Services =
             | MongoDB -> return Ok false
         }
 
-    /// Checks if the specified repository name is unique for the specified organization.
-    let repositoryNameIsUnique<'T> (ownerId: string) (organizationId: string) (repositoryName: string) (correlationId: CorrelationId) =
+    /// Decides whether any of an organization's repositories holds a name, comparing each repository's current name
+    /// (folded from all its events, so a rename counts) without regard to case. A logically deleted repository still
+    /// holds its name until its record is permanently erased, so undeleting it can never collide (#1219, decision 7).
+    /// A rename passes the renamed repository as excludedRepositoryId, so its own name or a case-only variant is free.
+    let internal repositoryNameIsHeld
+        (excludedRepositoryId: RepositoryId option)
+        (repositoryName: string)
+        (repositoryEventHistories: RepositoryEvent array seq)
+        =
+        repositoryEventHistories
+        |> Seq.exists (fun repositoryEvents ->
+            let repositoryDto =
+                repositoryEvents
+                |> Array.fold
+                    (fun repositoryDto repositoryEvent ->
+                        repositoryDto
+                        |> RepositoryDto.UpdateDto repositoryEvent)
+                    RepositoryDto.Default
+
+            Some repositoryDto.RepositoryId
+            <> excludedRepositoryId
+            && String.Equals(repositoryDto.RepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase))
+
+    /// Checks whether no repository in the organization other than excludedRepositoryId holds the specified name.
+    let private repositoryNameIsUniqueExcept
+        (excludedRepositoryId: RepositoryId option)
+        (ownerId: string)
+        (organizationId: string)
+        (repositoryName: string)
+        (correlationId: CorrelationId)
+        =
         task {
             match actorStateStorageProvider with
             | Unknown -> return Ok false
             | AzureCosmosDb ->
                 try
-                    let repositories = List<RepositoryDto>()
+                    let repositoryEventHistories = List<RepositoryEvent array>()
 
+                    // Reads every repository the organization has, deleted ones included, because a stored record's first
+                    // event holds only its created name; the current name is known only after folding all its events.
                     let queryDefinition =
                         QueryDefinition(
                             """
                             SELECT c.State
                             FROM c
-                            WHERE (STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
-                                OR STRINGEQUALS(c.State[0].Event.setName.repositoryName, @repositoryName, true))
-                                AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
+                            WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                 AND c.GrainType = @grainType
-                                AND c.PartitionKey = @partitionKey
                             """
                         )
-                            .WithParameter("@repositoryName", repositoryName)
                             .WithParameter("@organizationId", organizationId)
                             .WithParameter("@ownerId", ownerId)
                             .WithParameter("@grainType", StateName.Repository)
-                            .WithParameter("@partitionKey", organizationId)
 
                     let iterator = cosmosContainer.GetItemQueryIterator<RepositoryEventValue>(queryDefinition, requestOptions = queryRequestOptions)
 
                     while iterator.HasMoreResults do
                         let! result = iterator.ReadNextAsync()
-                        let eventsForAllRepositories = result.Resource
 
-                        eventsForAllRepositories
-                        |> Seq.iter (fun eventsForOneRepository ->
-                            let repositoryDto =
-                                eventsForOneRepository.State
-                                |> Seq.fold
-                                    (fun repositoryDto repositoryEvent ->
-                                        repositoryDto
-                                        |> RepositoryDto.UpdateDto repositoryEvent)
-                                    RepositoryDto.Default
+                        result.Resource
+                        |> Seq.iter (fun eventsForOneRepository -> repositoryEventHistories.Add(eventsForOneRepository.State))
 
-                            repositories.Add(repositoryDto))
-
-                    let repositoryWithName =
-                        repositories.FirstOrDefault(
-                            (fun o -> String.Equals(o.RepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase)),
-                            RepositoryDto.Default
-                        )
-
-                    if String.IsNullOrEmpty(repositoryWithName.RepositoryName) then
-                        // The repository name is unique.
-                        return Ok true
-                    else
-                        return Ok true // This else should never be hit.
+                    return Ok(not (repositoryNameIsHeld excludedRepositoryId repositoryName repositoryEventHistories))
                 with
                 | ex -> return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
         }
+
+    /// Checks that no repository in the organization holds the name a new repository would take.
+    let repositoryNameIsUnique<'T> (ownerId: string) (organizationId: string) (repositoryName: string) (correlationId: CorrelationId) =
+        repositoryNameIsUniqueExcept None ownerId organizationId repositoryName correlationId
+
+    /// Checks that no other repository in the organization holds the name a repository is being renamed to, so a
+    /// repository can be renamed to its own name or a case-only variant of it.
+    let repositoryNameIsUniqueForRename
+        (repositoryId: RepositoryId)
+        (ownerId: string)
+        (organizationId: string)
+        (repositoryName: string)
+        (correlationId: CorrelationId)
+        =
+        repositoryNameIsUniqueExcept (Some repositoryId) ownerId organizationId repositoryName correlationId
 
     /// Gets a list of repositories for the specified organization.
     let getRepositories (ownerId: OwnerId) (organizationId: OrganizationId) (maxCount: int) includeDeleted =
@@ -1617,14 +1691,12 @@ module Services =
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     {includeDeletedEntitiesClause includeDeleted}
                                     AND c.GrainType = @grainType
-                                    AND c.PartitionKey = @partitionKey
                                 """
                             )
                                 .WithParameter("@ownerId", ownerId)
                                 .WithParameter("@organizationId", organizationId)
                                 .WithParameter("@maxCount", maxCount)
                                 .WithParameter("@grainType", StateName.Repository)
-                                .WithParameter("@partitionKey", organizationId)
 
                         let iterator = cosmosContainer.GetItemQueryIterator<RepositoryEventValue>(queryDefinition, requestOptions = queryRequestOptions)
 
@@ -1742,6 +1814,641 @@ module Services =
             isNotDeletedReference referenceDto
             && terminalPromotionVisibleToPromotionSet promotionSetDto referenceDto)
 
+    /// Checks each retained document and returns direct content identities using the current storage layout.
+    let private directoryVersionDeclarations
+        (validateManifest: CorrelationId -> FileVersion -> FileManifest -> Result<unit, GraceError>)
+        (scope: UsageScope)
+        correlationId
+        (row: DirectoryVersionEventValue)
+        =
+        if isNull (box row)
+           || isNull row.State
+           || row.State.Length = 0 then
+            raise (InvalidDataException "DirectoryVersion source is missing Created data.")
+
+        let created =
+            row.State
+            |> Array.choose (fun event ->
+                match event.Event with
+                | DirectoryVersionEventType.Created directory -> Some directory
+                | _ -> None)
+
+        if created.Length <> 1
+           || (match row.State[0].Event with
+               | DirectoryVersionEventType.Created _ -> false
+               | _ -> true) then
+            raise (InvalidDataException "DirectoryVersion source must start with exactly one Created event.")
+
+        let directory =
+            (row.State
+             |> Array.fold (fun dto event -> DirectoryVersionDto.UpdateDto event dto) DirectoryVersionDto.Default)
+                .DirectoryVersion
+
+        if isNull (box directory)
+           || directory.DirectoryVersionId = Guid.Empty
+           || directory.CreatedAt = Constants.DefaultTimestamp
+           || directory.OwnerId <> scope.OwnerId
+           || directory.OrganizationId <> scope.OrganizationId
+           || directory.RepositoryId <> scope.RepositoryId
+           || isNull directory.Files then
+            raise (InvalidDataException "DirectoryVersion source is incomplete or does not match the requested scope.")
+
+        directory.Files
+        |> Seq.map (fun file ->
+            if
+                isNull (box file)
+                || file.Size < 0L
+                || String.IsNullOrWhiteSpace file.RelativePath
+                || not (ContentAddress.isValidAddress file.Sha256Hash)
+                || not (ContentAddress.isValidAddress file.Blake3Hash)
+                || isNull (box file.ContentReference)
+            then
+                raise (InvalidDataException "DirectoryVersion contains an invalid file declaration.")
+
+            match file.ContentReference.ReferenceType, file.ContentReference.Manifest with
+            | FileContentReferenceType.WholeFileContent, None ->
+                struct ("whole", string scope.RepositoryId, StorageKeys.wholeFileContentObjectKey file), file.Size
+            | FileContentReferenceType.FileManifest, Some manifest ->
+                match validateManifest correlationId file manifest with
+                | Error error -> raise (InvalidDataException error.Error)
+                | Ok () -> struct ("manifest", manifest.StoragePoolId, manifest.ManifestAddress), manifest.Size
+            | _ -> raise (InvalidDataException "DirectoryVersion contains an inconsistent content reference."))
+
+    /// Counts distinct declarations to exhaustion, using the existing manifest validator and caller cancellation.
+    let internal enumerateDirectoryVersionSizeWith
+        validateManifest
+        (readPage: CancellationToken -> Task<DirectoryVersionEventValue array * bool>)
+        (scope: UsageScope)
+        correlationId
+        (cancellationToken: CancellationToken)
+        =
+        task {
+            let started = getCurrentInstant ()
+            let values = Dictionary<struct (string * string * string), int64>()
+            let mutable total = 0L
+            let mutable more = true
+
+            while more do
+                cancellationToken.ThrowIfCancellationRequested()
+
+                let! rows, hasMore = readPage cancellationToken
+
+                let mutable index = 0
+
+                while index < rows.Length do
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    use entries =
+                        (directoryVersionDeclarations validateManifest scope correlationId rows[index])
+                            .GetEnumerator()
+
+                    while entries.MoveNext() do
+                        cancellationToken.ThrowIfCancellationRequested()
+
+                        let key, size = entries.Current
+
+                        match values.TryGetValue key with
+                        | true, previous when previous <> size -> raise (InvalidDataException "Content declarations disagree about logical length.")
+                        | true, _ -> ()
+                        | false, _ ->
+                            total <- Checked.op_Addition total size
+                            values.Add(key, size)
+
+                    index <- index + 1
+
+                more <- hasMore
+
+            cancellationToken.ThrowIfCancellationRequested()
+
+            return total, int64 values.Count, started, getCurrentInstant ()
+        }
+
+    /// Requires persisted declaration fields while honoring the serializer's omitted Size encoding for zero-length files.
+    let internal decodeDirectoryVersionSizeDocument (document: JsonElement) =
+        /// Requires fields that carry scope and content declarations on the persisted wire shape.
+        let requireFields (names: string list) (element: JsonElement) =
+            names
+            |> List.iter (fun name ->
+                let mutable value = Unchecked.defaultof<JsonElement>
+
+                if
+                    element.ValueKind <> JsonValueKind.Object
+                    || not (element.TryGetProperty(name, &value))
+                then
+                    raise (InvalidDataException $"DirectoryVersion source is missing required field '{name}'."))
+
+        requireFields [ "State" ] document
+        let state = document.GetProperty "State"
+
+        if state.ValueKind <> JsonValueKind.Array
+           || state.GetArrayLength() = 0 then
+            raise (InvalidDataException "DirectoryVersion source is missing Created data.")
+
+        let first = state[0]
+        requireFields [ "Event" ] first
+        requireFields [ "created" ] (first.GetProperty "Event")
+        let created = first.GetProperty("Event").GetProperty("created")
+
+        requireFields
+            [
+                "DirectoryVersionId"
+                "OwnerId"
+                "OrganizationId"
+                "RepositoryId"
+                "CreatedAt"
+                "Files"
+            ]
+            created
+
+        let files = created.GetProperty "Files"
+
+        if files.ValueKind <> JsonValueKind.Array then
+            raise (InvalidDataException "DirectoryVersion source must contain direct file declarations.")
+
+        files.EnumerateArray()
+        |> Seq.iter (fun file ->
+            requireFields
+                [
+                    "RelativePath"
+                    "Sha256Hash"
+                    "Blake3Hash"
+                    "ContentReference"
+                ]
+                file
+
+            requireFields [ "ReferenceType"; "Manifest" ] (file.GetProperty "ContentReference")
+            let mutable size = Unchecked.defaultof<JsonElement>
+            let mutable bytes = 0L
+
+            if
+                file.TryGetProperty("Size", &size)
+                && (size.ValueKind <> JsonValueKind.Number
+                    || not (size.TryGetInt64(&bytes)))
+            then
+                raise (InvalidDataException "DirectoryVersion file Size must be an integer or omitted for zero."))
+
+        try
+            JsonSerializer.Deserialize<DirectoryVersionEventValue>(document.GetRawText(), Constants.JsonSerializerOptions)
+        with
+        | :? JsonException as error -> raise (InvalidDataException("DirectoryVersion source could not be decoded.", error))
+
+    /// Enumerates only the configured repository partition and DirectoryVersion grain without provisioning storage.
+    let internal readDirectoryVersionSizeFromContainer (container: Container) validateManifest (scope: UsageScope) correlationId cancellationToken =
+        task {
+            let query =
+                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
+                    .WithParameter("@partitionKey", string scope.RepositoryId)
+
+            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+
+            return!
+                enumerateDirectoryVersionSizeWith
+                    validateManifest
+                    (fun token ->
+                        task {
+                            let! page = iterator.ReadNextAsync token
+
+                            return
+                                page.Resource
+                                |> Seq.map decodeDirectoryVersionSizeDocument
+                                |> Seq.toArray,
+                                iterator.HasMoreResults
+                        })
+                    scope
+                    correlationId
+                    cancellationToken
+        }
+
+    /// Selects the configured actor storage provider before acquiring its container for a declaration scan.
+    let internal readDirectoryVersionSizeWith provider getContainer validateManifest scope correlationId (cancellationToken: CancellationToken) =
+        task {
+            match provider with
+            | AzureCosmosDb ->
+                cancellationToken.ThrowIfCancellationRequested()
+                return! readDirectoryVersionSizeFromContainer (getContainer ()) validateManifest scope correlationId cancellationToken
+            | MongoDB
+            | Unknown -> return raise (NotSupportedException "DirectoryVersion size diagnosis is not supported by the configured actor state storage provider.")
+        }
+
+    /// Reads declarations through Grace's current provider selection and the caller's existing manifest validation.
+    let readDirectoryVersionSize validateManifest scope correlationId cancellationToken =
+        readDirectoryVersionSizeWith actorStateStorageProvider (fun () -> cosmosContainer) validateManifest scope correlationId cancellationToken
+
+    /// Preserves explicit null options while rejecting missing declaration fields on the current persisted wire shape.
+    let internal decodeTextContentSizeDocument (document: JsonElement) =
+        /// Requires fields whose absence could hide a scope or retained reference.
+        let requireFields (names: string list) (element: JsonElement) =
+            names
+            |> List.iter (fun name ->
+                let mutable value = Unchecked.defaultof<JsonElement>
+
+                if
+                    element.ValueKind <> JsonValueKind.Object
+                    || not (element.TryGetProperty(name, &value))
+                then
+                    raise (InvalidDataException $"WorkItem source is missing required field '{name}'."))
+
+        /// Checks the actual description encoding, where a clear retains its identity and writes TextContent as null.
+        let requireDescription allowNull (description: JsonElement) =
+            if description.ValueKind = JsonValueKind.Null then
+                if not allowNull then
+                    raise (InvalidDataException "WorkItem description event is missing its description.")
+            else
+                requireFields [ "DescriptionId"; "TextContent" ] description
+                let content = description.GetProperty "TextContent"
+
+                if content.ValueKind <> JsonValueKind.Null then
+                    requireFields
+                        [
+                            "TextContentId"
+                            "Blake3Hash"
+                            "Utf8ByteLength"
+                        ]
+                        content
+
+        requireFields [ "State" ] document
+        let state = document.GetProperty "State"
+
+        if state.ValueKind <> JsonValueKind.Array
+           || state.GetArrayLength() = 0 then
+            raise (InvalidDataException "WorkItem source is missing Created data.")
+
+        state.EnumerateArray()
+        |> Seq.iter (fun item ->
+            requireFields [ "Event" ] item
+            let event = item.GetProperty "Event"
+
+            if event.ValueKind <> JsonValueKind.Object then
+                raise (InvalidDataException "WorkItem event must identify its case.")
+
+            let mutable payload = Unchecked.defaultof<JsonElement>
+
+            if event.TryGetProperty("created", &payload) then
+                requireFields
+                    [
+                        "workItemId"
+                        "ownerId"
+                        "organizationId"
+                        "repositoryId"
+                        "description"
+                    ]
+                    payload
+
+                requireDescription true (payload.GetProperty "description")
+            elif
+                event.TryGetProperty("descriptionSet", &payload)
+                || event.TryGetProperty("descriptionCleared", &payload)
+            then
+                requireDescription false payload)
+
+        try
+            JsonSerializer.Deserialize<Grace.Types.WorkItem.WorkItemEvent array>(state.GetRawText(), Grace.Shared.Constants.JsonSerializerOptions)
+        with
+        | :? JsonException as error -> raise (InvalidDataException("WorkItem source could not be decoded.", error))
+
+    /// Validates the document's Created authority and returns all retained description references, including superseded content.
+    let private textContentDeclarations (scope: UsageScope) (events: Grace.Types.WorkItem.WorkItemEvent array) =
+        if isNull events || events.Length = 0 then
+            raise (InvalidDataException "WorkItem source is missing Created data.")
+
+        let mutable createdCount = 0
+
+        events
+        |> Array.iter (fun event ->
+            match event.Event with
+            | Grace.Types.WorkItem.WorkItemEventType.Created _ -> createdCount <- createdCount + 1
+            | _ -> ())
+
+        if createdCount <> 1 then
+            raise (InvalidDataException "WorkItem source must contain exactly one Created event.")
+
+        match events[0].Event with
+        | Grace.Types.WorkItem.WorkItemEventType.Created (workItemId, _, ownerId, organizationId, repositoryId, _, _) when
+            workItemId <> Guid.Empty
+            && ownerId = scope.OwnerId
+            && organizationId = scope.OrganizationId
+            && repositoryId = scope.RepositoryId
+            ->
+            ()
+        | _ -> raise (InvalidDataException "WorkItem source must start with Created in the requested scope.")
+
+        events
+        |> Seq.choose (fun event ->
+            match event.Event with
+            | Grace.Types.WorkItem.WorkItemEventType.Created (_, _, _, _, _, _, description) -> description
+            | Grace.Types.WorkItem.WorkItemEventType.DescriptionSet description ->
+                if
+                    isNull (box description)
+                    || description.TextContent.IsNone
+                then
+                    raise (InvalidDataException "A retained description set is missing its TextContent reference.")
+
+                Some description
+            | Grace.Types.WorkItem.WorkItemEventType.DescriptionCleared description -> Some description
+            | _ -> None)
+        |> Seq.map (fun description ->
+            if
+                isNull (box description)
+                || description.DescriptionId = Guid.Empty
+            then
+                raise (InvalidDataException "WorkItem source contains an invalid description identity.")
+
+            description.TextContent)
+
+    /// Produces a quantity only after every scoped event page is exhausted; cancellation discards the attempt.
+    let internal enumerateTextContentSizeWith
+        (readPage: CancellationToken -> Task<Grace.Types.WorkItem.WorkItemEvent array array * bool>)
+        (scope: UsageScope)
+        (cancellationToken: CancellationToken)
+        =
+        task {
+            let started = getCurrentInstant ()
+            let distinct = Dictionary<Guid, Grace.Types.TextContent.TextContent>()
+            let mutable total = 0L
+            let mutable more = true
+
+            while more do
+                cancellationToken.ThrowIfCancellationRequested()
+
+                let! rows, hasMore = readPage cancellationToken
+                let mutable index = 0
+
+                while index < rows.Length do
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    use entries =
+                        (textContentDeclarations scope rows[index])
+                            .GetEnumerator()
+
+                    while entries.MoveNext() do
+                        cancellationToken.ThrowIfCancellationRequested()
+
+                        match entries.Current with
+                        | None -> ()
+                        | Some content ->
+                            if
+                                isNull (box content)
+                                || content.TextContentId = Guid.Empty
+                                || content.Utf8ByteLength <= 0L
+                                || not (ContentAddress.isValidAddress content.Blake3Hash)
+                            then
+                                raise (InvalidDataException "WorkItem source contains an invalid TextContent declaration.")
+
+                            match distinct.TryGetValue content.TextContentId with
+                            | true, previous when previous <> content ->
+                                raise (InvalidDataException "TextContent declarations disagree about one immutable identity.")
+                            | true, _ -> ()
+                            | false, _ ->
+                                total <- Checked.op_Addition total content.Utf8ByteLength
+                                distinct.Add(content.TextContentId, content)
+
+                    index <- index + 1
+
+                more <- hasMore
+
+            cancellationToken.ThrowIfCancellationRequested()
+
+            return total, int64 distinct.Count, started, getCurrentInstant ()
+        }
+
+    /// Reads the configured WorkItem partition without provisioning storage, reading blobs or materializing content.
+    let internal readTextContentSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
+        task {
+            let query =
+                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.WorkItem)
+                    .WithParameter("@partitionKey", string scope.RepositoryId)
+
+            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+
+            return!
+                enumerateTextContentSizeWith
+                    (fun token ->
+                        task {
+                            let! page = iterator.ReadNextAsync token
+
+                            return
+                                page.Resource
+                                |> Seq.map decodeTextContentSizeDocument
+                                |> Seq.toArray,
+                                iterator.HasMoreResults
+                        })
+                    scope
+                    cancellationToken
+        }
+
+    /// Selects actor storage before acquiring a container for retained TextContent declarations.
+    let internal readTextContentSizeWith provider getContainer scope (cancellationToken: CancellationToken) =
+        task {
+            match provider with
+            | AzureCosmosDb ->
+                cancellationToken.ThrowIfCancellationRequested()
+                return! readTextContentSizeFromContainer (getContainer ()) scope cancellationToken
+            | MongoDB
+            | Unknown -> return raise (NotSupportedException "TextContent size diagnosis is not supported by the configured actor state storage provider.")
+        }
+
+    /// Reads retained declarations through the configured actor storage provider until exhaustion, cancellation or failure.
+    let readTextContentSize scope cancellationToken = readTextContentSizeWith actorStateStorageProvider (fun () -> cosmosContainer) scope cancellationToken
+
+    /// Requires current snapshot fields that determine declaration quantity and immutable source identity.
+    let internal decodeArtifactSizeDocument (document: JsonElement) =
+        /// Checks field presence before typed deserialization can apply defaults.
+        let require (name: string) (element: JsonElement) =
+            let mutable value = Unchecked.defaultof<JsonElement>
+
+            if
+                element.ValueKind <> JsonValueKind.Object
+                || not (element.TryGetProperty(name, &value))
+            then
+                raise (InvalidDataException "Artifact source is missing a required field.")
+
+            value
+
+        let state = require "State" document
+
+        if state.ValueKind <> JsonValueKind.Array then
+            raise (InvalidDataException "Artifact State must be an array.")
+
+        for snapshot in state.EnumerateArray() do
+            for name in
+                [
+                    "ArtifactId"
+                    "OwnerId"
+                    "OrganizationId"
+                    "RepositoryId"
+                ] do
+                let value = require name snapshot
+                let mutable id = Guid.Empty
+
+                if value.ValueKind <> JsonValueKind.String
+                   || not (value.TryGetGuid(&id))
+                   || id = Guid.Empty then
+                    raise (InvalidDataException "Artifact source identity is invalid.")
+
+            for name in [ "Size"; "CreatedAtUnixTimeTicks" ] do
+                let value = require name snapshot
+                let mutable number = 0L
+
+                if value.ValueKind <> JsonValueKind.Number
+                   || not (value.TryGetInt64(&number))
+                   || (name = "Size" && number < 0L) then
+                    raise (InvalidDataException "Artifact declaration is invalid.")
+
+            for name in [ "Event"; "BlobPath" ] do
+                let value = require name snapshot
+
+                if
+                    value.ValueKind <> JsonValueKind.String
+                    || String.IsNullOrWhiteSpace(value.GetString())
+                then
+                    raise (InvalidDataException "Artifact source identity is invalid.")
+
+        try
+            JsonSerializer.Deserialize<Grace.Types.Artifact.ArtifactEvent array>(state.GetRawText(), Constants.JsonSerializerOptions)
+        with
+        | :? JsonException as error -> raise (InvalidDataException("Artifact source could not be decoded.", error))
+
+    /// Projects one surviving stream and rejects a change of identity or scope inside it.
+    let internal projectArtifactSize (scope: UsageScope) (events: Grace.Types.Artifact.ArtifactEvent array) =
+        if isNull events then raise (InvalidDataException "Artifact State is missing.")
+
+        if events.Length = 0 then
+            None
+        else
+            let first = events[0]
+
+            if first.Event
+               <> Grace.Types.Artifact.ArtifactEventNames.Created then
+                raise (InvalidDataException "Artifact stream must start with Created.")
+
+            let mutable projected = Grace.Types.Artifact.ArtifactMetadata.Default
+
+            for index in 0 .. events.Length - 1 do
+                let snapshot = events[index]
+
+                if snapshot.ArtifactId = Guid.Empty
+                   || snapshot.ArtifactId <> first.ArtifactId
+                   || snapshot.OwnerId <> scope.OwnerId
+                   || snapshot.OrganizationId <> scope.OrganizationId
+                   || snapshot.RepositoryId <> scope.RepositoryId
+                   || snapshot.BlobPath <> first.BlobPath
+                   || snapshot.CreatedAtUnixTimeTicks
+                      <> first.CreatedAtUnixTimeTicks
+                   || snapshot.Size < 0L then
+                    raise (InvalidDataException "Artifact stream identity or scope conflicts.")
+
+                if
+                    not
+                        (
+                            List.contains
+                                snapshot.Event
+                                [
+                                    Grace.Types.Artifact.ArtifactEventNames.Created
+                                    Grace.Types.Artifact.ArtifactEventNames.LogicalDeleted
+                                    Grace.Types.Artifact.ArtifactEventNames.Undeleted
+                                    Grace.Types.Artifact.ArtifactEventNames.BlobDeleted
+                                    Grace.Types.Artifact.ArtifactEventNames.WorkItemLinkRemoved
+                                ]
+                        )
+                    || (index > 0
+                        && snapshot.Event = Grace.Types.Artifact.ArtifactEventNames.Created)
+                then
+                    raise (InvalidDataException "Artifact event order is invalid.")
+
+                try
+                    projected <- Grace.Types.Artifact.ArtifactMetadata.UpdateDto snapshot projected
+                with
+                | :? ArgumentException as error -> raise (InvalidDataException("Artifact snapshot contains an invalid metadata value.", error))
+
+            Some projected
+
+    /// Reads to exhaustion and returns no partial quantity when a provider or cancellation fails.
+    let internal enumerateArtifactSizeWith
+        (readPage: CancellationToken -> Task<Grace.Types.Artifact.ArtifactEvent array array * bool>)
+        (scope: UsageScope)
+        (token: CancellationToken)
+        =
+        task {
+            let started = getCurrentInstant ()
+            let distinct = Dictionary<Guid, Grace.Types.Artifact.ArtifactMetadata>()
+            let mutable total = 0L
+            let mutable more = true
+
+            while more do
+                token.ThrowIfCancellationRequested()
+
+                let! rows, hasMore = readPage token
+                token.ThrowIfCancellationRequested()
+
+                for row in rows do
+                    token.ThrowIfCancellationRequested()
+
+                    match projectArtifactSize scope row with
+                    | None -> ()
+                    | Some artifact ->
+                        match distinct.TryGetValue artifact.ArtifactId with
+                        | true, previous ->
+                            if previous.Size <> artifact.Size
+                               || previous.BlobPath <> artifact.BlobPath
+                               || previous.CreatedAt <> artifact.CreatedAt then
+                                raise (InvalidDataException "Repeated Artifact identity conflicts.")
+                        | _ ->
+                            total <- Checked.op_Addition total artifact.Size
+                            distinct.Add(artifact.ArtifactId, artifact)
+
+                more <- hasMore
+
+            token.ThrowIfCancellationRequested()
+
+            return total, int64 distinct.Count, started, getCurrentInstant ()
+        }
+
+    /// Queries every Artifact document in the existing repository partition, including empty State shells.
+    let internal readArtifactSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
+        task {
+            let query =
+                QueryDefinition("SELECT c.State FROM c WHERE c.GrainType = @grainType AND c.PartitionKey = @partitionKey")
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.Artifact)
+                    .WithParameter("@partitionKey", string scope.RepositoryId)
+
+            let options = QueryRequestOptions(PartitionKey = PartitionKey(string scope.RepositoryId), MaxItemCount = 256)
+            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+
+            return!
+                enumerateArtifactSizeWith
+                    (fun token ->
+                        task {
+                            let! page = iterator.ReadNextAsync token
+                            token.ThrowIfCancellationRequested()
+
+                            return
+                                page.Resource
+                                |> Seq.map decodeArtifactSizeDocument
+                                |> Seq.toArray,
+                                iterator.HasMoreResults
+                        })
+                    scope
+                    cancellationToken
+        }
+
+    /// Selects actor storage before acquiring a container for retained Artifact declarations.
+    let internal readArtifactSizeWith provider getContainer scope (cancellationToken: CancellationToken) =
+        task {
+            match provider with
+            | AzureCosmosDb ->
+                cancellationToken.ThrowIfCancellationRequested()
+                return! readArtifactSizeFromContainer (getContainer ()) scope cancellationToken
+            | MongoDB
+            | Unknown -> return raise (NotSupportedException "Artifact size diagnosis is not supported by the configured actor state storage provider.")
+        }
+
+    /// Reads retained Artifact declarations through the configured provider until exhaustion, cancellation or failure.
+    let readArtifactSize scope cancellationToken = readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) scope cancellationToken
+
     /// Returns root directory version by directory version id data from Services storage or actor state.
     let internal getRootDirectoryVersionByDirectoryVersionId (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) correlationId =
         task {
@@ -1823,33 +2530,12 @@ module Services =
                 return None
         }
 
-    let internal hydrateLegacyReferenceProjectionBlake3
-        (getDirectoryVersion: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<DirectoryVersion option>)
-        correlationId
-        (referenceDto: ReferenceDto)
-        =
+    /// Projects persisted reference events without modifying their hash contract.
+    let internal projectReferenceEvents referenceEvents =
         task {
-            if String.IsNullOrWhiteSpace(string referenceDto.Blake3Hash) then
-                let! directoryVersion = getDirectoryVersion referenceDto.RepositoryId referenceDto.DirectoryId correlationId
-
-                match directoryVersion with
-                | Some rootDirectoryVersion ->
-                    /// Holds a reference DTO after legacy root-directory hash hydration.
-                    let hydratedReferenceDto, _ = ReferenceDto.HydrateLegacyRootDirectoryHash rootDirectoryVersion referenceDto
-                    return hydratedReferenceDto
-                | None -> return referenceDto
-            else
-                return referenceDto
-        }
-
-    /// Projects reference events while hydrating missing legacy Blake3 root hashes.
-    let internal projectReferenceEventsWithLegacyBlake3Hydration getDirectoryVersion correlationId referenceEvents =
-        task {
-            let referenceDto =
+            return
                 referenceEvents
                 |> Array.fold (fun current referenceEvent -> current |> ReferenceDto.UpdateDto referenceEvent) ReferenceDto.Default
-
-            return! hydrateLegacyReferenceProjectionBlake3 getDirectoryVersion correlationId referenceDto
         }
 
     /// Gets a list of references that match a provided SHA-256 hash.
@@ -1897,11 +2583,7 @@ module Services =
                         let mutable index = 0
 
                         while index < eventsForAllReferences.Length do
-                            let! referenceDto =
-                                projectReferenceEventsWithLegacyBlake3Hydration
-                                    getRootDirectoryVersionByDirectoryVersionId
-                                    "getReferencesBySha256Hash"
-                                    eventsForAllReferences[index].State
+                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                             if isNotDeletedReference referenceDto then references.Add(referenceDto)
 
@@ -1984,11 +2666,7 @@ module Services =
                         let mutable index = 0
 
                         while index < eventsForAllReferences.Length do
-                            let! referenceDto =
-                                projectReferenceEventsWithLegacyBlake3Hydration
-                                    getRootDirectoryVersionByDirectoryVersionId
-                                    correlationId
-                                    eventsForAllReferences[index].State
+                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                             references.Add(referenceDto)
 
@@ -2178,11 +2856,7 @@ module Services =
                         let mutable index = 0
 
                         while index < eventsForAllReferences.Length do
-                            let! referenceDto =
-                                projectReferenceEventsWithLegacyBlake3Hydration
-                                    getRootDirectoryVersionByDirectoryVersionId
-                                    correlationId
-                                    eventsForAllReferences[index].State
+                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                             references.Add(referenceDto)
 
@@ -2259,11 +2933,7 @@ module Services =
 
                         while index < eventsForAllReferences.Length
                               && latestReference.IsNone do
-                            let! referenceDto =
-                                projectReferenceEventsWithLegacyBlake3Hydration
-                                    getRootDirectoryVersionByDirectoryVersionId
-                                    "getLatestReference"
-                                    eventsForAllReferences[index].State
+                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                             if isNotDeletedReference referenceDto then latestReference <- Some referenceDto
 
@@ -2340,11 +3010,7 @@ module Services =
 
                                             while index < eventsForAllReferences.Length
                                                   && not foundForType do
-                                                let! referenceDto =
-                                                    projectReferenceEventsWithLegacyBlake3Hydration
-                                                        getRootDirectoryVersionByDirectoryVersionId
-                                                        "getLatestReferenceByReferenceTypes"
-                                                        eventsForAllReferences[index].State
+                                                let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                                                 if isNotDeletedReference referenceDto then
                                                     referenceDtos.TryAdd(referenceType, referenceDto)
@@ -2432,11 +3098,7 @@ module Services =
 
                         while index < eventsForAllReferences.Length
                               && latestReference.IsNone do
-                            let! referenceDto =
-                                projectReferenceEventsWithLegacyBlake3Hydration
-                                    getRootDirectoryVersionByDirectoryVersionId
-                                    "getLatestReferenceByType"
-                                    eventsForAllReferences[index].State
+                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                             if isNotDeletedReference referenceDto then latestReference <- Some referenceDto
 
@@ -2504,11 +3166,7 @@ module Services =
 
                         while index < eventsForAllReferences.Length
                               && latestPromotion.IsNone do
-                            let! referenceDto =
-                                projectReferenceEventsWithLegacyBlake3Hydration
-                                    getRootDirectoryVersionByDirectoryVersionId
-                                    "getLatestPromotion"
-                                    eventsForAllReferences[index].State
+                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                             if isNotDeletedReference referenceDto
                                && referenceIsVisible referenceDto then
@@ -2558,10 +3216,30 @@ module Services =
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
 
+    /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
+    let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
+        task {
+            let branches = ConcurrentDictionary<BranchId, BranchDto>()
+
+            do!
+                Parallel.ForEachAsync(
+                    branchIds,
+                    (fun branchId ct ->
+                        ValueTask(
+                            task {
+                                let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                let! branchDto = actorProxy.Get correlationId
+                                branches[branchDto.BranchId] <- branchDto
+                            }
+                        ))
+                )
+
+            return branches.Values.ToArray()
+        }
+
     /// Gets a list of branches for a given repository.
     let getBranches (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
         task {
-            let branches = ConcurrentDictionary<BranchId, BranchDto>()
             let branchIds = List<BranchId>()
 
             match actorStateStorageProvider with
@@ -2610,19 +3288,6 @@ module Services =
                             for branchIdValue in branchIdValues do
                                 branchIds.Add(branchIdValue.branchId)
 
-                        do!
-                            Parallel.ForEachAsync(
-                                branchIds,
-                                (fun branchId ct ->
-                                    ValueTask(
-                                        task {
-                                            let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                                            let! branchDto = actorProxy.Get correlationId
-                                            branches[branchDto.BranchId] <- branchDto
-                                        }
-                                    ))
-                            )
-
                         if indexMetrics.Length >= 2
                            && requestCharge.Length >= 2
                            && Activity.Current <> null then
@@ -2640,9 +3305,10 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
+            let! branches = getPublicBranchDtos repositoryId branchIds correlationId
+
             return
                 branches
-                    .Values
                     .OrderBy(fun branchDto -> branchDto.UpdatedAt)
                     .ToArray()
         }
@@ -3244,6 +3910,12 @@ module Services =
     /// Gets a list of ReferenceDtos based on ReferenceIds. The list is returned in the same order as the supplied ReferenceIds.
     let getReferencesByReferenceId (repositoryId: RepositoryId) (referenceIds: IEnumerable<ReferenceId>) (maxCount: int) (correlationId: CorrelationId) =
         task {
+            let referenceIds = referenceIds |> Seq.toArray
+
+            if referenceIds
+               |> Array.exists (fun referenceId -> referenceId = ReferenceId.Empty) then
+                invalidArg (nameof referenceIds) "ReferenceId.Empty cannot be queried as a public Reference."
+
             let referenceDtos = List<ReferenceDto>()
 
             if referenceIds.Count() > 0 then
@@ -3267,9 +3939,7 @@ module Services =
                         )
                         |> ignore
                         // Then we add a parameter for each referenceId.
-                        referenceIds
-                            .Where(fun referenceId -> not <| referenceId.Equals(ReferenceId.Empty))
-                            .Distinct()
+                        referenceIds.Distinct()
                         |> Seq.iteri (fun i referenceId -> queryText.Append($"@referenceId{i},") |> ignore)
                         // Then we remove the last comma and close the parenthesis.
                         queryText
@@ -3285,9 +3955,7 @@ module Services =
                                 .WithParameter("@partitionKey", repositoryId)
 
                         // Add a .WithParameter for each referenceId.
-                        referenceIds
-                            .Where(fun referenceId -> not <| referenceId.Equals(ReferenceId.Empty))
-                            .Distinct()
+                        referenceIds.Distinct()
                         |> Seq.iteri (fun i referenceId ->
                             queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}")
                             |> ignore)
@@ -3316,11 +3984,7 @@ module Services =
                             let mutable index = 0
 
                             while index < eventsForAllReferences.Length do
-                                let! referenceDto =
-                                    projectReferenceEventsWithLegacyBlake3Hydration
-                                        getRootDirectoryVersionByDirectoryVersionId
-                                        correlationId
-                                        eventsForAllReferences[index].State
+                                let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
 
                                 queryResults.Add(referenceDto.ReferenceId, referenceDto)
                                 index <- index + 1
@@ -3328,12 +3992,8 @@ module Services =
                         // Add the results to the list in the same order as the supplied referenceIds.
                         referenceIds
                         |> Seq.iter (fun referenceId ->
-                            if referenceId <> ReferenceId.Empty then
-                                if queryResults.ContainsKey(referenceId) then
-                                    referenceDtos.Add(queryResults[referenceId])
-                            else
-                                // In case the caller supplied an empty referenceId, add a default ReferenceDto.
-                                referenceDtos.Add(ReferenceDto.Default))
+                            if queryResults.ContainsKey(referenceId) then
+                                referenceDtos.Add(queryResults[referenceId]))
 
                         Activity
                             .Current
@@ -3349,9 +4009,9 @@ module Services =
         }
 
     /// Gets a list of BranchDtos based on BranchIds.
-    let getBranchesByBranchId (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) (maxCount: int) includeDeleted =
+    let getBranchesByBranchId (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) (maxCount: int) includeDeleted correlationId =
         task {
-            let branchDtos = List<BranchDto>()
+            let matchingBranchIds = List<BranchId>()
 
             match actorStateStorageProvider with
             | Unknown -> ()
@@ -3366,9 +4026,9 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             $"""
-                            SELECT TOP @maxCount c.State
+                            SELECT TOP @maxCount c.State[0].Event.created.branchId
                             FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                            WHERE STRINGEQUALS(c.State[0].Event.created.branchId, @branchId, true)
                                 AND c.GrainType = @grainType
                                 AND c.PartitionKey = @partitionKey
                                 {includeDeletedEntitiesClause includeDeleted}
@@ -3379,28 +4039,24 @@ module Services =
                             .WithParameter("@grainType", StateName.Branch)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<BranchEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
 
                     while iterator.HasMoreResults do
                         let! results = iterator.ReadNextAsync()
                         requestCharge <- requestCharge + results.RequestCharge
-                        let eventsForAllBranches = results.Resource
 
-                        eventsForAllBranches
-                        |> Seq.iter (fun eventsForOneBranch ->
-                            let branchDto =
-                                eventsForOneBranch.State
-                                |> Array.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
-
-                            branchDtos.Add(branchDto))
+                        results.Resource
+                        |> Seq.iter (fun branchIdValue -> matchingBranchIds.Add(branchIdValue.branchId))
 
                 if Activity.Current <> null then
                     Activity
                         .Current
-                        .SetTag("referenceDtos.Count", $"{branchDtos.Count}")
+                        .SetTag("branchDtos.Count", $"{matchingBranchIds.Count}")
                         .SetTag("totalRequestCharge", $"{requestCharge}")
                     |> ignore
             | MongoDB -> ()
+
+            let! branchDtos = getPublicBranchDtos repositoryId matchingBranchIds correlationId
 
             return
                 branchDtos
@@ -3411,7 +4067,7 @@ module Services =
     /// Gets a list of child BranchDtos for a given parent branch.
     let getChildBranches (repositoryId: RepositoryId) (parentBranchId: BranchId) (maxCount: int) includeDeleted correlationId =
         task {
-            let childBranches = List<BranchDto>()
+            let childBranchIds = List<BranchId>()
 
             match actorStateStorageProvider with
             | Unknown -> ()
@@ -3422,7 +4078,7 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             $"""
-                            SELECT TOP @maxCount c.State
+                            SELECT TOP @maxCount c.State[0].Event.created.branchId
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.parentBranchId, @parentBranchId, true)
                                 AND c.GrainType = @grainType
@@ -3435,27 +4091,21 @@ module Services =
                             .WithParameter("@grainType", StateName.Branch)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<BranchEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
 
                     while iterator.HasMoreResults do
                         addTiming TimingFlag.BeforeStorageQuery "getChildBranches" correlationId
                         let! results = iterator.ReadNextAsync()
                         addTiming TimingFlag.AfterStorageQuery "getChildBranches" correlationId
                         requestCharge <- requestCharge + results.RequestCharge
-                        let eventsForAllBranches = results.Resource
 
-                        eventsForAllBranches
-                        |> Seq.iter (fun eventsForOneBranch ->
-                            let branchDto =
-                                eventsForOneBranch.State
-                                |> Array.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
-
-                            childBranches.Add(branchDto))
+                        results.Resource
+                        |> Seq.iter (fun branchIdValue -> childBranchIds.Add(branchIdValue.branchId))
 
                     if (Activity.Current <> null) then
                         Activity
                             .Current
-                            .SetTag("childBranches.Count", $"{childBranches.Count}")
+                            .SetTag("childBranches.Count", $"{childBranchIds.Count}")
                             .SetTag("totalRequestCharge", $"{requestCharge}")
                         |> ignore
                 with
@@ -3467,6 +4117,8 @@ module Services =
                         correlationId
                     )
             | MongoDB -> ()
+
+            let! childBranches = getPublicBranchDtos repositoryId childBranchIds correlationId
 
             return
                 childBranches

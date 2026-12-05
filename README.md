@@ -45,7 +45,7 @@ Grace is written primarily in **F#**, and uses:
   - **Azure Cosmos DB** for actor state storage (repos, branches, references, directory versions, etc.) at ludicrous scale and speed
   - **Azure Blob Storage** for objects and artifacts, including (virtually) unlimited-size binary files
   - **Azure Service Bus** for event streams that you can hook into
-  - All come with emulators for frictionless local development
+  - Local development uses emulators alongside Azure Service Bus
 - **SignalR** for live client-server coordination (`grace watch`)
 - **Redis** (used by SignalR and for caching)
 - **Aspire** to orchestrate everything for both local dev and cloud deployment
@@ -55,27 +55,7 @@ Grace is written primarily in **F#**, and uses:
 
 ## Development process
 
-Grace development uses a task-record-first process that keeps human and agent work reviewable:
-
-1. Read the root `AGENTS.md`, then the closest project `AGENTS.md`.
-2. Create or confirm the GitHub issue using the Grace agent task template.
-3. Declare objective, context, owned paths, forbidden or sensitive paths, risk surfaces, validation, docs impact, and
-   definition of done before editing.
-4. Claim the issue with a comment, assign it to the authenticated GitHub user, and create an issue-owned worktree from
-   the latest `origin/main`.
-5. Work in vertical slices that prove one public behavior at a time.
-6. Validate with the fastest meaningful focused command, then run `pwsh ./scripts/validate.ps1 -Fast` for the normal
-   repo gate.
-7. Use `pwsh ./scripts/validate.ps1 -Full` when Aspire integration, emulators, storage, Cosmos DB, Service Bus, Redis,
-   deployment/runtime behavior, or cross-service behavior changes.
-8. Commit after each completed slice and keep pull requests focused.
-9. Update docs and nearby `AGENTS.md` files when behavior, commands, APIs, dependencies, or workflow changes.
-
-When a maintainer says `Plan <work item>`, plan the work in chat. Create a GitHub issue only when they explicitly ask
-for one, ask to start tracked implementation, or otherwise request tracker setup.
-
-See [`docs/Development process.md`](./docs/Development%20process.md) for the full workflow, task-contract template,
-validation profiles, review expectations, and cleanup steps.
+Grace work, by people and agents alike, starts from a GitHub issue with a goal and "Done when" checks anyone can run, moves through focused vertical slices on a branch from `origin/main`, and lands through one pull request with an independent review. See [CONTRIBUTING.md](./CONTRIBUTING.md) for setup and the full process.
 
 ## Running Grace locally
 
@@ -93,12 +73,10 @@ In normal development and debugging, there are three steps to running Grace.
 
 ### First time setup
 
-The first-time steps below use **local emulators** and **test authentication** (i.e. the same authentication we use in integration tests), so you don't have to set anything up in the cloud to get started. If all goes well, you should be up and running in under 10 minutes.
-
-> There is a detailed guide to configuring authentication at [`/docs/Authentication.md`](/docs/Authentication.md).
+The first-time steps use local emulators for storage and test authentication for Grace. Configure a development Service Bus topic and subscription before starting Aspire. See [Azure Service Bus for Local Aspire](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire).
 
 1. **Install prerequisites** for your platform:
-   - [.NET 10 SDK](https://dotnet.microsoft.com/en-us/download)
+   - [.NET SDK 11.0.100](https://dotnet.microsoft.com/en-us/download), selected by `global.json`
    - [PowerShell 7+](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell)
    - A container runtime
      - Aspire supports [Docker Desktop](https://www.docker.com/get-started/) and [Podman](https://podman-desktop.io/).
@@ -120,18 +98,18 @@ The first-time steps below use **local emulators** and **test authentication** (
 
 2. **Clone the Grace repo**: `git clone https://github.com/ScottArbeit/Grace.git` or `gh repo clone ScottArbeit/Grace`.
 3. **Build the solution**: `dotnet build ./src/Grace.slnx` to sanity-check your environment.
-4. **Create an alias to make your life easier**: Add an alias to your profile called `grace` that points to `./src/Grace.CLI/bin/Debug/net10.0/grace.exe`.
+4. **Create an alias to make your life easier**: Add an alias to your profile called `grace` that points to `./src/Grace.CLI/bin/Debug/net11.0/grace.exe`.
 
    PowerShell:
 
    ```powershell
-   Set-Alias -Name grace -Value \<repo-path\>\src\Grace.CLI\bin\Debug\net10.0\grace.exe
+   Set-Alias -Name grace -Value \<repo-path\>\src\Grace.CLI\bin\Debug\net11.0\grace.exe
    ```
 
    bash / zsh:
 
    ```bash
-   alias grace="\<repo-path\>/src/Grace.CLI/bin/Debug/net10.0/grace.exe"
+   alias grace="\<repo-path\>/src/Grace.CLI/bin/Debug/net11.0/grace.exe"
    ```
 
 5. **Choose a test repository**: You can create an empty directory to start with a blank repo in, or you can copy or clone some code into a directory to start with that code.
@@ -193,9 +171,6 @@ grace doctor --check Server
 grace doctor --check server.healthz.reachable
 ```
 
-See [Grace doctor](./docs/Grace%20doctor.md) for the check catalog, JSON contract, exit-code behavior, redaction notes,
-and repair deferrals.
-
 ### Machine-readable CLI output
 
 Agents, CI jobs, and scripts can request parseable CLI output with `--output Json`. Contracted commands emit exactly
@@ -225,9 +200,6 @@ grace --output Json doctor --select Status
 `--select` is a V1 projection over `ReturnValue` only. Selectors such as `DirectoryCount` or
 `Summary.DirectoryCount` are valid; selectors for envelope metadata, predicates, wildcards, functions, renames,
 computed fields, and streaming output are explicit V2 deferrals.
-
-See [Machine-readable CLI output](./docs/Machine-readable%20CLI%20output.md) for agent recipes, JSON examples, final
-inventory totals, source-only commands, and V2 boundaries.
 
 ### File an issue if anything seems confusing or rough
 
@@ -272,9 +244,9 @@ A version control system is \<waves hands\> just a series of modifications to fi
 
 Grace relies on cloud object storage systems to provide a safe and infinitely scalable storage layer. Grace currently
 uses Azure Blob Storage, with the intention of adding the ability to run it on AWS S3 and others. Small and regular
-files use the repository-scoped whole-file path. Eligible large files use ADR-0001 manifest-backed content-addressed
-storage: clients split content into ContentBlocks, upload only missing payloads, and finalize a FileManifest that lets
-Grace reconstruct the file without tying content identity to a repository path.
+files use the repository-scoped whole-file path. Eligible large files use manifest-backed content-addressed storage:
+clients split content into ContentBlocks, upload only missing payloads, and finalize a FileManifest that lets Grace
+reconstruct the file without tying content identity to a repository path.
 
 ### 4) `grace watch` for effortless, background update tracking
 
@@ -283,8 +255,6 @@ Grace reconstruct the file without tying content identity to a repository path.
 Grace has other commands that agents are meant to use to capture the complete context of the work being done.
 
 Together, they give us a step-by-step audit trail of everything an agent has done and is doing, and why, that you can watch and review in real-time from your computer.
-
-> If you want a deeper dive on what `grace watch` does and does not do, see: [What `grace watch` does](./docs/What%20grace%20watch%20does.md).
 
 ### 5) “Continuous review” for rapid validation of changes
 
@@ -298,16 +268,11 @@ Key concepts include:
 - **Gates** and **attestations**
 - **Review packets** with easy-to-understand, customizable summaries
 
-For more, see: `docs/Continuous review.md`
-
 Grace now also has webhook and approval primitives for automation around review and promotion workflows:
 
 - `webhook`: a post-event outbound HTTP notification rule for committed facts
 - `approval policy`: pre-transition gate configuration
 - `approval request`: durable runtime decision state generated by Grace
-
-See [`docs/Webhooks and approvals.md`](./docs/Webhooks%20and%20approvals.md) for the command surface, security notes,
-unsafe local-development URL behavior, approval summaries, and current approval notification delivery boundaries.
 
 ![Grace orange mark](./Assets/Orange3.svg)
 
@@ -370,8 +335,7 @@ original idea. You can watch the [NDC Oslo talk on YouTube](https://youtu.be/lW0
 
 If you want to help shape Grace:
 
-- Read `CONTRIBUTING.md`
-- Follow the development process in `docs/Development process.md`
+- Read `CONTRIBUTING.md` for setup and the development process
 - AI submissions are expected and welcomed, and useful AI prompts should be included in the PR description
 - Open issues for rough edges, missing docs, or confusing workflows
 

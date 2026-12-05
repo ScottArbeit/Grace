@@ -3,6 +3,7 @@ namespace Grace.Server
 open Giraffe
 open Grace.Actors.Extensions
 open Grace.Server.Security
+open Grace.Shared
 open Grace.Shared.Authorization
 open Grace.Shared.Parameters.Approval
 open Grace.Shared.Utilities
@@ -28,7 +29,7 @@ module ApprovalRequest =
         /// Determines whether development.
         let isDevelopment value = String.Equals(value, "Development", StringComparison.OrdinalIgnoreCase)
 
-        Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+        Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
         || isDevelopment (Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"))
         || isDevelopment (Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT"))
 
@@ -269,7 +270,7 @@ module ApprovalRequest =
                             | Ok result ->
                                 return!
                                     context
-                                    |> Services.result200Ok result.ReturnValue.Request
+                                    |> Services.result200Ok (GraceReturnValue.Create result.ReturnValue.Request correlationId)
                             | Error failure -> return! context |> Services.result400BadRequest failure
             }
 
@@ -280,7 +281,8 @@ module ApprovalRequest =
                 let! parameters = Services.parse<ListApprovalRequestsParameters> context
                 let scope = scopeFromRequestParameters parameters
 
-                let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal (Services.getCorrelationId context)
+                let correlationId = Services.getCorrelationId context
+                let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal correlationId
                 let visibleRequests = ResizeArray<ApprovalRequest>()
 
                 for request in requests do
@@ -290,7 +292,7 @@ module ApprovalRequest =
 
                 return!
                     context
-                    |> Services.result200Ok (visibleRequests.ToArray() :> IReadOnlyList<ApprovalRequest>)
+                    |> Services.result200Ok (GraceReturnValue.Create (visibleRequests.ToArray() :> IReadOnlyList<ApprovalRequest>) correlationId)
             }
 
     /// Handles the Grace Server seed generated request.
@@ -334,8 +336,13 @@ module ApprovalRequest =
                                 CreatedAt = getCurrentInstant ()
                             }
 
-                        match! ApprovalStore.seedGeneratedRequestAsync request (Services.getCorrelationId context) with
-                        | Ok stored -> return! context |> Services.result200Ok stored
+                        let correlationId = Services.getCorrelationId context
+
+                        match! ApprovalStore.seedGeneratedRequestAsync request correlationId with
+                        | Ok stored ->
+                            return!
+                                context
+                                |> Services.result200Ok (GraceReturnValue.Create stored correlationId)
                         | Error failure -> return! context |> Services.result400BadRequest failure
                 with
                 | ex ->
@@ -356,12 +363,16 @@ module ApprovalRequest =
                 | Some requestId ->
                     let scope = scopeFromRequestParameters parameters
 
-                    match! ApprovalStore.tryGetRequestAsync requestId scope (Services.getCorrelationId context) with
+                    let correlationId = Services.getCorrelationId context
+
+                    match! ApprovalStore.tryGetRequestAsync requestId scope correlationId with
                     | Some request ->
                         let! canObservePromotionSet = canObservePromotionSetScope context request
 
                         if canObservePromotionSet then
-                            return! context |> Services.result200Ok request
+                            return!
+                                context
+                                |> Services.result200Ok (GraceReturnValue.Create request correlationId)
                         else
                             return! Services.result404NotFound context
                     | None -> return! Services.result404NotFound context
@@ -395,7 +406,8 @@ module ApprovalRequest =
                 match tryParseGuid parameters.ApprovalRequestId with
                 | Some requestId ->
                     let scope = scopeFromRequestParameters parameters
-                    let! history = ApprovalStore.requestHistoryAsync requestId scope (Services.getCorrelationId context)
+                    let correlationId = Services.getCorrelationId context
+                    let! history = ApprovalStore.requestHistoryAsync requestId scope correlationId
                     let visibleHistory = ResizeArray<ApprovalRequest>()
 
                     for request in history do
@@ -405,7 +417,7 @@ module ApprovalRequest =
 
                     return!
                         context
-                        |> Services.result200Ok (visibleHistory.ToArray() :> IReadOnlyList<ApprovalRequest>)
+                        |> Services.result200Ok (GraceReturnValue.Create (visibleHistory.ToArray() :> IReadOnlyList<ApprovalRequest>) correlationId)
                 | None ->
                     return!
                         context

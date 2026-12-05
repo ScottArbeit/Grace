@@ -1,6 +1,9 @@
 name: Validate
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - main
@@ -13,13 +16,68 @@ concurrency:
   group: validate-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Check diff whitespace and conflict markers
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
+            git diff --check "${GITHUB_BASE_SHA}" HEAD
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1 HEAD
+          fi
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Markdown lint
+        run: npx --yes markdownlint-cli2@0.24.2 '**/*.md' '!LICENSE.md' '!**/bin/**' '!**/obj/**' '!**/node_modules/**'
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Check Fantomas formatting on changed F# files
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
+            changed_fs=$(git diff --name-only --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- 'src/**/*.fs' 'src/**/*.fsi' 'src/**/*.fsx' | sed 's|^src/||')
+            if [ -n "${changed_fs}" ]; then
+              dotnet tool restore
+              pushd src >/dev/null
+              mapfile -t files <<< "${changed_fs}"
+              dotnet tool run fantomas --check "${files[@]}"
+              popd >/dev/null
+            else
+              echo "No changed F# files in this PR."
+            fi
+          else
+            echo "Skipping PR-scoped Fantomas check on non-PR trigger."
+          fi
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Check OpenAPI generated SDK metadata proof
+        run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
+      - name: Check generated SDK client harness freshness
+        run: pwsh -NoProfile -File ./sdk/scripts/generate-sdk-clients.ps1 -Mode Check
+
   full:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
       GraceSourceRevisionId: ${{ github.sha }}
+      RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@v6
       - name: Setup .NET
@@ -27,6 +85,8 @@ jobs:
         with:
           global-json-file: global.json
       - name: Restore NuGet packages
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
         run: dotnet restore "src/Grace.slnx"
       - name: Pre-pull Aspire images and build the solution
         shell: bash
@@ -40,6 +100,11 @@ jobs:
             -p:GraceBuildNumber="${GraceBuildNumber}" \
             -p:GraceSourceRevisionId="${GraceSourceRevisionId}" &
           build_pid=$!
+
+          if [ "${RUN_HOSTED_TESTS}" != "true" ]; then
+            wait "${build_pid}"
+            exit $?
+          fi
 
           docker info
           docker_info_exit=$?
@@ -56,9 +121,7 @@ jobs:
           images=(
             "redis:latest"
             "mcr.microsoft.com/azure-storage/azurite:latest"
-            "mcr.microsoft.com/mssql/server:2022-latest"
-            "mcr.microsoft.com/azure-messaging/servicebus-emulator:latest"
-            "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest"
+            "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest"
           )
 
           pids=()
@@ -90,7 +153,49 @@ jobs:
           fi
 
           exit "${pull_failed}"
-      - name: Test
+      - name: Test every solution project through the shared Full profile
+        if: env.RUN_HOSTED_TESTS == 'true'
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
-        run: dotnet test "src/Grace.slnx" --configuration Release --no-build --no-restore
+          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
+        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+
+      - name: Test every non-hosted project on fork pull requests
+        if: env.RUN_HOSTED_TESTS != 'true'
+        shell: pwsh
+        run: |
+          [xml]$solution = Get-Content src/Grace.slnx -Raw
+          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
+            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
+            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
+  # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
+  # left out here rather than skipped.
+  windows-cli:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Build Grace.CLI.Tests
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
+        run: dotnet build src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release
+      - name: Run Grace.CLI.Tests on Windows with no skips allowed
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP "windows-cli"
+          dotnet test src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
+            --filter "TestCategory!=NonWindows" `
+            --logger "trx;LogFileName=windows-cli.trx" --results-directory $results
+          $testExit = $LASTEXITCODE
+          $summary = ./scripts/test-results.ps1 -TrxPath (Join-Path $results "windows-cli.trx")
+          if ($testExit -ne 0 -or -not $summary.Ok) { exit 1 }

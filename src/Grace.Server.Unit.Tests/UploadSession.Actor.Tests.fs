@@ -5,8 +5,11 @@ open Grace.Types.ContentBlockMetadata
 open Grace.Types.Reminder
 open Grace.Types.Common
 open Grace.Types.UploadSession
+open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open NUnit.Framework
+open Orleans.Serialization
+open Orleans.Serialization.NodaTime
 open System
 open System.Collections.Generic
 open System.IO
@@ -51,6 +54,7 @@ type UploadSessionActorTests() =
             ChunkingSuiteId = RabinChunking.SuiteName
             SamplingPolicySnapshot = "sparse-key-v1"
             OperationId = operationId
+            LibraryPreparation = None
         }
 
     /// Builds start For Manifest test data for the server unit upload Session Actor scenarios in this file.
@@ -233,6 +237,82 @@ type UploadSessionActorTests() =
         | Error error ->
             Assert.Fail($"{message}, got {error.Error}.")
             Unchecked.defaultof<_>
+
+    /// Verifies production Orleans serialization preserves populated upload records and union requests.
+    [<Test>]
+    member _.PopulatedUploadSessionGraphsRoundTripThroughProductionOrleansSerialization() =
+        let services = ServiceCollection()
+        let codeGenerationAssembly = Reflection.Assembly.Load("Grace.Orleans.CodeGen")
+
+        services.AddSerializer (fun builder ->
+            builder.AddAssembly(typeof<UploadSessionDto>.Assembly)
+            |> ignore
+
+            builder.AddAssembly(codeGenerationAssembly)
+            |> ignore
+
+            builder.AddNodaTimeSerializers() |> ignore
+
+            builder.AddJsonSerializer(
+                isSupported =
+                    (fun candidateType ->
+                        not (String.IsNullOrEmpty(candidateType.Namespace))
+                        && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                jsonSerializerOptions = Constants.JsonSerializerOptions
+            )
+            |> ignore)
+        |> ignore
+
+        use serviceProvider = services.BuildServiceProvider()
+
+        let serializer = serviceProvider.GetRequiredService<Serializer<UploadSessionDto>>()
+
+        let blockIntent =
+            {
+                ContentBlockAddress = ContentBlockAddress(String.replicate 64 "a")
+                LogicalOffset = 12L
+                LogicalLength = 34L
+                ExpectedPayloadLength = 56L
+                RegisteredAt = timestamp
+            }
+
+        let session =
+            { UploadSessionDto.Default with
+                UploadSessionId = sessionId
+                RepositoryId = repositoryId
+                StoragePoolId = sessionStoragePoolId
+                LifecycleState = UploadSessionLifecycleState.UploadingBlocks
+                BlockUploadIntents = [| blockIntent |]
+            }
+
+        let encoded = serializer.SerializeToArray(session)
+        let decoded = serializer.Deserialize(encoded)
+
+        Assert.That(decoded.UploadSessionId, Is.EqualTo(sessionId))
+        Assert.That(decoded.RepositoryId, Is.EqualTo(repositoryId))
+        Assert.That(decoded.StoragePoolId, Is.EqualTo(sessionStoragePoolId))
+        Assert.That(decoded.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.UploadingBlocks))
+        Assert.That(decoded.BlockUploadIntents.Length, Is.EqualTo(1))
+        Assert.That(decoded.BlockUploadIntents[0], Is.EqualTo(blockIntent))
+
+        let registerIntent =
+            {
+                OperationId = UploadSessionOperationId "register-block"
+                ContentBlockAddress = blockIntent.ContentBlockAddress
+                LogicalOffset = blockIntent.LogicalOffset
+                LogicalLength = blockIntent.LogicalLength
+                ExpectedPayloadLength = blockIntent.ExpectedPayloadLength
+            }
+
+        let command = UploadSessionCommand.RegisterBlockUploadIntent registerIntent
+        let commandSerializer = serviceProvider.GetRequiredService<Serializer<UploadSessionCommand>>()
+        let decodedCommand = commandSerializer.Deserialize(commandSerializer.SerializeToArray(command))
+        Assert.That(decodedCommand, Is.EqualTo(command))
+
+        let eventType = UploadSessionEventType.BlockUploadIntentRegistered(registerIntent.OperationId, blockIntent)
+        let eventTypeSerializer = serviceProvider.GetRequiredService<Serializer<UploadSessionEventType>>()
+        let decodedEventType = eventTypeSerializer.Deserialize(eventTypeSerializer.SerializeToArray(eventType))
+        Assert.That(decodedEventType, Is.EqualTo(eventType))
 
     /// Verifies that finalize Prevalidates All Metadata Merge Plans Before Side Effecting Merge Calls.
     [<Test>]
@@ -918,7 +998,7 @@ type UploadSessionActorTests() =
                 Assert.That(merge.Ranges, Has.Length.EqualTo(1))
                 Assert.That(merge.Ranges[0].OrdinalStart, Is.EqualTo(0))
                 Assert.That(merge.Ranges[0].OrdinalCount, Is.EqualTo(1))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
                 Assert.That(merge.RequireMissingMetadata, Is.False)
                 Assert.That(merge.ExpectedRanges, Is.Empty)
@@ -986,7 +1066,7 @@ type UploadSessionActorTests() =
             Assert.That(merge.Ranges[0].OrdinalCount, Is.EqualTo(metadataRange.OrdinalCount))
             Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(metadataRange.PhysicalOffset))
             Assert.That(merge.Ranges[0].PhysicalLength, Is.EqualTo(metadataRange.PhysicalLength))
-            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
             Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
             Assert.That(merge.RequireMissingMetadata, Is.False)
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| metadataRange |]))
@@ -1005,7 +1085,7 @@ type UploadSessionActorTests() =
             Assert.That(
                 mergeDecision.Metadata.Ranges[0]
                     .ActiveManifestCount,
-                Is.EqualTo(3)
+                Is.EqualTo(metadataRange.ActiveManifestCount)
             )
         | _ -> Assert.Fail("Expected claimed reuse finalization to create a ContentBlockMetadata MergePhysicalRanges command.")
 
@@ -1079,7 +1159,7 @@ type UploadSessionActorTests() =
 
             Assert.That(subwindowContribution.PhysicalOffset, Is.EqualTo(subwindowClaim.PhysicalOffset))
             Assert.That(subwindowContribution.PhysicalLength, Is.EqualTo(subwindowClaim.PhysicalLength))
-            Assert.That(subwindowContribution.ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(subwindowContribution.ActiveManifestCount, Is.Zero)
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| coveringRange; coveringRange |]))
 
             let mergeDecision =
@@ -1098,7 +1178,7 @@ type UploadSessionActorTests() =
 
             Assert.That(subwindowRange.PhysicalOffset, Is.EqualTo(subwindowClaim.PhysicalOffset))
             Assert.That(subwindowRange.PhysicalLength, Is.EqualTo(subwindowClaim.PhysicalLength))
-            Assert.That(subwindowRange.ActiveManifestCount, Is.EqualTo(coveringRange.ActiveManifestCount + 1))
+            Assert.That(subwindowRange.ActiveManifestCount, Is.EqualTo(coveringRange.ActiveManifestCount))
         | _ -> Assert.Fail("Expected claimed reuse subwindow finalization to create a ContentBlockMetadata MergePhysicalRanges command.")
 
     /// Verifies that finalize Manifest Accepts Claimed Reuse Range Cover For Multi Chunk Block.
@@ -1188,7 +1268,7 @@ type UploadSessionActorTests() =
             Assert.That(
                 merge.Ranges
                 |> Array.map (fun range -> range.ActiveManifestCount),
-                Is.All.EqualTo(1)
+                Is.All.Zero
             )
 
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| firstRange; secondRange |]))
@@ -1486,7 +1566,7 @@ type UploadSessionActorTests() =
             | ContentBlockMetadataCommand.MergePhysicalRanges merge ->
                 Assert.That(merge.ContentBlockAddress, Is.EqualTo(block.Address))
                 Assert.That(merge.StoragePlacement.ObjectKey, Is.EqualTo(StorageKeys.contentBlockObjectKey block.Address))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
                 Assert.That(merge.RequireMissingMetadata, Is.False)
                 Assert.That(merge.ExpectedRanges, Is.Empty)
@@ -1561,7 +1641,7 @@ type UploadSessionActorTests() =
                 Assert.That(merge.StoragePlacement, Is.EqualTo(freshMetadata.StoragePlacement))
                 Assert.That(merge.Ranges, Has.Length.EqualTo(1))
                 Assert.That(merge.Ranges[0].PhysicalLength, Is.EqualTo(int64 fileBytes.Length))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
                 Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| freshRange |]))
                 Assert.That(merge.IsFinalizeContribution, Is.True)
@@ -1634,7 +1714,7 @@ type UploadSessionActorTests() =
                 Assert.That(merge.Ranges, Has.Length.EqualTo(1))
                 Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(activeCurrentRange.PhysicalOffset))
                 Assert.That(merge.Ranges[0].PhysicalLength, Is.EqualTo(activeCurrentRange.PhysicalLength))
-                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+                Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
                 Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| activeCurrentRange |]))
                 Assert.That(merge.IsFinalizeContribution, Is.True)
             | _ -> Assert.Fail("Expected the matching active exact claimed range to provide the metadata merge command.")
@@ -1891,7 +1971,7 @@ type UploadSessionActorTests() =
 
         let secondDecision =
             ContentBlockMetadataActor.decideCommand firstDecision.Events currentMetadataDto revalidatedSecondCommand (metadata "corr-metadata-second")
-            |> decisionOrFail "Expected second metadata merge to be a distinct contribution"
+            |> decisionOrFail "Expected second metadata merge to remain a distinct upload-session operation"
 
         Assert.That(secondDecision.WasIdempotentReplay, Is.False)
         Assert.That(secondDecision.Metadata.Ranges, Has.Length.EqualTo(1))
@@ -1899,7 +1979,7 @@ type UploadSessionActorTests() =
         Assert.That(
             secondDecision.Metadata.Ranges[0]
                 .ActiveManifestCount,
-            Is.EqualTo(2)
+            Is.Zero
         )
 
     /// Verifies that finalize Metadata Merge Operation Ids Include Repository Scope For Shared Pool Sessions.
@@ -2034,10 +2114,9 @@ type UploadSessionActorTests() =
             |> decisionOrFail "Expected first metadata merge to succeed"
 
         Assert.That(firstResult.Metadata.Ranges, Has.Length.EqualTo(1))
-        Assert.That(firstResult.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(firstResult.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
 
-        let finalizedSession =
-            apply { Event = UploadSessionEventType.Finalized("op-finalize", manifest.ManifestAddress); Metadata = metadata "corr-finalized" } session
+        let finalizedSession = apply { Event = UploadSessionEventType.Finalized("op-finalize", manifest); Metadata = metadata "corr-finalized" } session
 
         Assert.That(finalizedSession.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
 
@@ -2053,7 +2132,7 @@ type UploadSessionActorTests() =
         match advancedSecondResult with
         | Ok decision ->
             Assert.That(decision.WasIdempotentReplay, Is.False)
-            Assert.That(decision.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(decision.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
         | Error error -> Assert.Fail($"Expected versionless finalized merge to tolerate advanced metadata, got {error.Error}.")
 
         let firstMetadataDto =
@@ -2070,7 +2149,7 @@ type UploadSessionActorTests() =
 
         Assert.That(firstRetry.WasIdempotentReplay, Is.True)
         Assert.That(firstRetry.Events, Is.Empty)
-        Assert.That(firstRetry.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(firstRetry.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
 
         let secondRetryMerge = UploadSessionActor.withFinalizeMergePrecondition (mergeAt 1)
 
@@ -2084,19 +2163,19 @@ type UploadSessionActorTests() =
 
         Assert.That(secondRetry.WasIdempotentReplay, Is.False)
         Assert.That(secondRetry.Metadata.Ranges, Has.Length.EqualTo(1))
-        Assert.That(secondRetry.Metadata.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(secondRetry.Metadata.Ranges[0].ActiveManifestCount, Is.Zero)
 
-    /// Verifies that finalized Manifest Ranges Emit Single Reference Contribution Delta.
+    /// Verifies finalized physical ranges remain reclaimable until a repository contributes the manifest.
     [<Test>]
-    member _.FinalizedManifestRangesEmitSingleReferenceContributionDelta() =
+    member _.FinalizedManifestRangesDoNotPreemptRepositoryContribution() =
         let ranges =
             [|
                 { OrdinalStart = 0; OrdinalCount = 1; ActiveManifestCount = 2; PhysicalOffset = 0L; PhysicalLength = 11L }
             |]
 
-        let activeRanges = UploadSessionActor.finalizedManifestContributionRanges ranges
+        let finalizedRanges = UploadSessionActor.finalizedManifestPhysicalRanges ranges
 
-        Assert.That(activeRanges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(finalizedRanges[0].ActiveManifestCount, Is.Zero)
         Assert.That(ranges[0].ActiveManifestCount, Is.EqualTo(2))
 
     /// Verifies that finalize Manifest Replay Repairs Metadata Before Dedupe Registration.
@@ -2376,7 +2455,7 @@ type UploadSessionActorTests() =
         Assert.That(rebasedMerge.Ranges[0].OrdinalCount, Is.EqualTo(activeCurrentRange.OrdinalCount))
         Assert.That(rebasedMerge.Ranges[0].PhysicalOffset, Is.EqualTo(activeCurrentRange.PhysicalOffset))
         Assert.That(rebasedMerge.Ranges[0].PhysicalLength, Is.EqualTo(activeCurrentRange.PhysicalLength))
-        Assert.That(rebasedMerge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+        Assert.That(rebasedMerge.Ranges[0].ActiveManifestCount, Is.Zero)
 
         Assert.That(
             rebasedMerge.Ranges
@@ -2450,7 +2529,7 @@ type UploadSessionActorTests() =
         | Ok (Some (ContentBlockMetadataCommand.MergePhysicalRanges merge)) ->
             Assert.That(merge.Ranges, Has.Length.EqualTo(1))
             Assert.That(merge.Ranges[0].PhysicalOffset, Is.EqualTo(activeRelocatedRange.PhysicalOffset))
-            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.EqualTo(1))
+            Assert.That(merge.Ranges[0].ActiveManifestCount, Is.Zero)
             Assert.That(merge.ExpectedMetadataVersion, Is.EqualTo(None))
             Assert.That(merge.ExpectedRanges, Is.EquivalentTo([| activeRelocatedRange |]))
         | Ok _ -> Assert.Fail("Expected active relocated metadata to produce a claimed merge command.")
@@ -2941,6 +3020,7 @@ type UploadSessionActorTests() =
     member _.PhysicalCleanupCompactsPersistedEventsToTombstoneAndDropsCoordinationPayloads() =
         let block = encodedBlock (Text.Encoding.UTF8.GetBytes("hello world"))
         let manifestAddress = ManifestAddress "manifest-blake3-final"
+        let manifest = { FileManifest.Default with ManifestAddress = manifestAddress }
         let cleanupReminderTime = timestamp.Plus(Duration.FromMinutes(5L))
 
         let blockIntent =
@@ -2986,7 +3066,7 @@ type UploadSessionActorTests() =
                 { Event = UploadSessionEventType.BlockUploadConfirmed("op-confirm", confirmedBlock); Metadata = metadata "corr-confirm" }
                 { Event = UploadSessionEventType.DedupeDiscoveryIssued("op-discovery", discoverySnapshot); Metadata = metadata "corr-discovery" }
                 { Event = UploadSessionEventType.ReuseRangesClaimed("op-claim", [| claimedRange |]); Metadata = metadata "corr-claim" }
-                { Event = UploadSessionEventType.Finalized("op-finalize", manifestAddress); Metadata = metadata "corr-finalize" }
+                { Event = UploadSessionEventType.Finalized("op-finalize", manifest); Metadata = metadata "corr-finalize" }
                 { Event = UploadSessionEventType.CleanupReminderScheduled("op-finalize:cleanup", cleanupReminderTime); Metadata = metadata "corr-retention" }
                 { Event = UploadSessionEventType.PhysicalStateDeleted "op-finalize:cleanup"; Metadata = metadata "corr-cleanup" }
             ]

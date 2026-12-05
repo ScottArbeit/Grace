@@ -3,6 +3,7 @@ namespace Grace.Server
 open Giraffe
 open Grace.Actors
 open Grace.Actors.Constants
+open Grace.Actors.Extensions
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
@@ -156,3 +157,16 @@ module Services =
 
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result with a 500 Internal server error status.
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
+
+    /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks
+    /// every path it holds, so this reads the catalog once and judges the paths in memory. A request with no paths
+    /// can't hold a Library path, so it doesn't read the catalog at all.
+    let tryFindLibraryPath (repositoryId: RepositoryId) correlationId (relativePaths: string seq) =
+        task {
+            if Seq.isEmpty relativePaths then
+                return None
+            else
+                let actor = ActorProxy.RepositoryLibrary.CreateActorProxy repositoryId correlationId
+                let! catalog = actor.GetCatalog correlationId
+                return Grace.Shared.Validation.Library.tryFindOwnedPath catalog relativePaths
+        }

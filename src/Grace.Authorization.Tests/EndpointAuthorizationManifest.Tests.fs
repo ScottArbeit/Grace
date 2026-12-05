@@ -214,6 +214,38 @@ type EndpointAuthorizationManifestTests() =
 
             Assert.Fail($"EndpointAuthorizationManifest contains duplicate entries:{Environment.NewLine}{message}")
 
+    /// Verifies the catalog is readable with repository read, catalog changes stay repository-admin, and Library content
+    /// operations use the specialized Library roles.
+    [<Test>]
+    member _.LibraryContentRoutesUseAcceptedRepositoryPolicies() =
+        // Every working copy needs the Library roots to keep Library files out of version control, including copies
+        // whose users have no Library role, so reading the catalog needs only repository read.
+        assertRouteSecurity "POST" "/libraries/catalog/get" (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
+
+        [
+            "POST", "/libraries/list"
+            "POST", "/libraries/bootstrap/start"
+            "POST", "/libraries/bootstrap/continue"
+            "POST", "/libraries/changes/get"
+            "POST", "/libraries/content/read"
+            "POST", "/libraries/status/get"
+        ]
+        |> assertRoutesUseSecurity (Authorized(Operation.LibraryRead, ResourceKind.Repository))
+
+        [
+            "POST", "/libraries/changes/submit"
+            "POST", "/libraries/content/prepare"
+        ]
+        |> assertRoutesUseSecurity (Authorized(Operation.LibraryWrite, ResourceKind.Repository))
+
+        [
+            "POST", "/libraries/add"
+            "POST", "/libraries/remove"
+        ]
+        |> assertRoutesUseSecurity (Authorized(Operation.RepositoryAdmin, ResourceKind.Repository))
+
+        assertRouteSecurity "GET" "/libraries/content/%s" AllowAnonymous
+
     /// Verifies that approval policy routes require repository policy manage.
     [<Test>]
     member _.ApprovalPolicyRoutesRequireRepositoryPolicyManage() =
@@ -346,6 +378,7 @@ type EndpointAuthorizationManifestTests() =
     member _.MetricsAndManualRoutesUseExpectedPolicies() =
         assertRouteSecurity "GET" "/metrics" (Authorized(Operation.SystemAdmin, ResourceKind.System))
         assertRouteSecurity "GET" "/notifications" Authenticated
+        assertRouteSecurity "GET" "/usage/storage" (Authorized(Operation.OwnerAdmin, ResourceKind.Owner))
 
     /// Verifies that storage routes use expected path and repository policies.
     [<Test>]
@@ -448,6 +481,8 @@ type EndpointAuthorizationManifestTests() =
     member _.SelectedWorkItemRoutesUseExpectedPolicies() =
         [
             "POST", "/work/add-summary"
+            "POST", "/work/description/clear"
+            "POST", "/work/description/set"
             "POST", "/work/link/artifact"
             "POST", "/work/link/promotion-set"
             "POST", "/work/link/reference"

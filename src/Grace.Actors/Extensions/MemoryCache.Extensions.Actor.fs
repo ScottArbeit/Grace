@@ -108,15 +108,14 @@ module MemoryCache =
         member this.RemoveDeletedOrganizationIdEntry(organizationId: OrganizationId) = this.Remove($"{organizationIdPrefix}:{organizationId}:Deleted")
 
 
-        /// Create a new entry in MemoryCache to confirm that a RepositoryId exists.
-        member this.CreateRepositoryIdEntry (repositoryId: RepositoryId) (value: string) =
-            this.CreateWithDefaultExpirationTime $"{repositoryIdPrefix}:{repositoryId}" value
+        /// Create a new entry in MemoryCache to confirm that a RepositoryId exists under the owner and organization Grace
+        ///   recorded for it. The key holds all three, so an entry never answers for another organization.
+        member this.CreateRepositoryIdEntry (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) (value: string) =
+            this.CreateWithDefaultExpirationTime $"{repositoryIdPrefix}:{ownerId}:{organizationId}:{repositoryId}" value
 
-        /// Check if we have an entry in MemoryCache for a RepositoryId.
-        member this.GetRepositoryIdEntry(repositoryId: RepositoryId) = this.GetFromCache<string> $"{repositoryIdPrefix}:{repositoryId}"
-
-        /// Remove an entry in MemoryCache for a RepositoryId.
-        member this.RemoveRepositoryIdEntry(repositoryId: RepositoryId) = this.Remove($"{repositoryIdPrefix}:{repositoryId}")
+        /// Check if we have an entry in MemoryCache for a RepositoryId under this owner and organization.
+        member this.GetRepositoryIdEntry (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) =
+            this.GetFromCache<string> $"{repositoryIdPrefix}:{ownerId}:{organizationId}:{repositoryId}"
 
 
         /// Create a new entry in MemoryCache to confirm that a RepositoryId has been deleted.
@@ -173,15 +172,20 @@ module MemoryCache =
         member this.RemoveOrganizationNameEntry(organizationName: string) = this.Remove($"{organizationNamePrefix}:{organizationName}")
 
 
-        /// Create a new entry in MemoryCache to link a RepositoryName with a RepositoryId.
-        member this.CreateRepositoryNameEntry (repositoryName: RepositoryName) (repositoryId: RepositoryId) =
-            this.CreateWithDefaultExpirationTime $"{repositoryNamePrefix}:{repositoryName}" repositoryId
+        /// Create a new entry in MemoryCache to link a RepositoryName within an owner and organization with a RepositoryId.
+        ///   Names are unique only within an organization, so the key holds the owner and organization too.
+        member this.CreateRepositoryNameEntry
+            (ownerId: OwnerId)
+            (organizationId: OrganizationId)
+            (repositoryName: RepositoryName)
+            (repositoryId: RepositoryId)
+            =
+            this.CreateWithDefaultExpirationTime $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{repositoryName}" repositoryId
 
-        /// Check if we have an entry in MemoryCache for a RepositoryName, and return the RepositoryId if we have it.
-        member this.GetRepositoryNameEntry(repositoryName: string) = this.GetFromCache<RepositoryId> $"{repositoryNamePrefix}:{repositoryName}"
-
-        /// Remove an entry in MemoryCache for a RepositoryName.
-        member this.RemoveRepositoryNameEntry(repositoryName: string) = this.Remove($"{repositoryNamePrefix}:{repositoryName}")
+        /// Check if we have an entry in MemoryCache for a RepositoryName within an owner and organization, and return the
+        ///   RepositoryId if we have it.
+        member this.GetRepositoryNameEntry (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
+            this.GetFromCache<RepositoryId> $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{repositoryName}"
 
 
         /// Create a new entry in MemoryCache to link a BranchName with a BranchId.

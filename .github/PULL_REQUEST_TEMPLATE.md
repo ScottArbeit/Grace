@@ -1,119 +1,21 @@
-
-# Pull Request
-
-## Linked issue
-
+<!-- markdownlint-disable-file MD041 -->
 Closes #
 
-## Summary
+## What changed
 
-## Touched paths
+<!-- A few lines. The issue holds the goal and the why. -->
 
-## Owned-path compliance
+## Evidence
 
-- [ ] My changed paths match the linked issue's owned paths.
-- [ ] Any sensitive/shared path edits are explicitly allowed by the issue.
-- [ ] I did not create or edit alternate task ledgers outside the issue/PR workflow.
+<!-- For each "Done when" item in the issue: the command, test, or demo you ran on this head, and its result.
+For each new or changed test, "red without the change, green with it". For user-visible changes, the demo output.
+Say that Fantomas and markdownlint ran on touched files. GitHub Validate covers the rest of the suite. -->
 
-## Validation profile and public-boundary evidence
+## Review
 
-- Validation profile:
-- Public behavior or docs-only validation target:
-- RED evidence or docs-only waiver:
-- Focused validation:
+<!-- Who reviewed, the findings you fixed (for a defect: the rule it broke and the other callers you checked), and the
+ones you declined and why. -->
 
-## Minimum detail gate evidence
+## Not verified
 
-- Product decisions accepted/assumed, deferred, or waived:
-- Invariant tuple proved or docs-only waiver:
-- Contract propagation map updated or waived:
-- Stale-authority/revalidation proof or N/A:
-- Forbidden implementation shapes avoided:
-- Positive / negative / regression / boundary tests or waivers:
-- High-risk adversarial examples covered or waived:
-- Selected risk-surface traps addressed or waived:
-
-## Test coverage changes
-
-Choose one:
-
-- [ ] Tests added or updated; list the test files and covered behavior below.
-- [ ] No tests added; explain why new tests were not required for this change.
-
-Details:
-
-## Reviewer pass
-
-- [ ] Owned paths and forbidden paths reviewed against the issue.
-- [ ] Sensitive surfaces reviewed and marked below.
-- [ ] README, CONTRIBUTING, AGENTS, and docs drift checked.
-- [ ] Skipped validation is explicitly listed with a reason.
-
-## Risk surfaces
-
-- [ ] Auth, authorization, tenant, or secrets
-- [ ] Storage, Cosmos DB, Service Bus, Redis, or Aspire
-- [ ] CLI public contract
-- [ ] Server or API contract
-- [ ] Orleans actor behavior
-- [ ] SDK or client contract
-- [ ] Deployment, Docker, or GitHub Actions
-- [ ] Docs or workflow
-- [ ] None of the above
-
-## Docs impact
-
-Choose one:
-
-- [ ] Required; updated relevant docs.
-- [ ] Docs impact: None - reason
-- [ ] Not applicable; no user-facing, contributor-facing, or agent-facing behavior changed.
-
-## Validation run
-
-- [ ] `pwsh ./scripts/validate.ps1 -Fast`
-- [ ] `pwsh ./scripts/validate.ps1 -Full`
-- [ ] Focused tests: command
-- [ ] Formatting/linting: command
-- [ ] Manual validation: command or steps
-
-## Validation not run
-
-## Residual risks
-
-## Review Status
-
-- Current head SHA:
-- Codex Code Review Bot state for current head:
-- Manual trigger decision:
-- Manual trigger lock:
-- Detailed review/fix comments:
-
-## Review/fix prevention
-
-For each Codex Code Review Bot or GitHub review finding fixed in this PR, include:
-
-- Root-cause class:
-- Current issue, sibling issues, template, or agent docs update needed:
-
-Root-cause classes:
-
-- product-decision gap
-- acceptance-criteria / negative-proof gap
-- contract-propagation gap
-- authority-source gap
-- stale-snapshot / interleaving gap
-- lifecycle / retry gap
-- CLI mode / side-effect interaction
-- auth / materialization / traversal ordering gap
-- algorithm adversarial-case gap
-- validation / stale-evidence gap
-- slice-boundary gap
-- ordinary implementation mistake
-
-If this PR reaches three substantive review cycles, or two cycles in the same invariant family, post a stabilization
-ledger and update the linked issue or sibling issues before requesting another ordinary review.
-
-## Rollback or recovery notes
-
-## Docs follow-up required
+<!-- What wasn't checked and why, or "None". -->

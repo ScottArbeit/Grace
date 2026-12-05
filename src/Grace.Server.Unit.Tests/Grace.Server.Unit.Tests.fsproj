@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <PublishReadyToRun>false</PublishReadyToRun>
     <LangVersion>preview</LangVersion>
     <IsPackable>false</IsPackable>
@@ -15,12 +15,18 @@
 
   <ItemGroup>
     <Compile Include="TestCommon.fs" />
+    <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="TextContentSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="ArtifactSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="LibrarySizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="CosmosWarmup.Server.Tests.fs" />
     <Compile Include="AuthMapping.Unit.Tests.fs" />
     <Compile Include="Authorization.Unit.Tests.fs" />
     <Compile Include="CreatorScopeAdminGrant.Unit.Tests.fs" />
     <Compile Include="ExternalAuthConfig.Unit.Tests.fs" />
     <Compile Include="AuthSchemeSelection.Unit.Tests.fs" />
     <Compile Include="SecurityPrivacy.Unit.Tests.fs" />
+    <Compile Include="Cache.Server.Tests.fs" />
     <Compile Include="OutboundUrlSafety.Unit.Tests.fs" />
     <Compile Include="ApiVersionAlias.Middleware.Tests.fs" />
     <Compile Include="SdkLifecycle.Middleware.Tests.fs" />
@@ -36,20 +42,39 @@
     <Compile Include="StoragePoolRouting.Server.Tests.fs" />
     <Compile Include="DedupeIndex.Server.Tests.fs" />
     <Compile Include="Eventing.Server.Tests.fs" />
-    <Compile Include="OperationalFactsPublisher.Actor.Tests.fs" />
+    <Compile Include="PubSubStartup.Server.Tests.fs" />
+    <Compile Include="ManifestContributionTelemetry.Server.Tests.fs" />
+    <Compile Include="ManifestContributionMeasurement.fs" />
+    <Compile Include="ManifestContributionDeadLetterMeasurement.fs" />
+    <Compile Include="ManifestContributionGroupedMeasurement.fs" />
+    <Compile Include="ManifestContributionMeasurement.Tests.fs" />
+    <Compile Include="ManifestContributionDeadLetterMeasurement.Tests.fs" />
+    <Compile Include="ManifestContributionServerRestart.Measurement.Tests.fs" />
+    <Compile Include="ManifestContributionGroupedMeasurement.Tests.fs" />
     <Compile Include="Notification.Server.Tests.fs" />
     <Compile Include="PromotionSet.CommandValidation.Tests.fs" />
     <Compile Include="PromotionSet.DirectoryHash.Tests.fs" />
     <Compile Include="Diff.Actor.Tests.fs" />
+    <Compile Include="PersonalAccessToken.Actor.Tests.fs" />
     <Compile Include="UploadSession.Actor.Tests.fs" />
+    <Compile Include="Library.Serialization.Tests.fs" />
+    <Compile Include="Library.Actor.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Actor.Tests.fs" />
     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
+    <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
+    <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
-    <Compile Include="ContentOwnershipAccounting.Proof.Tests.fs" />
+    <Compile Include="Reminder.Actor.Tests.fs" />
+    <Compile Include="PhysicalDeletionGuard.Tests.fs" />
+    <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
+    <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />
+    <Compile Include="ManifestContributionRepair.Server.Tests.fs" />
+    <Compile Include="RepositoryCounterRecentResult.Server.Tests.fs" />
     <Compile Include="Reference.Actor.Tests.fs" />
     <Compile Include="SaveBoundary.Actor.Tests.fs" />
     <Compile Include="Services.VersionHashPrefixResolution.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
+    <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
     <Compile Include="Policy.Determinism.Tests.fs" />
     <Compile Include="Policy.Validation.Derived.Tests.fs" />
@@ -61,27 +86,31 @@
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="TextContent.Server.Tests.fs" />
     <Compile Include="WorkItem.Server.Tests.fs" />
     <Compile Include="WorkItem.Attachments.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
+    <Compile Include="ProjectBoundary.Unit.Tests.fs" />
+    <Compile Include="ServerContract.Unit.Tests.fs" />
+    <Compile Include="RepositoryGet.Server.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
     <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
-    <PackageReference Include="FsCheck" Version="3.3.3" />
-    <PackageReference Include="FsCheck.NUnit" Version="3.3.3" />
-    <PackageReference Include="FsUnit" Version="7.1.1" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.6.0" />
-    <PackageReference Include="NUnit" Version="4.6.1" />
-    <PackageReference Include="NUnit3TestAdapter" Version="6.2.0" />
-    <PackageReference Include="NUnit.Analyzers" Version="4.14.0">
+    <PackageReference Include="FsCheck" Version="3.6.0" />
+    <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
+    <PackageReference Include="FsUnit" Version="8.0.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="NUnit" Version="5.0.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
+    <PackageReference Include="NUnit.Analyzers" Version="4.15.0">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="coverlet.collector" Version="10.0.1">
+    <PackageReference Include="coverlet.collector" Version="10.1.1">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
@@ -93,7 +122,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Update="FSharp.Core" Version="10.1.301" />
+    <PackageReference Update="FSharp.Core" Version="11.0.101" />
   </ItemGroup>
 
 </Project>

@@ -17,6 +17,7 @@ open Grace.Shared.Validation.Utilities
 open Grace.Types.Artifact
 open Grace.Types.WorkItem
 open Grace.Types.Common
+open Grace.Types.TextContent
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Logging
@@ -25,7 +26,11 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.Net.Sockets
 open System.Security.Cryptography
+open System.Text.Json
+open Grace.Types.Usage
+open Grace.Shared.Parameters.Repository
 open System.Text
 open System.Threading.Tasks
 
@@ -126,23 +131,37 @@ module WorkItem =
             do! workItemNumberActorProxy.SetWorkItemId workItemNumber workItemId correlationId
         }
 
+    /// How long a WorkItem create waits for its repository's WorkItemNumber lock before failing. Each holder publishes an
+    /// event while holding the lock, so a burst of creates in one repository queues for several seconds.
+    let private workItemNumberLockWaitBudget = TimeSpan.FromSeconds(30.0)
+
+    /// Pause between attempts to take a contended WorkItemNumber lock.
+    let private workItemNumberLockRetryDelay = TimeSpan.FromMilliseconds(25.0)
+
+    /// Retries a lock acquisition until it succeeds or the wait budget elapses, so contention queues callers instead of
+    /// failing them after a fixed number of attempts.
+    let internal acquireLockWithin (waitBudget: TimeSpan) (retryDelay: TimeSpan) (tryAcquire: unit -> Task<bool>) =
+        task {
+            let stopwatch = Stopwatch.StartNew()
+            let! acquiredFirst = tryAcquire ()
+            let mutable acquired = acquiredFirst
+
+            while not acquired && stopwatch.Elapsed < waitBudget do
+                do! Task.Delay(retryDelay)
+                let! acquiredNow = tryAcquire ()
+                acquired <- acquiredNow
+
+            return acquired
+        }
+
     /// Adds work item number lock to the server request model.
     let private withWorkItemNumberLock (repositoryId: RepositoryId) (correlationId: CorrelationId) (work: unit -> Task<GraceResult<string>>) =
         task {
             let lockName = $"workitem-number|{repositoryId}"
             let lockOwner = $"WorkItemCreate:{correlationId}"
             let lockActorProxy = GlobalLock.CreateActorProxy lockName correlationId
-            let mutable acquired = false
-            let mutable attempt = 0
 
-            while not acquired && attempt < 100 do
-                let! acquiredNow = lockActorProxy.AcquireLock lockOwner
-
-                if acquiredNow then
-                    acquired <- true
-                else
-                    attempt <- attempt + 1
-                    do! Task.Delay(25)
+            let! acquired = acquireLockWithin workItemNumberLockWaitBudget workItemNumberLockRetryDelay (fun () -> lockActorProxy.AcquireLock lockOwner)
 
             if not acquired then
                 return Error(GraceError.Create "Could not acquire lock while allocating WorkItemNumber." correlationId)
@@ -366,11 +385,6 @@ module WorkItem =
         [
             if not <| String.IsNullOrEmpty(parameters.Title) then
                 WorkItemCommand.SetTitle parameters.Title
-            if
-                not
-                <| String.IsNullOrEmpty(parameters.Description)
-            then
-                WorkItemCommand.SetDescription parameters.Description
             if not <| String.IsNullOrEmpty(parameters.Status) then
                 let status =
                     discriminatedUnionFromString<WorkItemStatus> parameters.Status
@@ -571,12 +585,131 @@ module WorkItem =
 
     /// Determines whether grace testing enabled.
     let private isGraceTestingEnabled () =
-        match Environment.GetEnvironmentVariable("GRACE_TESTING") with
+        match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) with
         | null -> false
         | value ->
             value.Equals("1", StringComparison.OrdinalIgnoreCase)
             || value.Equals("true", StringComparison.OrdinalIgnoreCase)
             || value.Equals("yes", StringComparison.OrdinalIgnoreCase)
+
+    /// Holds a test-hosted clear request after its final fresh replay classification.
+    type private DescriptionClearPreAppendTestGate = { Client: TcpClient; Reader: StreamReader; Writer: StreamWriter }
+
+    /// Reads the private ephemeral loopback port only when the hosted-race request explicitly selects it.
+    let private tryGetDescriptionClearPreAppendTestGatePort (context: HttpContext) =
+        if isGraceTestingEnabled () then
+            match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestDescriptionClearPreAppendPort),
+                  context.Request.Headers.TryGetValue("X-Grace-Test-Description-Clear-Gate-Port")
+                with
+            | configuredPort, (true, requestedPort) when
+                not (String.IsNullOrWhiteSpace configuredPort)
+                && String.Equals(configuredPort, string requestedPort, StringComparison.Ordinal)
+                ->
+                match Int32.TryParse configuredPort with
+                | true, port when port > 0 && port <= 65535 -> Some port
+                | _ -> None
+            | _ -> None
+        else
+            None
+
+    /// Waits at the inert test-host gate only for the selected request and injected loopback port.
+    let private tryEnterDescriptionClearPreAppendTestGate (context: HttpContext) =
+        task {
+            match tryGetDescriptionClearPreAppendTestGatePort context with
+            | None -> return None
+            | Some port ->
+                let client = new TcpClient(AddressFamily.InterNetwork)
+                let mutable gate: DescriptionClearPreAppendTestGate option = None
+                let mutable stream: NetworkStream option = None
+                let mutable reader: StreamReader option = None
+                let mutable writer: StreamWriter option = None
+
+                try
+                    try
+                        use gateTimeout = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+                        do! client.ConnectAsync("127.0.0.1", port, gateTimeout.Token)
+
+                        let connectedStream = client.GetStream()
+                        stream <- Some connectedStream
+                        let connectedReader = new StreamReader(connectedStream, Encoding.UTF8, false, 1024, true)
+                        reader <- Some connectedReader
+                        let connectedWriter = new StreamWriter(connectedStream, Encoding.UTF8, 1024, true)
+                        writer <- Some connectedWriter
+
+                        do! connectedWriter.WriteLineAsync("fresh-description-operation".AsMemory(), gateTimeout.Token)
+
+                        do! connectedWriter.FlushAsync(gateTimeout.Token)
+
+                        let! release =
+                            connectedReader
+                                .ReadLineAsync(gateTimeout.Token)
+                                .AsTask()
+
+                        if String.Equals(release, "release", StringComparison.Ordinal) then
+                            let acquiredGate = { Client = client; Reader = connectedReader; Writer = connectedWriter }
+                            gate <- Some acquiredGate
+                            return Some acquiredGate
+                        else
+                            return None
+                    with
+                    | :? TimeoutException -> return None
+                    | :? SocketException -> return None
+                    | :? OperationCanceledException -> return None
+                finally
+                    match gate with
+                    | Some _ -> ()
+                    | None ->
+                        writer
+                        |> Option.iter (fun activeWriter -> activeWriter.Dispose())
+
+                        reader
+                        |> Option.iter (fun activeReader -> activeReader.Dispose())
+
+                        stream
+                        |> Option.iter (fun activeStream -> activeStream.Dispose())
+
+                        client.Dispose()
+        }
+
+    /// Writes one bounded diagnostic outcome to a selected test-only description-clear gate.
+    let private writeDescriptionClearPreAppendTestGateOutcome (gate: DescriptionClearPreAppendTestGate) (outcome: string) =
+        task {
+            use gateTimeout = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(20.0))
+
+            try
+                do! gate.Writer.WriteLineAsync(outcome.AsMemory(), gateTimeout.Token)
+
+                do! gate.Writer.FlushAsync(gateTimeout.Token)
+            with
+            | :? TimeoutException -> ()
+            | :? SocketException -> ()
+            | :? OperationCanceledException -> ()
+        }
+
+    /// Records that a gated request entered duplicate-result reclassification before returning its HTTP result.
+    let private observeDescriptionClearDuplicateResultReclassification (testGate: DescriptionClearPreAppendTestGate option) =
+        task {
+            match testGate with
+            | None -> ()
+            | Some gate -> do! writeDescriptionClearPreAppendTestGateOutcome gate "duplicate-result-reclassified"
+        }
+
+    /// Records that a gated request appended its description-clear event without a duplicate result.
+    let private observeDescriptionClearAppendSucceeded (testGate: DescriptionClearPreAppendTestGate option) =
+        task {
+            match testGate with
+            | None -> ()
+            | Some gate -> do! writeDescriptionClearPreAppendTestGateOutcome gate "append-succeeded"
+        }
+
+    /// Releases the loopback resources held by one test-hosted clear request.
+    let private disposeDescriptionClearPreAppendTestGate (testGate: DescriptionClearPreAppendTestGate option) =
+        match testGate with
+        | None -> ()
+        | Some gate ->
+            gate.Writer.Dispose()
+            gate.Reader.Dispose()
+            gate.Client.Dispose()
 
     /// Implements upload artifact content for the server request pipeline.
     let private uploadArtifactContent repositoryDto (blobPath: string) (contentBytes: byte array) (correlationId: CorrelationId) =
@@ -634,6 +767,117 @@ module WorkItem =
             | Error graceError -> return Error graceError
         }
 
+    /// Identifies the description operation whose durable event can make a retry successful.
+    type internal DescriptionOperation =
+        | CreateDescription
+        | SetDescription
+        | ClearDescription
+
+    /// Classifies whether persisted work-item evidence proves, rejects, or has not yet seen a description operation.
+    type internal DescriptionReplay =
+        | FreshDescriptionOperation
+        | ExactDescriptionReplay
+        | ConflictingDescriptionCorrelation
+
+    /// Classifies whether a newly written text object can be deleted without discarding ambiguous retry evidence.
+    type internal DescriptionAppendFailure =
+        | ProvenPreAppendRejection
+        | AmbiguousAppendOutcome
+
+    /// Rejects a GUID that resolves to a work item stored under a different repository without disclosing its state.
+    let internal isWorkItemBoundToRepository (repositoryId: RepositoryId) (state: WorkItemState) =
+        state.WorkItem.WorkItemId <> WorkItemId.Empty
+        && state.WorkItem.RepositoryId = repositoryId
+
+    /// Determines whether a persisted event proves the same description operation and immutable reference as a retry.
+    let private isMatchingDescriptionEvent operation workItemId repositoryId description workItemEvent =
+        match operation, workItemEvent.Event with
+        | CreateDescription, Created (eventWorkItemId, _, _, _, eventRepositoryId, _, eventDescription) ->
+            eventWorkItemId = workItemId
+            && eventRepositoryId = repositoryId
+            && eventDescription = description
+        | SetDescription, DescriptionSet eventDescription -> Some eventDescription = description
+        | ClearDescription, DescriptionCleared eventDescription -> Some eventDescription = description
+        | _ -> false
+
+    /// Uses the persisted event stream and current state to distinguish an exact retry from correlation reuse or a new operation.
+    let internal classifyDescriptionReplay
+        operation
+        (workItemId: WorkItemId)
+        (repositoryId: RepositoryId)
+        (description: Description option)
+        (state: WorkItemState)
+        (events: IReadOnlyList<WorkItemEvent>)
+        (correlationId: CorrelationId)
+        =
+        match events
+              |> Seq.tryFind (fun workItemEvent -> workItemEvent.Metadata.CorrelationId = correlationId)
+            with
+        | None -> FreshDescriptionOperation
+        | Some workItemEvent when
+            isMatchingDescriptionEvent operation workItemId repositoryId description workItemEvent
+            && state.Description = description
+            ->
+            ExactDescriptionReplay
+        | Some _ -> ConflictingDescriptionCorrelation
+
+    /// Returns a user-safe error when a correlation belongs to another description operation or an obsolete append.
+    let internal conflictingDescriptionCorrelationError correlationId =
+        GraceError.Create "The correlation ID cannot be reused for a different or superseded work-item description operation." correlationId
+
+    /// Verifies an exact replay object's immutable bytes, recreating only a missing deterministic object before replay success.
+    let private ensureExactDescriptionStorage repositoryDto repositoryId workItemId correlationId text expectedDescription =
+        task {
+            match! TextContentStorage.write repositoryDto repositoryId workItemId correlationId text with
+            | Ok (actualDescription, _) when actualDescription = expectedDescription -> return Ok()
+            | Ok _ -> return Error(GraceError.Create "Text-content replay identity did not reproduce the expected immutable description." correlationId)
+            | Error error -> return Error error
+        }
+
+    /// Verifies immutable content before reporting an exact create replay, while keeping description-free creates free of text storage work.
+    let private ensureExactCreateDescriptionStorage repositoryId workItemId correlationId text expectedDescription =
+        match expectedDescription with
+        | None -> Task.FromResult(Ok())
+        | Some expectedDescription ->
+            task {
+                let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
+                let! repositoryDto = repositoryActorProxy.Get correlationId
+
+                return! ensureExactDescriptionStorage repositoryDto repositoryId workItemId correlationId text expectedDescription
+            }
+
+    /// Classifies actor validation failures that prove a create request did not append its event before rejection.
+    let internal classifyDescriptionAppendFailure (graceError: GraceError) =
+        if
+            isDuplicateCorrelationIdError graceError
+            || String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists, StringComparison.OrdinalIgnoreCase)
+            || String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist, StringComparison.OrdinalIgnoreCase)
+        then
+            ProvenPreAppendRejection
+        else
+            AmbiguousAppendOutcome
+
+    /// Removes a create-only immutable object after a proven rejection before any WorkItem can reference that object identity.
+    let private cleanupProvenDescriptionRejection repositoryDto wasCreated description correlationId =
+        task {
+            match description.TextContent, wasCreated with
+            | Some reference, true ->
+                let! _ = TextContentStorage.deleteIfNewlyCreated repositoryDto reference correlationId
+                return ()
+            | _ -> return ()
+        }
+
+    /// Reads the latest work-item state and prevents a request repository from acting on another repository's GUID.
+    let private getRepositoryBoundWorkItemState (actorProxy: IWorkItemActor) repositoryId correlationId =
+        task {
+            let! state = actorProxy.GetState correlationId
+
+            if isWorkItemBoundToRepository repositoryId state then
+                return Ok state
+            else
+                return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
+        }
+
     /// Uploads generated work-item content as a deterministic artifact and links its metadata to the work item.
     let private createArtifactFromContent
         repositoryDto
@@ -664,6 +908,7 @@ module WorkItem =
                     BlobPath = blobPath
                     CreatedAt = createdAt
                     CreatedBy = UserId metadata.Principal
+                    WorkItemId = Some workItemId
                 }
 
             let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId metadata.CorrelationId
@@ -699,15 +944,12 @@ module WorkItem =
     /// Adds summary content (and optional prompt content) to a work item using the canonical add-summary request mode.
     let AddSummary: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
-            async {
+            task {
                 use activity = activitySource.StartActivity("AddSummary", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
-                let! parameters =
-                    context
-                    |> parse<AddSummaryParameters>
-                    |> Async.AwaitTask
+                let! parameters = context |> parse<AddSummaryParameters>
 
                 let parameterDictionary = getParametersAsDictionary parameters
 
@@ -736,26 +978,20 @@ module WorkItem =
                             GraceError.Create validationError correlationId
                             |> withContext
                         )
-                        |> Async.AwaitTask
                 | Ok _ ->
-                    let! workItemIdResult =
-                        resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId
-                        |> Async.AwaitTask
+                    let! workItemIdResult = resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId
 
                     match workItemIdResult with
                     | Error graceError ->
                         return!
                             context
                             |> result400BadRequest (graceError |> withContext)
-                            |> Async.AwaitTask
                     | Ok workItemId ->
                         let requestMetadata = createMetadata context
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                        let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
-                        let! repositoryDto =
-                            repositoryActorProxy.Get correlationId
-                            |> Async.AwaitTask
+                        let! repositoryDto = repositoryActorProxy.Get correlationId
 
                         let summaryArtifactMetadata = withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "summary-artifact")
 
@@ -770,25 +1006,21 @@ module WorkItem =
                                 ArtifactType.AgentSummary
                                 parameters.SummaryMimeType
                                 parameters.SummaryContent
-                            |> Async.AwaitTask
 
                         match summaryArtifactResult with
                         | Error graceError ->
                             return!
                                 context
                                 |> result400BadRequest (graceError |> withContext)
-                                |> Async.AwaitTask
                         | Ok summaryArtifactId ->
                             let! summaryLinkResult =
                                 handleWorkItemCommandAllowReplay workItemActorProxy (WorkItemCommand.LinkArtifact summaryArtifactId) summaryLinkMetadata
-                                |> Async.AwaitTask
 
                             match summaryLinkResult with
                             | Error graceError ->
                                 return!
                                     context
                                     |> result400BadRequest (graceError |> withContext)
-                                    |> Async.AwaitTask
                             | Ok _ ->
                                 let hasPromptContent =
                                     not
@@ -796,7 +1028,7 @@ module WorkItem =
 
                                 let! promptArtifactResult =
                                     if hasPromptContent then
-                                        async {
+                                        task {
                                             let promptArtifactMetadata =
                                                 withCorrelationId requestMetadata (addSummaryCorrelationId correlationId "prompt-artifact")
 
@@ -811,7 +1043,6 @@ module WorkItem =
                                                     ArtifactType.Prompt
                                                     parameters.PromptMimeType
                                                     parameters.PromptContent
-                                                |> Async.AwaitTask
 
                                             match createdPromptArtifactResult with
                                             | Error graceError -> return Error graceError
@@ -821,23 +1052,19 @@ module WorkItem =
                                                         workItemActorProxy
                                                         (WorkItemCommand.LinkArtifact promptArtifactId)
                                                         promptLinkMetadata
-                                                    |> Async.AwaitTask
 
                                                 match promptLinkResult with
                                                 | Error graceError -> return Error graceError
                                                 | Ok _ -> return Ok(Some promptArtifactId)
                                         }
-                                        |> Async.StartAsTask
-                                        |> Async.AwaitTask
                                     else
-                                        async { return Ok None }
+                                        Task.FromResult(Ok None)
 
                                 match promptArtifactResult with
                                 | Error graceError ->
                                     return!
                                         context
                                         |> result400BadRequest (graceError |> withContext)
-                                        |> Async.AwaitTask
                                 | Ok promptArtifactId ->
                                     let promotionSetIdOption = tryParseNonEmptyGuid parameters.PromotionSetId
 
@@ -851,15 +1078,13 @@ module WorkItem =
                                                 workItemActorProxy
                                                 (WorkItemCommand.LinkPromotionSet promotionSetId)
                                                 promotionSetLinkMetadata
-                                            |> Async.AwaitTask
-                                        | None -> async { return Ok() }
+                                        | None -> Task.FromResult(Ok())
 
                                     match promotionSetLinkResult with
                                     | Error graceError ->
                                         return!
                                             context
                                             |> result400BadRequest (graceError |> withContext)
-                                            |> Async.AwaitTask
                                     | Ok _ ->
                                         let response =
                                             AddSummaryResult(
@@ -885,12 +1110,8 @@ module WorkItem =
                                                 .enhance("Command", "AddSummary")
                                                 .enhance ("Path", context.Request.Path.Value)
 
-                                        return!
-                                            context
-                                            |> result200Ok graceReturnValue
-                                            |> Async.AwaitTask
+                                        return! context |> result200Ok graceReturnValue
             }
-            |> Async.StartAsTask
 
     /// Creates a new work item.
     let Create: HttpHandler =
@@ -917,56 +1138,249 @@ module WorkItem =
                     let metadata = createMetadata context
                     let parameterDictionary = getParametersAsDictionary parameters
 
-                    let! createResult =
-                        withWorkItemNumberLock graceIds.RepositoryId correlationId (fun () ->
-                            task {
-                                let workItemNumberCounterActorProxy = WorkItemNumberCounter.CreateActorProxy graceIds.RepositoryId correlationId
-                                let! workItemNumber = workItemNumberCounterActorProxy.AllocateNext correlationId
-                                let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
+                    let descriptionValidation =
+                        if String.IsNullOrWhiteSpace(parameters.Description) then
+                            Ok()
+                        else
+                            TextContentStorage.validateText parameters.Description
 
-                                let command =
-                                    WorkItemCommand.Create(
-                                        workItemId,
-                                        workItemNumber,
-                                        Guid.Parse(parameters.OwnerId),
-                                        Guid.Parse(parameters.OrganizationId),
-                                        Guid.Parse(parameters.RepositoryId),
-                                        parameters.Title,
-                                        parameters.Description
-                                    )
+                    match descriptionValidation with
+                    | Error error ->
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create error correlationId)
+                    | Ok () ->
+                        let expectedDescription =
+                            if String.IsNullOrWhiteSpace(parameters.Description) then
+                                None
+                            else
+                                Some(TextContentStorage.createDescription graceIds.RepositoryId workItemId correlationId parameters.Description)
 
-                                match! actorProxy.Handle command metadata with
-                                | Ok graceReturnValue ->
-                                    do! cacheWorkItemNumber graceIds.RepositoryId workItemNumber workItemId correlationId
-                                    return Ok graceReturnValue
-                                | Error graceError -> return Error graceError
-                            })
+                        let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
+                        let! existingState = actorProxy.GetState correlationId
+                        let! existingEvents = actorProxy.GetEvents correlationId
 
-                    match createResult with
-                    | Ok graceReturnValue ->
-                        graceReturnValue
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance(nameof WorkItemId, workItemId)
-                            .enhance("Command", nameof Create)
-                            .enhance ("Path", context.Request.Path.Value)
-                        |> ignore
+                        let existingReplay =
+                            classifyDescriptionReplay
+                                CreateDescription
+                                workItemId
+                                graceIds.RepositoryId
+                                expectedDescription
+                                existingState
+                                existingEvents
+                                correlationId
 
-                        return! context |> result200Ok graceReturnValue
-                    | Error graceError ->
-                        graceError
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance(nameof WorkItemId, workItemId)
-                            .enhance("Command", nameof Create)
-                            .enhance ("Path", context.Request.Path.Value)
-                        |> ignore
+                        let! createResult =
+                            match existingReplay with
+                            | ExactDescriptionReplay ->
+                                task {
+                                    match!
+                                        ensureExactCreateDescriptionStorage
+                                            graceIds.RepositoryId
+                                            workItemId
+                                            correlationId
+                                            parameters.Description
+                                            expectedDescription
+                                        with
+                                    | Ok () -> return Ok(GraceReturnValue.Create "Work item command succeeded." correlationId)
+                                    | Error error -> return Error error
+                                }
+                            | ConflictingDescriptionCorrelation -> Task.FromResult(Error(conflictingDescriptionCorrelationError correlationId))
+                            | FreshDescriptionOperation when
+                                existingState.WorkItem.WorkItemId
+                                <> WorkItemId.Empty
+                                && existingState.WorkItem.RepositoryId
+                                   <> graceIds.RepositoryId
+                                ->
+                                Task.FromResult(Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId))
+                            | FreshDescriptionOperation when
+                                existingState.WorkItem.WorkItemId
+                                <> WorkItemId.Empty
+                                ->
+                                Task.FromResult(Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists) correlationId))
+                            | FreshDescriptionOperation ->
+                                task {
+                                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
-                        return! context |> result400BadRequest graceError
+                                    let! repositoryDto = repositoryActorProxy.Get correlationId
+
+                                    return!
+                                        withWorkItemNumberLock graceIds.RepositoryId correlationId (fun () ->
+                                            task {
+                                                let workItemNumberCounterActorProxy = WorkItemNumberCounter.CreateActorProxy graceIds.RepositoryId correlationId
+
+                                                let! workItemNumber = workItemNumberCounterActorProxy.AllocateNext correlationId
+                                                let! stateBeforeWrite = actorProxy.GetState correlationId
+                                                let! eventsBeforeWrite = actorProxy.GetEvents correlationId
+
+                                                match
+                                                    classifyDescriptionReplay
+                                                        CreateDescription
+                                                        workItemId
+                                                        graceIds.RepositoryId
+                                                        expectedDescription
+                                                        stateBeforeWrite
+                                                        eventsBeforeWrite
+                                                        correlationId
+                                                    with
+                                                | ExactDescriptionReplay ->
+                                                    match!
+                                                        ensureExactCreateDescriptionStorage
+                                                            graceIds.RepositoryId
+                                                            workItemId
+                                                            correlationId
+                                                            parameters.Description
+                                                            expectedDescription
+                                                        with
+                                                    | Ok () -> return Ok(GraceReturnValue.Create "Work item command succeeded." correlationId)
+                                                    | Error error -> return Error error
+                                                | ConflictingDescriptionCorrelation -> return Error(conflictingDescriptionCorrelationError correlationId)
+                                                | FreshDescriptionOperation when
+                                                    stateBeforeWrite.WorkItem.WorkItemId
+                                                    <> WorkItemId.Empty
+                                                    && stateBeforeWrite.WorkItem.RepositoryId
+                                                       <> graceIds.RepositoryId
+                                                    ->
+                                                    return
+                                                        Error(
+                                                            GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId
+                                                        )
+                                                | FreshDescriptionOperation when
+                                                    stateBeforeWrite.WorkItem.WorkItemId
+                                                    <> WorkItemId.Empty
+                                                    ->
+                                                    return
+                                                        Error(
+                                                            GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists) correlationId
+                                                        )
+                                                | FreshDescriptionOperation ->
+                                                    let! writeResult =
+                                                        match expectedDescription with
+                                                        | None -> Task.FromResult(Ok(None, false))
+                                                        | Some _ ->
+                                                            task {
+                                                                match!
+                                                                    TextContentStorage.write
+                                                                        repositoryDto
+                                                                        graceIds.RepositoryId
+                                                                        workItemId
+                                                                        correlationId
+                                                                        parameters.Description
+                                                                    with
+                                                                | Ok (storedDescription, wasCreated) -> return Ok(Some storedDescription, wasCreated)
+                                                                | Error error -> return Error error
+                                                            }
+
+                                                    match writeResult with
+                                                    | Error error -> return Error error
+                                                    | Ok (storedDescription, wasCreated) ->
+                                                        let! stateBeforeAppend = actorProxy.GetState correlationId
+                                                        let! eventsBeforeAppend = actorProxy.GetEvents correlationId
+
+                                                        match
+                                                            classifyDescriptionReplay
+                                                                CreateDescription
+                                                                workItemId
+                                                                graceIds.RepositoryId
+                                                                expectedDescription
+                                                                stateBeforeAppend
+                                                                eventsBeforeAppend
+                                                                correlationId
+                                                            with
+                                                        | ExactDescriptionReplay ->
+                                                            return Ok(GraceReturnValue.Create "Work item command succeeded." correlationId)
+                                                        | ConflictingDescriptionCorrelation ->
+                                                            match storedDescription with
+                                                            | Some description ->
+                                                                do! cleanupProvenDescriptionRejection repositoryDto wasCreated description correlationId
+                                                            | None -> ()
+
+                                                            return Error(conflictingDescriptionCorrelationError correlationId)
+                                                        | FreshDescriptionOperation when
+                                                            stateBeforeAppend.WorkItem.WorkItemId
+                                                            <> WorkItemId.Empty
+                                                            && stateBeforeAppend.WorkItem.RepositoryId
+                                                               <> graceIds.RepositoryId
+                                                            ->
+                                                            match storedDescription with
+                                                            | Some description ->
+                                                                do! cleanupProvenDescriptionRejection repositoryDto wasCreated description correlationId
+                                                            | None -> ()
+
+                                                            return
+                                                                Error(
+                                                                    GraceError.Create
+                                                                        (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist)
+                                                                        correlationId
+                                                                )
+                                                        | FreshDescriptionOperation when
+                                                            stateBeforeAppend.WorkItem.WorkItemId
+                                                            <> WorkItemId.Empty
+                                                            ->
+                                                            match storedDescription with
+                                                            | Some description ->
+                                                                do! cleanupProvenDescriptionRejection repositoryDto wasCreated description correlationId
+                                                            | None -> ()
+
+                                                            return
+                                                                Error(
+                                                                    GraceError.Create
+                                                                        (WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists)
+                                                                        correlationId
+                                                                )
+                                                        | FreshDescriptionOperation ->
+                                                            let command =
+                                                                WorkItemCommand.Create(
+                                                                    workItemId,
+                                                                    workItemNumber,
+                                                                    Guid.Parse(parameters.OwnerId),
+                                                                    Guid.Parse(parameters.OrganizationId),
+                                                                    Guid.Parse(parameters.RepositoryId),
+                                                                    parameters.Title,
+                                                                    storedDescription
+                                                                )
+
+                                                            match! actorProxy.Handle command metadata with
+                                                            | Ok graceReturnValue ->
+                                                                do! cacheWorkItemNumber graceIds.RepositoryId workItemNumber workItemId correlationId
+
+                                                                return Ok graceReturnValue
+                                                            | Error graceError ->
+                                                                if classifyDescriptionAppendFailure graceError = ProvenPreAppendRejection then
+                                                                    match storedDescription with
+                                                                    | Some description ->
+                                                                        do! cleanupProvenDescriptionRejection repositoryDto wasCreated description correlationId
+                                                                    | None -> ()
+
+                                                                return Error graceError
+                                            })
+                                }
+
+                        match createResult with
+                        | Ok graceReturnValue ->
+                            graceReturnValue
+                                .enhance(parameterDictionary)
+                                .enhance(nameof OwnerId, graceIds.OwnerId)
+                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                .enhance(nameof WorkItemId, workItemId)
+                                .enhance("Command", nameof Create)
+                                .enhance ("Path", context.Request.Path.Value)
+                            |> ignore
+
+                            return! context |> result200Ok graceReturnValue
+                        | Error graceError ->
+                            graceError
+                                .enhance(parameterDictionary)
+                                .enhance(nameof OwnerId, graceIds.OwnerId)
+                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                .enhance(nameof WorkItemId, workItemId)
+                                .enhance("Command", nameof Create)
+                                .enhance ("Path", context.Request.Path.Value)
+                            |> ignore
+
+                            return! context |> result400BadRequest graceError
                 else
                     let! error = validations |> getFirstError
                     let errorMessage = WorkItemError.getErrorMessage error
@@ -981,22 +1395,354 @@ module WorkItem =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
-
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: GetWorkItemParameters) =
-                    [|
-                        validateWorkItemIdentifier parameters.WorkItemId
-                    |]
-
-                /// Implements query for the server request pipeline.
-                let query (context: HttpContext) _ (actorProxy: IWorkItemActor) = actorProxy.Get(getCorrelationId context)
-
+                let correlationId = getCorrelationId context
                 let! parameters = context |> parse<GetWorkItemParameters>
                 parameters.OwnerId <- graceIds.OwnerIdString
                 parameters.OrganizationId <- graceIds.OrganizationIdString
                 parameters.RepositoryId <- graceIds.RepositoryIdString
-                context.Items[ "Command" ] <- "Get"
-                return! processQuery context parameters validations query
+
+                match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                | Error error -> return! context |> result400BadRequest error
+                | Ok workItemId ->
+                    let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
+                    let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+
+                    let! repositoryDto = repositoryActorProxy.Get correlationId
+                    let! stateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                    match stateResult with
+                    | Error error -> return! context |> result400BadRequest error
+                    | Ok state ->
+
+                        let! hydratedDescription =
+                            match state.Description with
+                            | None -> Task.FromResult(Ok String.Empty)
+                            | Some description ->
+                                match description.TextContent with
+                                | None -> Task.FromResult(Ok String.Empty)
+                                | Some reference -> TextContentStorage.read repositoryDto reference correlationId
+
+                        match hydratedDescription with
+                        | Error error -> return! context |> result400BadRequest error
+                        | Ok description ->
+                            let hydrated = { state.WorkItem with Description = description }
+
+                            return!
+                                context
+                                |> result200Ok (GraceReturnValue.Create hydrated correlationId)
+            }
+
+    /// Sets the current work-item description after first writing its immutable text object.
+    let SetDescription: HttpHandler =
+        fun (_next: HttpFunc) (context: HttpContext) ->
+            task {
+                let graceIds = getGraceIds context
+                let correlationId = getCorrelationId context
+                let! parameters = context |> parse<SetWorkItemDescriptionParameters>
+                parameters.OwnerId <- graceIds.OwnerIdString
+                parameters.OrganizationId <- graceIds.OrganizationIdString
+                parameters.RepositoryId <- graceIds.RepositoryIdString
+
+                let! workItemValidation = validateWorkItemIdentifier parameters.WorkItemId
+
+                match workItemValidation, TextContentStorage.validateText parameters.Text with
+                | Error validationError, _ ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (WorkItemError.getErrorMessage validationError) correlationId)
+                | _, Error validationError ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create validationError correlationId)
+                | Ok (), Ok () ->
+                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                    | Error error -> return! context |> result400BadRequest error
+                    | Ok workItemId ->
+                        let expectedDescription = TextContentStorage.createDescription graceIds.RepositoryId workItemId correlationId parameters.Text
+
+                        let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
+                        let! initialStateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                        match initialStateResult with
+                        | Error error -> return! context |> result400BadRequest error
+                        | Ok initialState ->
+                            let! initialEvents = actorProxy.GetEvents correlationId
+
+                            match
+                                classifyDescriptionReplay
+                                    SetDescription
+                                    workItemId
+                                    graceIds.RepositoryId
+                                    (Some expectedDescription)
+                                    initialState
+                                    initialEvents
+                                    correlationId
+                                with
+                            | ExactDescriptionReplay ->
+                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+                                let! repositoryDto = repositoryActorProxy.Get correlationId
+
+                                match!
+                                    ensureExactDescriptionStorage
+                                        repositoryDto
+                                        graceIds.RepositoryId
+                                        workItemId
+                                        correlationId
+                                        parameters.Text
+                                        expectedDescription
+                                    with
+                                | Ok () ->
+                                    return!
+                                        context
+                                        |> result200Ok (GraceReturnValue.Create "Work item description set." correlationId)
+                                | Error error -> return! context |> result400BadRequest error
+                            | ConflictingDescriptionCorrelation ->
+                                return!
+                                    context
+                                    |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
+                            | FreshDescriptionOperation ->
+                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+
+                                let! repositoryDto = repositoryActorProxy.Get correlationId
+                                let! stateBeforeWriteResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                                match stateBeforeWriteResult with
+                                | Error error -> return! context |> result400BadRequest error
+                                | Ok stateBeforeWrite ->
+                                    let! eventsBeforeWrite = actorProxy.GetEvents correlationId
+
+                                    match
+                                        classifyDescriptionReplay
+                                            SetDescription
+                                            workItemId
+                                            graceIds.RepositoryId
+                                            (Some expectedDescription)
+                                            stateBeforeWrite
+                                            eventsBeforeWrite
+                                            correlationId
+                                        with
+                                    | ExactDescriptionReplay ->
+                                        match!
+                                            ensureExactDescriptionStorage
+                                                repositoryDto
+                                                graceIds.RepositoryId
+                                                workItemId
+                                                correlationId
+                                                parameters.Text
+                                                expectedDescription
+                                            with
+                                        | Ok () ->
+                                            return!
+                                                context
+                                                |> result200Ok (GraceReturnValue.Create "Work item description set." correlationId)
+                                        | Error error -> return! context |> result400BadRequest error
+                                    | ConflictingDescriptionCorrelation ->
+                                        return!
+                                            context
+                                            |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
+                                    | FreshDescriptionOperation ->
+                                        let! writeResult = TextContentStorage.write repositoryDto graceIds.RepositoryId workItemId correlationId parameters.Text
+
+                                        match writeResult with
+                                        | Error error -> return! context |> result400BadRequest error
+                                        | Ok (description, wasCreated) ->
+                                            let! testGate = tryEnterDescriptionClearPreAppendTestGate context
+                                            disposeDescriptionClearPreAppendTestGate testGate
+                                            let! stateBeforeAppendResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                                            match stateBeforeAppendResult with
+                                            | Error error -> return! context |> result400BadRequest error
+                                            | Ok stateBeforeAppend ->
+                                                let! eventsBeforeAppend = actorProxy.GetEvents correlationId
+
+                                                match
+                                                    classifyDescriptionReplay
+                                                        SetDescription
+                                                        workItemId
+                                                        graceIds.RepositoryId
+                                                        (Some expectedDescription)
+                                                        stateBeforeAppend
+                                                        eventsBeforeAppend
+                                                        correlationId
+                                                    with
+                                                | ExactDescriptionReplay ->
+                                                    return!
+                                                        context
+                                                        |> result200Ok (GraceReturnValue.Create "Work item description set." correlationId)
+                                                | ConflictingDescriptionCorrelation ->
+                                                    return!
+                                                        context
+                                                        |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
+                                                | FreshDescriptionOperation ->
+                                                    let metadata = createMetadata context
+
+                                                    match! actorProxy.Handle (WorkItemCommand.SetDescription description) metadata with
+                                                    | Ok _ ->
+                                                        return!
+                                                            context
+                                                            |> result200Ok (GraceReturnValue.Create "Work item description set." correlationId)
+                                                    | Error error ->
+                                                        let! stateAfterAppendResult =
+                                                            getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                                                        match stateAfterAppendResult with
+                                                        | Error _ -> return! context |> result400BadRequest error
+                                                        | Ok stateAfterAppend ->
+                                                            let! eventsAfterAppend = actorProxy.GetEvents correlationId
+
+                                                            match
+                                                                classifyDescriptionReplay
+                                                                    SetDescription
+                                                                    workItemId
+                                                                    graceIds.RepositoryId
+                                                                    (Some expectedDescription)
+                                                                    stateAfterAppend
+                                                                    eventsAfterAppend
+                                                                    correlationId
+                                                                with
+                                                            | ExactDescriptionReplay ->
+                                                                match!
+                                                                    ensureExactDescriptionStorage
+                                                                        repositoryDto
+                                                                        graceIds.RepositoryId
+                                                                        workItemId
+                                                                        correlationId
+                                                                        parameters.Text
+                                                                        expectedDescription
+                                                                    with
+                                                                | Ok () ->
+                                                                    return!
+                                                                        context
+                                                                        |> result200Ok (GraceReturnValue.Create "Work item description set." correlationId)
+                                                                | Error storageError -> return! context |> result400BadRequest storageError
+                                                            | ConflictingDescriptionCorrelation ->
+                                                                return!
+                                                                    context
+                                                                    |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
+                                                            | FreshDescriptionOperation -> return! context |> result400BadRequest error
+            }
+
+    /// Appends an immutable empty description without reading, writing, or deleting text-content objects.
+    let ClearDescription: HttpHandler =
+        fun (_next: HttpFunc) (context: HttpContext) ->
+            task {
+                let graceIds = getGraceIds context
+                let correlationId = getCorrelationId context
+
+                let! parameters =
+                    context
+                    |> parse<ClearWorkItemDescriptionParameters>
+
+                parameters.OwnerId <- graceIds.OwnerIdString
+                parameters.OrganizationId <- graceIds.OrganizationIdString
+                parameters.RepositoryId <- graceIds.RepositoryIdString
+
+                match! validateWorkItemIdentifier parameters.WorkItemId with
+                | Error validationError ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (WorkItemError.getErrorMessage validationError) correlationId)
+                | Ok () ->
+                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                    | Error error -> return! context |> result400BadRequest error
+                    | Ok workItemId ->
+                        let descriptionId, _ = TextContentStorage.createIds graceIds.RepositoryId workItemId correlationId
+                        let expectedDescription = { DescriptionId = descriptionId; TextContent = None }
+                        let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
+                        let! initialStateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                        match initialStateResult with
+                        | Error error -> return! context |> result400BadRequest error
+                        | Ok initialState ->
+                            let! initialEvents = actorProxy.GetEvents correlationId
+
+                            match
+                                classifyDescriptionReplay
+                                    ClearDescription
+                                    workItemId
+                                    graceIds.RepositoryId
+                                    (Some expectedDescription)
+                                    initialState
+                                    initialEvents
+                                    correlationId
+                                with
+                            | ExactDescriptionReplay ->
+                                return!
+                                    context
+                                    |> result200Ok (GraceReturnValue.Create "Work item description cleared." correlationId)
+                            | ConflictingDescriptionCorrelation ->
+                                return!
+                                    context
+                                    |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
+                            | FreshDescriptionOperation ->
+                                let! stateBeforeAppendResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                                match stateBeforeAppendResult with
+                                | Error error -> return! context |> result400BadRequest error
+                                | Ok stateBeforeAppend ->
+                                    let! eventsBeforeAppend = actorProxy.GetEvents correlationId
+
+                                    match
+                                        classifyDescriptionReplay
+                                            ClearDescription
+                                            workItemId
+                                            graceIds.RepositoryId
+                                            (Some expectedDescription)
+                                            stateBeforeAppend
+                                            eventsBeforeAppend
+                                            correlationId
+                                        with
+                                    | ExactDescriptionReplay ->
+                                        return!
+                                            context
+                                            |> result200Ok (GraceReturnValue.Create "Work item description cleared." correlationId)
+                                    | ConflictingDescriptionCorrelation ->
+                                        return!
+                                            context
+                                            |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
+                                    | FreshDescriptionOperation ->
+                                        let metadata = createMetadata context
+                                        let! testGate = tryEnterDescriptionClearPreAppendTestGate context
+
+                                        try
+                                            match! actorProxy.Handle (WorkItemCommand.ClearDescription expectedDescription) metadata with
+                                            | Ok _ ->
+                                                do! observeDescriptionClearAppendSucceeded testGate
+
+                                                return!
+                                                    context
+                                                    |> result200Ok (GraceReturnValue.Create "Work item description cleared." correlationId)
+                                            | Error error when isDuplicateCorrelationIdError error ->
+                                                do! observeDescriptionClearDuplicateResultReclassification testGate
+                                                let! stateAfterDuplicateResult = getRepositoryBoundWorkItemState actorProxy graceIds.RepositoryId correlationId
+
+                                                match stateAfterDuplicateResult with
+                                                | Error repositoryError -> return! context |> result400BadRequest repositoryError
+                                                | Ok stateAfterDuplicate ->
+                                                    let! eventsAfterDuplicate = actorProxy.GetEvents correlationId
+
+                                                    match
+                                                        classifyDescriptionReplay
+                                                            ClearDescription
+                                                            workItemId
+                                                            graceIds.RepositoryId
+                                                            (Some expectedDescription)
+                                                            stateAfterDuplicate
+                                                            eventsAfterDuplicate
+                                                            correlationId
+                                                        with
+                                                    | ExactDescriptionReplay ->
+                                                        return!
+                                                            context
+                                                            |> result200Ok (GraceReturnValue.Create "Work item description cleared." correlationId)
+                                                    | ConflictingDescriptionCorrelation ->
+                                                        return!
+                                                            context
+                                                            |> result400BadRequest (conflictingDescriptionCorrelationError correlationId)
+                                                    | FreshDescriptionOperation -> return! context |> result400BadRequest error
+                                            | Error error -> return! context |> result400BadRequest error
+                                        finally
+                                            disposeDescriptionClearPreAppendTestGate testGate
             }
 
     /// Implements fetch linked reviewer attachments for the server request pipeline.
@@ -1012,6 +1758,11 @@ module WorkItem =
                 let! artifactMetadata = artifactActorProxy.Get correlationId
 
                 match artifactMetadata with
+                | Some metadata when
+                    metadata.IsDeleted
+                    || metadata.WorkItemId <> Some workItemDto.WorkItemId
+                    ->
+                    ()
                 | Some metadata ->
                     match tryGetReviewerAttachmentTypeName metadata.ArtifactType with
                     | Some attachmentType -> attachments.Add({ ArtifactId = artifactId; Metadata = metadata; AttachmentType = attachmentType })
@@ -1053,15 +1804,10 @@ module WorkItem =
         }
 
     /// Attempts to read attachment content and returns an option or result instead of throwing.
-    let private tryReadAttachmentContent
-        (organizationId: OrganizationId)
-        (repositoryId: RepositoryId)
-        (correlationId: CorrelationId)
-        (attachment: WorkItemAttachment)
-        =
+    let private tryReadAttachmentContent (repositoryId: RepositoryId) (correlationId: CorrelationId) (attachment: WorkItemAttachment) =
         task {
             if isTextMimeType attachment.Metadata.MimeType then
-                let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
                 let! repositoryDto = repositoryActorProxy.Get correlationId
                 let! bytesResult = downloadArtifactContentBytes repositoryDto attachment.Metadata.BlobPath correlationId
 
@@ -1089,7 +1835,7 @@ module WorkItem =
         =
         task {
             let isTextContent = isTextMimeType selectedAttachment.Metadata.MimeType
-            let! contentResult = tryReadAttachmentContent organizationId repositoryId correlationId selectedAttachment
+            let! contentResult = tryReadAttachmentContent repositoryId correlationId selectedAttachment
 
             match contentResult with
             | Error graceError ->
@@ -1431,7 +2177,7 @@ module WorkItem =
                             return!
                                 context
                                 |> result400BadRequest (
-                                    GraceError.Create "The specified artifact is not linked to the work item." correlationId
+                                    GraceError.Create "Attachment is unavailable for this work item." correlationId
                                     |> withContext
                                 )
                         else
@@ -1443,7 +2189,20 @@ module WorkItem =
                                 return!
                                     context
                                     |> result400BadRequest (
-                                        GraceError.Create (ArtifactError.getErrorMessage ArtifactError.ArtifactDoesNotExist) correlationId
+                                        GraceError.Create "Attachment is unavailable for this work item." correlationId
+                                        |> withContext
+                                    )
+                            | Some metadata when
+                                metadata.OwnerId <> ownerId
+                                || metadata.OrganizationId <> organizationId
+                                || metadata.RepositoryId <> repositoryId
+                                || metadata.WorkItemId <> Some workItemId
+                                || metadata.IsDeleted
+                                ->
+                                return!
+                                    context
+                                    |> result400BadRequest (
+                                        GraceError.Create "Attachment is unavailable for this work item." correlationId
                                         |> withContext
                                     )
                             | Some metadata ->
@@ -1452,11 +2211,11 @@ module WorkItem =
                                     return!
                                         context
                                         |> result400BadRequest (
-                                            GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidArtifactType) correlationId
+                                            GraceError.Create "Attachment is unavailable for this work item." correlationId
                                             |> withContext
                                         )
                                 | Some attachmentType ->
-                                    let repositoryActorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                                    let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
 
                                     let! repositoryDto = repositoryActorProxy.Get correlationId
                                     let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto metadata.BlobPath correlationId
@@ -1674,7 +2433,32 @@ module WorkItem =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
                 /// Implements validations for the server request pipeline.
-                let validations (parameters: LinkArtifactParameters) = validateLinkArtifactParameters parameters
+                let validations (parameters: LinkArtifactParameters) =
+                    let graceIds = getGraceIds context
+                    let correlationId = getCorrelationId context
+
+                    Array.append
+                        (validateLinkArtifactParameters parameters)
+                        [|
+                            ValueTask<Result<unit, WorkItemError>>(
+                                task {
+                                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                                    | Error _ -> return Error WorkItemError.InvalidArtifactId
+                                    | Ok workItemId ->
+                                        let artifactId = Guid.Parse parameters.ArtifactId
+                                        let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
+
+                                        match! artifactActorProxy.Get correlationId with
+                                        | Some artifact when
+                                            artifact.RepositoryId = graceIds.RepositoryId
+                                            && (artifact.WorkItemId.IsNone
+                                                || artifact.WorkItemId = Some workItemId)
+                                            ->
+                                            return Ok()
+                                        | _ -> return Error WorkItemError.InvalidArtifactId
+                                }
+                            )
+                        |]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: LinkArtifactParameters) =
@@ -1685,24 +2469,180 @@ module WorkItem =
                 return! processCommand context validations command
             }
 
+    /// Logically deletes one exact owned attachment while retaining bytes and the work-item link for recovery.
+    let DeleteAttachment: HttpHandler =
+        fun (_next: HttpFunc) (context: HttpContext) ->
+            task {
+                let graceIds = getGraceIds context
+                let correlationId = getCorrelationId context
+
+                let! parameters =
+                    context
+                    |> parse<DeleteWorkItemAttachmentParameters>
+
+                if String.IsNullOrWhiteSpace parameters.DeleteReason then
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create "DeleteReason is required." correlationId)
+                else
+                    match tryParseNonEmptyGuid parameters.ArtifactId with
+                    | None ->
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                    | Some artifactId ->
+                        match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                        | Error _ ->
+                            return!
+                                context
+                                |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                        | Ok workItemId ->
+                            let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
+                            let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
+                            let! workItemDto = workItemActorProxy.Get correlationId
+                            let! artifactMetadata = artifactActorProxy.Get correlationId
+
+                            match artifactMetadata with
+                            | Some artifact when
+                                artifact.OwnerId = graceIds.OwnerId
+                                && artifact.OrganizationId = graceIds.OrganizationId
+                                && artifact.RepositoryId = graceIds.RepositoryId
+                                && artifact.WorkItemId = Some workItemId
+                                && (workItemDto.ArtifactIds
+                                    |> List.contains artifactId)
+                                && tryGetReviewerAttachmentTypeName artifact.ArtifactType
+                                   |> Option.isSome
+                                ->
+                                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+                                let! repositoryDto = repositoryActorProxy.Get correlationId
+                                let deletedAt = getCurrentInstant ()
+
+                                let physicalDeletionAt =
+                                    deletedAt
+                                    + Duration.FromDays(float repositoryDto.LogicalDeleteDays)
+
+                                let deletionGeneration = Guid.NewGuid()
+
+                                let command =
+                                    ArtifactCommand.DeleteLogical(workItemId, parameters.DeleteReason.Trim(), deletionGeneration, deletedAt, physicalDeletionAt)
+
+                                match! artifactActorProxy.Handle command (createMetadata context) with
+                                | Error graceError -> return! context |> result400BadRequest graceError
+                                | Ok _ ->
+                                    let! current = artifactActorProxy.Get correlationId
+
+                                    match current with
+                                    | Some deletedArtifact when
+                                        deletedArtifact.DeletedAt.IsSome
+                                        && deletedArtifact.PhysicalDeletionAt.IsSome
+                                        && deletedArtifact.WorkItemId.IsSome
+                                        ->
+                                        let response: ArtifactDeletionResult =
+                                            {
+                                                ArtifactId = deletedArtifact.ArtifactId
+                                                WorkItemId = deletedArtifact.WorkItemId.Value
+                                                DeletionGeneration = deletedArtifact.DeletionGeneration
+                                                DeletedAt = deletedArtifact.DeletedAt.Value
+                                                PhysicalDeletionAt = deletedArtifact.PhysicalDeletionAt.Value
+                                                DeleteReason = deletedArtifact.DeleteReason
+                                            }
+
+                                        return!
+                                            context
+                                            |> result200Ok (GraceReturnValue.Create response correlationId)
+                                    | _ ->
+                                        return!
+                                            context
+                                            |> result500ServerError (GraceError.Create "Attachment deletion state was not persisted." correlationId)
+                            | _ ->
+                                return!
+                                    context
+                                    |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+            }
+
+    /// Recovers one exact logically deleted attachment before its stored retention deadline.
+    let UndeleteAttachment: HttpHandler =
+        fun (_next: HttpFunc) (context: HttpContext) ->
+            task {
+                let graceIds = getGraceIds context
+                let correlationId = getCorrelationId context
+
+                let! parameters =
+                    context
+                    |> parse<UndeleteWorkItemAttachmentParameters>
+
+                match tryParseNonEmptyGuid parameters.ArtifactId with
+                | None ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                | Some artifactId ->
+                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                    | Error _ ->
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+                    | Ok workItemId ->
+                        let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
+                        let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
+                        let! workItemDto = workItemActorProxy.Get correlationId
+                        let! artifactMetadata = artifactActorProxy.Get correlationId
+
+                        match artifactMetadata with
+                        | Some artifact when
+                            artifact.OwnerId = graceIds.OwnerId
+                            && artifact.OrganizationId = graceIds.OrganizationId
+                            && artifact.RepositoryId = graceIds.RepositoryId
+                            && artifact.WorkItemId = Some workItemId
+                            && artifact.IsDeleted
+                            && (workItemDto.ArtifactIds
+                                |> List.contains artifactId)
+                            && tryGetReviewerAttachmentTypeName artifact.ArtifactType
+                               |> Option.isSome
+                            ->
+                            match! artifactActorProxy.Handle (ArtifactCommand.Undelete workItemId) (createMetadata context) with
+                            | Error graceError -> return! context |> result400BadRequest graceError
+                            | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | _ ->
+                            return!
+                                context
+                                |> result400BadRequest (GraceError.Create "Attachment is unavailable for this work item." correlationId)
+            }
+
     /// Removes an artifact link from a work item.
     let RemoveArtifactLink: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: RemoveArtifactLinkParameters) =
+                let graceIds = getGraceIds context
+                let correlationId = getCorrelationId context
+                context.Items[ "Command" ] <- "RemoveArtifactLink"
+
+                let! parameters = context |> parse<RemoveArtifactLinkParameters>
+
+                let validations =
                     [|
                         validateWorkItemIdentifier parameters.WorkItemId
                         Guid.isValidAndNotEmptyGuid parameters.ArtifactId WorkItemError.InvalidArtifactId
                     |]
 
-                /// Implements command for the server request pipeline.
-                let command (parameters: RemoveArtifactLinkParameters) =
-                    WorkItemCommand.UnlinkArtifact(Guid.Parse(parameters.ArtifactId))
-                    |> returnValueTask
+                let! validationsPassed = validations |> allPass
 
-                context.Items[ "Command" ] <- "RemoveArtifactLink"
-                return! processCommand context validations command
+                if not validationsPassed then
+                    let! error = validations |> getFirstError
+
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (WorkItemError.getErrorMessage error) correlationId)
+                else
+                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
+                    | Error graceError -> return! context |> result400BadRequest graceError
+                    | Ok workItemId ->
+                        let artifactId = Guid.Parse parameters.ArtifactId
+                        let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
+
+                        match! artifactActorProxy.UnlinkFromWorkItem workItemId graceIds.RepositoryId (createMetadata context) with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
             }
 
     /// Removes artifact links from a work item by artifact type.
@@ -1740,6 +2680,7 @@ module WorkItem =
                             let! workItemDto = workItemActorProxy.Get correlationId
                             let artifactIds = workItemDto.ArtifactIds |> List.toArray
                             let removableArtifactIds = ResizeArray<ArtifactId>()
+                            let mutable ownedAttachmentFound = false
                             let mutable i = 0
 
                             while i < artifactIds.Length do
@@ -1748,35 +2689,51 @@ module WorkItem =
                                 let! artifactMetadata = artifactActorProxy.Get correlationId
 
                                 match artifactMetadata with
+                                | Some metadata when
+                                    metadata.ArtifactType = artifactType
+                                    && Grace.Actors.Artifact.isOwnedReviewerAttachment metadata
+                                    ->
+                                    ownedAttachmentFound <- true
                                 | Some metadata when metadata.ArtifactType = artifactType -> removableArtifactIds.Add(artifactId)
                                 | _ -> ()
 
                                 i <- i + 1
 
-                            let metadata = createMetadata context
-                            let removableArtifactIdsArray = removableArtifactIds |> Seq.toArray
-                            let mutable removedCount = 0
-                            let mutable removeError: GraceError option = None
-                            let mutable j = 0
+                            if ownedAttachmentFound then
+                                return!
+                                    context
+                                    |> result400BadRequest (
+                                        GraceError.Create "Owned reviewer attachments must be deleted through the attachment lifecycle." correlationId
+                                    )
+                            else
+                                let metadata = createMetadata context
+                                let removableArtifactIdsArray = removableArtifactIds |> Seq.toArray
+                                let mutable removedCount = 0
+                                let mutable removeError: GraceError option = None
+                                let mutable j = 0
 
-                            while j < removableArtifactIdsArray.Length
-                                  && removeError.IsNone do
-                                let artifactId = removableArtifactIdsArray[j]
-                                let! removeResult = workItemActorProxy.Handle (WorkItemCommand.UnlinkArtifact artifactId) metadata
+                                while j < removableArtifactIdsArray.Length
+                                      && removeError.IsNone do
+                                    let artifactId = removableArtifactIdsArray[j]
+                                    let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
 
-                                match removeResult with
-                                | Ok _ ->
-                                    removedCount <- removedCount + 1
-                                    j <- j + 1
-                                | Error graceError -> removeError <- Some graceError
+                                    let unlinkMetadata = { metadata with CorrelationId = $"{metadata.CorrelationId}:generic-artifact-unlink:{artifactId:N}" }
 
-                            match removeError with
-                            | Some graceError -> return! context |> result400BadRequest graceError
-                            | None ->
-                                let resultMessage = $"Removed {removedCount} artifact link(s) of type {getDiscriminatedUnionCaseName artifactType}."
+                                    let! removeResult = artifactActorProxy.UnlinkFromWorkItem workItemId graceIds.RepositoryId unlinkMetadata
 
-                                let graceReturnValue = GraceReturnValue.Create resultMessage correlationId
-                                return! context |> result200Ok graceReturnValue
+                                    match removeResult with
+                                    | Ok _ ->
+                                        removedCount <- removedCount + 1
+                                        j <- j + 1
+                                    | Error graceError -> removeError <- Some graceError
+
+                                match removeError with
+                                | Some graceError -> return! context |> result400BadRequest graceError
+                                | None ->
+                                    let resultMessage = $"Removed {removedCount} artifact link(s) of type {getDiscriminatedUnionCaseName artifactType}."
+
+                                    let graceReturnValue = GraceReturnValue.Create resultMessage correlationId
+                                    return! context |> result200Ok graceReturnValue
                 else
                     let! error = validationResults |> getFirstError
                     let errorMessage = WorkItemError.getErrorMessage error
@@ -1784,4 +2741,96 @@ module WorkItem =
                     return!
                         context
                         |> result400BadRequest (GraceError.Create errorMessage correlationId)
+            }
+
+    /// Keeps TextContent-specific quantities attached to their verified repository scope and non-atomic read window.
+    type TextContentSizeDiagnostic =
+        {
+            Scope: UsageScope
+            DeclaredTextContentUtf8Bytes: int64
+            DistinctTextContentCount: int64
+            EnumerationStartedAt: Instant
+            EnumerationFinishedAt: Instant
+        }
+
+    /// Rejects name selectors and incomplete identifiers before reading repository state.
+    let internal validateTextContentSizeDiagnosticParameters (parameters: GetRepositoryParameters) =
+        /// Accepts only explicit, non-empty scope identifiers.
+        let parseId value =
+            match Guid.TryParse(value: string) with
+            | true, id when id <> Guid.Empty -> Some id
+            | _ -> None
+
+        if isNull (box parameters) then
+            Error "A repository scope is required."
+        elif
+            [
+                parameters.OwnerName
+                parameters.OrganizationName
+                parameters.RepositoryName
+            ]
+            |> List.exists (String.IsNullOrEmpty >> not)
+        then
+            Error "Use explicit owner, organization and repository IDs; name selectors are not supported."
+        else
+            match parseId parameters.OwnerId, parseId parameters.OrganizationId, parseId parameters.RepositoryId with
+            | Some owner, Some organization, Some repository -> Ok { OwnerId = owner; OrganizationId = organization; RepositoryId = repository }
+            | _ -> Error "OwnerId, OrganizationId and RepositoryId must be non-empty GUIDs."
+
+    /// Requires an existing repository in the requested scope before returning a completed TextContent declaration diagnostic.
+    let DiagnoseTextContentSize: HttpHandler =
+        fun next context ->
+            task {
+                let correlationId = Grace.Server.Services.getCorrelationId context
+
+                try
+                    let! parameters = context.BindJsonAsync<GetRepositoryParameters>()
+
+                    match validateTextContentSizeDiagnosticParameters parameters with
+                    | Error message -> return! RequestErrors.BAD_REQUEST (GraceError.Create message correlationId) next context
+                    | Ok scope ->
+                        let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
+
+                        let! repository =
+                            (repositoryActor.Get correlationId)
+                                .WaitAsync(context.RequestAborted)
+
+                        if repository.RepositoryId <> scope.RepositoryId
+                           || repository.UpdatedAt.IsNone
+                           || repository.OwnerId <> scope.OwnerId
+                           || repository.OrganizationId <> scope.OrganizationId then
+                            return!
+                                RequestErrors.BAD_REQUEST
+                                    (GraceError.Create "Repository does not exist in the requested owner and organization scope." correlationId)
+                                    next
+                                    context
+                        else
+                            let! total, count, started, finished = readTextContentSize scope context.RequestAborted
+
+                            let result =
+                                {
+                                    Scope = scope
+                                    DeclaredTextContentUtf8Bytes = total
+                                    DistinctTextContentCount = count
+                                    EnumerationStartedAt = started
+                                    EnumerationFinishedAt = finished
+                                }
+
+                            return! json (GraceReturnValue.Create result correlationId) next context
+                with
+                | :? JsonException ->
+                    return! RequestErrors.BAD_REQUEST (GraceError.Create "The request body must be valid repository-scope JSON." correlationId) next context
+                | :? InvalidDataException as error -> return! RequestErrors.BAD_REQUEST (GraceError.Create error.Message correlationId) next context
+                | :? OperationCanceledException ->
+                    return!
+                        ServerErrors.SERVICE_UNAVAILABLE
+                            (GraceError.Create "TextContent enumeration was cancelled; no quantity was produced." correlationId)
+                            next
+                            context
+                | _ ->
+                    return!
+                        ServerErrors.SERVICE_UNAVAILABLE
+                            (GraceError.Create "TextContent enumeration failed; no quantity was produced." correlationId)
+                            next
+                            context
             }

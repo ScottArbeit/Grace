@@ -25,7 +25,9 @@ open Grace.Types.UploadSession
 open Grace.Types.Repository
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Library
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
@@ -874,7 +876,7 @@ module Storage =
                         | Some authoritativeMetadata when not (rangeMatches claimedRange authoritativeMetadata) ->
                             if firstError.IsNone then
                                 firstError <- Some(GraceError.Create $"{staleOrIncompleteMessage} {claimedRange.ContentBlockAddress}." correlationId)
-                        | Some authoritativeMetadata -> validatedCandidates.Add(claimedRange, authoritativeMetadata)
+                        | Some authoritativeMetadata -> validatedCandidates.Add((claimedRange, authoritativeMetadata))
 
                     candidateIndex <- candidateIndex + 1
 
@@ -1097,7 +1099,7 @@ module Storage =
                 events
                 |> Seq.tryPick (fun uploadSessionEvent ->
                     match uploadSessionEvent.Event with
-                    | UploadSessionEventType.Finalized (finalizeOperationId, manifestAddress) when finalizeOperationId = operationId -> Some manifestAddress
+                    | UploadSessionEventType.Finalized (finalizeOperationId, manifest) when finalizeOperationId = operationId -> Some manifest.ManifestAddress
                     | _ -> None)
 
             return operationAlreadyApplied, finalizedManifestAddress
@@ -1336,7 +1338,7 @@ module Storage =
                     return
                         Error(
                             GraceError.Create
-                                $"UploadSession must be active before issuing a ContentBlock upload URI; current state is {session.LifecycleState}."
+                                $"UploadSession must be active before issuing a ContentBlock upload URI; session {parameters.UploadSessionId} in repository {repositoryId} is currently {session.LifecycleState}."
                                 correlationId
                         )
                 else
@@ -1681,8 +1683,8 @@ module Storage =
                     match! StorageDownloadRequestBinding.bindGetDownloadUriParameters context correlationId with
                     | Error error -> return! context |> result400BadRequest error
                     | Ok parameters ->
-                        let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                        let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let _, repositoryId = resolveStorageIds graceIds parameters
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId,
@@ -1843,8 +1845,8 @@ module Storage =
                             )
                     else
                         let graceIds = getGraceIds context
-                        let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                        let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let _, repositoryId = resolveStorageIds graceIds parameters
+                        let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                         let! repositoryDto = repositoryActor.Get correlationId
 
                         match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1880,7 +1882,7 @@ module Storage =
                     let! parameters = context.BindJsonAsync<StartManifestUploadSessionParameters>()
                     let ownerId = resolveOwnerId graceIds parameters
                     let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     match validateRepositoryExistsForStorageRequest repositoryId repositoryDto correlationId with
@@ -1912,6 +1914,7 @@ module Storage =
                                                     ChunkingSuiteId = parameters.ChunkingSuiteId
                                                     SamplingPolicySnapshot = parameters.SamplingPolicySnapshot
                                                     OperationId = parameters.OperationId
+                                                    LibraryPreparation = None
                                                 }
 
                                         return! handleUploadSessionCommand context parameters command correlationId
@@ -2349,8 +2352,8 @@ module Storage =
 
                 try
                     let! parameters = context.BindJsonAsync<GetUploadUriParameters>()
-                    let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                    let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                    let _, repositoryId = resolveStorageIds graceIds parameters
+                    let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                     let! repositoryDto = repositoryActor.Get correlationId
 
                     for fileVersion in parameters.FileVersions do
@@ -2411,8 +2414,8 @@ module Storage =
                                 context
                                 |> result400BadRequest (GraceError.Create (getErrorMessage VersionHashError.InvalidBlake3Hash) correlationId)
                         else
-                            let organizationId, repositoryId = resolveStorageIds graceIds parameters
-                            let repositoryActor = Repository.CreateActorProxy organizationId repositoryId correlationId
+                            let _, repositoryId = resolveStorageIds graceIds parameters
+                            let repositoryActor = Repository.CreateActorProxy repositoryId correlationId
                             let! repositoryDto = repositoryActor.Get correlationId
 
                             let uploadMetadata = ConcurrentQueue<StorageParameterContracts.UploadMetadata>()

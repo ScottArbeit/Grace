@@ -10,7 +10,6 @@ Local Aspire runs containers and emulators for:
 
 - Azurite (Azure Storage emulator: blob, queue, table)
 - Azure Cosmos DB emulator
-- Azure Service Bus emulator (with a SQL Server container)
 - Redis
 
 The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaults to
@@ -19,13 +18,28 @@ The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaul
 ## Aspire Run Modes
 
 - `ASPIRE_RESOURCE_MODE` (not in `EnvironmentVariables`):
-  - `Local` (default): uses emulators and containers.
+  - `Local` (default): runs Azurite, the Cosmos emulator, and Redis locally and connects to Azure Service Bus.
   - `Azure`: uses real Azure resources from config, user secrets, or environment.
+
+## Azure Service Bus for Local Aspire
+
+For DebugLocal, set `grace__azure_service_bus__connectionstring` to a development SAS policy with Send and Listen. Set `grace__azure_service_bus__topic` and
+`grace__azure_service_bus__subscription` to an existing development topic and subscription. The defaults are
+`graceeventstream` and `grace-server`.
+
+For `Grace.Server.Tests` and `scripts/validate.ps1 -Full`, supply
+`GRACE_TEST_SERVICEBUS_CONNECTION_STRING` from a Standard test namespace. Use a namespace-scoped SAS policy with
+Manage, Send, and Listen. The tests create a unique topic and two subscriptions and delete the topic at teardown.
+Azure deletes the topic after an hour of inactivity if teardown cannot run. Validate uses the repository secret of
+the same name. Pull requests from forks run the non-hosted test projects without that secret.
 
 ## Test Toggles
 
 - `GRACE_TESTING`: enables test mode in Aspire and local TestAuth paths.
 - `GRACE_TEST_CLEANUP`: set to `1` or `true` to enable cleanup in server tests.
+- `GRACE_LISTEN_ADDRESS_FILE`: a file where `Grace.Server` or `Grace.Cache` writes the HTTP addresses it bound, one
+  per line, once it starts. Hosted test runs start `Grace.Server`, and their own `Grace.Cache` processes, on port `0`
+  and read the port back from this file, so no other process can take the port between choosing it and binding it.
 
 ## Auth Forwarding In Aspire
 
@@ -34,6 +48,33 @@ The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaul
 - `grace__auth__oidc__authority`
 - `grace__auth__oidc__audience`
 - `grace__auth__oidc__cli_client_id` (publish mode)
+- `grace__authz__bootstrap__system_admin_users`
+- `grace__authz__bootstrap__system_admin_groups`
+
+## DebugAzure Authorization Startup
+
+Use `scripts/start-debugazure.ps1` to start the Azure-backed development profile. The script builds the CLI, starts
+Aspire, waits for `grace authenticate whoami`, and checks `SystemAdmin` on the system resource.
+
+PowerShell:
+
+```powershell
+pwsh ./scripts/start-debugazure.ps1
+```
+
+bash / zsh:
+
+```bash
+pwsh ./scripts/start-debugazure.ps1
+```
+
+If the current identity is already authorized, startup does not change authorization. If the check is denied, the
+script restarts Aspire once with that exact authenticated Grace user ID as a bootstrap candidate. Grace seeds the
+assignment only when the durable system assignment list is empty. If assignments already exist, the restart cannot
+grant access and the script stops with a message that an existing SystemAdmin must grant the role.
+
+The script never uses the DebugLocal `test-admin` fallback and does not print tokens or the bootstrap user ID. Successful
+startup leaves Aspire running and prints its process ID plus stdout and stderr log paths under `.grace/logs`.
 
 ## DebugLocal Onboarding Variables
 
@@ -128,25 +169,27 @@ These are script parameters (not environment variables):
 
 - `-SkipAuthProbe`: skip auth preflight (`/authenticate/oidc/config`, `/authenticate/me`).
 - `-NoTokenBootstrap`: skip PAT creation.
-- `-TokenBootstrapMaxAttempts`: set max token bootstrap attempts.
-- `-TokenBootstrapInitialBackoffSeconds`: set initial retry backoff.
 - `-StartupTimeoutSeconds`: set health wait timeout.
 - `-CleanupWaitSeconds`: set process cleanup wait timeout.
+
+PAT bootstrap sends one create request after the health and auth readiness checks pass. A failed or uncertain create is
+not replayed because token creation is non-idempotent. The failure diagnostics preserve the endpoint error so a storage
+failure is not replaced by a later duplicate-name response.
 
 PowerShell:
 
 ```powershell
 pwsh ./scripts/start-debuglocal.ps1 `
-  -TokenBootstrapMaxAttempts 5 `
-  -TokenBootstrapInitialBackoffSeconds 2
+  -StartupTimeoutSeconds 300 `
+  -CleanupWaitSeconds 10
 ```
 
 bash / zsh:
 
 ```bash
 pwsh ./scripts/start-debuglocal.ps1 \
-  --TokenBootstrapMaxAttempts 5 \
-  --TokenBootstrapInitialBackoffSeconds 2
+  --StartupTimeoutSeconds 300 \
+  --CleanupWaitSeconds 10
 ```
 
 ## DebugLocal Diagnostics Artifacts
@@ -188,35 +231,53 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 - `grace__azure_service_bus__connectionstring`: Service Bus connection string.
 - `grace__azure_service_bus__namespace`: Service Bus namespace.
 - `grace__azure_service_bus__topic`: Service Bus topic name.
-- `grace__azure_service_bus__operational_facts_topic`: Service Bus topic for operational usage facts. Defaults to
-  `grace-operational-facts` in Aspire-managed local and publish configurations.
-- `grace__azure_service_bus__operational_facts_processor_subscription`: Required Azure Service Bus startup
-  acknowledgement that the operational facts topic already has the durable `operational-facts-processor` subscription.
 - `grace__azure_service_bus__subscription`: Service Bus subscription name.
 
-### Operations Worker
+### Operations SQL
 
-- `grace__operations__sql__connectionstring`: SQL Server connection string used by `Grace.Operations.Worker` for raw
-  usage facts and minute aggregates. Aspire local run mode points this at the local SQL Server container and database
-  `GraceOperations`.
-- `grace__operations_worker__max_concurrent_calls`: Optional Service Bus processor concurrency override. Defaults to
-  `4`.
-- `grace__operations_worker__prefetch_count`: Optional Service Bus processor prefetch override. Defaults to `16`.
-
-The operations worker reads from `grace__azure_service_bus__operational_facts_topic` and requires
-`grace__azure_service_bus__operational_facts_processor_subscription` to be exactly `operational-facts-processor`.
-Malformed or unsupported usage fact messages are dead-lettered; transient storage failures are abandoned for retry.
-Messages are completed only after SQL processing succeeds or the durable usage fact identity is already present.
+- `grace__operations__sql__connectionstring`: SQL Server connection string for the `GraceOperations` database. Aspire
+  and the infrastructure lab pass it to Grace Server. DebugAzure and the infrastructure lab point it at Azure SQL.
 
 ### Redis
 
-- `grace__redis__host`: Redis host.
-- `grace__redis__port`: Redis port.
+- `grace__redis__host`: optional Redis host for ten-minute repository-counter
+  recent results.
+- `grace__redis__authentication_mode`: set to `MicrosoftEntra` for Azure Managed Redis. When omitted, Grace preserves
+  the existing local or infrastructure-lab path selected by `grace__redis__tls`.
+- `grace__redis__port`: Redis port; defaults to `6379` when a host is set.
+- `grace__redis__tls`: set to `true` for the infrastructure lab endpoint.
+- `grace__redis__username`: Redis ACL username required when TLS is enabled.
+- `grace__redis__password`: Redis ACL password required when TLS is enabled.
+- `grace__redis__ca_certificate`: Base64-encoded PEM custom root required when TLS is enabled.
+
+The infrastructure lab runner supplies all five secure-endpoint settings to `DebugAzure`, validates the generated CA
+and DNS hostname, completes authenticated `PING`, and clears its parent-process copies before reporting readiness.
+When these lab settings are absent, `DebugAzure` retains the existing unauthenticated local Redis container.
+
+The production-shaped Container App sets `MicrosoftEntra`, the public TLS hostname, and port `10000`, but no Redis
+username, password, access key, token, or custom CA. Grace uses the user-assigned identity selected by `AZURE_CLIENT_ID`
+with `Microsoft.Azure.StackExchangeRedis`; the extension refreshes tokens and reauthenticates the RESP3 connection.
+The Azure Managed Redis database disables access keys and assigns the identity the stable `default` policy. That policy
+allows all commands and keys; a narrower custom ACL is outside this Product V1 deployment.
+
+When Redis is not configured or cannot be reached, recent-result reads return
+unknown. Addition processing may continue because retaining content is safe.
+Removal processing pauses, or withholds its decrement workflow, until Redis
+confirms the bounded completed result. Durable exact relationships and bounded
+counter/workflow snapshots remain responsible for correctness.
 
 ### Orleans
 
-- `orleans_cluster_id`: Orleans cluster ID.
-- `orleans_service_id`: Orleans service ID.
+- `grace__orleans__clusterid`: Orleans cluster ID.
+- `grace__orleans__serviceid`: Orleans service ID.
+- `grace__orleans__siloport` and `grace__orleans__gatewayport`: the ports the Orleans silo listens on for other silos
+  and for clients. Set both or neither; without them, the silo uses Orleans' defaults, `11111` and `30000`, as DebugLocal
+  does. Hosted test runs set them to a pair the AppHost leases for the run (silo ports from `11112`, gateway ports from
+  `30001`), so overlapping runs on one machine never share a silo. The lease holds a loopback UDP socket on each port
+  number, which no other process or account on the machine can bind until the test process exits. A test run in WSL 2
+  has its own network stack, so it doesn't coordinate with a Windows run. Orleans listens with `SO_REUSEADDR`, so on Windows a
+  second silo on a port another listener holds starts without an error. When these are set, `Grace.Server` stops at
+  startup if another listener shares either port.
 
 ### Pub/Sub Routing
 
@@ -265,6 +326,33 @@ Messages are completed only after SQL processing succeeds or the durable usage f
 - `GRACE_TOKEN`: Grace PAT for non-interactive auth. OIDC/MSA access tokens are not valid here. This value wins before
   M2M and interactive login.
 - `GRACE_TOKEN_FILE`: not supported; local plaintext token file storage is intentionally disabled.
+
+### Work-item descriptions
+
+- `grace__text_content__max_characters` (configuration key `grace:text_content:max_characters`): positive integer
+  limit for one work-item description. The default is `65,536` Unicode scalar values, not UTF-16 code units or UTF-8
+  bytes.
+
+Set this once for each `Grace.Server` process; it is a system-wide setting for every owner served by that process, not
+an owner-level override. Grace uses it when validating description text for work-item create and `description set`
+storage. Text over the limit is rejected before storage. An absent or whitespace value uses the default; a malformed,
+zero, or negative value prevents the server from starting.
+
+PowerShell:
+
+```powershell
+$env:grace__text_content__max_characters="65536"
+```
+
+bash / zsh:
+
+```bash
+export grace__text_content__max_characters="65536"
+```
+
+### Libraries
+
+- `grace__libraries__token_secret`: base64 HMAC key protecting Library cursors and grants.
 
 ### Reminders
 

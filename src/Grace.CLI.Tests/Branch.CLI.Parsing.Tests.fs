@@ -63,25 +63,25 @@ module BranchCommandParsingTests =
 
     /// Asserts that parses matches the expected contract.
     let private assertParses args =
-        let parseResult = GraceCommand.rootCommand.Parse(withIds args)
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds args)
         parseResult.Errors.Count |> should equal 0
         parseResult
 
     /// Asserts that does not parse matches the expected contract.
     let private assertDoesNotParse args =
-        let parseResult = GraceCommand.rootCommand.Parse(withIds args)
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds args)
         Assert.That(parseResult.Errors.Count, Is.GreaterThan(0))
         parseResult
 
     /// Asserts that repository command parses matches the expected contract.
     let private assertRepositoryCommandParses args =
-        let parseResult = GraceCommand.rootCommand.Parse(withRepositoryIds args)
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withRepositoryIds args)
         parseResult.Errors.Count |> should equal 0
         parseResult
 
     /// Asserts that repository command does not parse matches the expected contract.
     let private assertRepositoryCommandDoesNotParse args =
-        let parseResult = GraceCommand.rootCommand.Parse(withRepositoryIds args)
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withRepositoryIds args)
         Assert.That(parseResult.Errors.Count, Is.GreaterThan(0))
         parseResult
 
@@ -314,6 +314,70 @@ module BranchCommandParsingTests =
                         blake3Hash |]
         |> ignore
 
+    /// Verifies every public Branch Reference producer accepts and preserves an explicit retry identity.
+    [<Test>]
+    let ``branch reference producers preserve explicit reference identity`` () =
+        let producerArguments =
+            [|
+                [|
+                    "branch"
+                    "create"
+                    "--branch-name"
+                    "stable-reference"
+                |]
+                [| "branch"; "assign" |]
+                [| "branch"; "promote" |]
+                [|
+                    "branch"
+                    "commit"
+                    "--message"
+                    "commit"
+                |]
+                [| "branch"; "checkpoint" |]
+                [| "branch"; "save" |]
+                [|
+                    "branch"
+                    "tag"
+                    "--message"
+                    "tag"
+                |]
+                [|
+                    "branch"
+                    "create-external"
+                    "--message"
+                    "external"
+                |]
+                [| "branch"; "rebase" |]
+            |]
+
+        for producerArgs in producerArguments do
+            let parseResult =
+                Array.append
+                    producerArgs
+                    [|
+                        "--reference-id"
+                        referenceId.ToString()
+                    |]
+                |> assertParses
+
+            parseResult.GetValue<Guid>("--reference-id")
+            |> should equal referenceId
+
+    /// Verifies both CLI implementations allocate a non-empty identity when callers omit the retry option.
+    [<Test>]
+    let ``reference producer CLI helpers allocate non-empty identity by default`` () =
+        let branchParseResult = assertParses [| "branch"; "save" |]
+
+        let referenceParseResult =
+            assertReferenceSourceParses [| "reference"
+                                           "save" |]
+
+        Branch.getOrCreateReferenceId branchParseResult
+        |> should not' (equal Guid.Empty)
+
+        Reference.getOrCreateReferenceId referenceParseResult
+        |> should not' (equal Guid.Empty)
+
     /// Verifies that branch switch keeps branch name precedence options available beside blake3 locator.
     [<Test>]
     let ``branch switch keeps branch name precedence options available beside BLAKE3 locator`` () =
@@ -357,6 +421,31 @@ module BranchCommandParsingTests =
         Branch.switchHashLocatorEvidence String.Empty blake3Hash
         |> should equal (String.Empty, blake3Hash)
 
+    /// Verifies that only one unambiguous hash selector enters the DirectoryVersion tracer.
+    [<TestCase(true, false, false, false, true)>]
+    [<TestCase(false, true, false, false, true)>]
+    [<TestCase(true, false, true, false, false)>]
+    [<TestCase(true, false, false, true, false)>]
+    [<TestCase(true, true, false, false, false)>]
+    let ``branch switch isolates hash-only tracer routing`` hasSha256 hasBlake3 hasBranch hasReference expected =
+        let sha256 = if hasSha256 then sha256Hash else String.Empty
+        let blake3 = if hasBlake3 then blake3Hash else String.Empty
+
+        Branch.classifyHashSelectedSwitch sha256 blake3 hasBranch hasReference
+        |> Result.map id
+        |> Result.defaultValue false
+        |> should equal expected
+
+    /// Verifies lease-wait cancellation projects truthfully through the public human and JSON outcome fields.
+    [<Test>]
+    let ``branch hash switch projects cancellation as Rejected with nonzero exit`` () =
+        let failure =
+            WorkingDirectoryUpdateContracts.Failure.create "The operation was canceled."
+            |> Result.defaultWith invalidOp
+
+        Branch.projectHashSwitchOutcome (WorkingDirectoryUpdateContracts.Outcome.Rejected failure)
+        |> should equal ("Rejected", "The operation was canceled.", -1)
+
     /// Verifies that branch switch conflict comparison includes blake3 when both files have it.
     [<Test>]
     let ``branch switch conflict comparison includes BLAKE3 when both files have it`` () =
@@ -384,13 +473,21 @@ module BranchCommandParsingTests =
                 true
                 DateTime.UtcNow
 
-        let legacy =
-            LocalFileVersion.Create (RelativePath "src/conflict.txt") sharedSha256 false 12L (NodaTime.Instant.FromUtc(2026, 6, 22, 12, 2)) true DateTime.UtcNow
+        let matching =
+            LocalFileVersion.CreateWithHashes
+                (RelativePath "src/conflict.txt")
+                sharedSha256
+                (Blake3Hash "first-blake3")
+                false
+                12L
+                (NodaTime.Instant.FromUtc(2026, 6, 22, 12, 2))
+                true
+                DateTime.UtcNow
 
         Branch.fileContentHashesMatch first second
         |> should equal false
 
-        Branch.fileContentHashesMatch first legacy
+        Branch.fileContentHashesMatch first matching
         |> should equal true
 
     /// Verifies that reference assign parses blake3 hash option.
@@ -547,7 +644,7 @@ module BranchCommandParsingTests =
                 "--force-save"
             |] do
             let parseResult =
-                GraceCommand.rootCommand.Parse(
+                GraceCommand.fullRootCommand.Value.Parse(
                     withIds [| "branch"
                                "annotate"
                                "--path"

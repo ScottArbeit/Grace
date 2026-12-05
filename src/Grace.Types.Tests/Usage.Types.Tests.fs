@@ -1,301 +1,161 @@
 namespace Grace.Types.Tests
 
 open Grace.Shared
-open Grace.Shared.Utilities
 open Grace.Types.Common
+open Grace.Types.RepositoryContentCounter
 open Grace.Types.Usage
 open NodaTime
 open NUnit.Framework
 open System
+open System.Collections.Generic
 open System.Text.Json
 
-/// Contains usage fact test helpers.
-module UsageFactTestData =
-
-    /// Provides a deterministic usage fact identifier that differs from the correlation id.
-    let usageFactId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-
-    /// Provides the deterministic correlation id carried beside the fact identifier.
-    let correlationId = CorrelationId "corr-usage-tracer-bullet"
-
-    /// Provides the deterministic owner id for repository-scoped usage facts.
-    let ownerId = OwnerId.Parse("11111111-1111-1111-1111-111111111111")
-
-    /// Provides the deterministic organization id for repository-scoped usage facts.
-    let organizationId = OrganizationId.Parse("22222222-2222-2222-2222-222222222222")
-
-    /// Provides the deterministic repository id for repository-scoped usage facts.
-    let repositoryId = RepositoryId.Parse("33333333-3333-3333-3333-333333333333")
-
-    /// Provides the deterministic storage pool id for repository storage facts.
-    let storagePoolId = StoragePoolId "storage-pool-main"
-
-    /// Provides an observation instant with seconds that should normalize into the minute bucket.
-    let observedAtWithSeconds = Instant.FromUtc(2026, 7, 4, 12, 34, 56)
-
-    /// Provides the expected minute bucket for the deterministic observation instant.
-    let observedAtMinute = Instant.FromUtc(2026, 7, 4, 12, 34)
-
-    /// Builds a valid repository storage fact for serialization and validation tests.
-    let validFact () =
-        UsageFact.RepositoryStorageBytesMinute(usageFactId, correlationId, ownerId, organizationId, repositoryId, storagePoolId, 4096L, observedAtWithSeconds)
-
-/// Contains tests covering usage fact contract behavior.
+/// Covers the counter's storage meter changes and the public storage usage answer.
 [<Parallelizable(ParallelScope.All)>]
-type UsageFactContractTests() =
+type UsageTypesTests() =
+    let repositoryId = Guid.Parse("11111111-1111-1111-1111-111111111111")
+    let storagePoolId = "pool-a"
+    let manifestAddress = "manifest-a"
 
-    /// Reads a required JSON property from the serialized contract shape.
-    let property (document: JsonDocument) (name: string) = document.RootElement.GetProperty(name)
+    /// Builds event metadata for one counter event.
+    let metadata =
+        { Timestamp = Instant.FromUnixTimeSeconds 1L; CorrelationId = "corr"; Principal = "test"; ClientType = None; Properties = Dictionary<string, string>() }
 
-    /// Reads a JSON property as a string for deterministic shape assertions.
-    let stringProperty (document: JsonDocument) (name: string) = (property document name).GetString()
+    let added operationId size =
+        { Event = RepositoryContentCounterEventType.ReferenceAdded(operationId, repositoryId, storagePoolId, manifestAddress, size); Metadata = metadata }
 
-    /// Reads a JSON property as a guid for deterministic shape assertions.
-    let guidProperty (document: JsonDocument) (name: string) = (property document name).GetGuid()
+    let removed operationId = { Event = RepositoryContentCounterEventType.ReferenceRemoved operationId; Metadata = metadata }
 
-    /// Asserts that usage fact validation fails with a message containing the expected text.
-    let assertInvalid expected (fact: UsageFact) =
-        match UsageFact.Validate fact with
-        | Ok () -> Assert.Fail($"Usage fact should fail validation with '{expected}'.")
-        | Error errors -> Assert.That(errors, Has.Some.Contains(expected))
+    let apply events =
+        events
+        |> List.fold (fun counter event -> RepositoryContentCounterDto.UpdateDto event counter) RepositoryContentCounterDto.Default
 
-    /// Verifies that a valid repository storage fact serializes with the expected JSON field names and values.
+    /// Keeps record the meter change with the count, and a second reference to the same content adds nothing.
     [<Test>]
-    member _.RepositoryStorageUsageFactSerializesWithExpectedJsonShape() =
-        let fact = UsageFactTestData.validFact ()
-        let json = serialize fact
-
-        use document = JsonDocument.Parse(json)
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(stringProperty document "Class", Is.EqualTo(nameof UsageFact))
-                Assert.That(guidProperty document "UsageFactId", Is.EqualTo(UsageFactTestData.usageFactId))
-                Assert.That(stringProperty document "CorrelationId", Is.EqualTo(UsageFactTestData.correlationId))
-                Assert.That(stringProperty document "FactKind", Is.EqualTo("repositoryStorageBytesMinute"))
-
-                Assert.That(
-                    (property document "Scope")
-                        .GetProperty("OwnerId")
-                        .GetGuid(),
-                    Is.EqualTo(UsageFactTestData.ownerId)
-                )
-
-                Assert.That(
-                    (property document "Scope")
-                        .GetProperty("OrganizationId")
-                        .GetGuid(),
-                    Is.EqualTo(UsageFactTestData.organizationId)
-                )
-
-                Assert.That(
-                    (property document "Scope")
-                        .GetProperty("RepositoryId")
-                        .GetGuid(),
-                    Is.EqualTo(UsageFactTestData.repositoryId)
-                )
-
-                Assert.That(
-                    (property document "Resource")
-                        .GetProperty("StoragePoolId")
-                        .GetString(),
-                    Is.EqualTo(UsageFactTestData.storagePoolId)
-                )
-
-                Assert.That((property document "Quantity").GetInt64(), Is.EqualTo(4096L))
-                Assert.That(stringProperty document "ObservedAt", Is.EqualTo("2026-07-04T12:34:00Z")))
-        )
-
-    /// Verifies that a valid repository storage fact round trips through Grace JSON serialization.
-    [<Test>]
-    member _.RepositoryStorageUsageFactRoundTripsThroughJson() =
-        let fact = UsageFactTestData.validFact ()
-        let roundTrip = deserialize<UsageFact> (serialize fact)
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(roundTrip, Is.EqualTo(fact))
-
-                match UsageFact.Validate roundTrip with
-                | Ok () -> ()
-                | Error errors ->
-                    let errorText = String.Join("; ", errors)
-                    Assert.Fail($"Round-tripped usage fact should be valid, but failed with: {errorText}"))
-        )
-
-    /// Verifies that fact identity and request correlation remain separate serialized fields.
-    [<Test>]
-    member _.UsageFactIdAndCorrelationIdRemainSeparateSerializedFields() =
-        let fact = UsageFactTestData.validFact ()
-
-        use document = JsonDocument.Parse(serialize fact)
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(stringProperty document "UsageFactId", Is.EqualTo("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
-                Assert.That(stringProperty document "CorrelationId", Is.EqualTo("corr-usage-tracer-bullet"))
-                Assert.That(stringProperty document "UsageFactId", Is.Not.EqualTo(stringProperty document "CorrelationId")))
-        )
-
-    /// Verifies that default identity fields fail validation instead of becoming valid facts.
-    [<Test>]
-    member _.DefaultRequiredIdentityFieldsFailValidationClearly() =
-        let fact =
-            { UsageFactTestData.validFact () with
-                UsageFactId = UsageFactId.Empty
-                Scope = { OwnerId = OwnerId.Empty; OrganizationId = OrganizationId.Empty; RepositoryId = RepositoryId.Empty }
-            }
-
-        match UsageFact.Validate fact with
-        | Ok () -> Assert.Fail("Usage fact should fail validation when required identity fields are missing.")
-        | Error errors ->
-            Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(errors, Has.Some.Contains("UsageFactId is required."))
-                    Assert.That(errors, Has.Some.Contains("Scope.OwnerId is required."))
-                    Assert.That(errors, Has.Some.Contains("Scope.OrganizationId is required."))
-                    Assert.That(errors, Has.Some.Contains("Scope.RepositoryId is required.")))
-            )
-
-    /// Verifies that missing identity JSON fields fail before becoming a partial contract value.
-    [<Test>]
-    member _.MissingRequiredIdentityJsonFieldsFailDeserializationClearly() =
-        let missingIdentityJson =
-            """
-{
-  "Class": "UsageFact",
-  "CorrelationId": "corr-usage-tracer-bullet",
-  "FactKind": "repositoryStorageBytesMinute",
-  "Scope": {},
-  "Resource": {
-    "StoragePoolId": "storage-pool-main"
-  },
-  "Quantity": 4096,
-  "ObservedAt": "2026-07-04T12:34:00Z"
-}
-"""
-
-        let ex =
-            Assert.Throws<JsonException>(
-                Action (fun () ->
-                    deserialize<UsageFact> missingIdentityJson
-                    |> ignore)
-            )
+    member _.OnlyZeroCrossingsRecordMeterChanges() =
+        let counter =
+            apply [ added "a" 2765L
+                    added "b" 2765L
+                    removed "c"
+                    removed "d"
+                    added "e" 2765L ]
 
         Assert.That(
-            ex.Message,
-            Does
-                .Contain("Missing field")
-                .And.Contains("OwnerId")
+            counter.PendingMeterChanges,
+            Is.EqualTo(
+                [
+                    { Revision = 1L; LogicalBytesDelta = 2765L }
+                    { Revision = 4L; LogicalBytesDelta = -2765L }
+                    { Revision = 5L; LogicalBytesDelta = 2765L }
+                ]
+            )
         )
 
-    /// Verifies that malformed identity JSON fails before becoming a contract value.
+    /// The stored count the meter's indexed query filters on always matches the pending list, and it is written as a
+    /// plain number at the path the query names.
     [<Test>]
-    member _.MalformedIdentityJsonFailsDeserializationClearly() =
-        let malformedJson =
-            """
-{
-  "Class": "UsageFact",
-  "UsageFactId": "not-a-guid",
-  "CorrelationId": "corr-usage-tracer-bullet",
-  "FactKind": "repositoryStorageBytesMinute",
-  "Scope": {
-    "OwnerId": "11111111-1111-1111-1111-111111111111",
-    "OrganizationId": "22222222-2222-2222-2222-222222222222",
-    "RepositoryId": "33333333-3333-3333-3333-333333333333"
-  },
-  "Resource": {
-    "StoragePoolId": "storage-pool-main"
-  },
-  "Quantity": 4096,
-  "ObservedAt": "2026-07-04T12:34:00Z"
-}
-"""
+    member _.PendingMeterChangeCountTracksThePendingList() =
+        let counter =
+            apply [ added "a" 2765L
+                    removed "b"
+                    added "c" 2765L ]
 
-        let ex = Assert.Throws<JsonException>(Action(fun () -> deserialize<UsageFact> malformedJson |> ignore))
-        Assert.That(ex.Message, Does.Contain("not-a-guid").Or.Contains("Guid"))
+        Assert.That(counter.PendingMeterChangeCount, Is.EqualTo 3)
+        Assert.That(counter.PendingMeterChangeCount, Is.EqualTo counter.PendingMeterChanges.Length)
 
-    /// Verifies that unsupported future fact kind values are not accepted as known facts.
+        let replaced =
+            counter
+            |> RepositoryContentCounterDto.WithPendingMeterChanges [  ]
+
+        Assert.That(replaced.PendingMeterChangeCount, Is.Zero)
+
+        use document = JsonDocument.Parse(JsonSerializer.Serialize(counter, Constants.JsonSerializerOptions))
+        let stored = document.RootElement.GetProperty("PendingMeterChangeCount")
+        Assert.That(stored.ValueKind, Is.EqualTo JsonValueKind.Number)
+        Assert.That(stored.GetInt32(), Is.EqualTo 3)
+
+    /// A release subtracts the size recorded by the first add, whatever a later add claims.
     [<Test>]
-    member _.UnsupportedFutureFactKindValueFailsValidationClearly() =
-        let fact = { UsageFactTestData.validFact () with FactKind = enum<UsageFactKind> 999 }
+    member _.ReleaseSubtractsTheRecordedSize() =
+        let counter =
+            apply [ added "a" 100L
+                    added "b" 999L
+                    removed "c"
+                    removed "d" ]
 
-        assertInvalid "FactKind '999' is not supported." fact
-
-    /// Verifies that unknown future fact kind strings do not deserialize as known facts.
-    [<Test>]
-    member _.UnknownFutureFactKindStringFailsDeserializationClearly() =
-        let unknownKindJson =
-            (serialize (UsageFactTestData.validFact ()))
-                .Replace("repositoryStorageBytesMinute", "futureUsageFactKind")
-
-        let ex = Assert.Throws<JsonException>(Action(fun () -> deserialize<UsageFact> unknownKindJson |> ignore))
+        Assert.That(counter.LogicalSize, Is.EqualTo 100L)
 
         Assert.That(
-            ex.Message,
-            Does
-                .Contain("futureUsageFactKind")
-                .Or.Contains("UsageFactKind")
+            counter.PendingMeterChanges
+            |> List.sumBy (fun change -> change.LogicalBytesDelta),
+            Is.EqualTo 0L
         )
 
-    /// Verifies that zero and negative quantities are rejected by the contract validator.
-    [<TestCase(0L)>]
-    [<TestCase(-1L)>]
-    member _.ZeroAndNegativeQuantitiesFailValidationClearly(quantity: int64) =
-        let fact = { UsageFactTestData.validFact () with Quantity = quantity }
-
-        assertInvalid "Quantity must be greater than zero." fact
-
-    /// Verifies that observation timestamps normalize to minute buckets during construction.
+    /// The answer lists every class, counts only manifest-backed files, keeps zero as a number, and says it is partial.
     [<Test>]
-    member _.RepositoryStorageFactCreationNormalizesObservedAtToMinuteBoundary() =
-        let fact = UsageFactTestData.validFact ()
+    member _.UsageJsonKeepsZeroAndNotCountedExplicit() =
+        let scope = { OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid(); RepositoryId = repositoryId }
 
-        Assert.That(fact.ObservedAt, Is.EqualTo(UsageFactTestData.observedAtMinute))
+        let usage =
+            RepositoryStorageUsage.Create
+                scope
+                (Instant.FromUnixTimeSeconds 0L)
+                [
+                    StorageContentClass.ManifestBackedFiles, 0L
+                ]
 
-    /// Verifies that non-normalized observation timestamps fail validation when bypassing the constructor.
+        use document = JsonDocument.Parse(JsonSerializer.Serialize(usage, Constants.JsonSerializerOptions))
+        let root = document.RootElement
+
+        Assert.That(root.GetProperty("Coverage").GetString(), Is.EqualTo "partial")
+        Assert.That(root.TryGetProperty("TotalBytes") |> fst, Is.False)
+
+        let classes =
+            root
+                .GetProperty("ContentClasses")
+                .EnumerateArray()
+            |> Seq.toList
+
+        Assert.That(
+            classes
+            |> List.map (fun item -> item.GetProperty("ContentClass").GetString()),
+            Is.EqualTo [ "manifestBackedFiles"
+                         "wholeFiles"
+                         "workItemText"
+                         "artifactPayloads" ]
+        )
+
+        Assert.That(classes[ 0 ].GetProperty("Counted").GetBoolean(), Is.True)
+
+        Assert.That(
+            classes[0]
+                .GetProperty("RetainedLogicalBytes")
+                .GetInt64(),
+            Is.EqualTo 0L
+        )
+
+        for item in classes.Tail do
+            Assert.That(item.GetProperty("Counted").GetBoolean(), Is.False)
+            Assert.That(item.GetProperty("RetainedLogicalBytes").ValueKind, Is.EqualTo JsonValueKind.Null)
+
+        let roundTripped = JsonSerializer.Deserialize<RepositoryStorageUsage>(root.GetRawText(), Constants.JsonSerializerOptions)
+        Assert.That(roundTripped, Is.EqualTo usage)
+
+    /// Coverage becomes complete only when every class is counted.
     [<Test>]
-    member _.NonMinuteBoundaryObservedAtFailsValidationClearly() =
-        let fact = { UsageFactTestData.validFact () with ObservedAt = UsageFactTestData.observedAtWithSeconds }
+    member _.CoverageIsCompleteOnlyWhenEveryClassIsCounted() =
+        let all =
+            RepositoryStorageUsage.AllContentClasses
+            |> List.map (fun contentClass -> contentClass, 1L)
 
-        assertInvalid "ObservedAt must be normalized to a UTC minute boundary." fact
+        Assert.That(
+            (RepositoryStorageUsage.Create UsageScope.Empty Instant.MinValue all)
+                .Coverage,
+            Is.EqualTo StorageUsageCoverage.Complete
+        )
 
-    /// Verifies that default observation timestamps fail validation instead of becoming accepted usage evidence.
-    [<Test>]
-    member _.DefaultObservedAtFailsValidationClearly() =
-        let fact = { UsageFactTestData.validFact () with ObservedAt = Constants.DefaultTimestamp }
-
-        assertInvalid "ObservedAt is required." fact
-
-    /// Verifies that null root fact values become validation errors instead of a null dereference.
-    [<Test>]
-    member _.NullRootFactFailsValidationClearly() =
-        let fact = Unchecked.defaultof<UsageFact>
-
-        Assert.DoesNotThrow(Action(fun () -> UsageFact.Validate fact |> ignore))
-
-        match UsageFact.Validate fact with
-        | Ok () -> Assert.Fail("Usage fact should fail validation when the fact root is null.")
-        | Error errors -> Assert.That(errors, Has.Some.Contains("UsageFact is required."))
-
-    /// Verifies that null nested scope values become validation errors instead of a null dereference.
-    [<Test>]
-    member _.NullScopeFailsValidationClearly() =
-        let fact = { UsageFactTestData.validFact () with Scope = Unchecked.defaultof<UsageFactScope> }
-
-        Assert.DoesNotThrow(Action(fun () -> UsageFact.Validate fact |> ignore))
-
-        match UsageFact.Validate fact with
-        | Ok () -> Assert.Fail("Usage fact should fail validation when Scope is null.")
-        | Error errors -> Assert.That(errors, Has.Some.Contains("Scope is required."))
-
-    /// Verifies that null nested resource values become validation errors instead of a null dereference.
-    [<Test>]
-    member _.NullResourceFailsValidationClearly() =
-        let fact = { UsageFactTestData.validFact () with Resource = Unchecked.defaultof<UsageFactResource> }
-
-        Assert.DoesNotThrow(Action(fun () -> UsageFact.Validate fact |> ignore))
-
-        match UsageFact.Validate fact with
-        | Ok () -> Assert.Fail("Usage fact should fail validation when Resource is null.")
-        | Error errors -> Assert.That(errors, Has.Some.Contains("Resource is required."))
+        Assert.That(
+            (RepositoryStorageUsage.Create UsageScope.Empty Instant.MinValue all.Tail)
+                .Coverage,
+            Is.EqualTo StorageUsageCoverage.Partial
+        )

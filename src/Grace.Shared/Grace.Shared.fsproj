@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFramework>net11.0</TargetFramework>
         <LangVersion>preview</LangVersion>
         <PublishReadyToRun>true</PublishReadyToRun>
         <Description>The shared core module for Grace.</Description>
@@ -15,7 +15,6 @@
         <OtherFlags>--test:ParallelIlxGen</OtherFlags>
     </PropertyGroup>
     <ItemGroup>
-        <None Include="instructions.md" />
         <Compile Include="Extensions.Shared.fs" />
         <Compile Include="Constants.Shared.fs" />
         <Compile Include="ApiContractVersion.Shared.fs" />
@@ -26,6 +25,7 @@
         <Compile Include="Combinators.fs" />
         <Compile Include="Utilities.Shared.fs" />
         <Compile Include="ContentAddress.Shared.fs" />
+        <Compile Include="ArtifactGrant.Shared.fs" />
         <Compile Include="StorageKeys.Shared.fs" />
         <Compile Include="StoragePoolRouting.Shared.fs" />
         <Compile Include="ContentBlockFormat.Shared.fs" />
@@ -45,12 +45,14 @@
         <Compile Include="Client\Configuration.Shared.fs" />
         <Compile Include="Client\UserConfiguration.Shared.fs" />
         <Compile Include="Parameters\Common.Parameters.fs" />
+        <Compile Include="Parameters\Cache.Parameters.fs" />
         <Compile Include="Parameters\Auth.Parameters.fs" />
         <Compile Include="Parameters\Access.Parameters.fs" />
         <Compile Include="Parameters\Owner.Parameters.fs" />
         <Compile Include="Parameters\Organization.Parameters.fs" />
         <Compile Include="Parameters\Repository.Parameters.fs" />
         <Compile Include="Parameters\Visibility.Parameters.fs" />
+        <Compile Include="Parameters\Library.Parameters.fs" />
         <Compile Include="Parameters\Branch.Parameters.fs" />
         <Compile Include="Parameters\Reference.Parameters.fs" />
         <Compile Include="Parameters\Directory.Parameters.fs" />
@@ -73,6 +75,7 @@
         <Compile Include="Validation\Utilities.Validation.fs" />
         <Compile Include="Validation\Connect.Validation.fs" />
         <Compile Include="Validation\Repository.Validation.fs" />
+        <Compile Include="Validation\Library.Validation.fs" />
     </ItemGroup>
 
     <ItemGroup>
@@ -83,27 +86,27 @@
 
     <ItemGroup>
         <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
-        <PackageReference Include="Blake3" Version="2.2.1" />
+        <PackageReference Include="Blake3" Version="3.0.2" />
         <PackageReference Include="DiffPlex" Version="1.9.0" />
         <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
         <PackageReference Include="FSharp.SystemTextJson" Version="1.4.36" />
         <PackageReference Include="FSharpPlus" Version="1.9.1" />
-        <PackageReference Include="MessagePack" Version="3.1.7" />
-        <PackageReference Include="MessagePack.Annotations" Version="3.1.7" />
+        <PackageReference Include="MessagePack" Version="3.1.12" />
+        <PackageReference Include="MessagePack.Annotations" Version="3.1.12" />
         <PackageReference Include="MessagePack.FSharpExtensions" Version="4.0.0" />
-        <PackageReference Include="MessagePack.NodaTime" Version="3.5.4" />
-        <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="10.0.9" />
-        <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="10.0.9" />
-        <PackageReference Include="Microsoft.Orleans.Core" Version="10.2.0" />
-        <PackageReference Include="Microsoft.Orleans.Sdk" Version="10.2.0" />
-        <PackageReference Include="Microsoft.Orleans.Serialization.FSharp" Version="10.2.0" />
-        <PackageReference Include="Microsoft.Orleans.Serialization.SystemTextJson" Version="10.2.0" />
+        <PackageReference Include="MessagePack.NodaTime" Version="3.5.12" />
+        <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.0" />
+        <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="11.0.0" />
+        <PackageReference Include="Microsoft.Orleans.Core" Version="10.4.2" />
+        <PackageReference Include="Microsoft.Orleans.Sdk" Version="10.4.2" />
+        <PackageReference Include="Microsoft.Orleans.Serialization.FSharp" Version="10.4.2" />
+        <PackageReference Include="Microsoft.Orleans.Serialization.SystemTextJson" Version="10.4.2" />
         <PackageReference Include="MimeTypeMapOfficial" Version="1.0.17" />
         <PackageReference Include="MimeTypes" Version="2.5.2" />
         <PackageReference Include="Nanoid" Version="3.1.0" />
-        <PackageReference Include="NodaTime" Version="3.3.2" />
+        <PackageReference Include="NodaTime" Version="3.3.7" />
         <PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />
-        <PackageReference Include="Polly" Version="8.7.0" />
+        <PackageReference Include="Polly" Version="8.9.1" />
         <PackageReference Include="Polly.Contrib.WaitAndRetry" Version="1.1.1" />
     </ItemGroup>
 
@@ -112,7 +115,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Update="FSharp.Core" Version="10.1.301" />
+        <PackageReference Update="FSharp.Core" Version="11.0.101" />
     </ItemGroup>
 
 </Project>

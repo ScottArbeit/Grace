@@ -124,9 +124,9 @@ module Repository =
                 parameters.RepositoryId <- graceIds.RepositoryIdString
 
                 /// Coordinates handle command processing for Grace Server.
-                let handleCommand organizationId repositoryId cmd =
+                let handleCommand repositoryId cmd =
                     task {
-                        let actorProxy = Repository.CreateActorProxy organizationId repositoryId correlationId
+                        let actorProxy = Repository.CreateActorProxy repositoryId correlationId
 
                         match! actorProxy.Handle cmd (createMetadata context) with
                         | Ok graceReturnValue ->
@@ -192,7 +192,7 @@ module Repository =
 
                 if validationsPassed then
                     let! cmd = command parameters
-                    let! result = handleCommand graceIds.OrganizationId graceIds.RepositoryId cmd
+                    let! result = handleCommand graceIds.RepositoryId cmd
 
                     log.LogInformation(
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; Finished {path}; Status code: {statusCode}; OwnerId: {ownerId}; OrganizationId: {organizationId}; RepositoryId: {repositoryId}.",
@@ -268,7 +268,7 @@ module Repository =
 
                 if validationsPassed then
                     // Get the actor proxy for the repository.
-                    let actorProxy = Repository.CreateActorProxy graceIds.OrganizationId graceIds.RepositoryId correlationId
+                    let actorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
                     // Execute the query.
                     let! queryResult = query context maxCount actorProxy
@@ -327,7 +327,7 @@ module Repository =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: CreateRepositoryParameters) =
                     [|
-                        Repository.repositoryIdDoesNotExist graceIds.OrganizationId parameters.RepositoryId parameters.CorrelationId RepositoryIdAlreadyExists
+                        Repository.repositoryIdDoesNotExist parameters.RepositoryId parameters.CorrelationId RepositoryIdAlreadyExists
                         Repository.repositoryNameIsUnique
                             parameters.OwnerId
                             parameters.OrganizationId
@@ -653,7 +653,8 @@ module Repository =
                         String.isNotEmpty parameters.NewName RepositoryNameIsRequired
                         String.isValidGraceName parameters.NewName InvalidRepositoryName
                         Repository.repositoryIsNotDeleted context parameters.CorrelationId RepositoryIsDeleted
-                        Repository.repositoryNameIsUnique
+                        Repository.repositoryNameIsUniqueForRename
+                            parameters.RepositoryId
                             parameters.OwnerId
                             parameters.OrganizationId
                             parameters.NewName
@@ -807,6 +808,37 @@ module Repository =
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
+    /// Decides whether a Repository record answers for the repository a request names (#1155). A record that is gone
+    /// (never written, or physically deleted) or that Grace recorded under another owner or organization doesn't, even
+    /// when a server's cache still lists the repository for the request's owner and organization. A logically deleted
+    /// record still answers.
+    let recordAnswersRequest (graceIds: GraceIds) (repository: RepositoryDto) =
+        repository.UpdatedAt.IsSome
+        && repository.OwnerId = graceIds.OwnerId
+        && repository.OrganizationId = graceIds.OrganizationId
+
+    /// Builds the error ValidateIds answers with when a request names a repository that doesn't exist: the request's
+    /// repository ID, or its name when it sent no ID, picks the message.
+    let missingRepositoryError (requestedRepositoryId: string) correlationId =
+        GraceError.Create
+            (Grace.Server.Middleware.ValidateIdsDecisions.notFoundErrorMessage
+                Grace.Server.Middleware.ValidateIdsDecisions.EntityKind.Repository
+                requestedRepositoryId)
+            correlationId
+
+    /// Reads the Repository record once for `POST /repository/get` and returns it only when it answers for the request;
+    /// otherwise returns the missing-repository error. The read is the route's one Repository grain call, so the check
+    /// costs no extra call on a warm cache.
+    let readRepositoryForRequest (graceIds: GraceIds) (requestedRepositoryId: string) correlationId (readRepository: unit -> Task<RepositoryDto>) =
+        task {
+            let! repository = readRepository ()
+
+            if recordAnswersRequest graceIds repository then
+                return Ok repository
+            else
+                return Error(missingRepositoryError requestedRepositoryId correlationId)
+        }
+
     /// Gets a repository.
     let Get: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -818,11 +850,27 @@ module Repository =
                     /// Implements validations for the server request pipeline.
                     let validations (parameters: RepositoryParameters) = [||]
 
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) (maxCount: int) (actorProxy: IRepositoryActor) = actorProxy.Get(getCorrelationId context)
-
+                    let correlationId = getCorrelationId context
                     let! parameters = context |> parse<RepositoryParameters>
-                    let! result = processQuery context parameters validations 1 query
+                    let actorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+
+                    // ValidateIds resolved a request without an ID by its name. Its name cache can outlive the repository,
+                    // so read the record only if it was created with that name, as a cold lookup requires.
+                    let readRepository () =
+                        if String.IsNullOrEmpty(parameters.RepositoryId) then
+                            actorProxy.GetIfCreatedAs parameters.RepositoryName correlationId
+                        else
+                            actorProxy.Get correlationId
+
+                    let! result =
+                        task {
+                            match! readRepositoryForRequest graceIds parameters.RepositoryId correlationId readRepository with
+                            | Ok repository ->
+                                /// Answers with the record already read, so the route makes one Repository grain call.
+                                let query (_: HttpContext) (_: int) (_: IRepositoryActor) = Task.FromResult repository
+                                return! processQuery context parameters validations 1 query
+                            | Error missingRepository -> return! context |> result400BadRequest missingRepository
+                        }
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -955,22 +1003,30 @@ module Repository =
                         context
                         |> parse<GetReferencesByReferenceIdParameters>
 
-                    context.Items.Add("ReferenceIds", parameters.ReferenceIds)
-                    let! result = processQuery context parameters validations parameters.MaxCount query
+                    if parameters.ReferenceIds
+                       |> Seq.exists (fun referenceId -> referenceId = ReferenceId.Empty) then
+                        return!
+                            context
+                            |> result400BadRequest (
+                                GraceError.Create (ReferenceError.getErrorMessage ReferenceError.InvalidReferenceId) (getCorrelationId context)
+                            )
+                    else
+                        context.Items.Add("ReferenceIds", parameters.ReferenceIds)
+                        let! result = processQuery context parameters validations parameters.MaxCount query
 
-                    let duration_ms = getDurationRightAligned_ms startTime
+                        let duration_ms = getDurationRightAligned_ms startTime
 
-                    log.LogInformation(
-                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Finished {path}; RepositoryId: {repositoryId}.",
-                        getCurrentInstantExtended (),
-                        getMachineName,
-                        duration_ms,
-                        (getCorrelationId context),
-                        context.Request.Path,
-                        graceIds.RepositoryIdString
-                    )
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Finished {path}; RepositoryId: {repositoryId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            duration_ms,
+                            (getCorrelationId context),
+                            context.Request.Path,
+                            graceIds.RepositoryIdString
+                        )
 
-                    return result
+                        return result
                 with
                 | ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
@@ -1018,7 +1074,7 @@ module Repository =
                                     .Select(fun branchId -> Guid.Parse(branchId))
 
                             let includeDeleted = context.Items["IncludeDeleted"] :?> bool
-                            let! branches = getBranchesByBranchId repositoryId branchIds maxCount includeDeleted
+                            let! branches = getBranchesByBranchId repositoryId branchIds maxCount includeDeleted (getCorrelationId context)
                             return! filterObservableBranches context maxCount branches
                         }
 
