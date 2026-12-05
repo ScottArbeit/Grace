@@ -426,6 +426,7 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchId <- $"{branch.BranchId}"
+            parameters.ReferenceId <- Guid.NewGuid()
             parameters.DirectoryVersionId <- branch.BasedOn.DirectoryId
             parameters.Sha256Hash <- $"{branch.BasedOn.Sha256Hash}"
             parameters.Message <- "Hosted private branch visibility proof save"
@@ -695,6 +696,7 @@ module BranchServerTestHelpers =
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
             parameters.BranchId <- $"{branch.BranchId}"
+            parameters.ReferenceId <- Guid.NewGuid()
             parameters.DirectoryVersionId <- directoryVersionId
             parameters.Sha256Hash <- sha256Hash
             parameters.Message <- "Private hash ownership proof save"
