@@ -378,31 +378,9 @@ type ServerContractUnitTests() =
                 methodName
             )
 
-    /// Enforces envelope responses apart from individually audited raw-map callbacks and tracked legacy DTO handlers.
+    /// Enforces envelope responses apart from individually audited raw-map callbacks.
     [<Test>]
     member _.ServerResult200OkCallsWrapGraceReturnValue() =
-        // Pre-existing bare-DTO handlers tracked in #1225; remove entries as those endpoints migrate to GraceReturnValue<_>.
-        let expectedLegacyBareDtoAllowlist =
-            set [ "Grace.Server.ApprovalPolicy.Create -> ApprovalPolicy"
-                  "Grace.Server.ApprovalPolicy.Evaluate -> IReadOnlyList<ApprovalPolicy>"
-                  "Grace.Server.ApprovalPolicy.List -> IReadOnlyList<ApprovalPolicy>"
-                  "Grace.Server.ApprovalPolicy.Show -> ApprovalPolicy"
-                  "Grace.Server.ApprovalPolicy.Update -> ApprovalPolicy"
-                  "Grace.Server.ApprovalPolicy.setStatus -> ApprovalPolicy"
-                  "Grace.Server.ApprovalRequest.History -> IReadOnlyList<ApprovalRequest>"
-                  "Grace.Server.ApprovalRequest.List -> IReadOnlyList<ApprovalRequest>"
-                  "Grace.Server.ApprovalRequest.SeedGenerated -> ApprovalRequest"
-                  "Grace.Server.ApprovalRequest.Show -> ApprovalRequest"
-                  "Grace.Server.ApprovalRequest.respond -> ApprovalRequest"
-                  "Grace.Server.WebhookDelivery.List -> IReadOnlyList<WebhookDelivery>"
-                  "Grace.Server.WebhookDelivery.Show -> WebhookDelivery"
-                  "Grace.Server.WebhookRule.Create -> WebhookRule"
-                  "Grace.Server.WebhookRule.List -> IReadOnlyList<WebhookRule>"
-                  "Grace.Server.WebhookRule.Show -> WebhookRule"
-                  "Grace.Server.WebhookRule.Test -> WebhookDelivery"
-                  "Grace.Server.WebhookRule.Update -> WebhookRule"
-                  "Grace.Server.WebhookRule.setStatus -> WebhookRule" ]
-
         let calls = responseCalls serverAssembly
 
         Assert.That(
@@ -419,9 +397,5 @@ type ServerContractUnitTests() =
             |> List.map describeCall
             |> Set.ofList
 
-        let unexpected = Set.difference actual expectedLegacyBareDtoAllowlist
-        let removed = Set.difference expectedLegacyBareDtoAllowlist actual
-        let unexpectedText = String.Join(Environment.NewLine, unexpected)
-        let removedText = String.Join(Environment.NewLine, removed)
-        Assert.That(unexpected, Is.Empty, $"New Services.result200Ok calls must wrap responses in GraceReturnValue<_>:{Environment.NewLine}{unexpectedText}")
-        Assert.That(removed, Is.Empty, $"expectedLegacyBareDtoAllowlist contains resolved handlers that must be removed:{Environment.NewLine}{removedText}")
+        let actualText = String.Join(Environment.NewLine, actual)
+        Assert.That(actual, Is.Empty, $"Services.result200Ok calls must wrap responses in GraceReturnValue<_>:{Environment.NewLine}{actualText}")
