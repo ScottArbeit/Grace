@@ -287,13 +287,13 @@ jobs:
         run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
 
   # Main only: the Full profile against one exact commit at a time. A newer candidate waits for the running one to
-  # finish its tests and Azure teardown, which is never cancelled. With queue: max, GitHub keeps up to 100 candidates
-  # waiting and no later arrival replaces one; they generally start in the order they began waiting, though GitHub
-  # doesn't guarantee it, and an arrival beyond 100 is cancelled. Once this job holds the slot it checks the tip again,
-  # just before the step that creates Azure resources, and skips that step if main has moved on; the job then succeeds
-  # with a summary saying no hosted validation ran, and the report job below is skipped. Only that report's pass line,
-  # which names the commit, shows hosted tests ran. A push after that check doesn't stop this run, which still reports
-  # only its own commit.
+  # finish its tests and Azure teardown, which is never cancelled. With queue: max, GitHub keeps up to 100 jobs waiting
+  # in main-hosted (candidates and manual runs on other branches together), and no later arrival replaces one; they
+  # generally start in the order they began waiting, though GitHub doesn't guarantee it, and an arrival beyond 100 is
+  # cancelled. Once this job holds the slot it checks the tip again, just before the step that creates Azure resources,
+  # and skips that step if main has moved on; the job then succeeds with a summary saying no hosted validation ran, and
+  # the report job below is skipped. Only that report's pass line, which names the commit, shows hosted tests ran. A
+  # push after that check doesn't stop this run, which still reports only its own commit.
   hosted:
     name: Hosted slot
     needs: hosted-candidate

@@ -8,7 +8,7 @@ writes current=true or current=false to GITHUB_OUTPUT. It succeeds either way an
 something, so a caller that gates on current == 'true' starts no hosted work for a commit that isn't the tip.
 
 Validate calls it twice. The hosted-candidate job calls it before queueing for the main-hosted slot, so a candidate
-that is already stale is skipped and can't replace a newer one waiting for that slot. The hosted job calls it again
+that is already stale is skipped instead of taking a place in the queue. The hosted job calls it again
 after it holds the slot, just before the step that creates Azure resources, and skips that step when main has moved
 on. Either way the step summary says which commit superseded the candidate and that no hosted validation ran.
 
