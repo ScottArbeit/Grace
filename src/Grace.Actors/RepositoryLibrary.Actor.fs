@@ -519,13 +519,21 @@ type RepositoryLibraryActor
             return! resolveOutcome repositoryId receipt.OperationId receipt.RequestHash receipt.Outcome
         }
 
-    /// Applies one catalog add or remove through the shared rules in Library.Validation. Deciding a change and finishing
-    /// a saved one both use it, so they can't disagree about the resulting catalog.
+    /// Decides one catalog add or remove of a requested path through the shared rules in Library.Validation.
     let catalogAfter add expectedVersion chosenVersion path acceptedAt principalId catalog =
         if add then
             LibraryValidation.addLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
         else
             LibraryValidation.removeLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
+
+    /// Applies a saved catalog decision. An add applies its normalized path through the same rules that decided it. A
+    /// removal saved the exact stored entry its turn checked for live items, and removes exactly that entry, so the
+    /// host that finishes it can't select a different entry for the same spelling.
+    let catalogCompleting add expectedVersion chosenVersion path acceptedAt principalId catalog =
+        if add then
+            LibraryValidation.addLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
+        else
+            LibraryValidation.removeLibraryEntry expectedVersion chosenVersion path acceptedAt principalId catalog
 
     /// Completes a saved catalog decision and records its exact public result.
     let completeCatalogPending
@@ -542,7 +550,7 @@ type RepositoryLibraryActor
         principalId
         =
         task {
-            match catalogAfter add expectedVersion chosenVersion path acceptedAt principalId control.Catalog with
+            match catalogCompleting add expectedVersion chosenVersion path acceptedAt principalId control.Catalog with
             | Error _ -> return invalidOp "The saved Library catalog decision no longer matches control."
             | Ok catalog ->
                 let result = { OperationId = operationId; Outcome = OutcomeKind.Accepted; LibraryCatalog = catalog; ReasonCode = None; RecordedAt = acceptedAt }
@@ -984,23 +992,29 @@ type RepositoryLibraryActor
                                 else
                                     // Removing a root needs no live item under it. A live item's parent is always live, so
                                     // the root's direct children decide it; tombstones don't count. Adding loads nothing.
-                                    // The check looks under the same stored entry the removal takes out of the catalog.
+                                    // The check looks under the same stored entry the removal takes out of the catalog, and
+                                    // the saved decision carries that exact entry, so finishing it never selects again.
+                                    let savedPath =
+                                        if add then
+                                            normalized
+                                        else
+                                            match LibraryValidation.libraryToRemove control.Catalog normalized with
+                                            | Some removed -> removed
+                                            | None -> invalidOp "A Library removal passed validation without a configured entry to remove."
+
                                     let! occupied =
                                         if add then
                                             Task.FromResult false
                                         else
                                             task {
-                                                match LibraryValidation.libraryToRemove control.Catalog normalized with
-                                                | None -> return invalidOp "A Library removal passed validation without a configured entry to remove."
-                                                | Some removed ->
-                                                    do! ensureCommittedVisible repositoryId control
+                                                do! ensureCommittedVisible repositoryId control
 
-                                                    return!
-                                                        LibraryQueries.hasLiveChildren
-                                                            services
-                                                            repositoryId
-                                                            { Kind = "root"; LibraryPath = Some removed; ItemId = None }
-                                                            CancellationToken.None
+                                                return!
+                                                    LibraryQueries.hasLiveChildren
+                                                        services
+                                                        repositoryId
+                                                        { Kind = "root"; LibraryPath = Some savedPath; ItemId = None }
+                                                        CancellationToken.None
                                             }
 
                                     if occupied then
@@ -1013,7 +1027,7 @@ type RepositoryLibraryActor
                                                 expectedVersion,
                                                 chosenVersion,
                                                 add,
-                                                normalized,
+                                                savedPath,
                                                 acceptedAt,
                                                 principalId
                                             )
@@ -1031,7 +1045,7 @@ type RepositoryLibraryActor
                                                 expectedVersion
                                                 chosenVersion
                                                 add
-                                                normalized
+                                                savedPath
                                                 acceptedAt
                                                 principalId
 

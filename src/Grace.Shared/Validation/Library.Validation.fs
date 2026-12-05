@@ -303,6 +303,32 @@ module Library =
         current.Libraries
         |> Array.tryFind (fun configured -> pathsEqual configured normalizedRoot)
 
+    /// Removes one stored catalog entry, matched exactly, at one exact catalog version. Finishing a saved removal uses
+    /// it with the entry the deciding turn checked, so no host's comparison picks the entry again.
+    let removeLibraryEntry expectedVersion newVersion (storedEntry: string) createdAt createdBy (current: LibraryCatalogDto) =
+        if expectedVersion <> current.Version then
+            Error OutcomeKind.StalePolicy
+        elif
+            not
+                (
+                    current.Libraries
+                    |> Array.exists (fun configured -> String.Equals(configured, storedEntry, StringComparison.Ordinal))
+                )
+        then
+            Error CatalogRejectionReason.UnsupportedPath
+        else
+            Ok
+                {
+                    RepositoryId = current.RepositoryId
+                    Version = newVersion
+                    Libraries =
+                        current.Libraries
+                        |> Array.filter (fun configured -> not (String.Equals(configured, storedEntry, StringComparison.Ordinal)))
+                    CreatedAt = createdAt
+                    CreatedBy = createdBy
+                    PreviousVersion = Some current.Version
+                }
+
     /// Applies one exact-version root removal after the caller has proven the Library namespace empty.
     let removeLibrary expectedVersion newVersion libraryPath createdAt createdBy (current: LibraryCatalogDto) =
         if expectedVersion <> current.Version then
@@ -313,20 +339,7 @@ module Library =
             |> Result.bind (fun normalizedRoot ->
                 match libraryToRemove current normalizedRoot with
                 | None -> Error CatalogRejectionReason.UnsupportedPath
-                | Some removed ->
-                    let retained =
-                        current.Libraries
-                        |> Array.filter (fun configured -> not (String.Equals(configured, removed, StringComparison.Ordinal)))
-
-                    Ok
-                        {
-                            RepositoryId = current.RepositoryId
-                            Version = newVersion
-                            Libraries = retained
-                            CreatedAt = createdAt
-                            CreatedBy = createdBy
-                            PreviousVersion = Some current.Version
-                        })
+                | Some removed -> removeLibraryEntry expectedVersion newVersion removed createdAt createdBy current)
 
     /// Checks the exact lowercase 64-character hexadecimal hash contract.
     let isLowercaseHash (value: string) =

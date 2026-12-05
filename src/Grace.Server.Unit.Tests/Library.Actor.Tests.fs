@@ -1724,6 +1724,31 @@ type LibraryActorTests() =
                     | Error reason -> Assert.Fail($"{label}: removal failed: {reason}"))
         )
 
+    /// #1134: a saved removal finishes by the exact stored entry its turn checked, whichever host finishes it. The turn
+    /// checked U+A7DC in a catalog that also holds U+019B, the same name under the pinned rule. A host whose
+    /// case-insensitive comparison pairs the two, as globalization-invariant mode does, must still remove U+A7DC and
+    /// leave U+019B, so run this in that mode too.
+    [<Test>]
+    member _.SavedRemovalFinishesByTheEntryItChecked() =
+        task {
+            let catalog = { longRootCatalog with Libraries = [| "ƛ"; "Ƛ" |] }
+
+            let pending =
+                LibraryPendingDecision.CatalogChange(Guid.NewGuid(), "request-remove", catalog.Version, Guid.NewGuid(), false, "Ƛ", timestamp, "user:test")
+
+            let actor, storage, provider = memoryActor { controlWith catalog 0L 0 0 with Pending = Some pending } ignore
+            use _provider = provider
+
+            let! repaired = actor.GetCatalog "catalog-read"
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(repaired.Libraries, Is.EqualTo([| "ƛ" |]), "U+019B stays; U+A7DC, the checked entry, is removed.")
+                    Assert.That(control.Pending, Is.EqualTo(None)))
+            )
+        }
+
     /// #1127: a merge saved by Submit but never finished, as after a crash right after the decision was reserved, is
     /// finished by the next turn exactly as the first turn would have finished it: the same receipt, the folder's slot
     /// left alone, and no record added. The saved decision is the one a real merge produced.
