@@ -471,11 +471,11 @@ module LibraryAdmissionHttpTests =
             Assert.That(tooLong.ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
         }
 
-    /// An edit of a deleted file whose folder was deleted too stays rejected with itemTombstoned, as a receipt, until
-    /// #1144 brings folders back. Holds on main, which rejects every edit of a deleted item; this guards that reading
-    /// the deleted file's parent doesn't turn it into an error.
+    /// #1144: an edit of a deleted file whose folder was deleted too brings the folder back as the same item, then the
+    /// file in it, over HTTP. A resubmit of the edit returns the same receipt and restores nothing twice. On main the
+    /// edit is rejected with itemTombstoned.
     [<Test>]
-    let ``an edit of a deleted file whose folder was deleted too is rejected`` () =
+    let ``an edit of a deleted file whose folder was deleted too brings both back`` () =
         task {
             let repository = Guid.NewGuid().ToString("D")
             let! catalog = libraryRepository repository "Shared"
@@ -488,12 +488,23 @@ module LibraryAdmissionHttpTests =
             let! deletedFolder = delete repository folder
             acceptedItem deletedFolder |> ignore
 
-            let! edited = updateContent repository catalog original original "edited offline"
+            let! request = updateContentRequest repository original original "edited offline"
+            let! edited = submit repository request
+            let item = acceptedItem edited
+            let! resubmitted = submit repository request
+
+            // The folder is live again: a new file can go into it.
+            let! beside = createFile repository catalog (itemParent folder.ItemId) "beside.txt" "beside"
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(edited.Outcome, Is.EqualTo OutcomeKind.Rejected)
-                    Assert.That(edited.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned)))
+                    Assert.That(edited.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
+                    Assert.That(item.ItemId, Is.EqualTo original.ItemId)
+                    Assert.That(item.Tombstone, Is.EqualTo(None: LibraryTombstoneDto option))
+                    Assert.That(item.Namespace.Value.Parent, Is.EqualTo(itemParent folder.ItemId))
+                    Assert.That(item.Namespace.Value.Name, Is.EqualTo "notes.txt")
+                    Assert.That(resubmitted, Is.EqualTo edited)
+                    Assert.That(beside.Outcome, Is.EqualTo OutcomeKind.Accepted, $"%A{beside}"))
             )
         }
 

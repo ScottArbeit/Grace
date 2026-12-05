@@ -995,6 +995,9 @@ module internal LibrarySynchronization =
                 (pathItems
                  |> Array.find (fun current -> current.ItemId = item.ItemId))
 
+        // #1144: where each deleted folder kept for a save inside it sits now, so it isn't captured as a new folder.
+        let keptFolders = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
         // #1164: each deleted item's latest pending save, by where its kept file sits now (#1143). Built once per scan,
         // with items looked up by ID, so each scanned file costs one lookup in a map that's usually empty.
         let keptSaves =
@@ -1029,10 +1032,30 @@ module internal LibrarySynchronization =
                         | _ -> None
                     | _ -> None
 
+                /// Records each deleted folder above a kept save; only the topmost one still has a live path.
+                let rec keepFolders (parent: LibraryParentDto) =
+                    let folder =
+                        parent.ItemId
+                        |> Option.bind (fun id ->
+                            match byId.TryGetValue(id) with
+                            | true, folder -> Some folder
+                            | _ -> None)
+
+                    match folder with
+                    | Some folder when folder.Tombstone.IsSome ->
+                        let last = folder.Tombstone.Value.LastNamespace
+
+                        livePath last.Parent
+                        |> Option.iter (fun path -> keptFolders.Add(path + "/" + last.Name) |> ignore)
+
+                        keepFolders last.Parent
+                    | _ -> ()
+
                 for KeyValue (itemId, save) in latest do
                     match byId.TryGetValue(itemId) with
                     | true, item when item.Tombstone.IsSome ->
                         let last = item.Tombstone.Value.LastNamespace
+                        keepFolders last.Parent
 
                         livePath last.Parent
                         |> Option.iter (fun parent ->
@@ -1239,6 +1262,11 @@ module internal LibrarySynchronization =
                        )
                        && not unchanged
                        && not pendingSource
+                       && not (
+                           prior.IsNone
+                           && observed.IsNone
+                           && keptFolders.Contains(relative)
+                       )
                        && not unpreparedRenameTarget
                        && publishedPending.Length <> 1 then
                         let origin =
@@ -1612,6 +1640,26 @@ module internal LibrarySynchronization =
                                else
                                    false))
 
+                // #1144: a folder an incoming delete would remove, but that holds a captured save that hasn't applied yet,
+                // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back.
+                let keptFolder =
+                    change.Item.Tombstone.IsSome
+                    && change.Item.ItemKind = ItemKind.Directory
+                    && operations
+                       |> Array.exists (fun pending ->
+                           let inside (path: string) = path.StartsWith(priorPath + "/", StringComparison.OrdinalIgnoreCase)
+
+                           pending.Direction = "local"
+                           && not pending.Terminal
+                           && pending.SourceObject.IsSome
+                           && (inside pending.SourcePath
+                               || pending.MaterializedBase
+                                  |> Option.exists (fun materialized ->
+                                      items
+                                      |> Array.exists (fun item ->
+                                          item.ItemId = materialized.ItemId
+                                          && keptPath items item |> Option.exists inside))))
+
                 if not operation.Prepared then
                     if operation.Rename && actual.IsSome then
                         invalidOp "Library rename destination is occupied before preparation; preserve or move the obstruction before retrying."
@@ -1634,6 +1682,7 @@ module internal LibrarySynchronization =
                             // keeps only bytes that differ from the materialized ones, so the echo decides the same way.
                             actual.IsSome
                             && not (saved && actual <> materialized)
+                            && not keptFolder
                         elif change.Item.ItemKind = ItemKind.Directory then
                             actual.IsNone || priorPath <> targetRelative
                         else
@@ -1810,7 +1859,10 @@ module internal LibrarySynchronization =
                         if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized then
                             invalidOp "Library deletion would remove locally changed bytes."
                     elif Directory.Exists(priorTarget) then
-                        Directory.Delete(priorTarget, false)
+                        if keptFolder then
+                            keptSave <- Some "directory"
+                        else
+                            Directory.Delete(priorTarget, false)
                 elif change.Item.ItemKind = ItemKind.Directory then
                     if
                         priorPath <> targetRelative
