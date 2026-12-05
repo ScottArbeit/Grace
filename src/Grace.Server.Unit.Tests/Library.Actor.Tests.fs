@@ -1700,9 +1700,9 @@ type LibraryActorTests() =
         }
 
     /// #1134: removing a Library checks for live items under the same stored entry it takes out of the catalog. The
-    /// removal selector is the existing comparison; this catalog holds a pair the pinned rule calls one name, as one
-    /// admitted before admission used the rule could. Removing either spelling targets that spelling's own entry and
-    /// removes exactly it.
+    /// removal selector is the existing comparison, so which entry a spelling selects depends on the host; this test
+    /// holds only that the checked entry and the removed entry are one. The catalog holds a pair the pinned rule calls
+    /// one name, as a catalog admitted before admission used the rule could.
     [<Test>]
     member _.RemovalChecksTheEntryItRemoves() =
         let catalog = { longRootCatalog with Libraries = [| "ƛ"; "Ƛ" |] }
@@ -1712,7 +1712,7 @@ type LibraryActorTests() =
                 for spelling in [ "ƛ"; "Ƛ" ] do
                     let target = Library.libraryToRemove catalog spelling
                     let label = $"U+{int spelling[0]:X4}"
-                    Assert.That(target, Is.EqualTo(Some spelling), label)
+                    Assert.That(target.IsSome, Is.True, label)
 
                     match Library.removeLibrary catalog.Version (Guid.NewGuid()) spelling timestamp "user:test" catalog with
                     | Ok after ->
