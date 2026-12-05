@@ -44,6 +44,15 @@ module RepositoryContentCounter =
             Revision: int64
         }
 
+    /// The most removals one manifest's counter keeps waiting for their callers' confirmation. A new removal past it is
+    /// refused before any change, so the counter document never grows without limit.
+    [<Literal>]
+    let MaximumPendingRemovals = 128
+
+    /// How long a physical deletion that found its manifest counter full waits before its reminder retries. The
+    /// reminder service checks for due reminders once a minute, so a shorter wait would not run any sooner.
+    let CounterCapacityRetryDelay = NodaTime.Duration.FromMinutes 1.0
+
     /// One storage meter change committed with a zero crossing that the repository's storage meter has not released yet.
     /// The revision is the counter revision of the crossing, so (StoragePoolId, ManifestAddress, Revision) names it once.
     [<GenerateSerializer>]
@@ -101,6 +110,8 @@ module RepositoryContentCounter =
             manifestAddress: ManifestAddress *
             logicalSize: int64
         | ReferenceRemoved of operationId: RepositoryContentCounterOperationId
+        /// The caller confirmed that the removal's manifest edge is gone, so its pending entry is no longer needed.
+        | ReferenceRemovalCompleted of operationId: RepositoryContentCounterOperationId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<RepositoryContentCounterEventType>()
@@ -164,6 +175,10 @@ module RepositoryContentCounter =
             /// Change it only through `WithPendingMeterChanges`.
             [<Id(10u)>]
             PendingMeterChangeCount: int
+            /// Removals applied but not yet confirmed by their caller, written in the same snapshot as the decrement, so
+            /// a retry replays the original change instead of decrementing again. At most `MaximumPendingRemovals`.
+            [<Id(11u)>]
+            PendingRemovals: RepositoryContentCounterCompletedChange list
         }
 
         /// Preserves the established read name while the durable snapshot stores the contract's `Count` field.
@@ -195,6 +210,7 @@ module RepositoryContentCounter =
                 LogicalSize = 0L
                 PendingMeterChanges = []
                 PendingMeterChangeCount = 0
+                PendingRemovals = []
             }
 
         /// Replaces the pending meter changes and their stored count together, so the count the query filters on
@@ -259,20 +275,68 @@ module RepositoryContentCounter =
             | RepositoryContentCounterEventType.ReferenceRemoved operationId ->
                 let nextReferenceCount = max 0L (current.Count - 1L)
 
+                let removal =
+                    {
+                        OperationId = operationId
+                        Operation = RepositoryContentCounterChangeOperation.Removed
+                        PreviousCount = current.Count
+                        CurrentCount = nextReferenceCount
+                        Revision = current.Revision + 1L
+                    }
+
                 { current with
                     Count = nextReferenceCount
                     Revision = current.Revision + 1L
-                    LastCompletedChange =
-                        Some
-                            {
-                                OperationId = operationId
-                                Operation = RepositoryContentCounterChangeOperation.Removed
-                                PreviousCount = current.Count
-                                CurrentCount = nextReferenceCount
-                                Revision = current.Revision + 1L
-                            }
+                    LastCompletedChange = Some removal
+                    PendingRemovals = current.PendingRemovals @ [ removal ]
                 }
                 |> RepositoryContentCounterDto.WithMeterChangeForCrossing current.Count nextReferenceCount (current.Revision + 1L)
+            | RepositoryContentCounterEventType.ReferenceRemovalCompleted operationId ->
+                // Confirmation only prunes the replay entry; the count, revision, and last change stay as they are.
+                { current with
+                    PendingRemovals =
+                        current.PendingRemovals
+                        |> List.filter (fun pending -> pending.OperationId <> operationId)
+                }
+
+    /// Reads and writes the counter's stored document. Grace's F# JSON options require every record field, so a
+    /// document stored before `PendingRemovals` existed gets that one field as an empty list; every other field stays
+    /// required, and the document written is exactly the `RepositoryContentCounterDto`.
+    type RepositoryContentCounterStateJsonConverter() =
+        inherit System.Text.Json.Serialization.JsonConverter<RepositoryContentCounterState>()
+
+        override _.Read(reader, _, options) =
+            match System.Text.Json.Nodes.JsonNode.Parse(&reader) with
+            | :? System.Text.Json.Nodes.JsonObject as document ->
+                let comparison =
+                    if options.PropertyNameCaseInsensitive then
+                        StringComparison.OrdinalIgnoreCase
+                    else
+                        StringComparison.Ordinal
+
+                let hasPendingRemovals =
+                    document
+                    |> Seq.exists (fun property -> String.Equals(property.Key, "PendingRemovals", comparison))
+
+                if not hasPendingRemovals then
+                    document["PendingRemovals"] <- System.Text.Json.Nodes.JsonArray()
+
+                RepositoryContentCounterState(System.Text.Json.JsonSerializer.Deserialize<RepositoryContentCounterDto>(document, options))
+            | _ -> raise (System.Text.Json.JsonException("A repository content counter document must be a JSON object."))
+
+        override _.Write(writer, value, options) = System.Text.Json.JsonSerializer.Serialize(writer, value.Counter, options)
+
+    /// The counter grain's persisted state: one `RepositoryContentCounterDto`, stored as that document.
+    and [<System.Text.Json.Serialization.JsonConverter(typeof<RepositoryContentCounterStateJsonConverter>)>] RepositoryContentCounterState
+        (
+            counter: RepositoryContentCounterDto
+        ) =
+
+        /// Starts an activation with no stored document at the default counter.
+        new() = RepositoryContentCounterState(RepositoryContentCounterDto.Default)
+
+        /// The stored counter snapshot.
+        member _.Counter = counter
 
     /// Represents repository content counter decision.
     [<GenerateSerializer>]
@@ -291,3 +355,15 @@ module RepositoryContentCounter =
             [<Id(5u)>]
             Message: string
         }
+
+    /// The counter's answer to a removal it keeps until the caller confirms the manifest edge is gone.
+    [<KnownType("GetKnownTypes")>]
+    type RepositoryContentCounterRemoval =
+        /// The removal was applied now, or replayed with its original crossing and revision.
+        | Removed of decision: RepositoryContentCounterDecision
+        /// The counter already holds `MaximumPendingRemovals` unconfirmed removals. Nothing changed; the caller retries
+        /// later, after confirmations drain the list.
+        | AtCapacity of pendingRemovalCount: int
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<RepositoryContentCounterRemoval>()
