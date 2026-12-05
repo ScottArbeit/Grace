@@ -3,6 +3,7 @@ namespace Grace.Server.Security
 open Giraffe
 open Grace.Server.ApplicationContext
 open Grace.Server.Services
+open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Authorization
 open Grace.Types.Common
@@ -18,7 +19,7 @@ module AuthorizationMiddleware =
 
     let private log = loggerFactory.CreateLogger("AuthorizationMiddleware.Server")
 
-    let private includeReason = Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+    let private includeReason = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
 
     /// Handles the Grace Server forbidden request.
     let private forbidden (reason: string) : HttpHandler =

@@ -491,36 +491,44 @@ module WebhookDispatch =
             while index < dueDeliveries.Count do
                 cancellationToken.ThrowIfCancellationRequested()
 
-                let delivery = dueDeliveries[index]
+                let candidate = dueDeliveries[index]
 
-                match WebhookStore.tryGetDeliveryRuleSnapshot delivery.WebhookDeliveryId, WebhookStore.tryGetDeliveryPayload delivery.WebhookDeliveryId with
-                | Some rule, Some payloadJson ->
-                    match validateDeliveryUrl hostEnvironment configuration rule with
-                    | Error failure ->
-                        recordValidationFailure logger rule delivery failure
+                match WebhookStore.tryClaimScheduledRetry candidate.WebhookDeliveryId dueAt with
+                | Option.None -> result <- { result with SkippedCount = result.SkippedCount + 1 }
+                | Option.Some delivery ->
+                    try
+                        match WebhookStore.tryGetDeliveryRuleSnapshot delivery.WebhookDeliveryId, WebhookStore.tryGetDeliveryPayload delivery.WebhookDeliveryId
+                            with
+                        | Some rule, Some payloadJson ->
+                            match validateDeliveryUrl hostEnvironment configuration rule with
+                            | Error failure ->
+                                recordValidationFailure logger rule delivery failure
 
-                        result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
-                    | Ok validatedUrl ->
-                        let! updatedDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
+                                result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                            | Ok validatedUrl ->
+                                let! updatedDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
 
-                        result <-
-                            match updatedDelivery.Status with
-                            | WebhookDeliveryStatus.Succeeded ->
-                                { result with ProcessedCount = result.ProcessedCount + 1; DeliveredCount = result.DeliveredCount + 1 }
-                            | WebhookDeliveryStatus.RetryScheduled ->
-                                { result with ProcessedCount = result.ProcessedCount + 1; RescheduledCount = result.RescheduledCount + 1 }
-                            | _ -> { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
-                | _ ->
-                    WebhookStore.upsertDelivery
-                        { delivery with
-                            Status = WebhookDeliveryStatus.DeadLettered
-                            LastAttemptAt = Some(getCurrentInstant ())
-                            LastError = Some(trimError "Retry delivery could not be processed because its rule snapshot or payload is no longer available.")
-                            NextAttemptAt = Option.None
-                        }
-                    |> ignore
+                                result <-
+                                    match updatedDelivery.Status with
+                                    | WebhookDeliveryStatus.Succeeded ->
+                                        { result with ProcessedCount = result.ProcessedCount + 1; DeliveredCount = result.DeliveredCount + 1 }
+                                    | WebhookDeliveryStatus.RetryScheduled ->
+                                        { result with ProcessedCount = result.ProcessedCount + 1; RescheduledCount = result.RescheduledCount + 1 }
+                                    | _ -> { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                        | _ ->
+                            WebhookStore.upsertDelivery
+                                { delivery with
+                                    Status = WebhookDeliveryStatus.DeadLettered
+                                    LastAttemptAt = Some(getCurrentInstant ())
+                                    LastError =
+                                        Some(trimError "Retry delivery could not be processed because its rule snapshot or payload is no longer available.")
+                                    NextAttemptAt = Option.None
+                                }
+                            |> ignore
 
-                    result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                            result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                    finally
+                        WebhookStore.releaseScheduledRetryClaim delivery.WebhookDeliveryId
 
                 index <- index + 1
 

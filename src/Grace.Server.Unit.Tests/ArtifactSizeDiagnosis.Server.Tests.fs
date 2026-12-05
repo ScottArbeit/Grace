@@ -148,12 +148,9 @@ type ArtifactSizeDiagnosisTests() =
             let wire = serialize {| State = [| zero |] |}
             Assert.That(wire, Does.Contain "\"Size\": 0")
 
-            Assert.That(
-                ((row [| zero |]).[0].ToMetadata())
-                    .WorkItemId
-                    .IsNone,
-                Is.True
-            )
+            let firstRow = (row [| zero |])[0]
+
+            Assert.That((firstRow.ToMetadata()).WorkItemId.IsNone, Is.True)
 
             let! result = enumerate [| [| row [| zero |] |] |]
             Assert.That(result.DeclaredArtifactBytes, Is.Zero)
@@ -175,8 +172,8 @@ type ArtifactSizeDiagnosisTests() =
     member _.``missing required snapshot fields fail``(field: string) =
         let node = JsonNode.Parse(serialize {| State = [| created |] |})
 
-        node.["State"].[0].AsObject().Remove(field)
-        |> ignore
+        let stateFirst = (node["State"])[0]
+        stateFirst.AsObject().Remove(field) |> ignore
 
         use json = JsonDocument.Parse(node.ToJsonString())
 
@@ -207,8 +204,8 @@ type ArtifactSizeDiagnosisTests() =
     member _.``required scalar validation does not demand optional metadata``() =
         let optional = JsonNode.Parse(serialize {| State = [| created |] |})
 
-        optional.["State"].[0].["Sha256"] <- JsonValue.Create ""
-        optional.["State"].[0].["WorkItemId"] <- JsonValue.Create(string Guid.Empty)
+        ((optional["State"])[0])["Sha256"] <- JsonValue.Create ""
+        ((optional["State"])[0])["WorkItemId"] <- JsonValue.Create(string Guid.Empty)
 
         use optionalJson = JsonDocument.Parse(optional.ToJsonString())
 
@@ -229,7 +226,7 @@ type ArtifactSizeDiagnosisTests() =
                 "BlobPath", "\"\""
             ] do
             let node = JsonNode.Parse(serialize {| State = [| created |] |})
-            node.["State"].[0].[field] <- JsonNode.Parse value
+            ((node["State"])[0])[field] <- JsonNode.Parse value
             use json = JsonDocument.Parse(node.ToJsonString())
 
             Assert.Throws<InvalidDataException>(

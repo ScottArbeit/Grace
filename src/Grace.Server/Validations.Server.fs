@@ -371,6 +371,28 @@ module Validations =
             }
             |> ValidationResult
 
+        /// Checks for `POST /repository/setName` that no other repository in the organization holds the new name, so a
+        /// repository can be renamed to its own name or a case-only variant of it.
+        let repositoryNameIsUniqueForRename<'T> (repositoryId: string) ownerId organizationId repositoryName correlationId (error: 'T) =
+            task {
+                if not <| String.IsNullOrEmpty(repositoryName) then
+                    // ValidateIds has already resolved the repository ID; if it somehow didn't, exclude nothing.
+                    let! nameIsUnique =
+                        match Guid.TryParse(repositoryId) with
+                        | true, renamedRepositoryId ->
+                            Services.repositoryNameIsUniqueForRename renamedRepositoryId ownerId organizationId repositoryName correlationId
+                        | false, _ -> Services.repositoryNameIsUnique ownerId organizationId repositoryName correlationId
+
+                    match nameIsUnique with
+                    | Ok isUnique -> if isUnique then return Ok() else return Error error
+                    | Error internalError ->
+                        logToConsole internalError
+                        return Error error
+                else
+                    return Ok()
+            }
+            |> ValidationResult
+
     /// Contains Grace Server branch behavior and supporting helpers.
     module Branch =
 

@@ -136,7 +136,7 @@ module ApplicationContext =
     let private tryGetCosmosConnectionString (config: IConfiguration) = tryGetConfigValue config EnvironmentVariables.AzureCosmosDBConnectionString
 
     let isGraceTesting =
-        match Environment.GetEnvironmentVariable("GRACE_TESTING") with
+        match Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTesting) with
         | null -> false
         | value ->
             value.Equals("1", StringComparison.OrdinalIgnoreCase)

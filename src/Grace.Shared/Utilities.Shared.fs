@@ -643,6 +643,6 @@ module Utilities =
         let nameParts = Environment.MachineName.Split('-')
         // return the last two parts of the machine name with a hyphen in between
         if nameParts.Length > 1 then
-            $"{nameParts.[nameParts.Length - 2]}-{nameParts.[nameParts.Length - 1]}"
+            $"{nameParts[nameParts.Length - 2]}-{nameParts[nameParts.Length - 1]}"
         else
             Environment.MachineName

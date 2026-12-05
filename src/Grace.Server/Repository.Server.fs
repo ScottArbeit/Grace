@@ -597,7 +597,8 @@ module Repository =
                         String.isNotEmpty parameters.NewName RepositoryNameIsRequired
                         String.isValidGraceName parameters.NewName InvalidRepositoryName
                         Repository.repositoryIsNotDeleted context parameters.CorrelationId RepositoryIsDeleted
-                        Repository.repositoryNameIsUnique
+                        Repository.repositoryNameIsUniqueForRename
+                            parameters.RepositoryId
                             parameters.OwnerId
                             parameters.OrganizationId
                             parameters.NewName

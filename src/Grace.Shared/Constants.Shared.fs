@@ -477,6 +477,34 @@ module Constants =
         [<Literal>]
         let GraceLogDirectory = "grace__log_directory"
 
+        /// Enables Grace test-host features and local TestAuth mode when set to "1" or "true".
+        [<Literal>]
+        let GraceTesting = "GRACE_TESTING"
+
+        /// Identifies an isolated hosted test run for disposable emulator state and logs.
+        [<Literal>]
+        let GraceTestRunId = "GRACE_TEST_RUN_ID"
+
+        /// Keeps fixed emulator host ports during a manually started hosted test run.
+        [<Literal>]
+        let GraceTestFixedPorts = "GRACE_TEST_FIXED_PORTS"
+
+        /// Loopback gate port used by hosted tests to synchronize pre-append or cache-redemption races.
+        [<Literal>]
+        let GraceTestDescriptionClearPreAppendPort = "GRACE_TEST_DESCRIPTION_CLEAR_PRE_APPEND_PORT"
+
+        /// Trace output file path for local-state SQLite connection diagnostics.
+        [<Literal>]
+        let GraceLocalStateDbTracePath = "GRACE_LOCALSTATE_DB_TRACE_PATH"
+
+        /// Enables tracing of open local-state SQLite connections when non-empty.
+        [<Literal>]
+        let GraceLocalStateDbTraceOpen = "GRACE_LOCALSTATE_DB_TRACE_OPEN"
+
+        /// SQL Server connection string for the GraceOperations database.
+        [<Literal>]
+        let OperationsSqlConnectionString = "grace__operations__sql__connectionstring"
+
     /// The default CacheControl header for object storage.
     [<Literal>]
     let BlobCacheControl = "public,max-age=86400,no-transform"

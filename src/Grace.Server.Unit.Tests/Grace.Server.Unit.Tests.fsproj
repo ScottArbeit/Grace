@@ -73,6 +73,7 @@
     <Compile Include="SaveBoundary.Actor.Tests.fs" />
     <Compile Include="Services.VersionHashPrefixResolution.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
+    <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
     <Compile Include="Policy.Determinism.Tests.fs" />
     <Compile Include="Policy.Validation.Derived.Tests.fs" />
@@ -89,6 +90,8 @@
     <Compile Include="WorkItem.Attachments.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
+    <Compile Include="ProjectBoundary.Unit.Tests.fs" />
+    <Compile Include="ServerContract.Unit.Tests.fs" />
     <Compile Include="RepositoryGet.Server.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

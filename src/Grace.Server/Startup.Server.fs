@@ -2120,7 +2120,7 @@ module Application =
             |> ignore
 
             let isTesting =
-                match Environment.GetEnvironmentVariable("GRACE_TESTING") with
+                match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) with
                 | null -> false
                 | value ->
                     value.Equals("1", StringComparison.OrdinalIgnoreCase)
@@ -2445,7 +2445,7 @@ module Application =
                             match gateDecision with
                             | PassThrough -> return! next.Invoke(context)
                             | RequirePermissionCheck ->
-                                let includeReason = Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+                                let includeReason = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
                                 let principals = PrincipalMapper.getPrincipals context.User
                                 let claims = PrincipalMapper.getEffectiveClaims context.User
                                 let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
