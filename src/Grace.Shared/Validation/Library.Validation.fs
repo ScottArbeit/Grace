@@ -297,6 +297,12 @@ module Library =
                             PreviousVersion = Some current.Version
                         }))
 
+    /// Returns the stored catalog entry that removing one normalized root spelling removes, or None when no entry
+    /// matches. Removal and its emptiness check both use it, so the check looks under the entry that is removed.
+    let libraryToRemove (current: LibraryCatalogDto) normalizedRoot =
+        current.Libraries
+        |> Array.tryFind (fun configured -> pathsEqual configured normalizedRoot)
+
     /// Applies one exact-version root removal after the caller has proven the Library namespace empty.
     let removeLibrary expectedVersion newVersion libraryPath createdAt createdBy (current: LibraryCatalogDto) =
         if expectedVersion <> current.Version then
@@ -305,13 +311,13 @@ module Library =
             normalizeRepositoryRelativePath libraryPath
             |> Result.mapError (fun _ -> CatalogRejectionReason.UnsupportedPath)
             |> Result.bind (fun normalizedRoot ->
-                let retained =
-                    current.Libraries
-                    |> Array.filter (fun configured -> not (pathsEqual configured normalizedRoot))
+                match libraryToRemove current normalizedRoot with
+                | None -> Error CatalogRejectionReason.UnsupportedPath
+                | Some removed ->
+                    let retained =
+                        current.Libraries
+                        |> Array.filter (fun configured -> not (String.Equals(configured, removed, StringComparison.Ordinal)))
 
-                if retained.Length = current.Libraries.Length then
-                    Error CatalogRejectionReason.UnsupportedPath
-                else
                     Ok
                         {
                             RepositoryId = current.RepositoryId

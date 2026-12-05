@@ -984,19 +984,23 @@ type RepositoryLibraryActor
                                 else
                                     // Removing a root needs no live item under it. A live item's parent is always live, so
                                     // the root's direct children decide it; tombstones don't count. Adding loads nothing.
+                                    // The check looks under the same stored entry the removal takes out of the catalog.
                                     let! occupied =
                                         if add then
                                             Task.FromResult false
                                         else
                                             task {
-                                                do! ensureCommittedVisible repositoryId control
+                                                match LibraryValidation.libraryToRemove control.Catalog normalized with
+                                                | None -> return invalidOp "A Library removal passed validation without a configured entry to remove."
+                                                | Some removed ->
+                                                    do! ensureCommittedVisible repositoryId control
 
-                                                return!
-                                                    LibraryQueries.hasLiveChildren
-                                                        services
-                                                        repositoryId
-                                                        (canonicalParent control.Catalog { Kind = "root"; LibraryPath = Some normalized; ItemId = None })
-                                                        CancellationToken.None
+                                                    return!
+                                                        LibraryQueries.hasLiveChildren
+                                                            services
+                                                            repositoryId
+                                                            { Kind = "root"; LibraryPath = Some removed; ItemId = None }
+                                                            CancellationToken.None
                                             }
 
                                     if occupied then
@@ -1212,14 +1216,17 @@ type RepositoryLibraryActor
                                 let restore (deleted: LibraryItemDto) namespacePrecondition uploadSessionId =
                                     task {
                                         let last = deleted.Tombstone.Value.LastNamespace
+                                        // #1134: a root parent is found, and restored under its configured spelling, the
+                                        // way create finds it.
+                                        let restoreParent = canonicalParent control.Catalog last.Parent
 
                                         let! parentLive =
                                             task {
-                                                match last.Parent.Kind, last.Parent.LibraryPath, last.Parent.ItemId with
+                                                match restoreParent.Kind, restoreParent.LibraryPath, restoreParent.ItemId with
                                                 | "root", Some root, None ->
                                                     return
                                                         control.Catalog.Libraries
-                                                        |> Array.exists (LibraryValidation.pathsEqual root)
+                                                        |> Array.exists (LibraryValidation.sameNameIdentity root)
                                                 | "item", None, Some parentId ->
                                                     match! readItem repositoryId parentId with
                                                     | Some (record, _) ->
@@ -1239,15 +1246,16 @@ type RepositoryLibraryActor
                                             let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                             return Ok receipt
                                         else
-                                            let! parentPath = resolveParentPath repositoryId control.Catalog last.Parent
-                                            let! recorded, occupant = readOccupant repositoryId last.Parent last.Name
+                                            let! parentPath = resolveParentPath repositoryId control.Catalog restoreParent
+                                            let! recorded, occupant = readOccupant repositoryId restoreParent last.Name
 
                                             let! name, nameRecorded, conflict =
                                                 task {
                                                     match occupant with
                                                     | None -> return last.Name, recorded, None
                                                     | Some occupantId ->
-                                                        let! conflictName, conflictRecorded = chooseConflictSlot repositoryId last.Parent last.Name operationId
+                                                        let! conflictName, conflictRecorded =
+                                                            chooseConflictSlot repositoryId restoreParent last.Name operationId
 
                                                         return
                                                             conflictName,
@@ -1275,7 +1283,7 @@ type RepositoryLibraryActor
                                                             Namespace =
                                                                 Some
                                                                     {
-                                                                        Parent = last.Parent
+                                                                        Parent = restoreParent
                                                                         Name = name
                                                                         NamespaceVersion =
                                                                             LibraryDecision.deterministicGuid repositoryId operationId "namespace"

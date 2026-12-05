@@ -1636,6 +1636,94 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1134: an edit of a deleted file finds the root it was deleted from the way create finds a root. The file was
+    /// deleted under U+019B; that root was removed and U+A7DC, the same name under the pinned rule, configured. The
+    /// restore takes U+A7DC as the file's live root instead of calling the file's folder gone. This test actor has no
+    /// upload sessions, so a full record count stops the restore at its slot check, before the upload is read; a
+    /// restore that never found its root stops earlier, as ItemTombstoned.
+    [<Test>]
+    member _.RestoreFindsItsRootByThePinnedRule() =
+        task {
+            let restoreUnder (configuredRoot: string) =
+                task {
+                    let deletedFrom = { Kind = "root"; LibraryPath = Some "ƛ"; ItemId = None }
+                    let content = { ContentVersionId = Guid.NewGuid(); Blake3Hash = "blake3"; Sha256Hash = "sha256"; Size = 1L; CreatedAt = timestamp }
+
+                    let deleted =
+                        { liveItem (Guid.NewGuid()) ItemKind.File deletedFrom "notes.txt" (Guid.NewGuid()) with
+                            Namespace = None
+                            Content = Some content
+                            ContentRevision = Some "cursor-1"
+                            Tombstone =
+                                Some
+                                    {
+                                        DeletedAt = timestamp
+                                        DeletedBy = "user:test"
+                                        DeleteCursor = "cursor-1"
+                                        LastNamespace = { Parent = deletedFrom; Name = "notes.txt"; NamespaceVersion = Guid.NewGuid() }
+                                        LastContentVersionId = Some content.ContentVersionId
+                                    }
+                        }
+
+                    let catalog = { longRootCatalog with Libraries = [| configuredRoot |] }
+
+                    let actor, _, provider = memoryActor (controlWith catalog 1L 1 LibraryDecision.MaximumRecordCount) (fun storage -> seedItem storage deleted)
+
+                    use _provider = provider
+
+                    let edit =
+                        LibraryChangeCommand.UpdateContent(
+                            Guid.NewGuid(),
+                            "restore-notes",
+                            deleted.ItemId,
+                            None,
+                            { ItemId = deleted.ItemId; ExpectedContentVersionId = content.ContentVersionId; ExpectedContentRevision = "cursor-1" },
+                            Guid.NewGuid()
+                        )
+
+                    return! actor.Submit edit "user:test" authorization $"corr-restore-{configuredRoot}"
+                }
+
+            let describe (result: Result<LibraryOperationReceiptDto, string>) =
+                match result with
+                | Ok receipt -> $"receipt {receipt.Outcome} %A{receipt.ReasonCode}"
+                | Error reason -> reason
+
+            let! underSameSpelling = restoreUnder "ƛ"
+            let! underRuleEqualSpelling = restoreUnder "Ƛ"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(describe underSameSpelling, Does.Contain("capacity"), "Control: the root is configured as deleted.")
+                    Assert.That(describe underRuleEqualSpelling, Does.Contain("capacity"), "U+A7DC is the deleted file's root under the rule."))
+            )
+        }
+
+    /// #1134: removing a Library checks for live items under the same stored entry it takes out of the catalog. The
+    /// removal selector is the existing comparison; this catalog holds a pair the pinned rule calls one name, as one
+    /// admitted before admission used the rule could. Removing either spelling targets that spelling's own entry and
+    /// removes exactly it.
+    [<Test>]
+    member _.RemovalChecksTheEntryItRemoves() =
+        let catalog = { longRootCatalog with Libraries = [| "ƛ"; "Ƛ" |] }
+
+        Assert.Multiple(
+            Action (fun () ->
+                for spelling in [ "ƛ"; "Ƛ" ] do
+                    let target = Library.libraryToRemove catalog spelling
+                    let label = $"U+{int spelling[0]:X4}"
+                    Assert.That(target, Is.EqualTo(Some spelling), label)
+
+                    match Library.removeLibrary catalog.Version (Guid.NewGuid()) spelling timestamp "user:test" catalog with
+                    | Ok after ->
+                        let expected =
+                            catalog.Libraries
+                            |> Array.filter (fun library -> Some library <> target)
+
+                        Assert.That(after.Libraries, Is.EqualTo(expected), label)
+                    | Error reason -> Assert.Fail($"{label}: removal failed: {reason}"))
+        )
+
     /// #1127: a merge saved by Submit but never finished, as after a crash right after the decision was reserved, is
     /// finished by the next turn exactly as the first turn would have finished it: the same receipt, the folder's slot
     /// left alone, and no record added. The saved decision is the one a real merge produced.
