@@ -192,6 +192,24 @@ module internal LibrarySynchronization =
                 |> Option.map (fun path -> path + "/" + ns.Name))
         | _ -> None
 
+    /// #1144: where an item sits on disk now, through deleted folders too. A deleted folder that still holds a kept save
+    /// stays at its last name, so a path is each folder's current name if it's live and its last name if it isn't.
+    let rec private diskPath (items: LibraryItemDto array) (item: LibraryItemDto) =
+        item.Namespace
+        |> Option.orElse (
+            item.Tombstone
+            |> Option.map (fun tombstone -> tombstone.LastNamespace)
+        )
+        |> Option.bind (fun ns ->
+            match ns.Parent.Kind, ns.Parent.LibraryPath, ns.Parent.ItemId with
+            | "root", Some root, None -> Some(root + "/" + ns.Name)
+            | "item", None, Some id ->
+                items
+                |> Array.tryFind (fun parent -> parent.ItemId = id)
+                |> Option.bind (diskPath items)
+                |> Option.map (fun path -> path + "/" + ns.Name)
+            | _ -> None)
+
     /// #1143: where a deleted item's kept save sits now. A delete leaves a captured save's file in place, and a later
     /// rename of its folder moves it, so it's the item's last name under its parent's current path.
     let private keptPath items (item: LibraryItemDto) =
@@ -1641,7 +1659,8 @@ module internal LibrarySynchronization =
                                    false))
 
                 // #1144: a folder an incoming delete would remove, but that holds a captured save that hasn't applied yet,
-                // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back.
+                // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back. The
+                // save is found where its item sits on disk now, through renamed and deleted folders above it.
                 let keptFolder =
                     change.Item.Tombstone.IsSome
                     && change.Item.ItemKind = ItemKind.Directory
@@ -1658,7 +1677,7 @@ module internal LibrarySynchronization =
                                       items
                                       |> Array.exists (fun item ->
                                           item.ItemId = materialized.ItemId
-                                          && keptPath items item |> Option.exists inside))))
+                                          && diskPath items item |> Option.exists inside))))
 
                 if not operation.Prepared then
                     if operation.Rename && actual.IsSome then

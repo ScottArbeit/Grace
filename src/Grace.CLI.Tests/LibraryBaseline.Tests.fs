@@ -859,6 +859,127 @@ module LibraryBaselineTests =
             )
         }
 
+    /// #1144 review: this copy saves `one/two/selected.bin`, then pulls a rename of `one` to `moved` and the deletes of the
+    /// file, `two`, and `moved`, deepest first, before the save reaches the server. Every delete keeps the folders that
+    /// hold the save where they sit now, completes, and leaves no removal for Watch to echo. On 0c333d90, the delete of
+    /// `moved` threw "The directory is not empty.", because the save still named `one` and the kept path stopped at the
+    /// deleted `two`.
+    [<Test>]
+    let ``incoming folder deletes keep a save whose folder was renamed before they arrived`` () =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+
+            let file = fixture.Pages[0].Items[0]
+            let inner = fixture.Pages[1].Items[0]
+            let outer = fixture.Pages[2].Items[0]
+            let text = "saved before the folder was renamed"
+            File.WriteAllText(target fixture, text)
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            /// Builds another copy's accepted change of an item at `cursor`.
+            let change kind cursor (item: LibraryItemDto) =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = kind
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "another copy"
+                    LibraryCatalogVersion = fixture.Catalog.Value.Version
+                    Item = { item with LastChangeCursor = cursor }
+                    Conflict = None
+                }
+
+            /// Builds the change another copy's delete of an item journals.
+            let deleted cursor (item: LibraryItemDto) =
+                change
+                    ChangeKind.Delete
+                    cursor
+                    { item with
+                        Namespace = None
+                        Content = None
+                        ContentRevision = None
+                        Tombstone =
+                            Some
+                                {
+                                    DeletedAt = getCurrentInstant ()
+                                    DeletedBy = "another copy"
+                                    DeleteCursor = cursor
+                                    LastNamespace = item.Namespace.Value
+                                    LastContentVersionId =
+                                        item.Content
+                                        |> Option.map (fun content -> content.ContentVersionId)
+                                }
+                    }
+
+            let renamed = { outer with Namespace = Some { outer.Namespace.Value with Name = "moved"; NamespaceVersion = Guid.NewGuid() } }
+            let movedFolder = Path.Combine(configuration.RootDirectory, "Library", "moved")
+            let movedFile = Path.Combine(movedFolder, "two", "selected.bin")
+
+            let deletes =
+                [
+                    deleted "file-delete" file
+                    deleted "inner-delete" inner
+                    deleted "outer-delete" renamed
+                ]
+
+            do!
+                withCatalogServer
+                    (fun () -> fixture.Catalog.Value)
+                    (fun () ->
+                        task {
+                            do!
+                                LibrarySynchronization.applyChangeWith
+                                    ignore
+                                    configuration
+                                    "outer-rename"
+                                    (state fixture)
+                                    (change ChangeKind.Rename "outer-rename" renamed)
+
+                            for delete in deletes do
+                                do! LibrarySynchronization.applyChangeWith ignore configuration "delete" (state fixture) delete
+                        })
+
+            let applied =
+                deletes
+                |> List.map (fun delete ->
+                    operations fixture
+                    |> Array.find (fun operation -> operation.OperationId = delete.OperationId))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        applied
+                        |> List.forall (fun operation -> operation.Terminal),
+                        Is.True,
+                        "Every delete completes."
+                    )
+
+                    Assert.That(
+                        applied
+                        |> List.exists (fun operation -> operation.EchoPending),
+                        Is.False,
+                        "No delete leaves an echo."
+                    )
+
+                    Assert.That(File.ReadAllText(movedFile), Is.EqualTo(text), "The save stays where the rename put it.")
+
+                    Assert.That(
+                        operations fixture
+                        |> Array.filter (fun operation ->
+                            operation.Direction = "local"
+                            && not operation.Terminal)
+                        |> Array.length,
+                        Is.EqualTo(1),
+                        "The save is still pending, captured once."
+                    )
+
+                    Assert.That(LibrarySynchronization.captureSaved configuration, Is.False, "Capture finds the kept folders and save."))
+            )
+        }
+
     /// When the baseline's download window expires after a Library was added, the restart takes the larger catalog and
     /// creates the new folder. Nothing is installed before a restart, so nothing is lost.
     [<Test>]

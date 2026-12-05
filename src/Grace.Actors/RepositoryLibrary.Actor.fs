@@ -59,6 +59,11 @@ type RepositoryLibraryActor
     let baselineShardType = "Grace.Library.BaselineShard.v2"
     let baselineManifestType = "Grace.Library.BaselineManifest.v2"
 
+    /// #1144: the upload an edit was admitted with, by its operation, while that one Submit call brings the edit's deleted
+    /// folders back and then decides the edit again. Set and cleared within that call only; a separate resubmit reads and
+    /// validates its upload again. The grain isn't reentrant, so no other call can see it.
+    let mutable admittedUpload: (Guid * LibraryContentLocationDocument) option = None
+
     /// Builds a repository-scoped provider key.
     let key (repositoryId: RepositoryId) tail = LibraryRecords.key (repositoryId.ToString("D") :: tail)
 
@@ -735,6 +740,20 @@ type RepositoryLibraryActor
 
         loop parent
 
+    /// #1144: whether any of these operations already has a receipt.
+    let anyReceipt repositoryId (operationIds: Guid list) =
+        let rec loop remaining =
+            task {
+                match remaining with
+                | [] -> return false
+                | operationId :: rest ->
+                    match! readReceipt repositoryId operationId with
+                    | Some _ -> return true
+                    | None -> return! loop rest
+            }
+
+        loop operationIds
+
     /// Reports whether moving a directory beneath the selected parent would create a parent cycle.
     let wouldCreateCycle repositoryId itemId parent =
         let rec loop visited current =
@@ -1326,6 +1345,19 @@ type RepositoryLibraryActor
                                                      |> List.length)
                                                     + (if nameRecorded then 0 else 1)
 
+                                                // Every folder's restore operation is checked, not only the next one's, so a
+                                                // taken one refuses the edit before anything is written.
+                                                let restoreOperationIds =
+                                                    folders
+                                                    |> List.map (fun folder ->
+                                                        LibraryDecision.restoreFolderOperationId
+                                                            repositoryId
+                                                            operationId
+                                                            folder.Folder.ItemId
+                                                            folder.Folder.Tombstone.Value.DeleteCursor)
+
+                                                let! restoreTaken = anyReceipt repositoryId restoreOperationIds
+
                                                 match placement with
                                                 | Some reason ->
                                                     let! receipt = reject repositoryId operationId requestHash reason control.Catalog
@@ -1338,58 +1370,61 @@ type RepositoryLibraryActor
                                                         (addedSlots > 0)
                                                     ->
                                                     return Error "The Library current-slot capacity has been reached."
+                                                | None when restoreTaken ->
+                                                    // Refused before the upload is read or any folder comes back.
+                                                    return Error RejectionReason.OperationIdentityMismatch
                                                 | None ->
-                                                    match! resolveUpload repositoryId operationId principalId uploadSessionId correlationId with
+                                                    // Within the call that admitted the upload, it stays admitted: the
+                                                    // content location it wrote keeps the bytes readable, and upload
+                                                    // cleanup never removes accepted manifests or blocks.
+                                                    let! upload =
+                                                        match admittedUpload with
+                                                        | Some (admittedOperationId, location) when admittedOperationId = operationId ->
+                                                            Task.FromResult(Ok location)
+                                                        | _ -> resolveUpload repositoryId operationId principalId uploadSessionId correlationId
+
+                                                    match upload with
                                                     | Error reason ->
                                                         let! receipt = reject repositoryId operationId requestHash reason control.Catalog
                                                         return Ok receipt
-                                                    | Ok _ when not folders.IsEmpty ->
+                                                    | Ok location when not folders.IsEmpty ->
                                                         let folder = folders.Head
-                                                        let tombstone = folder.Folder.Tombstone.Value
+                                                        let restoreOperationId = restoreOperationIds.Head
 
-                                                        // Named by the delete it undoes as well as the edit, so a folder deleted
-                                                        // again before a resubmit comes back again under a new operation.
-                                                        let restoreOperationId =
-                                                            LibraryDecision.deterministicGuid
-                                                                repositoryId
-                                                                operationId
-                                                                $"restore-folder:{folder.Folder.ItemId:D}:{tombstone.DeleteCursor}"
+                                                        let item =
+                                                            { folder.Folder with
+                                                                LastChangeCursor = publicCursor
+                                                                Namespace =
+                                                                    Some
+                                                                        {
+                                                                            Parent = folder.Parent
+                                                                            Name = folder.Name
+                                                                            NamespaceVersion =
+                                                                                LibraryDecision.deterministicGuid repositoryId restoreOperationId "namespace"
+                                                                        }
+                                                                Tombstone = None
+                                                            }
 
-                                                        match! readReceipt repositoryId restoreOperationId with
-                                                        | Some _ -> return Error RejectionReason.OperationIdentityMismatch
-                                                        | None ->
-                                                            let item =
-                                                                { folder.Folder with
-                                                                    LastChangeCursor = publicCursor
-                                                                    Namespace =
-                                                                        Some
-                                                                            {
-                                                                                Parent = folder.Parent
-                                                                                Name = folder.Name
-                                                                                NamespaceVersion =
-                                                                                    LibraryDecision.deterministicGuid
-                                                                                        repositoryId
-                                                                                        restoreOperationId
-                                                                                        "namespace"
-                                                                            }
-                                                                    Tombstone = None
-                                                                }
+                                                        let change =
+                                                            acceptedChange
+                                                                restoreOperationId
+                                                                ChangeKind.CreateDirectory
+                                                                now
+                                                                principalId
+                                                                control.Catalog.Version
+                                                                item
+                                                                folder.Conflict
 
-                                                            let change =
-                                                                acceptedChange
-                                                                    restoreOperationId
-                                                                    ChangeKind.CreateDirectory
-                                                                    now
-                                                                    principalId
-                                                                    control.Catalog.Version
-                                                                    item
-                                                                    folder.Conflict
+                                                        let! _ =
+                                                            acceptedRecord cursor requestHash correlationId change None false (not folder.Recorded)
+                                                            |> reserveItem repositoryId etag control
 
-                                                            let! _ =
-                                                                acceptedRecord cursor requestHash correlationId change None false (not folder.Recorded)
-                                                                |> reserveItem repositoryId etag control
+                                                        admittedUpload <- Some(operationId, location)
 
+                                                        try
                                                             return! (this :> IRepositoryLibraryActor).Submit command principalId authorization correlationId
+                                                        finally
+                                                            admittedUpload <- None
                                                     | Ok location ->
                                                         let item =
                                                             { deleted with

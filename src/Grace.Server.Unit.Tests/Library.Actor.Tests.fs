@@ -183,6 +183,9 @@ type LibraryTestGrainFactory() =
     /// Registered uploads, by the upload session grain's key.
     static member val Uploads = Collections.Concurrent.ConcurrentDictionary<Guid, UploadSessionDto>()
 
+    /// Runs before each upload read with that read's grain key, so a story can let an upload's deadline pass between reads.
+    static member val BeforeUploadRead: Guid -> unit = ignore with get, set
+
     /// Each workflow's last started contribution, by the workflow grain's key.
     static member val Workflows = Collections.Concurrent.ConcurrentDictionary<string, ManifestContributionWorkflowDto>()
 
@@ -227,7 +230,9 @@ type LibraryTestGrainFactory() =
 
             grain typeof<ILibraryTestUploadSession> (fun call _ ->
                 match call.Name with
-                | "Get" -> box (Task.FromResult(LibraryTestGrainFactory.Uploads[key]))
+                | "Get" ->
+                    LibraryTestGrainFactory.BeforeUploadRead key
+                    box (Task.FromResult(LibraryTestGrainFactory.Uploads[key]))
                 | name -> invalidOp $"The test upload session doesn't answer {name}.")
         elif requested = typeof<Grace.Actors.Interfaces.IRepositoryContentCounterActor> then
             grain typeof<Grace.Actors.Interfaces.IRepositoryContentCounterActor> (fun call _ ->
@@ -2157,43 +2162,47 @@ type LibraryActorTests() =
                 )
         }
 
+    /// #1144: an edit of a file in one deleted folder, crashed at the first write that leaves the folder back and the file
+    /// still deleted, and repaired. Returns the edit, its storage, the folder and the file.
+    member private this.FolderBackFileDeleted() =
+        // Tries each write in turn until a crash there leaves that state.
+        let rec find write =
+            let storage, folderIds, fileId, _ = this.DeletedTree(1, "none")
+            let edit = this.EditOf fileId
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            storage.FailWrite write
+
+            try
+                (actor.Submit edit "user:test" authorization "corr-crash")
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore
+            with
+            | _ -> ()
+
+            (fst (actorOver storage LibraryTestGrainFactory.Instance.Value))
+                .Repair("corr-repair")
+                .GetAwaiter()
+                .GetResult()
+
+            if (this.ItemIn storage folderIds[0])
+                .Tombstone
+                .IsNone
+               && (this.ItemIn storage fileId).Tombstone.IsSome then
+                edit, storage, folderIds[0], fileId
+            elif write > 40 then
+                failwith "No crash left the folder back and the file deleted."
+            else
+                find (write + 1)
+
+        find 1
+
     /// #1144 "Deleted again before the resubmit": a crash lands after the folder came back and before the file did, and
     /// another copy deletes the empty folder again before the edit is resubmitted. The resubmit restores the folder again
     /// under a new derived operation, because the derived operation names the delete it undoes, so it isn't refused as a
     /// duplicate. On main, the edit is rejected.
     member private this.DeletedAgain() =
-        let edit, storage, folderId, fileId =
-            // Finds the first write whose failure leaves the folder back and the file still deleted.
-            let rec find write =
-                let storage, folderIds, fileId, _ = this.DeletedTree(1, "none")
-                let edit = this.EditOf fileId
-                let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
-                storage.FailWrite write
-
-                try
-                    (actor.Submit edit "user:test" authorization "corr-crash")
-                        .GetAwaiter()
-                        .GetResult()
-                    |> ignore
-                with
-                | _ -> ()
-
-                (fst (actorOver storage LibraryTestGrainFactory.Instance.Value))
-                    .Repair("corr-repair")
-                    .GetAwaiter()
-                    .GetResult()
-
-                if (this.ItemIn storage folderIds[0])
-                    .Tombstone
-                    .IsNone
-                   && (this.ItemIn storage fileId).Tombstone.IsSome then
-                    edit, storage, folderIds[0], fileId
-                elif write > 40 then
-                    failwith "No crash left the folder back and the file deleted."
-                else
-                    find (write + 1)
-
-            find 1
+        let edit, storage, folderId, fileId = this.FolderBackFileDeleted()
 
         task {
             // Another copy deletes the restored, empty folder: its tombstone, its vacated slot, its journal record.
@@ -2292,6 +2301,148 @@ type LibraryActorTests() =
             )
         }
 
+    /// Registers `edit`'s upload again with its deadline moved to `expiresAt`.
+    member private _.MoveDeadline (edit: LibraryChangeCommand) (expiresAt: Instant) =
+        let operationId = LibraryDecision.operationId edit
+
+        let upload =
+            LibraryTestGrainFactory.Uploads.Values
+            |> Seq.find (fun upload -> upload.LibraryPreparation.Value.OperationId = operationId)
+
+        LibraryTestGrainFactory.Register(
+            repositoryId,
+            { upload with
+                LibraryPreparation =
+                    upload.LibraryPreparation
+                    |> Option.map (fun binding -> { binding with ExpiresAt = expiresAt })
+            }
+        )
+
+    /// #1144 review: an edit admitted with its upload valid brings its folder back and then the file in the same call,
+    /// even when the upload's deadline passes after the folder commits. The validated upload is kept for the rest of that
+    /// call, and a separate resubmit is validated again. On 0c333d90, the call read the upload again after the folder
+    /// committed and rejected the edit with preparedContentExpired, leaving the folder back and the file deleted.
+    member private this.DeadlinePassesDuringTheRestore() =
+        task {
+            let storage, folderIds, fileId, _ = this.DeletedTree(1, "none")
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let edit = this.EditOf fileId
+            let reads = ref 0
+
+            // The first read admits the upload; by any later read in the same call, its deadline has passed.
+            LibraryTestGrainFactory.BeforeUploadRead <-
+                fun _ ->
+                    reads.Value <- reads.Value + 1
+
+                    if reads.Value = 2 then
+                        this.MoveDeadline
+                            edit
+                            (SystemClock
+                                .Instance
+                                .GetCurrentInstant()
+                                .Minus(Duration.FromSeconds 1.0))
+
+            let! receipt = actor.Submit edit "user:test" authorization "corr-deadline"
+            LibraryTestGrainFactory.BeforeUploadRead <- ignore
+            let receipt = receiptOf receipt
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        (this.ItemIn storage folderIds[0])
+                            .Tombstone
+                            .IsNone,
+                        Is.True,
+                        "The folder is back."
+                    )
+
+                    Assert.That((this.ItemIn storage fileId).Tombstone.IsNone, Is.True, "The file is back.")
+
+                    Assert.That(
+                        (this.ItemIn storage fileId)
+                            .Namespace
+                            .Value
+                            .Parent
+                            .ItemId,
+                        Is.EqualTo(Some folderIds[0])
+                    ))
+            )
+
+            // A separate submit isn't part of that call: a crash left the folder back and the file deleted, and once the
+            // deadline has passed, the resubmit is validated again and refused.
+            let edit, storage, _, crashedFileId = this.FolderBackFileDeleted()
+
+            this.MoveDeadline
+                edit
+                (SystemClock
+                    .Instance
+                    .GetCurrentInstant()
+                    .Minus(Duration.FromSeconds 1.0))
+
+            let resubmitting, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! resubmitted = resubmitting.Submit edit "user:test" authorization "corr-resubmit-expired"
+            Assert.That((receiptOf resubmitted).ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+
+            Assert.That(
+                (this.ItemIn storage crashedFileId)
+                    .Tombstone
+                    .IsSome,
+                Is.True
+            )
+        }
+
+    /// #1144 review: when a receipt already holds the operation a planned folder restore would use, the edit is refused
+    /// before anything is written, for every folder on the way, not only the next one. On 0c333d90, a two-level restore
+    /// committed the outer folder before it found the inner folder's operation taken.
+    member private this.RestoreOperationTaken() =
+        task {
+            let storage, folderIds, fileId, _ = this.DeletedTree(2, "none")
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let edit = this.EditOf fileId
+            let operationId = LibraryDecision.operationId edit
+            let inner = this.ItemIn storage folderIds[1]
+
+            let innerRestore = LibraryDecision.restoreFolderOperationId repositoryId operationId inner.ItemId inner.Tombstone.Value.DeleteCursor
+
+            // An unrelated change already holds the inner folder's restore operation.
+            let! taken =
+                actor.Submit
+                    (LibraryChangeCommand.CreateDirectory(innerRestore, "unrelated", this.SharedRoot, "unrelated"))
+                    "user:test"
+                    authorization
+                    "corr-taken"
+
+            Assert.That((receiptOf taken).Outcome, Is.EqualTo OutcomeKind.Accepted)
+            let before = storage.WriteCount
+            let! result = actor.Submit edit "user:test" authorization "corr-refused"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(result, Is.EqualTo(Error RejectionReason.OperationIdentityMismatch: Result<LibraryOperationReceiptDto, string>))
+                    Assert.That(storage.WriteCount, Is.EqualTo before, "The refusal wrote nothing.")
+
+                    Assert.That(
+                        (this.ItemIn storage folderIds[0])
+                            .Tombstone
+                            .IsSome,
+                        Is.True,
+                        "The outer folder stays deleted."
+                    )
+
+                    Assert.That(
+                        (this.ItemIn storage folderIds[1])
+                            .Tombstone
+                            .IsSome,
+                        Is.True,
+                        "The inner folder stays deleted."
+                    )
+
+                    Assert.That((storedControl storage).Pending.IsNone, Is.True)
+                    Assert.That(this.HasReceipt storage operationId, Is.False))
+            )
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -2301,6 +2452,8 @@ type LibraryActorTests() =
         | "name-taken-by-file" -> this.NameTakenByFile() :> Task
         | "crash-between-steps" -> this.CrashBetweenSteps() :> Task
         | "deleted-again" -> this.DeletedAgain() :> Task
+        | "deadline-passes" -> this.DeadlinePassesDuringTheRestore() :> Task
+        | "restore-operation-taken" -> this.RestoreOperationTaken() :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
@@ -2341,3 +2494,11 @@ type LibraryActorTests() =
     /// #1144 "Deleted again before the resubmit": the folder is restored again under a new derived operation.
     [<Test>]
     member _.AFolderDeletedAgainBeforeTheResubmitIsRestoredAgain() = folderRestoreInChild "deleted-again"
+
+    /// #1144 review: an upload admitted at the start of a restore stays admitted for the rest of that call.
+    [<Test>]
+    member _.AnUploadAdmittedAtTheStartOfARestoreStaysAdmittedForThatCall() = folderRestoreInChild "deadline-passes"
+
+    /// #1144 review: a taken restore operation for any folder on the way refuses the edit before any write.
+    [<Test>]
+    member _.ATakenRestoreOperationForAnyFolderRefusesTheEditBeforeAnyWrite() = folderRestoreInChild "restore-operation-taken"
