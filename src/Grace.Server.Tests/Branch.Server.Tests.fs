@@ -2894,6 +2894,14 @@ type BranchServer() =
             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload fileVersion
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
 
+            // The epic resolves hash lookups only through a visible Reference on the selected branch, so retain the root there.
+            let! lookupBranch = BranchServerTestHelpers.createBranchAsync repositoryId branch $"SdkHashLookup{Guid.NewGuid():N}"
+
+            let! lookupSaveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId lookupBranch root.DirectoryVersionId root.Sha256Hash
+
+            let! lookupSaveBody = lookupSaveResponse.Content.ReadAsStringAsync()
+            Assert.That(lookupSaveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), lookupSaveBody)
+
             let shaPrefix = root.Sha256Hash.Substring(0, 16)
             let blake3Prefix = root.Blake3Hash.Substring(0, 16)
 
@@ -2928,7 +2936,7 @@ type BranchServer() =
                         | _ -> "blake3"
 
                     let versionParameters = Parameters.Branch.GetBranchVersionParameters()
-                    fill versionParameters $"{branch.BranchId}" sha256Hash blake3Hash
+                    fill versionParameters $"{lookupBranch.BranchId}" sha256Hash blake3Hash
 
                     match! Grace.SDK.Branch.GetVersion versionParameters with
                     | Ok returnValue ->
@@ -2937,7 +2945,7 @@ type BranchServer() =
                     | Error error -> Assert.Fail($"GetVersion {name} failed: {error.Error}")
 
                     let contentsParameters = Parameters.Branch.ListContentsParameters()
-                    fill contentsParameters $"{branch.BranchId}" sha256Hash blake3Hash
+                    fill contentsParameters $"{lookupBranch.BranchId}" sha256Hash blake3Hash
 
                     match! Grace.SDK.Branch.ListContents contentsParameters with
                     | Ok returnValue ->
@@ -2962,7 +2970,7 @@ type BranchServer() =
                     | Error error -> Assert.Fail($"ListContents {name} failed: {error.Error}")
 
                     let sizeParameters = Parameters.Branch.ListContentsParameters()
-                    fill sizeParameters $"{branch.BranchId}" sha256Hash blake3Hash
+                    fill sizeParameters $"{lookupBranch.BranchId}" sha256Hash blake3Hash
 
                     match! Grace.SDK.Branch.GetRecursiveSize sizeParameters with
                     | Ok returnValue ->

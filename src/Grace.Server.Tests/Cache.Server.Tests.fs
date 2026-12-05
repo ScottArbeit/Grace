@@ -184,6 +184,16 @@ type CacheServerIntegrationTests() =
 
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync directoryVersion
 
+            // Direct getZipFile serves only roots reachable from a visible Reference, so retain the root on a fresh branch.
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! zipBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"CacheZip{Guid.NewGuid():N}"
+
+            let! zipSaveResponse =
+                BranchServerTestHelpers.saveReferenceResponseAsync repositoryId zipBranch directoryVersion.DirectoryVersionId directoryVersion.Sha256Hash
+
+            let! zipSaveBody = zipSaveResponse.Content.ReadAsStringAsync()
+            Assert.That(zipSaveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), zipSaveBody)
+
             let callerId = string (Guid.NewGuid())
             do! changeReaderRole true callerId repositoryId
 
