@@ -1114,6 +1114,82 @@ type LibraryActorTests() =
                 Assert.That(mismatches, Is.Empty, $"{mismatches.Count} characters disagree with OrdinalIgnoreCase."))
         )
 
+    /// #1134: the casing groups come from the comparison alone, never from this runtime's Unicode categories. .NET asks
+    /// the host's ICU about BMP characters, and Linux CI's ICU pairs U+A7CE/U+A7CF, U+A7D2/U+A7D3 and U+A7D4/U+A7D5,
+    /// which this runtime's data calls unassigned. This comparer stands in for that ICU, plus a noncharacter pair that
+    /// stays unassigned in every Unicode version.
+    [<Test>]
+    member _.CaseGroupsComeFromTheComparisonEvenForCharactersThisRuntimeCallsUnassigned() =
+        let extraPairs =
+            [
+                '꟎', '꟏'
+                '꟒', 'ꟓ'
+                '꟔', 'ꟕ'
+                '﷐', '﷑'
+            ]
+
+        let fold (text: string) =
+            extraPairs
+            |> List.fold (fun (folded: string) (first, second) -> folded.Replace(second, first)) text
+
+        let newerIcu =
+            { new IEqualityComparer<string> with
+                member _.Equals(left, right) = String.Equals(fold left, fold right, StringComparison.OrdinalIgnoreCase)
+                member _.GetHashCode text = StringComparer.OrdinalIgnoreCase.GetHashCode(fold text)
+            }
+
+        let representatives = Library.caseGroupRepresentatives newerIcu
+        let representativeOf (character: char) = representatives.GetValueOrDefault(int character, int character)
+
+        Assert.Multiple(
+            Action (fun () ->
+                for first, second in extraPairs do
+                    Assert.That(representativeOf second, Is.EqualTo(int first), $"U+{int second:X4} joins U+{int first:X4}.")
+                    Assert.That(representativeOf first, Is.EqualTo(int first), $"U+{int first:X4} leads its group.")
+
+                Assert.That(representativeOf 's', Is.EqualTo(int 'S'))
+                Assert.That(representativeOf 'ſ', Is.EqualTo(int 'ſ')))
+        )
+
+    /// #1134: slot keys are durable record addresses, so every process computes the same key for the same spelling. The
+    /// expected keys are pinned, which also catches a key built from a process-seeded hash. These names use only
+    /// characters whose case groups don't depend on the host's ICU.
+    [<Test>]
+    member _.SlotKeysAreTheSameInEveryProcess() =
+        let root path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = root "Media"
+        let folder = { Kind = "item"; LibraryPath = None; ItemId = Some(Guid.Parse("0d4b3bd5-1f0e-4f4b-9a55-6c5d2c4f1e7a")) }
+
+        let photos = "1a255ed5c75c9bfa8913a84a463611fc22d8717b9a017f3f6ce58311be6e81e2"
+        let letterS = "a5a697a823b4779f86f4cb80d9cbc1c33481078ed8e543b73449791733cb036f"
+        let arger = "deef74810282529e9bf2d5a0c03cfae11fe4159cddbb9327463141c61c8aa516"
+        let garay = "41cc45e996dc65cb82db1234036ac9fbd1811945d7386d45ca5010f2fac8777a"
+
+        let cases =
+            [
+                "Media/Photos", media, "Photos", photos
+                "Media/PHOTOS", media, "PHOTOS", photos
+                "Media/photos", media, "photos", photos
+                "MEDIA/Photos", root "MEDIA", "Photos", photos
+                "Media/S", media, "S", letterS
+                "Media/s", media, "s", letterS
+                "Media/ſ", media, "ſ", "2bd03f4b10b348537e8b151e7db1fc3165f88a14cd104e2a1831a5039f26d094"
+                "ſ/Photos", root "ſ", "Photos", "0cc55c9fbc394ef83b984f1a48b510b578faf8096f02b831b8c391ba97a1eee3"
+                "Media/Ärger", media, "Ärger", arger
+                "Media/ÄRGER", media, "ÄRGER", arger
+                "Media/Garay capital", media, Rune(0x10D50).ToString(), garay
+                "Media/Garay small", media, Rune(0x10D70).ToString(), garay
+                "folder/写真", folder, "写真", "e29450da07dc28d188a704385087cbd58cfb2ca4b2e02034a1cddcb1c9363fb6"
+            ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                for label, parent, name, expected in cases do
+                    let actual = LibraryDecision.slotKey parent name
+                    TestContext.Out.WriteLine($"{label} {actual}")
+                    Assert.That(actual, Is.EqualTo(expected), label))
+        )
+
     /// #1134: S and ſ are different names to OrdinalIgnoreCase and to Windows, so each gets its own slot and both creates
     /// are accepted. Creating s afterward lands on the slot S already holds, so it adds no slot.
     [<Test>]
