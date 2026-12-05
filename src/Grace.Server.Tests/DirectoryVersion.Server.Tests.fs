@@ -595,9 +595,7 @@ type DirectoryVersionServer() =
 
             let! deletedShaResponse = DirectoryVersionServerTestHelpers.getBySha256HashResponseAsync Client repositoryId root.DirectoryVersionId root.Sha256Hash
 
-            do! DirectoryVersionServerTestHelpers.assertOk deletedShaResponse
-            let! deletedSha = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> deletedShaResponse
-            Assert.That(deletedSha.ReturnValue.DirectoryVersionId, Is.EqualTo(DirectoryVersion.Default.DirectoryVersionId))
+            do! DirectoryVersionServerTestHelpers.assertBadRequestGraceError expectedMissing deletedShaResponse
 
             let deletedBlakeLookup = $"{root.Blake3Hash}"
 
@@ -710,9 +708,10 @@ type DirectoryVersionServer() =
             let! hiddenOnlyShaResponse =
                 DirectoryVersionServerTestHelpers.getBySha256HashResponseAsync observerClient repositoryId hiddenRoot.DirectoryVersionId hiddenRoot.Sha256Hash
 
-            do! DirectoryVersionServerTestHelpers.assertOk hiddenOnlyShaResponse
-            let! hiddenOnlySha = deserializeContent<GraceReturnValue<DirectoryVersionServerTestHelpers.DirectoryVersionModel>> hiddenOnlyShaResponse
-            Assert.That(hiddenOnlySha.ReturnValue.DirectoryVersionId, Is.EqualTo(DirectoryVersion.Default.DirectoryVersionId))
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryDoesNotExist)
+                    hiddenOnlyShaResponse
 
             let hiddenBlakeLookup = $"{hiddenBlakeRoot.Blake3Hash}"
 
