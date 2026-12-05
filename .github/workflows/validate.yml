@@ -79,9 +79,9 @@ jobs:
   full:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
     # the steps marked with an anchor (&). A manual run on another branch runs hosted tests, so its full job joins the
-    # main-hosted group and waits there behind any job running or waiting in it. A pull request's full job gets a group
-    # of its own, so it never waits on main-hosted; it still waits for a runner like any job, and a newer push to the
-    # same pull request still cancels its run through the workflow-level group.
+    # main-hosted group and follows the same queue rules as main's candidates (see the hosted job's comment). A pull
+    # request's full job gets a group of its own, so it never waits on main-hosted; it still waits for a runner like any
+    # job, and a newer push to the same pull request still cancels its run through the workflow-level group.
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -261,12 +261,12 @@ jobs:
       - name: Wait five minutes for a newer push to main
         run: sleep 300
 
-  # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main queues for hosted
-  # validation. A run that is already stale stops here instead of taking a place in the queue. This check and the
-  # queueing are not atomic, so a run that goes stale while it waits is caught by the second check inside hosted.
-  # Nightly and manual runs on main skip the push wait and queue like a push, so one commit can get Full twice: if a
-  # nightly or manual run picks up a commit that a push already queued or validated, and that commit is still the tip
-  # when its turn comes, Full runs on it again.
+  # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main joins main-hosted,
+  # under the queue rules in the hosted job's comment. A run that is already stale stops here instead of taking a place
+  # in the queue. This check and the queueing are not atomic, so a run that goes stale while it waits is caught by the
+  # second check inside hosted. Nightly and manual runs on main skip the push wait and join the queue like a push, so
+  # one commit can get Full twice: if a nightly or manual run picks up a commit that a push already queued or validated,
+  # and that run is admitted and finds the commit still the tip at its final read, Full runs on it again.
   hosted-candidate:
     needs: [fast, windows-cli, quiet-period]
     if: >-
