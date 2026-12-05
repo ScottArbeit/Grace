@@ -3,7 +3,9 @@ namespace Grace.Server.Unit.Tests
 open Grace.Actors.Services
 open Grace.Shared
 open Grace.Types.Common
+open Grace.Types.Events
 open Grace.Types.Reference
+open System.Threading.Tasks
 open NodaTime
 open NUnit.Framework
 open System
@@ -152,7 +154,11 @@ type ServicesReferenceOrderingTests() =
     [<Test>]
     member _.NewestFirstReferenceQueriesOrderByTheStoredCreatedEventTimestamp() =
         let document = storedReferenceDocument ()
-        let queries = referenceQueries ()
+
+        // Boundary-second reads are unordered; they are checked against their top query separately.
+        let queries =
+            referenceQueries ()
+            |> Array.filter (fun query -> not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal)))
 
         let createdEvent = document.GetProperty("State")[0]
 
@@ -282,3 +288,521 @@ type ServicesReferenceOrderingTests() =
                 // A bounded newest-first query over the stored text keeps the oldest value and drops a newer one.
                 Assert.That(topByStoredText 2 sameSecond, Is.EqualTo([ second; at 200_000_000L ])))
         )
+
+    /// Verifies the boundary-second prefix the bounded readers send to STARTSWITH is exactly the stored text up to the seconds digits.
+    [<Test>]
+    member _.RecordedSecondPrefixMatchesTheStoredTimestampText() =
+        let second = Instant.FromUtc(2026, 12, 4, 10, 15, 5)
+
+        Assert.Multiple(
+            Action (fun () ->
+                for instant in
+                    [
+                        second
+                        second.PlusNanoseconds(100_000_000L)
+                        second.PlusNanoseconds(123_456_700L)
+                        second.PlusNanoseconds(999_999_900L)
+                    ] do
+                    let stored = storedTimestamp instant
+                    let prefix = recordedSecondPrefix (instant.ToUnixTimeSeconds())
+
+                    Assert.That(prefix, Is.EqualTo("2026-12-04T10:15:05"))
+                    Assert.That(stored.StartsWith(prefix, StringComparison.Ordinal), Is.True, stored)
+
+                Assert.That(
+                    (storedTimestamp (second.Plus(Duration.FromSeconds(1L))))
+                        .StartsWith(recordedSecondPrefix (second.ToUnixTimeSeconds()), StringComparison.Ordinal),
+                    Is.False
+                ))
+        )
+
+    /// Verifies each bounded reader's boundary-second query repeats its top query's partition and filters, adding only the second.
+    [<Test>]
+    member _.BoundarySecondQueriesKeepTheTopQueryPartitionAndFilters() =
+        let normalize (text: string) = Regex.Replace(text, @"\s+", " ").Trim()
+        let boundaryClause = "AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)"
+        let queries = referenceQueries ()
+
+        let boundaryQueries =
+            queries
+            |> Array.filter (fun query -> query.QueryText.Contains(boundaryClause, StringComparison.Ordinal))
+
+        Assert.That(
+            boundaryQueries
+            |> Array.map (fun query -> query.FunctionName),
+            Is.EquivalentTo(
+                [|
+                    "getReferencesBySha256Hash"
+                    "getReferences"
+                    "getReferencesByType"
+                |]
+            )
+        )
+
+        Assert.Multiple(
+            Action (fun () ->
+                for boundaryQuery in boundaryQueries do
+                    let topQuery =
+                        queries
+                        |> Array.find (fun query ->
+                            query.FunctionName = boundaryQuery.FunctionName
+                            && query.QueryText.Contains("SELECT TOP @maxCount", StringComparison.Ordinal))
+
+                    let topText = normalize topQuery.QueryText
+                    let topWhere = topText.Substring(topText.IndexOf("WHERE ", StringComparison.Ordinal))
+                    let topWhere = topWhere.Substring(0, topWhere.IndexOf(" ORDER BY ", StringComparison.Ordinal))
+
+                    Assert.That(normalize boundaryQuery.QueryText, Is.EqualTo($"SELECT c.State FROM c {topWhere} {boundaryClause}"), boundaryQuery.FunctionName))
+        )
+
+/// Covers the production selection that turns stored-timestamp-text order into newest-by-recorded-time results.
+[<Parallelizable(ParallelScope.All)>]
+type ServicesReferenceSelectionTests() =
+
+    let second = Instant.FromUtc(2026, 12, 4, 10, 15, 5)
+    let at (nanoseconds: int64) = second.PlusNanoseconds(nanoseconds)
+    let previousSecond = second.Plus(Duration.FromSeconds(-1L))
+    let nextSecond = second.Plus(Duration.FromSeconds(1L))
+
+    /// Builds one Reference with a stable ReferenceId and recorded creation time.
+    let reference (number: int) (createdAt: Instant) =
+        { ReferenceDto.Default with ReferenceId = Guid.Parse($"00000000-1237-4444-8888-{number:D12}"); CreatedAt = createdAt }
+
+    /// Serializes an Instant as stored in EventMetadata.Timestamp.
+    let storedTimestamp (instant: Instant) =
+        let referenceEvent =
+            {
+                Event = ReferenceEventType.PhysicalDeleted
+                Metadata =
+                    {
+                        Timestamp = instant
+                        CorrelationId = "reference-selection-tests"
+                        Principal = "reference-selection-tests"
+                        ClientType = None
+                        Properties = Dictionary<string, string>()
+                    }
+            }
+
+        JsonSerializer
+            .SerializeToElement(referenceEvent, Constants.JsonSerializerOptions)
+            .GetProperty("Metadata")
+            .GetProperty("Timestamp")
+            .GetString()
+
+    /// Simulates Cosmos ORDER BY c.State[0].Metadata.Timestamp DESC, assuming Cosmos compares strings ordinally (unverified here).
+    let storedTextNewestFirst (references: ReferenceDto seq) =
+        references
+        |> Seq.sortWith (fun left right -> String.CompareOrdinal(storedTimestamp right.CreatedAt, storedTimestamp left.CreatedAt))
+        |> Seq.toArray
+
+    /// Splits rows into pages; like a Cosmos iterator, an empty result is still one empty page.
+    let paged (pageSize: int) (rows: ReferenceDto array) =
+        if rows.Length = 0 then
+            [ Array.empty<ReferenceDto> ]
+        else
+            rows |> Array.chunkBySize pageSize |> Array.toList
+
+    /// A page source that records each page it serves.
+    let pageSource (reads: List<string>) (name: string) (pages: ReferenceDto array list) : ReferencePageSource =
+        let remaining = Queue<ReferenceDto array>(pages)
+
+        {
+            HasMoreResults = fun () -> remaining.Count > 0
+            ReadNextAsync =
+                fun () ->
+                    reads.Add(name)
+                    Task.FromResult(remaining.Dequeue())
+        }
+
+    /// Runs the bounded selection against a simulated store: TOP maxCount by stored text, and a STARTSWITH boundary read.
+    let boundedRead (pageSize: int) (store: ReferenceDto array) (maxCount: int) (keep: ReferenceDto -> bool) =
+        task {
+            let reads = List<string>()
+
+            let top =
+                store
+                |> storedTextNewestFirst
+                |> Array.truncate (max maxCount 0)
+
+            // Boundary rows are served oldest text first, so the helper cannot depend on their order.
+            let boundary (prefix: string) =
+                store
+                |> Array.filter (fun referenceDto ->
+                    (storedTimestamp referenceDto.CreatedAt)
+                        .StartsWith(prefix, StringComparison.Ordinal))
+                |> storedTextNewestFirst
+                |> Array.rev
+
+            let! selected =
+                selectNewestReferencesAsync maxCount keep (pageSource reads "top" (paged pageSize top)) (fun prefix ->
+                    pageSource reads $"boundary {prefix}" (paged pageSize (boundary prefix)))
+
+            return selected, reads.ToArray()
+        }
+
+    /// What a bounded reader must return: the newest maxCount by recorded time, filtered by keep, oldest first.
+    let expectedBounded (store: ReferenceDto array) (maxCount: int) (keep: ReferenceDto -> bool) =
+        store
+        |> Array.sortWith (fun left right ->
+            match compare right.CreatedAt left.CreatedAt with
+            | 0 -> compare right.ReferenceId left.ReferenceId
+            | order -> order)
+        |> Array.truncate (max maxCount 0)
+        |> Array.filter keep
+        |> Array.sortWith (fun left right ->
+            match compare left.CreatedAt right.CreatedAt with
+            | 0 -> compare left.ReferenceId right.ReferenceId
+            | order -> order)
+
+    let ids (references: ReferenceDto array) =
+        references
+        |> Array.map (fun referenceDto -> referenceDto.ReferenceId)
+
+    /// Runs the latest-reader search over a simulated store ordered by stored text DESC.
+    let latestRead (pageSize: int) (store: ReferenceDto array) (qualifies: ReferenceDto -> bool) =
+        task {
+            let reads = List<string>()
+
+            let! newest = findNewestQualifyingReferenceAsync qualifies (pageSource reads "page" (paged pageSize (storedTextNewestFirst store)))
+
+            return newest, reads.Count
+        }
+
+    /// The focused failing proof Issue #1237 asks for: bounded reads must return the newest References by recorded time,
+    /// including within one second where the stored text misorders a whole second or a trimmed fraction.
+    [<Test>]
+    member _.BoundedSelectionReturnsTheNewestReferencesByRecordedTime() =
+        task {
+            let cases =
+                [
+                    "whole second against later fractions",
+                    2,
+                    [|
+                        reference 1 second
+                        reference 2 (at 100_000_000L)
+                        reference 3 (at 120_000_000L)
+                        reference 4 (at 200_000_000L)
+                    |]
+                    "trimmed fraction against a longer one",
+                    1,
+                    [|
+                        reference 1 (at 123_456_000L)
+                        reference 2 (at 123_456_100L)
+                        reference 3 previousSecond
+                    |]
+                    "whole second and trimmed fraction",
+                    3,
+                    [|
+                        reference 1 second
+                        reference 2 (at 123_456_000L)
+                        reference 3 (at 123_456_100L)
+                        reference 4 (at 200_000_000L)
+                        reference 5 previousSecond
+                    |]
+                    "boundary second below a newer second",
+                    2,
+                    [|
+                        reference 1 nextSecond
+                        reference 2 second
+                        reference 3 (at 500_000_000L)
+                        reference 4 previousSecond
+                    |]
+                    "no text prefix within one second",
+                    2,
+                    [|
+                        reference 1 (at 150_000_000L)
+                        reference 2 (at 200_000_000L)
+                        reference 3 (at 120_000_000L)
+                    |]
+                    "different seconds",
+                    2,
+                    [|
+                        reference 1 previousSecond
+                        reference 2 second
+                        reference 3 nextSecond
+                    |]
+                ]
+
+            for name, maxCount, store in cases do
+                let! selected, _ = boundedRead 2 store maxCount (fun _ -> true)
+                let expected = expectedBounded store maxCount (fun _ -> true)
+
+                Assert.That(
+                    selected
+                    |> Array.map (fun referenceDto -> storedTimestamp referenceDto.CreatedAt),
+                    Is.EqualTo(
+                        expected
+                        |> Array.map (fun referenceDto -> storedTimestamp referenceDto.CreatedAt)
+                    ),
+                    $"MaxCount {maxCount}, {name}"
+                )
+        }
+
+    /// Verifies empty, partial, and non-positive limits return what the top read found without a boundary read.
+    [<Test>]
+    member _.BoundedSelectionSkipsTheBoundaryReadWhenTheTopReadIsNotFull() =
+        task {
+            let store =
+                [|
+                    reference 1 second
+                    reference 2 (at 100_000_000L)
+                |]
+
+            let! empty, emptyReads = boundedRead 2 Array.empty 2 (fun _ -> true)
+            let! partial, partialReads = boundedRead 2 store 3 (fun _ -> true)
+            let! zero, zeroReads = boundedRead 2 store 0 (fun _ -> true)
+            let! negative, negativeReads = boundedRead 2 store -1 (fun _ -> true)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(empty, Is.Empty)
+                    Assert.That(emptyReads, Is.EqualTo([| "top" |]))
+                    Assert.That(ids partial, Is.EqualTo(ids (expectedBounded store 3 (fun _ -> true))))
+                    Assert.That(partialReads, Is.EqualTo([| "top" |]))
+                    Assert.That(zero, Is.Empty)
+                    Assert.That(zeroReads, Is.EqualTo([| "top" |]))
+                    Assert.That(negative, Is.Empty)
+                    Assert.That(negativeReads, Is.EqualTo([| "top" |])))
+            )
+        }
+
+    /// Verifies a boundary second with more matching References than a page is read across every continuation page.
+    [<Test>]
+    member _.BoundedSelectionReadsEveryPageOfTheBoundarySecond() =
+        task {
+            // Seven References in one second, the newest being a longer fraction that the stored text sorts last.
+            let store =
+                [|
+                    reference 1 nextSecond
+                    reference 2 second
+                    reference 3 (at 100_000_000L)
+                    reference 4 (at 200_000_000L)
+                    reference 5 (at 300_000_000L)
+                    reference 6 (at 400_000_000L)
+                    reference 7 (at 900_000_000L)
+                    reference 8 (at 900_000_001L)
+                    reference 9 previousSecond
+                |]
+
+            let! selected, reads = boundedRead 2 store 2 (fun _ -> true)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(ids selected, Is.EqualTo(ids (expectedBounded store 2 (fun _ -> true))))
+
+                    Assert.That(
+                        ids selected,
+                        Is.EqualTo(
+                            ids [| reference 8 (at 900_000_001L)
+                                   reference 1 nextSecond |]
+                        )
+                    )
+
+                    Assert.That(reads |> Array.filter (fun read -> read = "top"), Has.Length.EqualTo(1))
+
+                    Assert.That(
+                        reads
+                        |> Array.filter (fun read -> read = "boundary 2026-12-04T10:15:05"),
+                        Has.Length.EqualTo(4)
+                    ))
+            )
+        }
+
+    /// Verifies a Reference read by both queries appears once, keeping its later-read state, and the keep filter runs after selection.
+    [<Test>]
+    member _.BoundedSelectionDeduplicatesAndFiltersAfterSelecting() =
+        task {
+            let reads = List<string>()
+            let older = reference 1 second
+            let newer = reference 2 (at 100_000_000L)
+            let deletedNewer = { newer with DeletedAt = Some(at 500_000_000L) }
+
+            let! selected =
+                selectNewestReferencesAsync 2 isNotDeletedReference (pageSource reads "top" [ [| older; newer |] ]) (fun _ ->
+                    pageSource reads "boundary" [ [| deletedNewer; older |] ])
+
+            let! keptAll =
+                selectNewestReferencesAsync
+                    2
+                    (fun _ -> true)
+                    (pageSource reads "top" [ [| older; newer |] ])
+                    (fun _ -> pageSource reads "boundary" [ [| newer; older |] ])
+
+            Assert.Multiple(
+                Action (fun () ->
+                    // The deleted Reference still occupies one of the two newest slots, as it does in the SHA-256 reader today.
+                    Assert.That(ids selected, Is.EqualTo([| older.ReferenceId |]))
+
+                    Assert.That(
+                        ids keptAll,
+                        Is.EqualTo(
+                            [|
+                                older.ReferenceId
+                                newer.ReferenceId
+                            |]
+                        )
+                    ))
+            )
+        }
+
+    /// Verifies exact recorded-time ties break the same way whatever order the pages return them in, and callers get oldest first.
+    [<Test>]
+    member _.BoundedSelectionBreaksTiesDeterministicallyAndReturnsOldestFirst() =
+        task {
+            let tiedLow = reference 1 (at 100_000_000L)
+            let tiedHigh = reference 2 (at 100_000_000L)
+            let newest = reference 3 (at 200_000_000L)
+            let reads = List<string>()
+
+            let select (top: ReferenceDto array) (boundary: ReferenceDto array) =
+                selectNewestReferencesAsync 2 (fun _ -> true) (pageSource reads "top" [ top ]) (fun _ -> pageSource reads "boundary" [ boundary ])
+
+            let! first =
+                select [| newest; tiedLow |] [|
+                    tiedLow
+                    tiedHigh
+                    newest
+                |]
+
+            let! swapped =
+                select [| newest; tiedHigh |] [|
+                    newest
+                    tiedHigh
+                    tiedLow
+                |]
+
+            let! all =
+                selectNewestReferencesAsync
+                    5
+                    (fun _ -> true)
+                    (pageSource reads "top" [ [| newest; tiedHigh; tiedLow |] ])
+                    (fun _ -> pageSource reads "unused" [])
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        ids first,
+                        Is.EqualTo(
+                            [|
+                                tiedHigh.ReferenceId
+                                newest.ReferenceId
+                            |]
+                        )
+                    )
+
+                    Assert.That(ids swapped, Is.EqualTo(ids first))
+
+                    Assert.That(
+                        ids all,
+                        Is.EqualTo(
+                            [|
+                                tiedLow.ReferenceId
+                                tiedHigh.ReferenceId
+                                newest.ReferenceId
+                            |]
+                        )
+                    )
+
+                    Assert.That(reads, Does.Not.Contain("unused")))
+            )
+        }
+
+    /// Verifies the latest readers return the newest qualifying Reference of the boundary second, not the first one the text order yields.
+    [<Test>]
+    member _.LatestSelectionReturnsTheNewestQualifyingReferenceInItsSecond() =
+        task {
+            let deleted (referenceDto: ReferenceDto) = { referenceDto with DeletedAt = Some nextSecond }
+
+            let wholeSecond =
+                [|
+                    reference 1 second
+                    reference 2 (at 100_000_000L)
+                    reference 3 (at 120_000_000L)
+                    reference 4 previousSecond
+                |]
+
+            let trimmed =
+                [|
+                    reference 1 (at 123_456_000L)
+                    reference 2 (at 123_456_100L)
+                    reference 3 previousSecond
+                |]
+
+            let newestDeleted =
+                [|
+                    reference 1 second
+                    deleted (reference 2 (at 100_000_000L))
+                    reference 3 (at 120_000_000L)
+                |]
+
+            let onlyOlderQualifies =
+                [|
+                    deleted (reference 1 second)
+                    deleted (reference 2 (at 500_000_000L))
+                    reference 3 previousSecond
+                |]
+
+            let tied =
+                [|
+                    reference 1 (at 100_000_000L)
+                    reference 2 (at 100_000_000L)
+                    reference 3 previousSecond
+                |]
+
+            let! fromWholeSecond, _ = latestRead 2 wholeSecond isNotDeletedReference
+            let! fromTrimmed, _ = latestRead 2 trimmed isNotDeletedReference
+            let! fromNewestDeleted, _ = latestRead 2 newestDeleted isNotDeletedReference
+            let! fromOnlyOlder, _ = latestRead 2 onlyOlderQualifies isNotDeletedReference
+            let! fromTied, _ = latestRead 1 tied isNotDeletedReference
+            let! fromTiedReversed, _ = latestRead 1 (Array.rev tied) isNotDeletedReference
+            let! fromEmpty, emptyReads = latestRead 2 Array.empty isNotDeletedReference
+
+            let referenceId (referenceDto: ReferenceDto option) =
+                referenceDto
+                |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(referenceId fromWholeSecond, Is.EqualTo(Some (reference 3 second).ReferenceId))
+                    Assert.That(referenceId fromTrimmed, Is.EqualTo(Some (reference 2 second).ReferenceId))
+                    Assert.That(referenceId fromNewestDeleted, Is.EqualTo(Some (reference 3 second).ReferenceId))
+                    Assert.That(referenceId fromOnlyOlder, Is.EqualTo(Some (reference 3 second).ReferenceId))
+                    Assert.That(referenceId fromTied, Is.EqualTo(Some (reference 2 second).ReferenceId))
+                    Assert.That(referenceId fromTiedReversed, Is.EqualTo(referenceId fromTied))
+                    Assert.That(fromEmpty, Is.EqualTo(None))
+                    Assert.That(emptyReads, Is.EqualTo(1)))
+            )
+        }
+
+    /// Verifies the latest readers read a boundary second across every page and stop once an older second appears.
+    [<Test>]
+    member _.LatestSelectionReadsTheWholeBoundarySecondAndThenStops() =
+        task {
+            // Text order: 05Z, 05.9Z, 05.4Z, 05.3Z, 05.2Z, 05.1Z, 05.12Z, then the older seconds.
+            let store =
+                [|
+                    reference 1 second
+                    reference 2 (at 100_000_000L)
+                    reference 3 (at 120_000_000L)
+                    reference 4 (at 200_000_000L)
+                    reference 5 (at 300_000_000L)
+                    reference 6 (at 400_000_000L)
+                    reference 7 (at 900_000_000L)
+                    reference 8 previousSecond
+                    reference 9 (previousSecond.Plus(Duration.FromSeconds(-1L)))
+                    reference 10 (previousSecond.Plus(Duration.FromSeconds(-2L)))
+                |]
+
+            let! newest, pagesRead = latestRead 2 store isNotDeletedReference
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        newest
+                        |> Option.map (fun referenceDto -> referenceDto.ReferenceId),
+                        Is.EqualTo(Some (reference 7 second).ReferenceId)
+                    )
+                    // Seven boundary-second rows span pages 1 to 4; page 4 also holds the first older row, so page 5 is never read.
+                    Assert.That(pagesRead, Is.EqualTo(4)))
+            )
+        }
