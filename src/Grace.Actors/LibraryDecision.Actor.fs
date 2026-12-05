@@ -59,7 +59,7 @@ module LibraryDecision =
         | Some { Kind = "root"; LibraryPath = Some root } ->
             not (
                 catalog.Libraries
-                |> Array.exists (Library.pathsEqual root)
+                |> Array.exists (Library.sameNameIdentity root)
             )
         | _ -> false
 

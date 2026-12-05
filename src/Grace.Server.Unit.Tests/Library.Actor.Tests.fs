@@ -1445,6 +1445,197 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1134: the catalog refuses a root that the pinned rule calls the same path as, or a path inside, a configured root.
+    /// U+019B and U+A7DC are one name under the rule even where the host's ICU doesn't pair them, so admitting both would
+    /// put two roots in one slot namespace. S and ſ (U+017F) are two names under the rule and stay two roots.
+    [<Test>]
+    member _.CatalogRefusesARootThePinnedRuleCallsAConfiguredRoot() =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+            let actor, _, provider = memoryActor (controlWith catalog 0L 0 0) ignore
+            use _provider = provider
+            let mutable version = catalog.Version
+
+            let add (root: string) =
+                task {
+                    let operation = Guid.NewGuid()
+                    let! result = actor.ChangeCatalog true version root operation $"add-{operation:N}" "user:test" authorization true $"corr-{operation:N}"
+
+                    match result with
+                    | Ok change ->
+                        version <- change.LibraryCatalog.Version
+                        return change
+                    | Error reason -> return failwith $"ChangeCatalog failed: {reason}"
+                }
+
+            let! lambda = add "ƛ"
+            let! alias = add "Ƛ"
+            let! inside = add "Ƛ/Photos"
+            let! upper = add "S"
+            let! longS = add "ſ"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(lambda.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(alias.ReasonCode, Is.EqualTo(Some CatalogRejectionReason.LibraryOverlap), "U+A7DC is U+019B under the rule.")
+                    Assert.That(inside.ReasonCode, Is.EqualTo(Some CatalogRejectionReason.LibraryOverlap), "U+A7DC/Photos is inside U+019B.")
+                    Assert.That(upper.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(longS.Outcome, Is.EqualTo(OutcomeKind.Accepted), "ſ and S are two names under the rule.")
+                    Assert.That(longS.LibraryCatalog.Libraries, Is.EquivalentTo([| "ƛ"; "S"; "ſ" |])))
+            )
+        }
+
+    /// #1134: a configured root is found by any spelling the pinned rule calls its name, and items under it record the
+    /// catalog's spelling. With U+019B configured, creating Photos under U+A7DC lands in U+019B, and creating Photos under
+    /// U+019B afterwards merges into that same folder.
+    [<Test>]
+    member _.RootSpellingThePinnedRuleCallsEqualResolvesToTheConfiguredRoot() =
+        task {
+            let catalog = { longRootCatalog with Libraries = [| "ƛ" |] }
+            let actor, storage, provider = memoryActor (controlWith catalog 0L 0 0) ignore
+            use _provider = provider
+            let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+
+            let create root (name: string) =
+                let operation = Guid.NewGuid()
+                LibraryChangeCommand.CreateDirectory(operation, $"create-{operation:N}", rootParent root, name)
+
+            let! viaAlias = actor.Submit (create "Ƛ" "Photos") "user:test" authorization "corr-root-alias"
+            let! viaCatalog = actor.Submit (create "ƛ" "Photos") "user:test" authorization "corr-root-catalog"
+            let viaAlias = receiptOf viaAlias
+            let viaCatalog = receiptOf viaCatalog
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(viaAlias.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(viaAlias.Change.Value.Item.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some "ƛ"))
+                    Assert.That(viaCatalog.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(viaCatalog.Change.Value.Item.ItemId, Is.EqualTo(viaAlias.Change.Value.Item.ItemId))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(1))
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(1)))
+            )
+        }
+
+    /// #1134 compatibility limit, not a migration: a slot record written by an earlier build sits at the address that
+    /// build computed, and this build never reads that address. The legacy address below is main's slot key before
+    /// #1134 (both parts ToUpperInvariant, no rule version). Through the production paths, the legacy name looks vacant,
+    /// so a create adds a second item under the same name; the record-count capacity still counts the legacy record; and
+    /// deleting the legacy item by its ID vacates the slot that now belongs to the duplicate, which stays live.
+    [<Test>]
+    member _.LegacySlotRecordIsNotFoundUnderTheVersionedKey() =
+        task {
+            let legacySlotKey (root: string) (name: string) =
+                let encode (value: string) = $"{Encoding.UTF8.GetByteCount value}:{value}"
+
+                encode (
+                    "root:"
+                    + root
+                        .Normalize(NormalizationForm.FormC)
+                        .ToUpperInvariant()
+                )
+                + encode (
+                    name
+                        .Normalize(NormalizationForm.FormC)
+                        .ToUpperInvariant()
+                )
+                |> Encoding.UTF8.GetBytes
+                |> Security.Cryptography.SHA256.HashData
+                |> Convert.ToHexString
+                |> fun value -> value.ToLowerInvariant()
+
+            let slotRecord key =
+                let storageKey =
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "slot"
+                                         key ]
+
+                fun (storage: LibraryMemoryTestStorage) -> storage.TryGet<LibraryCurrentSlotDocument>("Grace.Library.Slot.v2", storageKey)
+
+            let legacyKey = legacySlotKey longRoot "Photos"
+            let currentKey = LibraryDecision.slotKey longRootParent "Photos"
+            let legacyVersion = Guid.NewGuid()
+            let legacyContent = { ContentVersionId = Guid.NewGuid(); Blake3Hash = "blake3"; Sha256Hash = "sha256"; Size = 1L; CreatedAt = timestamp }
+
+            let legacy =
+                { liveItem (Guid.NewGuid()) ItemKind.File longRootParent "Photos" legacyVersion with
+                    Content = Some legacyContent
+                    ContentRevision = Some "cursor-1"
+                }
+
+            let seed (storage: LibraryMemoryTestStorage) =
+                seedItem storage legacy
+
+                storage.Store(
+                    "Grace.Library.Slot.v2",
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "slot"
+                                         legacyKey ],
+                    { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = "Photos"; OccupantItemId = Some legacy.ItemId }; LastCursor = 1L }
+                )
+
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) seed
+            use _provider = provider
+
+            let! created = actor.Submit (createDirectory (Guid.NewGuid()) "Photos") "user:test" authorization "corr-legacy-create"
+            let created = receiptOf created
+            let duplicateId = created.Change.Value.Item.ItemId
+            let afterCreate = storedControl storage
+
+            let delete =
+                LibraryChangeCommand.Delete(
+                    Guid.NewGuid(),
+                    "delete-legacy",
+                    legacy.ItemId,
+                    { ItemId = legacy.ItemId; ExpectedNamespaceVersion = legacyVersion },
+                    Some { ItemId = legacy.ItemId; ExpectedContentVersionId = legacyContent.ContentVersionId; ExpectedContentRevision = "cursor-1" }
+                )
+
+            let! deleted = actor.Submit delete "user:test" authorization "corr-legacy-delete"
+            let deleted = receiptOf deleted
+            let currentSlot = slotRecord currentKey storage
+            let legacySlot = slotRecord legacyKey storage
+
+            let duplicate =
+                storage.TryGet<LibraryCurrentItemDocument>(
+                    "Grace.Library.Item.v2",
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "item"
+                                         duplicateId.ToString("D") ]
+                )
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(legacyKey, Is.Not.EqualTo(currentKey))
+                    // Lookup: the legacy name looks vacant, so the create makes a second item named Photos.
+                    Assert.That(created.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(duplicateId, Is.Not.EqualTo(legacy.ItemId))
+                    // Capacity: the legacy record still counts.
+                    Assert.That(afterCreate.SlotRecordCount, Is.EqualTo(2))
+                    Assert.That(afterCreate.ItemRecordCount, Is.EqualTo(2))
+                    // Delete by item ID: the legacy item's delete vacates the duplicate's slot; the duplicate stays live.
+                    Assert.That(deleted.Outcome, Is.EqualTo(OutcomeKind.Accepted), $"%A{deleted.ReasonCode}")
+
+                    Assert.That(
+                        currentSlot
+                        |> Option.map (fun record -> record.Slot.OccupantItemId),
+                        Is.EqualTo(Some(None: LibraryItemId option))
+                    )
+
+                    Assert.That(
+                        duplicate
+                        |> Option.map (fun record -> record.Item.Tombstone.IsNone),
+                        Is.EqualTo(Some true)
+                    )
+                    // The legacy record is never touched.
+                    Assert.That(
+                        legacySlot
+                        |> Option.map (fun record -> record.Slot.OccupantItemId),
+                        Is.EqualTo(Some(Some legacy.ItemId))
+                    ))
+            )
+        }
+
     /// #1127: a merge saved by Submit but never finished, as after a crash right after the decision was reserved, is
     /// finished by the next turn exactly as the first turn would have finished it: the same receipt, the folder's slot
     /// left alone, and no record added. The saved decision is the one a real merge produced.

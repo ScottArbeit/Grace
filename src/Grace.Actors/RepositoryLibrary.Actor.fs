@@ -206,13 +206,14 @@ type RepositoryLibraryActor
         }
 
     /// Rewrites a root parent to the catalog's stored spelling of that root, so items and slots placed under a root
-    /// always record the same spelling whatever case a caller used. Item parents are returned unchanged.
+    /// always record the same spelling whatever spelling of the same name a caller used. Roots match under Grace's name
+    /// identity rule, the rule slot keys use. Item parents are returned unchanged.
     let canonicalParent (catalog: LibraryCatalogDto) (parent: LibraryParentDto) =
         match parent.Kind, parent.LibraryPath with
         | "root", Some path ->
             match
                 catalog.Libraries
-                |> Array.tryFind (LibraryValidation.pathsEqual path)
+                |> Array.tryFind (LibraryValidation.sameNameIdentity path)
                 with
             | Some stored -> { parent with LibraryPath = Some stored }
             | None -> parent
@@ -225,13 +226,13 @@ type RepositoryLibraryActor
                 match current.Kind, current.LibraryPath, current.ItemId with
                 | "root", Some root, None when
                     catalog.Libraries
-                    |> Array.exists (LibraryValidation.pathsEqual root)
+                    |> Array.exists (LibraryValidation.sameNameIdentity root)
                     ->
                     // Paths use the catalog's own spelling of the root, which can differ from the caller's in case and
-                    // therefore in UTF-8 length.
+                    // therefore in UTF-8 length. Roots match under the name identity rule, as in canonicalParent.
                     return
                         catalog.Libraries
-                        |> Array.find (LibraryValidation.pathsEqual root)
+                        |> Array.find (LibraryValidation.sameNameIdentity root)
                 | "item", None, Some itemId when Set.contains itemId visited -> return invalidOp "The Library parent graph contains a cycle."
                 | "item", None, Some itemId ->
                     match! readItem repositoryId itemId with

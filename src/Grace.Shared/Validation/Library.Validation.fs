@@ -164,6 +164,16 @@ module Library =
         || left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase)
         || right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase)
 
+    /// Returns true when either root is the other root, or holds it, under Grace's name identity rule. Slot keys and root
+    /// lookup use that rule, so two roots the rule calls one path would share one slot namespace.
+    let librariesOverlapByNameIdentity left right =
+        let left = nameIdentity left
+        let right = nameIdentity right
+
+        String.Equals(left, right, StringComparison.Ordinal)
+        || left.StartsWith(right + "/", StringComparison.Ordinal)
+        || right.StartsWith(left + "/", StringComparison.Ordinal)
+
     /// Returns true when one normalized repository-relative path belongs to the exact root policy.
     let configurationOwnsPath (configuration: LibraryCatalogDto) (path: string) =
         let normalizedPath = path.Replace('\\', '/').Trim('/')
@@ -269,10 +279,10 @@ module Library =
             normalizeRepositoryRelativePath libraryPath
             |> Result.mapError (fun _ -> CatalogRejectionReason.UnsupportedPath)
             |> Result.bind (fun normalizedRoot ->
-                if
-                    current.Libraries
-                    |> Array.exists (librariesOverlap normalizedRoot)
-                then
+                if current.Libraries
+                   |> Array.exists (fun configured ->
+                       librariesOverlap normalizedRoot configured
+                       || librariesOverlapByNameIdentity normalizedRoot configured) then
                     Error CatalogRejectionReason.LibraryOverlap
                 else
                     normalizeLibraries (Array.append current.Libraries [| normalizedRoot |])
