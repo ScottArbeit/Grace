@@ -316,7 +316,15 @@ type ReferenceServer() =
                     olderSecond
                 |]
 
-            let! _ = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId seeded
+            let! visible = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId seeded
+
+            // The bounded reads below prove ordering only if every seeded Reference is visible to the routes.
+            let missing =
+                seeded
+                |> Array.filter (fun referenceId -> not (Array.contains referenceId visible))
+
+            if missing.Length > 0 then
+                Assert.Fail($"""Seeded References not visible before the bounded reads: {String.Join(", ", missing)}""")
 
             let list route maxCount = ReferenceServerTestHelpers.listReferenceIdsAsync route repositoryId branch.BranchId maxCount
 
