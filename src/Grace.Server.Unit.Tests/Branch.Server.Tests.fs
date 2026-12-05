@@ -815,7 +815,8 @@ type BranchActorReferenceRetryTests() =
                 creatorUserId
             )
 
-        let conflictingVisibility =
+        /// Builds a create command that matches the durable creation except for one visibility fact.
+        let createWithVisibilityFacts commandVisibility commandOwnership commandCreatorUserId =
             BranchCommand.Create(
                 branchId,
                 branchName,
@@ -826,15 +827,21 @@ type BranchActorReferenceRetryTests() =
                 organizationId,
                 repositoryId,
                 permissions,
-                ResourceVisibility.Private,
-                ResourceOwnership.ContributorOwned,
-                creatorUserId
+                commandVisibility,
+                commandOwnership,
+                commandCreatorUserId
             )
+
+        let conflictingVisibility = createWithVisibilityFacts ResourceVisibility.Private ownership creatorUserId
+        let conflictingOwnership = createWithVisibilityFacts visibility ResourceOwnership.ContributorOwned creatorUserId
+        let conflictingCreator = createWithVisibilityFacts visibility ownership (UserId "different-creator")
 
         Assert.That(createCommandMatchesCreationEvent created exact, Is.True)
         Assert.That(createCommandMatchesCreationEvent created conflicting, Is.False)
         Assert.That(createCommandMatchesCreationEvent created conflictingPermissions, Is.False)
         Assert.That(createCommandMatchesCreationEvent created conflictingVisibility, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingOwnership, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingCreator, Is.False)
 
     /// Verifies the newest projectable Promotion or Rebase transition exclusively chooses public BasedOn.
     [<Test>]

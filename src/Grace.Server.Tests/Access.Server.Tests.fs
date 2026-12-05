@@ -1699,9 +1699,30 @@ type EndpointAuthorizationTests() =
 
             Assert.That(deniedDownload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
-            let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
+            let! unknownReferenceDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId))
 
-            Assert.That(allowedDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(unknownReferenceDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+
+            // A repository reader still gets a download URI when the request proves a visible Reference reaches the file.
+            let fileVersion = AccessStorageTestData.createFileVersion "images/test.txt"
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AccessStorageDownload{Guid.NewGuid():N}"
+
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+
+            let reachableDownloadParameters = createDownloadParameters repositoryId
+            reachableDownloadParameters.ReferenceId <- savedBranch.LatestSave.ReferenceId
+
+            let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent reachableDownloadParameters)
+
+            let! allowedDownloadBody = allowedDownload.Content.ReadAsStringAsync()
+            Assert.That(allowedDownload.StatusCode, Is.EqualTo(HttpStatusCode.OK), allowedDownloadBody)
 
             let! unauthUpload = unauthClient.PostAsync("/storage/getUploadUri", createJsonContent (createUploadParameters repositoryId))
 

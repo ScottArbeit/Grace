@@ -2585,6 +2585,40 @@ module BranchCommandTests =
         Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
         |> should equal None
 
+    /// Verifies that a hash-selected switch sends the visible current-branch Reference for the selected root as the
+    /// download proof, so the server can issue whole-file download URIs.
+    [<Test>]
+    let ``hash switch download request carries the visible reference that owns the selected root`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+        let childDirectoryId = DirectoryVersionId.NewGuid()
+        let selectedReferenceId = ReferenceId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto (ReferenceId.NewGuid()) with DirectoryId = DirectoryVersionId.NewGuid() }
+                { referenceDto selectedReferenceId with DirectoryId = selectedRootId }
+            |]
+
+        let parameters = Branch.buildHashSwitchDownloadUriParameters GraceIds.Default [| selectedRootId; childDirectoryId |] references
+
+        parameters.ReferenceId
+        |> should equal selectedReferenceId
+
+    /// Verifies that a hash-selected switch sends no proof when no visible current-branch Reference has the selected root.
+    [<Test>]
+    let ``hash switch download request has no reference when no visible reference owns the selected root`` () =
+        let selectedRootId = DirectoryVersionId.NewGuid()
+
+        let references =
+            [|
+                { referenceDto (ReferenceId.NewGuid()) with DirectoryId = DirectoryVersionId.NewGuid() }
+            |]
+
+        let parameters = Branch.buildHashSwitchDownloadUriParameters GraceIds.Default [| selectedRootId |] references
+
+        parameters.ReferenceId
+        |> should equal ReferenceId.Empty
+
     /// Builds branch directory with file test data used to exercise CLI branch behavior.
     let private branchDirectoryWithFile () =
         let file = FileVersion.CreateWithHashes "src/App.fs" fileSha256Hash fileBlake3Hash String.Empty false 123L
