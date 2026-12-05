@@ -2513,7 +2513,7 @@ module Services =
                                 AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
                                 AND c.GrainType = @grainType
                                 AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
                         )
                             .WithParameter("@maxCount", maxCount)
@@ -2596,7 +2596,7 @@ module Services =
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND c.GrainType = @grainType
                                 AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
                         )
                             .WithParameter("@maxCount", maxCount)
@@ -2784,7 +2784,7 @@ module Services =
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
                                 AND c.GrainType = @grainType
                                 AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
                         )
                             .WithParameter("@maxCount", maxCount)
@@ -2863,7 +2863,7 @@ module Services =
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND c.GrainType = @grainType
                                 AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
                         )
                             .WithParameter("@branchId", branchId)
@@ -2939,7 +2939,7 @@ module Services =
                                                     AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
                                                     AND c.GrainType = @grainType
                                                     AND c.PartitionKey = @partitionKey
-                                                ORDER BY c.State[0].Event.created.CreatedAt DESC
+                                                ORDER BY c.State[0].Metadata.Timestamp DESC
                                                 """
                                             )
                                                 .WithParameter("@branchId", branchId)
@@ -3027,7 +3027,7 @@ module Services =
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
                                 AND c.GrainType = @grainType
                                 AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
                         )
                             .WithParameter("@branchId", branchId)
@@ -3095,7 +3095,7 @@ module Services =
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
                                 AND c.GrainType = @grainType
                                 AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
                             """
                         )
                             .WithParameter("@branchId", branchId)
