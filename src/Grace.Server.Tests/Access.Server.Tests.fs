@@ -1704,8 +1704,19 @@ type EndpointAuthorizationTests() =
             Assert.That(unknownReferenceDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             // A repository reader still gets a download URI when the request proves a visible Reference reaches the file.
-            let fileVersion = AccessStorageTestData.createFileVersion "images/test.txt"
+            let payload = Text.Encoding.UTF8.GetBytes($"access-storage-download-{Guid.NewGuid():N}")
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath $"images/access-download-{Guid.NewGuid():N}.txt")
+                    (BranchServerTestHelpers.sha256Hex payload)
+                    (BranchServerTestHelpers.blake3Hex payload)
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
             let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload fileVersion
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"AccessStorageDownload{Guid.NewGuid():N}"
@@ -1718,6 +1729,9 @@ type EndpointAuthorizationTests() =
 
             let reachableDownloadParameters = createDownloadParameters repositoryId
             reachableDownloadParameters.ReferenceId <- savedBranch.LatestSave.ReferenceId
+            reachableDownloadParameters.RelativePath <- fileVersion.RelativePath
+            reachableDownloadParameters.Sha256Hash <- fileVersion.Sha256Hash
+            reachableDownloadParameters.Blake3Hash <- fileVersion.Blake3Hash
 
             let! allowedDownload = readerClient.PostAsync("/storage/getDownloadUri", createJsonContent reachableDownloadParameters)
 

@@ -228,6 +228,7 @@ module BranchServerTestHelpers =
             parameters.BranchName <- branchName
             parameters.ParentBranchId <- $"{parentBranch.BranchId}"
             parameters.ParentBranchName <- $"{parentBranch.BranchName}"
+            parameters.ReferenceId <- Guid.NewGuid()
             parameters.Visibility <- visibility
             parameters.Ownership <- ownership
             parameters.CorrelationId <- generateCorrelationId ()
