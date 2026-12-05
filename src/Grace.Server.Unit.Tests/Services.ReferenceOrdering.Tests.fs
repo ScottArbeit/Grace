@@ -645,6 +645,67 @@ type ServicesReferenceSelectionTests() =
             )
         }
 
+    /// Verifies rows the top read returned are never lost when the boundary read returns different rows, for example after a
+    /// physical deletion between the two reads; the limit still fills from what was read, as a single read would have.
+    [<Test>]
+    member _.BoundedSelectionKeepsTopRowsTheBoundaryReadNoLongerReturns() =
+        task {
+            let reads = List<string>()
+            let newestSave = reference 1 nextSecond
+            let boundarySave = reference 2 second
+            let createdBetweenReads = reference 3 (at 500_000_000L)
+            let logicallyDeleted = { boundarySave with DeletedAt = Some(at 900_000_000L) }
+
+            let select (boundaryRows: ReferenceDto array) =
+                selectNewestReferencesAsync
+                    2
+                    (fun _ -> true)
+                    (pageSource reads "top" [ [| newestSave; boundarySave |] ])
+                    (fun _ -> pageSource reads "boundary" [ boundaryRows ])
+
+            // The boundary Save was physically deleted after the top read, so the boundary read finds nothing.
+            let! physicallyDeleted = select Array.empty
+            // The boundary read returns a different, newer Reference from the same second instead.
+            let! replaced = select [| createdBetweenReads |]
+            // The boundary read returns the same Reference in a later state.
+            let! updated = select [| logicallyDeleted |]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        ids physicallyDeleted,
+                        Is.EqualTo(
+                            [|
+                                boundarySave.ReferenceId
+                                newestSave.ReferenceId
+                            |]
+                        )
+                    )
+
+                    Assert.That(
+                        ids replaced,
+                        Is.EqualTo(
+                            [|
+                                createdBetweenReads.ReferenceId
+                                newestSave.ReferenceId
+                            |]
+                        )
+                    )
+
+                    Assert.That(
+                        ids updated,
+                        Is.EqualTo(
+                            [|
+                                boundarySave.ReferenceId
+                                newestSave.ReferenceId
+                            |]
+                        )
+                    )
+
+                    Assert.That(updated[0].DeletedAt, Is.EqualTo(logicallyDeleted.DeletedAt)))
+            )
+        }
+
     /// Verifies exact recorded-time ties break the same way whatever order the pages return them in, and callers get oldest first.
     [<Test>]
     member _.BoundedSelectionBreaksTiesDeterministicallyAndReturnsOldestFirst() =

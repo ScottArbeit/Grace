@@ -2570,7 +2570,8 @@ module Services =
     /// different seconds, but not always within one second: NodaTime trims trailing fractional zeros, so a value whose text is
     /// a prefix of a later value's sorts after it. The top rows therefore hold every matching Reference from seconds newer than
     /// the oldest second they reach (the boundary second), but may hold the wrong ones from the boundary second itself. When the
-    /// top read is full, the boundary source reads every matching Reference in that second, across all its pages.
+    /// top read is full, the boundary source reads every matching Reference in that second, across all its pages, and the newest
+    /// maxCount are chosen from the top rows and boundary rows together.
     let internal selectNewestReferencesAsync
         (maxCount: int)
         (keep: ReferenceDto -> bool)
@@ -2589,12 +2590,11 @@ module Services =
                         let boundarySecond = top |> Array.map recordedSecond |> Array.min
                         let! boundary = readAllReferencePagesAsync (boundarySource (recordedSecondPrefix boundarySecond))
 
-                        // Boundary rows come first so a Reference read by both keeps its later-read state.
+                        // The boundary read only adds rows: every top row stays a candidate, so a row the boundary read no
+                        // longer returns (for example, physically deleted in between) still fills the limit as it would have
+                        // in a single read. Boundary rows come first so a Reference read by both keeps its later-read state.
                         return
-                            Seq.append
-                                boundary
-                                (top
-                                 |> Seq.filter (fun referenceDto -> recordedSecond referenceDto > boundarySecond))
+                            Seq.append boundary top
                             |> Seq.distinctBy (fun referenceDto -> referenceDto.ReferenceId)
                             |> sortNewestFirst
                             |> Array.truncate maxCount
