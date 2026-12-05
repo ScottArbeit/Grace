@@ -12,13 +12,14 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
-# A pull request or a branch other than main keeps one Validate run, and a newer push replaces it. Each run on main gets
-# a group of its own, so a newer push never cancels hosted testing or its Azure teardown. On main, each push waits five
-# minutes on its own, a tip check drops pushes that a newer one has superseded, and the main-hosted job group below
-# decides what waits for the hosted slot. A workflow-level group that cancels would override that job-level group.
+# A pull request keeps one Validate run, and a newer push to it replaces it. Every other run (a push, the nightly run,
+# or a manual run on any branch) gets a group of its own, so nothing cancels hosted testing or its Azure teardown. On
+# main, each push waits five minutes on its own, a tip check drops pushes that a newer one has superseded, and the
+# main-hosted job group decides what waits for the hosted slot. A workflow-level group that cancels would override
+# that job-level group.
 concurrency:
-  group: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && format('validate-main-run-{0}', github.run_id) || format('validate-{0}', github.event.pull_request.number || github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
+  group: ${{ github.event_name == 'pull_request' && format('validate-{0}', github.event.pull_request.number) || format('validate-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -71,11 +72,16 @@ jobs:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
   full:
-    # Pull requests and runs on other branches. On main, fast and hosted below split this job's work and reuse the
-    # steps marked with an anchor (&).
+    # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
+    # the steps marked with an anchor (&). A manual run on another branch runs hosted tests, so it waits its turn in the
+    # main-hosted slot like main's candidates do; a pull request gets a group of its own and starts at once.
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}', github.run_id) || 'main-hosted' }}
+      cancel-in-progress: false
+      queue: max
     env:
       GraceBuildKind: ci
       GraceBuildNumber: ${{ github.run_number }}
@@ -249,6 +255,9 @@ jobs:
   # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main queues for hosted
   # validation. A run that is already stale stops here instead of taking a place in the queue. This check and the
   # queueing are not atomic, so a run that goes stale while it waits is caught by the second check inside hosted.
+  # Nightly and manual runs on main skip the push wait and queue like a push, so one commit can get Full twice: if a
+  # nightly or manual run picks up a commit that a push already queued or validated, and that commit is still the tip
+  # when its turn comes, Full runs on it again.
   hosted-candidate:
     needs: [fast, windows-cli, quiet-period]
     if: >-
@@ -318,10 +327,10 @@ jobs:
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
 
-  # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed, fails
-  # when the hosted job failed, and is skipped when no hosted validation ran (stale, cancelled because the queue was
-  # full, or timed out). A failure may come from any commit merged since the last green hosted run, because a burst of
-  # merges is validated only at its tip; bisect across that burst.
+  # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed,
+  # fails when the hosted job failed, and is skipped when no hosted validation ran (stale, cancelled because the queue
+  # was full, or timed out). A failure may come from any commit merged since the last green hosted run, because a burst
+  # of merges is validated only at its tip; bisect across that burst.
   hosted-validated:
     name: Hosted validation report
     needs: hosted
