@@ -154,8 +154,8 @@ module Library =
     /// Returns one required service from the active HTTP request scope.
     let private service<'T when 'T: not struct> (context: HttpContext) = context.RequestServices.GetRequiredService<'T>()
 
-    /// Returns the one repository-scoped Library actor.
-    let private libraryActor (repositoryId: RepositoryId) = ApplicationContext.grainFactory.GetGrain<IRepositoryLibraryActor>(repositoryId)
+    /// Returns the one repository-scoped Library actor with correlation context.
+    let private libraryActor (repositoryId: RepositoryId) (correlationId: string) = RepositoryLibrary.CreateActorProxy repositoryId correlationId
 
     /// Wraps a successful Library value in Grace's public envelope.
     let private ok context value =
@@ -264,10 +264,11 @@ module Library =
         fun _ context ->
             task {
                 let ids = Services.getGraceIds context
+                let correlationId = Services.getCorrelationId context
 
                 let! catalog =
-                    (libraryActor ids.RepositoryId)
-                        .GetCatalog(Services.getCorrelationId context)
+                    (libraryActor ids.RepositoryId correlationId)
+                        .GetCatalog(correlationId)
 
                 return! ok context catalog
             }
@@ -277,10 +278,11 @@ module Library =
         fun _ context ->
             task {
                 let ids = Services.getGraceIds context
+                let correlationId = Services.getCorrelationId context
 
                 let! catalog =
-                    (libraryActor ids.RepositoryId)
-                        .GetCatalog(Services.getCorrelationId context)
+                    (libraryActor ids.RepositoryId correlationId)
+                        .GetCatalog(correlationId)
 
                 return!
                     ok
@@ -325,7 +327,8 @@ module Library =
 
                 let requestHash = catalogRequestHash ids.RepositoryId add expectedVersion path operationId
 
-                match! (libraryActor ids.RepositoryId).ChangeCatalog
+                match! (libraryActor ids.RepositoryId correlationId)
+                           .ChangeCatalog
                            add
                            expectedVersion
                            path
@@ -392,7 +395,11 @@ module Library =
                                     }
                         }
 
-                    let! upload = (libraryActor ids.RepositoryId).PrepareContent start correlationId
+                    let! upload =
+                        (libraryActor ids.RepositoryId correlationId)
+                            .PrepareContent
+                            start
+                            correlationId
 
                     let persistedExpiresAt =
                         upload.LibraryPreparation
@@ -424,8 +431,14 @@ module Library =
                 | Error message -> return! error StatusCodes.Status400BadRequest context message
                 | Ok () ->
                     let command = toChangeCommand ids.RepositoryId parameters
+                    let correlationId = Services.getCorrelationId context
 
-                    match! (libraryActor ids.RepositoryId).Submit command (principalId context) (writeAuthorization context) (Services.getCorrelationId context)
+                    match! (libraryActor ids.RepositoryId correlationId)
+                               .Submit
+                               command
+                               (principalId context)
+                               (writeAuthorization context)
+                               correlationId
                         with
                     | Ok receipt -> return! ok context receipt
                     | Error reason -> return! refusal context reason
@@ -451,7 +464,13 @@ module Library =
                 if not (pageSizeIsValid parameters.PageSize) then
                     return! error StatusCodes.Status400BadRequest context "PageSize must be between 1 and 2000."
                 else
-                    let! page = (libraryActor ids.RepositoryId).StartBootstrap parameters.PageSize (Services.getCorrelationId context)
+                    let correlationId = Services.getCorrelationId context
+
+                    let! page =
+                        (libraryActor ids.RepositoryId correlationId)
+                            .StartBootstrap
+                            parameters.PageSize
+                            correlationId
 
                     return! ok context page
             }
@@ -466,11 +485,14 @@ module Library =
                 if not (pageSizeIsValid parameters.PageSize) then
                     return! error StatusCodes.Status400BadRequest context "PageSize must be between 1 and 2000."
                 else
-                    match! (libraryActor ids.RepositoryId).ContinueBootstrap
+                    let correlationId = Services.getCorrelationId context
+
+                    match! (libraryActor ids.RepositoryId correlationId)
+                               .ContinueBootstrap
                                parameters.BootstrapId
                                parameters.PageToken
                                parameters.PageSize
-                               (Services.getCorrelationId context)
+                               correlationId
                         with
                     | Some page -> return! ok context page
                     | None -> return! error StatusCodes.Status410Gone context "The bootstrap page token is invalid or expired."
@@ -486,7 +508,14 @@ module Library =
                 if not (pageSizeIsValid parameters.PageSize) then
                     return! error StatusCodes.Status400BadRequest context "PageSize must be between 1 and 2000."
                 else
-                    match! (libraryActor ids.RepositoryId).GetChanges parameters.AfterCursor parameters.PageSize (Services.getCorrelationId context) with
+                    let correlationId = Services.getCorrelationId context
+
+                    match! (libraryActor ids.RepositoryId correlationId)
+                               .GetChanges
+                               parameters.AfterCursor
+                               parameters.PageSize
+                               correlationId
+                        with
                     | Ok page -> return! ok context page
                     | Error message -> return! error StatusCodes.Status400BadRequest context message
             }
@@ -498,7 +527,7 @@ module Library =
                 let ids = Services.getGraceIds context
                 let correlationId = Services.getCorrelationId context
                 let! parameters = context.BindJsonAsync<PrepareLibraryContentReadParameters>()
-                let actor = libraryActor ids.RepositoryId
+                let actor = libraryActor ids.RepositoryId correlationId
 
                 match! actor.GetAcceptedChange parameters.ContentRevision correlationId with
                 | Some change when
@@ -536,8 +565,8 @@ module Library =
                 match Grace.Actors.LibraryTokens.tryContentRead (service<byte array> context) (now.ToUnixTimeSeconds()) token with
                 | None -> return! Services.result404NotFound context
                 | Some (repositoryId, itemId, contentVersionId, contentRevision) ->
-                    let actor = libraryActor repositoryId
                     let correlationId = Services.getCorrelationId context
+                    let actor = libraryActor repositoryId correlationId
                     let! accepted = actor.GetAcceptedChange contentRevision correlationId
                     let! contentLocation = actor.GetContentLocation contentVersionId correlationId
 

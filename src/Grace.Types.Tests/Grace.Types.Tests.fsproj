@@ -37,6 +37,7 @@
     <Compile Include="WorkItem.Types.Tests.fs" />
     <Compile Include="Usage.Types.Tests.fs" />
     <Compile Include="OpenApiDiffStructure.Types.Tests.fs" />
+    <Compile Include="RepositoryContract.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -44,6 +45,7 @@
     <PackageReference Include="FsUnit" Version="8.0.0" />
     <PackageReference Include="FsCheck" Version="3.6.0" />
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
+    <PackageReference Include="Markdig" Version="1.6.0" PrivateAssets="all" />
     <PackageReference Include="Microsoft.Extensions.Configuration" Version="11.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
     <PackageReference Include="NUnit" Version="5.0.0" />

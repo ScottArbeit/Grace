@@ -720,11 +720,8 @@ module LibraryLocalStateTests =
 
             Assert.That((readItems db state.RepositoryId).Length, Is.Zero)
 
-            Assert.That(
-                (readOperations db state.RepositoryId).[0]
-                    .Terminal,
-                Is.False
-            )
+            let operationsBefore = readOperations db state.RepositoryId
+            Assert.That(operationsBefore[0].Terminal, Is.False)
 
             complete db state pending
 
@@ -735,18 +732,11 @@ module LibraryLocalStateTests =
                 Is.EqualTo("opaque-after")
             )
 
-            Assert.That(
-                (readItems db state.RepositoryId).[0]
-                    .ContentRevision
-                    .Value,
-                Is.EqualTo("opaque-after")
-            )
+            let itemsAfter = readItems db state.RepositoryId
+            Assert.That(itemsAfter[0].ContentRevision.Value, Is.EqualTo("opaque-after"))
 
-            Assert.That(
-                (readOperations db state.RepositoryId).[0]
-                    .Terminal,
-                Is.True
-            )
+            let operationsAfter = readOperations db state.RepositoryId
+            Assert.That(operationsAfter[0].Terminal, Is.True)
 
             throws<InvalidOperationException> (fun () -> complete db state pending)
             |> ignore
@@ -2627,6 +2617,111 @@ module LibraryLocalStateTests =
                 )
             )
         }
+
+    /// #1151: a rename or move of a file finds this copy's accepted save of it by its item, even where a folder rename has
+    /// moved the save away from the path it was captured at. The save still has to hold exactly the source bytes, be
+    /// accepted with those bytes, and be unfinished. On main, a save captured at `Drafts/notes.txt` wasn't found once the
+    /// file sat at `Archive/notes.txt`, and sync stopped on every run.
+    [<Test>]
+    let ``a moved file's accepted save is found by its item wherever it was captured`` () =
+        let _, template = prepared ()
+        let accepted = template.Accepted.Value
+        let saved = Text.Encoding.UTF8.GetBytes("saved on B")
+        let reference = objectReference saved
+        let actual = Some(LibraryOperation.fingerprint reference.Content)
+
+        let original = { accepted.Item with Namespace = Some { accepted.Item.Namespace.Value with Name = "notes.txt" } }
+
+        let savedItem =
+            { original with
+                Content =
+                    Some
+                        { original.Content.Value with
+                            ContentVersionId = Guid.NewGuid()
+                            Blake3Hash = reference.Content.Blake3Hash
+                            Sha256Hash = reference.Content.Sha256Hash
+                            Size = reference.Content.Size
+                        }
+            }
+
+        /// This copy's save of `original`, captured at `Drafts/notes.txt`, in the given progress.
+        let save progress =
+            {
+                OperationId = template.OperationId
+                CreatedAtTicks = 1L
+                Work =
+                    OperationWork.SavedFile(
+                        { SourcePath = "Library/Drafts/notes.txt"; Object = reference; Base = SavedBase.MaterializedItem original },
+                        progress
+                    )
+            }
+
+        let checkpoint =
+            {
+                ExpectedCursor = "opaque-before"
+                ExpectedAncestry = [| original |]
+                ExpectedTarget = TargetObservation.Absent
+                SourcePath = "Library/Drafts/notes.txt"
+                TargetPath = "Library/Drafts/notes.txt"
+                Echo = EchoState.Clear
+            }
+
+        let acceptedWith item application =
+            SavedFileProgress.Accepted(
+                "exact-submitted-request",
+                { RequestHash = "hash"; Change = { accepted with ChangeKind = ChangeKind.UpdateContent; Item = item } },
+                application
+            )
+
+        let acceptedSave = save (acceptedWith savedItem (ApplicationProgress.Prepared checkpoint))
+        Assert.That(acceptedSave.SourcePath, Is.EqualTo("Library/Drafts/notes.txt"))
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf original.ItemId actual acceptedSave, Is.True, "the accepted save, found by its item")
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf (Guid.NewGuid()) actual acceptedSave, Is.False, "another item")
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf
+                        original.ItemId
+                        (Some(LibraryOperation.fingerprint (objectReference sampleBytes).Content))
+                        acceptedSave,
+                    Is.False,
+                    "other bytes at the source"
+                )
+
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save SavedFileProgress.Captured), Is.False, "not yet submitted")
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save (SavedFileProgress.Uploaded "exact-submitted-request")),
+                    Is.False,
+                    "not yet accepted"
+                )
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save (acceptedWith original (ApplicationProgress.Prepared checkpoint))),
+                    Is.False,
+                    "accepted with other bytes"
+                )
+
+                Assert.That(
+                    LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save (acceptedWith savedItem (ApplicationProgress.Completed checkpoint))),
+                    Is.False,
+                    "already applied"
+                )
+
+                let otherOperation =
+                    SavedFileProgress.Accepted(
+                        "exact-submitted-request",
+                        {
+                            RequestHash = "hash"
+                            Change = { accepted with OperationId = Guid.NewGuid(); ChangeKind = ChangeKind.UpdateContent; Item = savedItem }
+                        },
+                        ApplicationProgress.Prepared checkpoint
+                    )
+
+                Assert.That(LibrarySynchronization.isAcceptedSaveOf original.ItemId actual (save otherOperation), Is.False, "accepted as another operation"))
+        )
 
     /// #1133: a working copy opened through a junction at its root is refused before any rename, as publication refuses
     /// it, so composing names never renames through it.

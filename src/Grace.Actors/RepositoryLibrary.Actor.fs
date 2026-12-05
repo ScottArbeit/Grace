@@ -21,6 +21,25 @@ open System.Threading.Tasks
 
 module LibraryValidation = Grace.Shared.Validation.Library
 
+/// Chooses the content location a Library content change records for its validated upload.
+module LibraryUploadContent =
+
+    /// #1177: a content version names one file's bytes. Stored content with the same BLAKE3 hash, SHA-256 hash and size
+    /// is those bytes, so the change reuses it whatever block layout either upload used, and only the stored manifest is
+    /// ever activated. The upload's own blocks stay as any finalized upload that no accepted change uses. Stored content
+    /// that differs in any of the three is different bytes under the same content version, and the upload is refused.
+    /// With nothing stored, the upload's own manifest is recorded.
+    let location (stored: LibraryContentLocationDocument option) (content: LibraryContentVersionDto) authorizedScope (manifest: FileManifest) =
+        match stored with
+        | Some existing when
+            existing.Content.Blake3Hash = content.Blake3Hash
+            && existing.Content.Sha256Hash = content.Sha256Hash
+            && existing.Content.Size = content.Size
+            ->
+            existing
+        | Some _ -> invalidOp "A Library content identity already refers to different immutable bytes."
+        | None -> { SchemaVersion = 1; Content = content; AuthorizedScope = authorizedScope; Manifest = manifest }
+
 /// Owns one repository's Library catalog, ordered change admission, and bounded derived records.
 type RepositoryLibraryActor
     (
@@ -264,18 +283,12 @@ type RepositoryLibraryActor
                         CreatedAt = now
                     }
 
-                match! readContent repositoryId proposedContent.ContentVersionId with
-                | Some (existing, _) when
-                    existing.Content.Blake3Hash = proposedContent.Blake3Hash
-                    && existing.Content.Sha256Hash = proposedContent.Sha256Hash
-                    && existing.Content.Size = proposedContent.Size
-                    && existing.Manifest = manifest
-                    ->
-                    return Ok existing
-                | Some _ -> return invalidOp "A Library content identity already refers to different immutable bytes."
-                | None ->
-                    let location = { SchemaVersion = 1; Content = proposedContent; AuthorizedScope = upload.AuthorizedScope; Manifest = manifest }
+                let! stored = readContent repositoryId proposedContent.ContentVersionId
+                let location = LibraryUploadContent.location (stored |> Option.map fst) proposedContent upload.AuthorizedScope manifest
 
+                match stored with
+                | Some _ -> return Ok location
+                | None ->
                     let! created =
                         LibraryRecords.createExact
                             services

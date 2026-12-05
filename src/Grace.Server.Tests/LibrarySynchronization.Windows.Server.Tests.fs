@@ -2696,6 +2696,138 @@ module LibrarySynchronizationWindowsServerTests =
                 )
         }
 
+    /// #1151: A and B have `Drafts/notes.txt`. Before B pulls, `Drafts` is renamed to `Archive` and then the file is
+    /// renamed to `plan.txt` ("rename") or moved to `Other` ("move"), over HTTP as A or a tool would. B saves its edit
+    /// at `Drafts/notes.txt`, and B's run submits it, then pulls the folder rename, which moves the saved file to
+    /// `Archive/notes.txt`, and the file's rename or move. B finds its accepted save by its item there, so its runs
+    /// exit 0, and both copies end with B's bytes at the file's new path. On main, B stopped on every run with "Moved
+    /// Library source has no exact accepted saved content," because the save was looked up at the path it was captured at.
+    [<TestCase("rename"); TestCase("move")>]
+    let ``an accepted edit moved by a folder rename still follows a later rename or move of its file`` (scenario: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let moved = scenario = "move"
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync ("moved-save-later-" + scenario)
+            use proxy = createdProxy
+
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts"))
+            |> ignore
+
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Other"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(copyA, "Library", "Drafts", "notes.txt"), "X")
+            File.WriteAllText(Path.Combine(copyA, "Library", "Other", "keep.txt"), "keeps Other on disk")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+
+            let named name =
+                items
+                |> Array.find (fun item -> item.Namespace.Value.Name = name)
+
+            let notes, drafts, other = named "notes.txt", named "Drafts", named "Other"
+
+            /// Submits one namespace change over HTTP, as another copy or a tool would.
+            let submitAsync (item: LibraryItemDto) (configure: Parameters.Library.SubmitLibraryChangeParameters -> unit) =
+                task {
+                    let request = Parameters.Library.SubmitLibraryChangeParameters()
+                    request.OwnerId <- ownerId
+                    request.OrganizationId <- organizationId
+                    request.RepositoryId <- repositoryId.ToString("D")
+                    request.OperationId <- Guid.NewGuid()
+                    request.ItemKind <- item.ItemKind
+                    request.ItemId <- Nullable item.ItemId
+                    request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
+                    request.CorrelationId <- generateCorrelationId ()
+                    configure request
+                    use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent request)
+                    let! receipt = requireReturnValueAsync<LibraryOperationReceiptDto> response
+                    Assert.That(receipt.Change.IsSome, Is.True, serialize receipt)
+                }
+
+            do!
+                submitAsync drafts (fun request ->
+                    request.ChangeKind <- ChangeKind.Rename
+                    request.DestinationName <- "Archive")
+
+            do!
+                submitAsync notes (fun request ->
+                    if moved then
+                        request.ChangeKind <- ChangeKind.Move
+                        request.DestinationParent <- Some { Kind = "item"; LibraryPath = None; ItemId = Some other.ItemId }
+                    else
+                        request.ChangeKind <- ChangeKind.Rename
+                        request.DestinationName <- "plan.txt")
+
+            File.WriteAllText(Path.Combine(copyB, "Library", "Drafts", "notes.txt"), "saved on B")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+
+            let folder, name = if moved then "Other", "notes.txt" else "Archive", "plan.txt"
+
+            let localOnB =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun operation -> operation.Direction = "local")
+
+            // B captured its one save once, as an accepted edit of the file, not a conflict copy.
+            Assert.That(localOnB.Length, Is.EqualTo(1))
+            Assert.That(localOnB[0].Accepted.Value.Item.ItemId, Is.EqualTo(notes.ItemId))
+            Assert.That(localOnB[0].Accepted.Value.Conflict.IsNone, Is.True)
+
+            for copy in [ copyA; copyB ] do
+                let current =
+                    Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+                    |> Array.find (fun item -> item.ItemId = notes.ItemId)
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(current.Tombstone.IsNone, Is.True, copy)
+                        Assert.That(current.Namespace.Value.Name, Is.EqualTo(name), copy)
+                        Assert.That(File.ReadAllText(Path.Combine(copy, "Library", folder, name)), Is.EqualTo("saved on B"), copy)
+                        Assert.That(Directory.Exists(Path.Combine(copy, "Library", "Drafts")), Is.False, copy)
+
+                        Assert.That(
+                            Directory.GetFiles(Path.Combine(copy, "Library", "Archive")),
+                            Is.EqualTo(
+                                if moved then
+                                    Array.empty<string>
+                                else
+                                    [|
+                                        Path.Combine(copy, "Library", "Archive", "plan.txt")
+                                    |]
+                            ),
+                            copy
+                        )
+
+                        Assert.That(
+                            Directory
+                                .GetFiles(
+                                    Path.Combine(copy, "Library"),
+                                    "*",
+                                    SearchOption.AllDirectories
+                                )
+                                .Length,
+                            Is.EqualTo(2),
+                            copy
+                        )
+
+                        Assert.That(
+                            Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
+                            |> Array.filter (fun operation -> not operation.Terminal),
+                            Is.Empty,
+                            copy
+                        ))
+                )
+
+            for copy in [ copyA; copyB ] do
+                let! status = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "status")
+                Assert.That(status, Does.Contain("\"State\": \"current\""), copy)
+        }
+
     /// Proves an empty page and a later interruption between two item completions don't skip accepted changes, because
     /// every pull restarts from the applied cursor.
     [<Test>]
@@ -2932,7 +3064,8 @@ module LibrarySynchronizationWindowsServerTests =
                 (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
                     .Value
 
-            let original = (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId).[0]
+            let originalItems = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+            let original = originalItems[0]
             File.WriteAllText(pathA, "remote accepted source")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             proxy.AfterNextContentRead(fun () -> File.WriteAllText(pathB, "save after remote preparation"))

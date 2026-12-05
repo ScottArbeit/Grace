@@ -36,7 +36,7 @@ public partial class Program
     private const string AspireResourceModeAzure = "Azure";
     private const string GraceEventTopicResourceName = "grace-event-topic";
     private const string GraceEventSubscriptionResourceName = "grace-event-subscription";
-    private const string OperationsSqlConnectionStringSettingName = "grace__operations__sql__connectionstring";
+    private const string OperationsSqlConnectionStringSettingName = EnvironmentVariables.OperationsSqlConnectionString;
     internal const string DebugAzureBootstrapModeEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_MODE";
     internal const string DebugAzureBootstrapUserIdEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_USER_ID";
     internal const string DebugAzureBootstrapModeSuppress = "Suppress";
@@ -237,15 +237,15 @@ public partial class Program
                 isRunMode &&
                 resourceMode.Equals(AspireResourceModeAzure, StringComparison.OrdinalIgnoreCase);
             var isTestRun =
-                Environment.GetEnvironmentVariable("GRACE_TESTING") is string testValue
+                Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTesting) is string testValue
                 && (testValue.Equals("1", StringComparison.OrdinalIgnoreCase)
                     || testValue.Equals("true", StringComparison.OrdinalIgnoreCase));
             var runSuffix = isTestRun
-                ? (Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") ?? Guid.NewGuid().ToString("N"))
+                ? (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) ?? Guid.NewGuid().ToString("N"))
                 : null;
             // Only the hosted test harness supplies GRACE_TEST_RUN_ID, and only its runs get disposable per-run folders.
             // DebugLocal also sets GRACE_TESTING, and it must keep reusing the same Azurite data and log folder.
-            var testRunId = isTestRun && Environment.GetEnvironmentVariable("GRACE_TEST_RUN_ID") is { Length: > 0 } suppliedRunId
+            var testRunId = isTestRun && Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) is { Length: > 0 } suppliedRunId
                 ? suppliedRunId
                 : null;
             static bool IsTruthy(string? value) =>
@@ -253,7 +253,7 @@ public partial class Program
                 && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
                     || value.Equals("true", StringComparison.OrdinalIgnoreCase)
                     || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
-            var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable("GRACE_TEST_FIXED_PORTS"));
+            var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestFixedPorts));
             const string pubSubSystem = "AzureServiceBus";
 
             // A test run lets Aspire pick each emulator's host port, so runs from other worktrees, and DebugLocal, can

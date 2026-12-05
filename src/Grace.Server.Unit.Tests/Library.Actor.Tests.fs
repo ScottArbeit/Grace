@@ -1334,6 +1334,100 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1177: stored content with the upload's BLAKE3 hash, SHA-256 hash and size is the same bytes, so the change reuses
+    /// it, stored manifest and all, even when the upload split those bytes into different blocks.
+    [<Test>]
+    member _.StoredBytesAreReusedWhateverBlockLayoutTheUploadUsed() =
+        let uploaded = preparedManifest ()
+        let half = uploaded.Size / 2L
+
+        let storedLayout =
+            FileManifest.Create(
+                ManifestAddress String.Empty,
+                uploaded.ChunkingSuiteId,
+                uploaded.FileContentHash,
+                uploaded.Size,
+                uploaded.StoragePoolId,
+                [
+                    ContentBlock.Create(ContentBlockAddress(String.replicate 64 "1"), 0L, half)
+                    ContentBlock.Create(ContentBlockAddress(String.replicate 64 "2"), half, uploaded.Size - half)
+                ]
+            )
+
+        let storedManifest = { storedLayout with ManifestAddress = ContentAddress.computeManifestAddressForManifest storedLayout }
+
+        let content =
+            {
+                ContentVersionId = LibraryDecision.contentVersionId uploaded.FileContentHash
+                Blake3Hash = uploaded.FileContentHash
+                Sha256Hash = String.replicate 64 "a"
+                Size = uploaded.Size
+                CreatedAt = timestamp
+            }
+
+        let stored = { SchemaVersion = 1; Content = content; AuthorizedScope = RelativePath "Library/first-upload"; Manifest = storedManifest }
+        let later = { content with CreatedAt = timestamp + Duration.FromMinutes(5L) }
+
+        let reused =
+            try
+                Ok(LibraryUploadContent.location (Some stored) later (RelativePath "Library/second-upload") uploaded)
+            with
+            | :? InvalidOperationException as ex -> Error ex.Message
+
+        Assert.That(storedManifest.ManifestAddress, Is.Not.EqualTo(uploaded.ManifestAddress), "The two layouts must differ.")
+
+        match reused with
+        | Ok location -> Assert.That(location, Is.EqualTo(stored))
+        | Error message -> Assert.Fail($"The same bytes in another block layout were refused: {message}")
+
+    /// #1177: stored content under the upload's content version that differs in BLAKE3 hash, SHA-256 hash or size is
+    /// different bytes, and the upload is still refused, whichever block layout it used.
+    [<TestCase("blake3"); TestCase("sha256"); TestCase("size")>]
+    member _.StoredContentWithOtherHashOrSizeStillRefusesTheUpload(difference: string) =
+        let uploaded = preparedManifest ()
+
+        let content =
+            {
+                ContentVersionId = LibraryDecision.contentVersionId uploaded.FileContentHash
+                Blake3Hash = uploaded.FileContentHash
+                Sha256Hash = String.replicate 64 "a"
+                Size = uploaded.Size
+                CreatedAt = timestamp
+            }
+
+        let storedContent =
+            match difference with
+            | "blake3" -> { content with Blake3Hash = FileContentHash(String.replicate 64 "b") }
+            | "sha256" -> { content with Sha256Hash = String.replicate 64 "b" }
+            | _ -> { content with Size = content.Size + 1L }
+
+        let stored = { SchemaVersion = 1; Content = storedContent; AuthorizedScope = RelativePath "Library/first-upload"; Manifest = uploaded }
+
+        let refused =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                LibraryUploadContent.location (Some stored) content (RelativePath "Library/second-upload") uploaded
+                |> ignore)
+
+        Assert.That(refused.Message, Is.EqualTo("A Library content identity already refers to different immutable bytes."))
+
+    /// An upload whose content version names nothing stored yet records its own manifest under the upload's scope.
+    [<Test>]
+    member _.FirstUploadOfBytesRecordsItsOwnManifest() =
+        let uploaded = preparedManifest ()
+
+        let content =
+            {
+                ContentVersionId = LibraryDecision.contentVersionId uploaded.FileContentHash
+                Blake3Hash = uploaded.FileContentHash
+                Sha256Hash = String.replicate 64 "a"
+                Size = uploaded.Size
+                CreatedAt = timestamp
+            }
+
+        let location = LibraryUploadContent.location None content (RelativePath "Library/first-upload") uploaded
+
+        Assert.That(location, Is.EqualTo({ SchemaVersion = 1; Content = content; AuthorizedScope = RelativePath "Library/first-upload"; Manifest = uploaded }))
+
     /// Only the exact completed workflow can suppress a repeated tracked-manifest activation.
     [<Test>]
     member _.CompletedTrackedWorkflowMatchesExactOperationAndCounterRevision() =

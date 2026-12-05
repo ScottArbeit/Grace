@@ -28,7 +28,7 @@ module Access =
             | Some _ -> handler next context
             | None -> RequestErrors.UNAUTHORIZED "Grace" "Access" "Authentication required." next context
 
-    let private includeReason = Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+    let private includeReason = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
 
     /// Why an access route refused before doing its work: a permission decision, or a check that could not run.
     type private Refusal =
