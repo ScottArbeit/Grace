@@ -737,6 +737,11 @@ module Interfaces =
         /// Returns a record with the current state of the repository.
         abstract member Get: correlationId: CorrelationId -> Task<RepositoryDto>
 
+        /// Returns the current state of the repository when its first event created it with this name, ignoring case,
+        /// the test a cold by-name lookup applies; otherwise RepositoryDto.Default. A request by name reads this instead
+        /// of Get, so a cached name for an erased repository can't answer for a new one that reuses its ID (#1155).
+        abstract member GetIfCreatedAs: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
+
         /// Returns the object storage provider for this repository.
         abstract member GetObjectStorageProvider: correlationId: CorrelationId -> Task<ObjectStorageProvider>
 

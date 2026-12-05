@@ -92,6 +92,7 @@
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
     <Compile Include="ServerContract.Unit.Tests.fs" />
+    <Compile Include="RepositoryGet.Server.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
