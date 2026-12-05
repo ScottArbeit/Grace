@@ -374,7 +374,7 @@ module WebhookRule =
                 | Ok rule ->
                     return!
                         context
-                        |> Services.result200Ok (WebhookStore.upsertRule rule)
+                        |> Services.result200Ok (GraceReturnValue.Create (WebhookStore.upsertRule rule) (Services.getCorrelationId context))
             }
 
     /// Handles the Grace Server list request.
@@ -386,7 +386,9 @@ module WebhookRule =
 
                 return!
                     context
-                    |> Services.result200Ok (WebhookStore.listRules scope parameters.IncludeDeleted)
+                    |> Services.result200Ok (
+                        GraceReturnValue.Create (WebhookStore.listRules scope parameters.IncludeDeleted) (Services.getCorrelationId context)
+                    )
             }
 
     /// Handles the Grace Server show request.
@@ -398,7 +400,10 @@ module WebhookRule =
                 match tryParseGuid parameters.WebhookRuleId
                       |> Option.bind WebhookStore.tryGetRule
                     with
-                | Some rule -> return! context |> Services.result200Ok rule
+                | Some rule ->
+                    return!
+                        context
+                        |> Services.result200Ok (GraceReturnValue.Create rule (Services.getCorrelationId context))
                 | None -> return! Services.result404NotFound context
             }
 
@@ -428,7 +433,11 @@ module WebhookRule =
                         | Ok rule ->
                             return!
                                 context
-                                |> Services.result200Ok (WebhookStore.upsertRule { rule with UpdatedAt = Some(getCurrentInstant ()) })
+                                |> Services.result200Ok (
+                                    GraceReturnValue.Create
+                                        (WebhookStore.upsertRule { rule with UpdatedAt = Some(getCurrentInstant ()) })
+                                        (Services.getCorrelationId context)
+                                )
             }
 
     /// Handles the Grace Server set status request.
@@ -444,7 +453,11 @@ module WebhookRule =
                 | Some rule ->
                     return!
                         context
-                        |> Services.result200Ok (WebhookStore.upsertRule { rule with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
+                        |> Services.result200Ok (
+                            GraceReturnValue.Create
+                                (WebhookStore.upsertRule { rule with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
+                                (Services.getCorrelationId context)
+                        )
             }
 
     /// Handles the Grace Server enable request.
@@ -484,7 +497,7 @@ module WebhookRule =
 
                     return!
                         context
-                        |> Services.result200Ok (WebhookStore.addDelivery delivery)
+                        |> Services.result200Ok (GraceReturnValue.Create (WebhookStore.addDelivery delivery) (Services.getCorrelationId context))
             }
 
 /// Contains Grace Server webhook delivery behavior and supporting helpers.
@@ -533,7 +546,9 @@ module WebhookDelivery =
 
                 return!
                     context
-                    |> Services.result200Ok (WebhookStore.listDeliveries scope webhookRuleId parameters.IncludeTerminal)
+                    |> Services.result200Ok (
+                        GraceReturnValue.Create (WebhookStore.listDeliveries scope webhookRuleId parameters.IncludeTerminal) (Services.getCorrelationId context)
+                    )
             }
 
     /// Handles the Grace Server show request.
@@ -545,6 +560,9 @@ module WebhookDelivery =
                 match tryParseGuid parameters.WebhookDeliveryId
                       |> Option.bind WebhookStore.tryGetDelivery
                     with
-                | Some delivery -> return! context |> Services.result200Ok delivery
+                | Some delivery ->
+                    return!
+                        context
+                        |> Services.result200Ok (GraceReturnValue.Create delivery (Services.getCorrelationId context))
                 | None -> return! Services.result404NotFound context
             }

@@ -113,7 +113,8 @@ module private EventingIntegrationHelpers =
             let! response = Client.PostAsync(route, createJsonContent parameters)
             let! (body: string) = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            return deserialize<'T> body
+            let envelope = deserialize<GraceReturnValue<'T>> body
+            return envelope.ReturnValue
         }
 
     /// Builds a deterministic enabled rule for integration setup fixture for the server integration eventing Integration assertions.
