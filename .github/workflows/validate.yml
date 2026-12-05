@@ -13,10 +13,10 @@ on:
   workflow_dispatch:
 
 # A pull request keeps one Validate run, and a newer push to it replaces it. Every other run (a push, the nightly run,
-# or a manual run on any branch) gets a group of its own, so nothing cancels hosted testing or its Azure teardown. On
-# main, each push waits five minutes on its own, a tip check drops pushes that a newer one has superseded, and the
-# main-hosted job group decides what waits for the hosted slot. A workflow-level group that cancels would override
-# that job-level group.
+# or a manual run on any branch) gets a group of its own, so a newer run can't cancel hosted testing or its Azure
+# teardown, though a job's timeout or a maintainer still can. On main, each push waits five minutes on its own, a tip
+# check drops pushes that a newer one has superseded, and the main-hosted job group decides what waits for the hosted
+# slot. A workflow-level group that cancels would override that job-level group.
 #
 # A manual run uses the workflow file from the branch picked in "Use workflow from", so start hosted runs by hand only
 # on main or on a branch that already contains this file. An older branch runs its own older workflow, which doesn't
@@ -287,8 +287,9 @@ jobs:
         run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
 
   # Main only: the Full profile against one exact commit at a time. A newer candidate waits for the running one to
-  # finish its tests and Azure teardown, which is never cancelled. With queue: max, GitHub keeps up to 100 jobs waiting
-  # in main-hosted (candidates and manual runs on other branches together), and no later arrival replaces one; they
+  # finish its tests and Azure teardown. With cancel-in-progress: false, a newer arrival can't cancel a running or
+  # waiting job, though its timeout or a maintainer still can. With queue: max, GitHub keeps up to 100 jobs waiting in
+  # main-hosted (candidates and manual runs on other branches together), and no later arrival replaces one; they
   # generally start in the order they began waiting, though GitHub doesn't guarantee it, and an arrival beyond 100 is
   # cancelled. Once this job holds the slot it checks the tip again, just before the step that creates Azure resources,
   # and skips that step if main has moved on; the job then succeeds with a summary saying no hosted validation ran, and
