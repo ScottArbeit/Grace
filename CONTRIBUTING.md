@@ -191,8 +191,8 @@ To check what a run used:
 - Event, ref, and attempt: `gh run view <run-id> --json event,headBranch,headSha,attempt`. An `attempt` above 1 is a
   re-run of the original event.
 - Workflow definition: the run page's **Workflow file** view shows the YAML that run used.
-- Tested commit: the **Hosted validation report** job's pass line names the commit hosted tests ran on, which matches
-  `headSha`.
+- Tested commit: for a successful hosted run on `main`, the **Hosted validation report** job's pass line names the
+  commit hosted tests ran on, which matches `headSha`.
 
 ## Pull requests
 
