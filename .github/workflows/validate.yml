@@ -78,8 +78,10 @@ jobs:
 
   full:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
-    # the steps marked with an anchor (&). A manual run on another branch runs hosted tests, so it waits its turn in the
-    # main-hosted slot like main's candidates do; a pull request gets a group of its own and starts at once.
+    # the steps marked with an anchor (&). A manual run on another branch runs hosted tests, so its full job joins the
+    # main-hosted group and waits there behind any job running or waiting in it. A pull request's full job gets a group
+    # of its own, so it never waits on main-hosted; it still waits for a runner like any job, and a newer push to the
+    # same pull request still cancels its run through the workflow-level group.
     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -245,10 +247,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-  # Main pushes only: a burst of merges hosts only its last commit. Each push waits here for five minutes, creating no
-  # Azure resources, and hosted-candidate then drops it if a newer push has landed. The waits share no cancelling
-  # group: GitHub cancels by the order jobs reach a group, not push order, so a late older wait could cancel the newest
-  # one. Nightly and manual runs skip it.
+  # Main pushes only: each push waits here for five minutes, creating no Azure resources, so a push followed by another
+  # within that time is found superseded at its tip check and skips hosted tests. This doesn't make a burst of merges
+  # host exactly one commit: a push can clear its wait and both tip checks before the next merge lands and then run in
+  # full, and a burst can end with no hosted run if its last commit fails a gate or arrives when the queue is full. The
+  # waits share no cancelling group: GitHub cancels by the order jobs reach a group, not push order, so a late older
+  # wait could cancel the newest one. Nightly and manual runs skip it.
   quiet-period:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -286,15 +290,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
 
-  # Main only: the Full profile against one exact commit at a time. A newer candidate waits for the running one to
-  # finish its tests and Azure teardown. With cancel-in-progress: false, a newer arrival can't cancel a running or
-  # waiting job, though its timeout or a maintainer still can. With queue: max, GitHub keeps up to 100 jobs waiting in
-  # main-hosted (candidates and manual runs on other branches together), and no later arrival replaces one; they
-  # generally start in the order they began waiting, though GitHub doesn't guarantee it, and an arrival beyond 100 is
-  # cancelled. Once this job holds the slot it checks the tip again, just before the step that creates Azure resources,
-  # and skips that step if main has moved on; the job then succeeds with a summary saying no hosted validation ran, and
-  # the report job below is skipped. Only that report's pass line, which names the commit, shows hosted tests ran. A
-  # push after that check doesn't stop this run, which still reports only its own commit.
+  # Main only: the Full profile against one exact commit at a time. A job that reaches main-hosted while another holds
+  # it waits for that one to finish its tests and Azure teardown, unless 100 are already waiting (below). With
+  # cancel-in-progress: false, a newer arrival can't cancel a running or waiting job, though its timeout or a maintainer
+  # still can. With queue: max, GitHub keeps up to 100 jobs waiting in main-hosted (candidates and manual runs on other
+  # branches together), and no later arrival replaces one; they generally start in the order they began waiting, though
+  # GitHub doesn't guarantee it, and an arrival beyond 100 is cancelled. Once this job holds the slot and has built, it
+  # checks the tip again, just before the step that creates Azure resources, and skips that step if main has moved on;
+  # the job then succeeds with a summary saying no hosted validation ran, and the report job below is skipped. Only that
+  # report's pass line, which names the commit, shows hosted tests ran. A push after that check doesn't stop this run,
+  # which still reports only its own commit.
   hosted:
     name: Hosted slot
     needs: hosted-candidate
@@ -333,10 +338,12 @@ jobs:
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
 
-  # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed,
-  # fails when the hosted job failed, and is skipped when no hosted validation ran (stale, cancelled because the queue
-  # was full, or timed out). A failure may come from any commit merged since the last green hosted run, because a burst
-  # of merges is validated only at its tip; bisect across that burst.
+  # Main only: the verdict for this commit. It succeeds only when hosted tests ran on this exact commit and passed. It
+  # fails when the Hosted slot failed, which can happen before the tests start (a build failure, for example). It is
+  # skipped when the slot was skipped (a failed gate, or stale at the first tip check), when the slot succeeded without
+  # running tests (stale at the second tip check), and when the slot was cancelled (a full queue, or by hand). Hosted
+  # runs cover only commits that were still the tip at both checks, so a failure may come from any commit merged since
+  # the last green hosted run; bisect across those commits.
   hosted-validated:
     name: Hosted validation report
     needs: hosted

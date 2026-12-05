@@ -13,7 +13,8 @@ after it holds the slot, just before the step that creates Azure resources, and 
 on. Either way the step summary says which commit superseded the candidate and that no hosted validation ran.
 
 The ref read and Azure provisioning are not atomic. A push that lands after the check doesn't stop the run: it still
-tests and reports only its own commit, and the newer commit waits for the slot.
+tests and reports only its own commit. The newer commit gets its own hosted run only if it passes its own gates and tip
+checks and isn't cancelled on arrival because 100 jobs are already waiting for the slot.
 
 .EXAMPLE
 ./scripts/main-hosted-candidate.ps1 -CandidateSha $env:GITHUB_SHA
