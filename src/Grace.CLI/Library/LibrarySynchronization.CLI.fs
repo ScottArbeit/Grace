@@ -1441,6 +1441,24 @@ module internal LibrarySynchronization =
                     )
         }
 
+    /// Whether a pending operation is this item's accepted local save holding exactly the bytes at a moved file's
+    /// source. The save is matched by its item, not by the path it was captured at: a folder rename moves the saved file,
+    /// so a later rename or move of that file finds it under another path (#1151).
+    let internal isAcceptedSaveOf (itemId: Guid) (actual: string option) (pending: PendingOperation) =
+        pending.Direction = "local"
+        && not pending.Terminal
+        && pending.Uploaded
+        && pending.RequestJson.IsSome
+        && (pending.MaterializedBase
+            |> Option.exists (fun item -> item.ItemId = itemId))
+        && (pending.SourceObject
+            |> Option.exists (fun reference -> actual = Some(LibraryOperation.fingerprint reference.Content)))
+        && (pending.Accepted
+            |> Option.exists (fun accepted ->
+                accepted.OperationId = pending.OperationId
+                && (accepted.Item.Content
+                    |> Option.map contentFingerprint) = actual))
+
     /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
     let internal applyChangeWithCancellation
         afterPublication
@@ -1696,7 +1714,8 @@ module internal LibrarySynchronization =
 
                 revalidate ()
 
-                /// Allows rename source removal only when changed positive bytes already have an exact accepted saved operation.
+                /// Allows rename source removal only when changed positive bytes already have an exact accepted saved operation
+                /// of this item, wherever a folder rename has moved it since capture.
                 /// A file rename may remove changed source bytes only against their exact already-accepted pending content;
                 /// an empty source is excluded input and is always preserved. Returns the source content it accepted, which
                 /// is the only content the removal may then delete.
@@ -1721,22 +1740,11 @@ module internal LibrarySynchronization =
                             let saved =
                                 readOperations configuration.GraceStatusFile configuration.RepositoryId
                                 |> Array.tryFind (fun pending ->
-                                    pending.Direction = "local"
-                                    && not pending.Terminal
-                                    && pending.Uploaded
-                                    && pending.RequestJson.IsSome
-                                    && pathsEqual pending.SourcePath priorPath
-                                    && (pending.MaterializedBase
-                                        |> Option.exists (fun item -> item.ItemId = change.Item.ItemId))
+                                    isAcceptedSaveOf change.Item.ItemId actual pending
                                     && (pending.SourceObject
                                         |> Option.exists (fun reference ->
                                             use verified = LibraryFilesystem.openObject configuration reference
-                                            actual = Some(LibraryOperation.fingerprint reference.Content)))
-                                    && (pending.Accepted
-                                        |> Option.exists (fun accepted ->
-                                            accepted.OperationId = pending.OperationId
-                                            && (accepted.Item.Content
-                                                |> Option.map contentFingerprint) = actual)))
+                                            true)))
 
                             match saved with
                             | None -> invalidOp "Moved Library source has no exact accepted saved content."
