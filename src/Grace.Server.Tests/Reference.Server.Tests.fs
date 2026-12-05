@@ -5,8 +5,11 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Common
+open Microsoft.Azure.Cosmos
+open NodaTime
 open NUnit.Framework
 open System
+open System.Collections.Generic
 open System.Net
 open System.Net.Http
 open System.Threading.Tasks
@@ -224,5 +227,137 @@ type ReferenceServer() =
                     Assert.That(newestThreeSaves, Is.EqualTo([| save2; save3; save4 |]), "getSaves MaxCount 3")
                     Assert.That(newestCheckpoint, Is.EqualTo([| checkpoint |]), "getCheckpoints MaxCount 1")
                     Assert.That(newestSiblingReference, Is.EqualTo([| siblingSave |]), "sibling getReferences MaxCount 1"))
+            )
+        }
+
+    /// Verifies bounded lists pick the newest References within one second, where stored timestamp text is out of order.
+    ///
+    /// Real-clock creation rarely lands on these values, so this test seeds Reference grain documents with controlled
+    /// Metadata.Timestamp values straight into the hosted Cosmos container, serialized with Grace's JsonSerializerOptions
+    /// (the same seam the size-diagnosis tests use). It checks Cosmos's ordinal string ordering and STARTSWITH(…, false)
+    /// through the real /branch/getReferences and /branch/getSaves routes. It does not measure request units or latency.
+    [<Test>]
+    member _.BoundedReferenceListsPickTheNewestReferencesWithinOneSecond() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
+
+            // The branch's first Get (inside createBranchAsync) has already rebuilt its latest-Reference projection, and
+            // nothing below changes the branch, so the routes under test read only the seeded documents' query results.
+            use cosmos = AspireTestHost.createCosmosClient HostState.Value
+            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
+
+            // Seeded seconds are an hour ahead, so they are newer than any Reference the branch already has.
+            let now = SystemClock.Instance.GetCurrentInstant()
+            let boundarySecond = Instant.FromUnixTimeSeconds(now.ToUnixTimeSeconds() + 3600L)
+            let at (nanoseconds: int64) = boundarySecond.PlusNanoseconds(nanoseconds)
+            let partitionKey = $"{Guid.Parse repositoryId}"
+
+            /// Writes one Reference grain document holding a Created event recorded at the given time.
+            let seed (referenceType: ReferenceType) (timestamp: Instant) =
+                task {
+                    let referenceId = Guid.NewGuid()
+
+                    let created: Reference.ReferenceEvent =
+                        {
+                            Event =
+                                Reference.ReferenceEventType.Created(
+                                    referenceId,
+                                    Guid.Parse ownerId,
+                                    Guid.Parse organizationId,
+                                    Guid.Parse repositoryId,
+                                    branch.BranchId,
+                                    branch.BasedOn.DirectoryId,
+                                    branch.BasedOn.Sha256Hash,
+                                    branch.BasedOn.Blake3Hash,
+                                    referenceType,
+                                    "Issue 1237 seeded boundary Reference",
+                                    Seq.empty
+                                )
+                            Metadata =
+                                {
+                                    Timestamp = timestamp
+                                    CorrelationId = generateCorrelationId ()
+                                    Principal = "reference-ordering-seed"
+                                    ClientType = None
+                                    Properties = Dictionary<string, string>()
+                                }
+                        }
+
+                    let document =
+                        {| id = $"{referenceId}"; PartitionKey = partitionKey; GrainType = Grace.Actors.Constants.StateName.Reference; State = [| created |] |}
+
+                    let! _ = container.CreateItemAsync(document, PartitionKey(partitionKey))
+                    return referenceId
+                }
+
+            // Stored text, newest first by time: 06.3Z, 05.9Z, 05.1234561Z, 05.123456Z, 05.12Z, 05.1Z, 05Z, 04.5Z.
+            // Ordinal text order instead puts the whole second and the shorter fractions first: 06.3Z, 05Z, 05.9Z,
+            // 05.1Z, 05.12Z, 05.123456Z, 05.1234561Z, 04.5Z.
+            let! newerSecond = seed ReferenceType.Save (boundarySecond.Plus(Duration.FromMilliseconds(1300L)))
+            let! wholeSecond = seed ReferenceType.Save boundarySecond
+            let! oneDigit = seed ReferenceType.Save (at 100_000_000L)
+            let! twoDigits = seed ReferenceType.Save (at 120_000_000L)
+            let! sixDigits = seed ReferenceType.Save (at 123_456_000L)
+            let! sevenDigits = seed ReferenceType.Save (at 123_456_100L)
+            let! checkpoint = seed ReferenceType.Checkpoint (at 900_000_000L)
+            let! olderSecond = seed ReferenceType.Save (boundarySecond.Minus(Duration.FromMilliseconds(500L)))
+
+            let seeded =
+                [|
+                    newerSecond
+                    wholeSecond
+                    oneDigit
+                    twoDigits
+                    sixDigits
+                    sevenDigits
+                    checkpoint
+                    olderSecond
+                |]
+
+            let! _ = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId seeded
+
+            let list route maxCount = ReferenceServerTestHelpers.listReferenceIdsAsync route repositoryId branch.BranchId maxCount
+
+            let! references1 = list "/branch/getReferences" 1
+            let! references2 = list "/branch/getReferences" 2
+            let! references3 = list "/branch/getReferences" 3
+            let! saves1 = list "/branch/getSaves" 1
+            let! saves2 = list "/branch/getSaves" 2
+            let! saves3 = list "/branch/getSaves" 3
+
+            Assert.Multiple(
+                Action (fun () ->
+                    // Each route returns the newest References by recorded time, oldest first.
+                    Assert.That(references1, Is.EqualTo([| newerSecond |]), "getReferences MaxCount 1")
+                    Assert.That(references2, Is.EqualTo([| checkpoint; newerSecond |]), "getReferences MaxCount 2")
+
+                    Assert.That(
+                        references3,
+                        Is.EqualTo(
+                            [|
+                                sevenDigits
+                                checkpoint
+                                newerSecond
+                            |]
+                        ),
+                        "getReferences MaxCount 3"
+                    )
+
+                    Assert.That(saves1, Is.EqualTo([| newerSecond |]), "getSaves MaxCount 1")
+                    Assert.That(saves2, Is.EqualTo([| sevenDigits; newerSecond |]), "getSaves MaxCount 2")
+
+                    Assert.That(
+                        saves3,
+                        Is.EqualTo(
+                            [|
+                                sixDigits
+                                sevenDigits
+                                newerSecond
+                            |]
+                        ),
+                        "getSaves MaxCount 3"
+                    ))
             )
         }
