@@ -2443,6 +2443,94 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1144 review: a taken restore operation refuses the edit before any other refusal is recorded. Here the outer
+    /// folder's name is held by a file, so it would come back at its conflict-copy name, which pushes the 1,021-byte path
+    /// over the limit, and the deepest folder's restore operation is taken. The edit is refused with
+    /// operationIdentityMismatch, with no write and no upload read, so it isn't left replaying a pathTooLong receipt once
+    /// the file moves away. On dd42e028, the path check ran first and wrote that permanent receipt.
+    member private this.RestoreOperationTakenOverALongPath() =
+        task {
+            let storage, folderIds, fileId, occupantId = this.DeletedTree(5, "file")
+            let outerName = String.replicate 60 "a"
+            let deeperName = String.replicate 235 "b"
+
+            let names =
+                [|
+                    outerName
+                    deeperName
+                    deeperName
+                    deeperName
+                    deeperName
+                |]
+
+            // Gives each deleted folder its long last name, with its vacated slot.
+            for index in 0 .. folderIds.Length - 1 do
+                let item = this.ItemIn storage folderIds[index]
+                let tombstone = item.Tombstone.Value
+                let last = { tombstone.LastNamespace with Name = names[index] }
+                seedItem storage { item with Tombstone = Some { tombstone with LastNamespace = last } }
+                seedSlot storage { Parent = last.Parent; Name = last.Name; OccupantItemId = None }
+
+            // The file another copy made now holds the outer folder's name.
+            let occupant = this.ItemIn storage occupantId
+            seedOccupant storage { occupant with Namespace = Some { occupant.Namespace.Value with Name = outerName } }
+            seedSlot storage { Parent = this.SharedRoot; Name = "F1"; OccupantItemId = None }
+
+            let edit = this.EditOf fileId
+            let operationId = LibraryDecision.operationId edit
+            let original = "Shared/" + String.concat "/" names + "/notes.txt"
+
+            let conflicted =
+                "Shared/"
+                + Validation.Library.conflictName outerName operationId 0
+                + "/"
+                + String.concat "/" names[1..]
+                + "/notes.txt"
+
+            Assert.That(LibraryDecision.pathTooLong original, Is.False)
+            Assert.That(LibraryDecision.pathTooLong conflicted, Is.True)
+
+            let deepest = this.ItemIn storage folderIds[4]
+
+            let deepestRestore = LibraryDecision.restoreFolderOperationId repositoryId operationId deepest.ItemId deepest.Tombstone.Value.DeleteCursor
+
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+
+            let! taken =
+                actor.Submit
+                    (LibraryChangeCommand.CreateDirectory(deepestRestore, "unrelated", this.SharedRoot, "unrelated"))
+                    "user:test"
+                    authorization
+                    "corr-taken"
+
+            Assert.That((receiptOf taken).Outcome, Is.EqualTo OutcomeKind.Accepted)
+            let before = storage.WriteCount
+            let reads = ref 0
+            LibraryTestGrainFactory.BeforeUploadRead <- fun _ -> reads.Value <- reads.Value + 1
+            let! result = actor.Submit edit "user:test" authorization "corr-refused"
+            LibraryTestGrainFactory.BeforeUploadRead <- ignore
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        result,
+                        Is.EqualTo(Error RejectionReason.OperationIdentityMismatch: Result<LibraryOperationReceiptDto, string>),
+                        (match result with
+                         | Ok receipt -> $"Got {receipt.Outcome} {receipt.ReasonCode}."
+                         | Error reason -> $"Got error {reason}.")
+                    )
+
+                    Assert.That(storage.WriteCount, Is.EqualTo before, "The refusal wrote nothing.")
+                    Assert.That(reads.Value, Is.Zero, "The refusal read no upload.")
+                    Assert.That(this.HasReceipt storage operationId, Is.False, "The edit has no receipt to replay.")
+
+                    for folderId in folderIds do
+                        Assert.That((this.ItemIn storage folderId).Tombstone.IsSome, Is.True)
+
+                    Assert.That((this.ItemIn storage fileId).Tombstone.IsSome, Is.True))
+            )
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -2454,6 +2542,7 @@ type LibraryActorTests() =
         | "deleted-again" -> this.DeletedAgain() :> Task
         | "deadline-passes" -> this.DeadlinePassesDuringTheRestore() :> Task
         | "restore-operation-taken" -> this.RestoreOperationTaken() :> Task
+        | "restore-operation-taken-long-path" -> this.RestoreOperationTakenOverALongPath() :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
@@ -2502,3 +2591,7 @@ type LibraryActorTests() =
     /// #1144 review: a taken restore operation for any folder on the way refuses the edit before any write.
     [<Test>]
     member _.ATakenRestoreOperationForAnyFolderRefusesTheEditBeforeAnyWrite() = folderRestoreInChild "restore-operation-taken"
+
+    /// #1144 review: a taken restore operation refuses the edit before a path refusal could write a receipt.
+    [<Test>]
+    member _.ATakenRestoreOperationRefusesTheEditBeforeAPathRefusal() = folderRestoreInChild "restore-operation-taken-long-path"

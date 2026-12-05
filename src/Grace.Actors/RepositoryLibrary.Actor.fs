@@ -1345,8 +1345,9 @@ type RepositoryLibraryActor
                                                      |> List.length)
                                                     + (if nameRecorded then 0 else 1)
 
-                                                // Every folder's restore operation is checked, not only the next one's, so a
-                                                // taken one refuses the edit before anything is written.
+                                                // Every folder's restore operation is checked, not only the next one's, and
+                                                // before any other refusal, so a taken one refuses the edit before anything
+                                                // is written, a rejection receipt included.
                                                 let restoreOperationIds =
                                                     folders
                                                     |> List.map (fun folder ->
@@ -1359,6 +1360,7 @@ type RepositoryLibraryActor
                                                 let! restoreTaken = anyReceipt repositoryId restoreOperationIds
 
                                                 match placement with
+                                                | _ when restoreTaken -> return Error RejectionReason.OperationIdentityMismatch
                                                 | Some reason ->
                                                     let! receipt = reject repositoryId operationId requestHash reason control.Catalog
                                                     return Ok receipt
@@ -1370,9 +1372,6 @@ type RepositoryLibraryActor
                                                         (addedSlots > 0)
                                                     ->
                                                     return Error "The Library current-slot capacity has been reached."
-                                                | None when restoreTaken ->
-                                                    // Refused before the upload is read or any folder comes back.
-                                                    return Error RejectionReason.OperationIdentityMismatch
                                                 | None ->
                                                     // Within the call that admitted the upload, it stays admitted: the
                                                     // content location it wrote keeps the bytes readable, and upload
