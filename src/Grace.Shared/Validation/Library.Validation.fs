@@ -109,54 +109,41 @@ module Library =
     /// Applies case-insensitive portable equality to two normalized paths.
     let pathsEqual left right = String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
 
-    /// Returns true for the characters that can be equal to another character under a case-insensitive ordinal
-    /// comparison. Every BMP character is a candidate, because .NET asks the host's ICU about BMP characters, and that
-    /// ICU can know letters this runtime's own Unicode data calls unassigned. A character outside the BMP is a candidate
-    /// only when this runtime's data assigns it, because .NET compares those with its own casing data, never ICU's.
-    let private mayHaveCasePartner (scalar: int) =
-        scalar <= 0xFFFF
-        || match Rune.GetUnicodeCategory(Rune scalar) with
-           | UnicodeCategory.OtherNotAssigned
-           | UnicodeCategory.PrivateUse -> false
-           | _ -> true
+    /// The uppercase mappings of Grace's Library name identity rule, read once per process from the pinned table.
+    let private nameIdentityMappings =
+        lazy
+            (let mappings = Dictionary<int, int>(LibraryNameIdentityTable.MappingCount)
 
-    /// Maps each character that a comparison calls equal to some other character onto the lowest code point in that
-    /// group. Grace passes OrdinalIgnoreCase. .NET doesn't expose the casing data OrdinalIgnoreCase uses, so the groups
-    /// come from asking the comparison itself. ToUpperInvariant can't stand in for it: the two disagree on ſ (U+017F),
-    /// and on letters one casing source knows and the other doesn't.
-    let caseGroupRepresentatives (equality: IEqualityComparer<string>) =
-        let firstInGroup = Dictionary<string, int>(equality)
-        let representatives = Dictionary<int, int>()
+             for pair in LibraryNameIdentityTable.Mappings.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) do
+                 let separator = pair.IndexOf(':')
 
-        for scalar in 0..0x10FFFF do
-            if Rune.IsValid scalar && mayHaveCasePartner scalar then
-                let text = Rune(scalar).ToString()
+                 mappings.Add(
+                     Int32.Parse(pair.AsSpan(0, separator), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                     Int32.Parse(pair.AsSpan(separator + 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
+                 )
 
-                match firstInGroup.TryGetValue text with
-                | true, first ->
-                    representatives[first] <- first
-                    representatives[scalar] <- first
-                | false, _ -> firstInGroup[text] <- scalar
+             if mappings.Count
+                <> LibraryNameIdentityTable.MappingCount then
+                 invalidOp "The Library name identity table is incomplete."
 
-        representatives :> IReadOnlyDictionary<int, int>
+             mappings)
 
-    /// The OrdinalIgnoreCase groups pathEqualityKey uses, built once per process on first use.
-    let private ordinalIgnoreCaseGroups = lazy (caseGroupRepresentatives StringComparer.OrdinalIgnoreCase)
-
-    /// Returns the text two normalized paths share exactly when pathsEqual calls them equal, so a key built from it
-    /// matches the comparison it stands for. OrdinalIgnoreCase compares one character at a time, so mapping each
-    /// character to its group's representative is enough.
-    let pathEqualityKey (path: string) =
-        let representatives = ordinalIgnoreCaseGroups.Value
+    /// Returns the identity of one normalized Library name or root path under Grace's name identity rule: each code
+    /// point replaced by its uppercase from the pinned table, or kept when the table has none. Two names are the same
+    /// Library name exactly when their identities are ordinally equal. The rule never consults the host's ICU, culture,
+    /// or comparers, so every server agrees on it. Code points the table doesn't know, including ones newer than its
+    /// Unicode version, stand for themselves.
+    let nameIdentity (name: string) =
+        let mappings = nameIdentityMappings.Value
         let builder = Grace.Shared.Utilities.stringBuilderPool.Get()
 
         try
-            use mutable enumerator = path.EnumerateRunes().GetEnumerator()
+            use mutable enumerator = name.EnumerateRunes().GetEnumerator()
 
             while enumerator.MoveNext() do
                 let rune =
-                    match representatives.TryGetValue enumerator.Current.Value with
-                    | true, representative -> Rune representative
+                    match mappings.TryGetValue enumerator.Current.Value with
+                    | true, upper -> Rune upper
                     | false, _ -> enumerator.Current
 
                 if rune.IsBmp then
@@ -167,6 +154,9 @@ module Library =
             builder.ToString()
         finally
             Grace.Shared.Utilities.stringBuilderPool.Return(builder)
+
+    /// Returns true when two normalized Library names or root paths are the same name under Grace's name identity rule.
+    let sameNameIdentity left right = String.Equals(nameIdentity left, nameIdentity right, StringComparison.Ordinal)
 
     /// Returns true when either root owns the other root's exact path or descendants.
     let librariesOverlap left right =

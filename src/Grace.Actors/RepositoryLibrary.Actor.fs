@@ -121,7 +121,7 @@ type RepositoryLibraryActor
                 with
             | Some (record, etag) when
                 LibraryDecision.parentsEqual record.Slot.Parent parent
-                && Grace.Shared.Validation.Library.pathsEqual record.Slot.Name (LibraryDecision.normalizeName name)
+                && LibraryDecision.sameName record.Slot.Name (LibraryDecision.normalizeName name)
                 ->
                 return Some(record, etag)
             | Some _ -> return invalidOp "A Library slot hash collision was detected."
@@ -400,7 +400,7 @@ type RepositoryLibraryActor
                 item.Namespace.IsNone
                 || not (
                     LibraryDecision.parentsEqual prior.Parent item.Namespace.Value.Parent
-                    && String.Equals(prior.Name, item.Namespace.Value.Name, StringComparison.OrdinalIgnoreCase)
+                    && LibraryDecision.sameName prior.Name item.Namespace.Value.Name
                 )
                 ->
                 do! writeSlot repositoryId record.Cursor { Parent = prior.Parent; Name = prior.Name; OccupantItemId = None }
@@ -411,7 +411,7 @@ type RepositoryLibraryActor
                 record.PriorNamespace.IsNone
                 || not (
                     LibraryDecision.parentsEqual record.PriorNamespace.Value.Parent ns.Parent
-                    && String.Equals(record.PriorNamespace.Value.Name, ns.Name, StringComparison.OrdinalIgnoreCase)
+                    && LibraryDecision.sameName record.PriorNamespace.Value.Name ns.Name
                 )
                 ->
                 do! writeSlot repositoryId record.Cursor { Parent = ns.Parent; Name = ns.Name; OccupantItemId = Some item.ItemId }

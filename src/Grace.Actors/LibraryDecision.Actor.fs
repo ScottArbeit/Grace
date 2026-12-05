@@ -79,30 +79,39 @@ module LibraryDecision =
         | Ok value -> value
         | Error message -> invalidArg (nameof name) message
 
-    /// Compares two parent identities using portable root-path equality.
+    /// Compares two slot parents under Grace's name identity rule: a root parent by its root path, a directory parent by
+    /// its item ID.
     let parentsEqual (left: LibraryParentDto) (right: LibraryParentDto) =
         left.Kind = right.Kind
         && left.ItemId = right.ItemId
         && match left.LibraryPath, right.LibraryPath with
-           | Some l, Some r -> Library.pathsEqual l r
+           | Some l, Some r -> Library.sameNameIdentity l r
            | None, None -> true
            | _ -> false
 
-    /// Returns the unambiguous length-delimited identity hashed for one parent/name slot. Names and roots are folded with
-    /// the same equivalence readSlot and parentsEqual compare with, so two names share a slot exactly when they are equal.
+    /// Returns true when two sibling names are the same Library name under Grace's name identity rule.
+    let sameName left right = Library.sameNameIdentity left right
+
+    /// Returns the unambiguous length-delimited identity hashed for one parent/name slot. It starts with the name
+    /// identity rule's version, so a key made under another version of the rule can never be read as this version's.
+    /// Root paths and names go through the same rule that parentsEqual and sameName compare with, so two names share a
+    /// slot exactly when they are the same Library name under the same parent.
     let slotIdentity (parent: LibraryParentDto) name =
-        let normalizedName = normalizeName name |> Library.pathEqualityKey
+        let nameIdentity = normalizeName name |> Library.nameIdentity
 
         let parentIdentity =
             match parent.Kind, parent.LibraryPath, parent.ItemId with
             | "root", Some root, None ->
                 "root:"
-                + Library.pathEqualityKey (root.Normalize(NormalizationForm.FormC))
+                + Library.nameIdentity (root.Normalize(NormalizationForm.FormC))
             | "item", None, Some itemId -> "item:" + itemId.ToString("D")
             | _ -> invalidArg (nameof parent) "A Library parent must identify one configured root or directory item."
 
         let encode (value: string) = $"{Encoding.UTF8.GetByteCount value}:{value}"
-        encode parentIdentity + encode normalizedName
+
+        encode $"name-rule:{LibraryNameIdentityTable.RuleVersion}"
+        + encode parentIdentity
+        + encode nameIdentity
 
     /// Hashes one full parent/name identity for its stable Cosmos record key.
     let slotKey parent name =

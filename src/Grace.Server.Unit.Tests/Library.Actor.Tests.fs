@@ -1041,35 +1041,106 @@ type LibraryActorTests() =
             )
         }
 
-    /// #1134: slot keys fold case the way OrdinalIgnoreCase does, for names and for root parents. ToUpperInvariant maps
-    /// ſ (U+017F) to S, but OrdinalIgnoreCase and NTFS keep them apart, so they get different keys. Photos and PHOTOS
-    /// are one name, so they share a key.
+    /// #1134: Grace's name identity rule keeps the original spelling's distinctions. Photos and PHOTOS are one name; S and
+    /// ſ (U+017F), and I and ı (U+0131), are two, for sibling names and for root parents. Pairs whose case mapping some
+    /// hosts' ICU doesn't know yet, such as U+019B and U+A7DC, are one name on every host, because the pinned
+    /// table decides them, not the host.
     [<Test>]
-    member _.SlotKeyFoldsCaseTheWayOrdinalIgnoreCaseDoes() =
-        let root path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
-        let media = root "Media"
+    member _.SlotKeyFollowsThePinnedNameIdentityRule() =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = rootParent "Media"
+        let key = LibraryDecision.slotKey
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(LibraryDecision.slotKey media "ſ", Is.Not.EqualTo(LibraryDecision.slotKey media "S"))
-                Assert.That(LibraryDecision.slotKey media "PHOTOS", Is.EqualTo(LibraryDecision.slotKey media "Photos"))
-                Assert.That(LibraryDecision.slotKey (root "ſ") "Photos", Is.Not.EqualTo(LibraryDecision.slotKey (root "S") "Photos"))
-                Assert.That(LibraryDecision.slotKey (root "MEDIA") "Photos", Is.EqualTo(LibraryDecision.slotKey media "Photos")))
+                Assert.That(key media "ſ", Is.Not.EqualTo(key media "S"))
+                Assert.That(key media "ı", Is.Not.EqualTo(key media "I"))
+                Assert.That(key media "PHOTOS", Is.EqualTo(key media "Photos"))
+                Assert.That(key (rootParent "ſ") "Photos", Is.Not.EqualTo(key (rootParent "S") "Photos"))
+                Assert.That(key (rootParent "MEDIA") "Photos", Is.EqualTo(key media "Photos"))
+                Assert.That(key media "\u019B", Is.EqualTo(key media "\uA7DC"))
+                Assert.That(key media "\uA7CF", Is.EqualTo(key media "\uA7CE"))
+                Assert.That(key media "\uA7D3", Is.EqualTo(key media "\uA7D2"))
+                Assert.That(key media "\uA7D5", Is.EqualTo(key media "\uA7D4"))
+                Assert.That(LibraryDecision.sameName "ſ" "S", Is.False)
+                Assert.That(LibraryDecision.sameName "Photos" "PHOTOS", Is.True)
+                Assert.That(LibraryDecision.sameName "\u019B" "\uA7DC", Is.True)
+                Assert.That(LibraryDecision.parentsEqual (rootParent "media") media, Is.True)
+                Assert.That(LibraryDecision.parentsEqual (rootParent "ſ") (rootParent "S"), Is.False))
+        )
+
+    /// #1134: the generated table records where it came from and holds exactly what the rule promises: every simple
+    /// uppercase mapping of Unicode 17.0.0's UnicodeData.txt except the two that take a non-ASCII letter to an ASCII one.
+    [<Test>]
+    member _.NameIdentityTableIsPinnedToItsSource() =
+        let pairs =
+            LibraryNameIdentityTable.Mappings.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+            |> Array.map (fun pair ->
+                let parts = pair.Split(':')
+                Convert.ToInt32(parts[0], 16), Convert.ToInt32(parts[1], 16))
+
+        let codePoints = pairs |> Array.map fst
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(LibraryNameIdentityTable.RuleVersion, Is.EqualTo(1))
+                Assert.That(LibraryNameIdentityTable.UnicodeVersion, Is.EqualTo("17.0.0"))
+                Assert.That(LibraryNameIdentityTable.SourceFile, Is.EqualTo("https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt"))
+                Assert.That(LibraryNameIdentityTable.SourceSha256, Is.EqualTo("2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c"))
+                Assert.That(pairs.Length, Is.EqualTo(LibraryNameIdentityTable.MappingCount))
+                Assert.That(pairs.Length, Is.EqualTo(1503))
+                Assert.That(codePoints, Is.Ordered.Ascending)
+                Assert.That(codePoints, Is.Unique)
+
+                Assert.That(
+                    pairs
+                    |> Array.filter (fun (codePoint, upper) -> codePoint > 0x7F && upper <= 0x7F),
+                    Is.Empty
+                )
+
+                Assert.That(
+                    pairs
+                    |> Array.filter (fun (codePoint, upper) -> codePoint = upper),
+                    Is.Empty
+                )
+
+                Assert.That(codePoints, Does.Not.Contain(0x017F))
+                Assert.That(codePoints, Does.Not.Contain(0x0131))
+                Assert.That(pairs, Does.Contain((0x0073, 0x0053)))
+                Assert.That(pairs, Does.Contain((0x019B, 0xA7DC)))
+                Assert.That(pairs, Does.Contain((0xA7CF, 0xA7CE)))
+                Assert.That(pairs, Does.Contain((0x10D70, 0x10D50))))
         )
 
     /// #1134: checks every Unicode scalar value that makes a valid one-character name, not a sample. Two such names share
-    /// a slot key exactly when OrdinalIgnoreCase calls them equal, so every character where ToUpperInvariant and
-    /// OrdinalIgnoreCase disagree is covered, in both directions: ToUpperInvariant folds ſ into S, and an operating
-    /// system ICU older than .NET's casing data leaves letters such as Garay's uncased that OrdinalIgnoreCase pairs.
-    /// Longer names are covered too, because OrdinalIgnoreCase compares one character at a time and the key is built one
-    /// character at a time.
+    /// a slot key exactly when the pinned table gives them the same identity. The rule maps one code point at a time, so
+    /// longer names follow. The test also lists every group of names that the host's OrdinalIgnoreCase, the comparison
+    /// slot keys used before, judges differently from the pinned rule. That list depends on the host's ICU; the keys
+    /// don't.
     [<Test>]
-    member _.EveryOneCharacterNameSharesAKeyExactlyWithTheNamesOrdinalIgnoreCaseCallsEqual() =
-        let media = { Kind = "root"; LibraryPath = Some "Media"; ItemId = None }
-        let keyByName = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        let nameByKey = Dictionary<string, string>(StringComparer.Ordinal)
+    member _.EveryOneCharacterNameSharesAKeyExactlyWithTheNamesThePinnedRuleCallsEqual() =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let pinnedUppercase = Dictionary<int, int>()
+
+        for pair in LibraryNameIdentityTable.Mappings.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) do
+            let parts = pair.Split(':')
+            pinnedUppercase.Add(Convert.ToInt32(parts[0], 16), Convert.ToInt32(parts[1], 16))
+
+        let pinnedIdentity (name: string) =
+            name.EnumerateRunes()
+            |> Seq.map (fun rune ->
+                match pinnedUppercase.TryGetValue rune.Value with
+                | true, upper -> Rune(upper).ToString()
+                | false, _ -> rune.ToString())
+            |> String.concat ""
+
+        let media = rootParent "Media"
+        let keyByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
+        let identityByKey = Dictionary<string, string>(StringComparer.Ordinal)
+        let firstByOrdinalIgnoreCase = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        let firstByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
         let mismatches = List<string>()
-        let disagreements = List<string>()
+        let oldRuleDisagreements = List<string>()
         let mutable checkedNames = 0
 
         // Normalization throws, rather than returning an error, for some code points such as noncharacters. Those can't
@@ -1080,106 +1151,81 @@ type LibraryActorTests() =
             with
             | :? ArgumentException as ex -> Error ex.Message
 
+        let codePoints (name: string) =
+            name.EnumerateRunes()
+            |> Seq.map (fun rune -> $"U+{rune.Value:X4}")
+            |> String.concat " "
+
         for scalar in 0..0x10FFFF do
             if Rune.IsValid scalar then
                 match tryNormalizeName (Rune(scalar).ToString()) with
                 | Ok name ->
                     checkedNames <- checkedNames + 1
+                    let identity = pinnedIdentity name
                     let key = LibraryDecision.slotKey media name
 
-                    match keyByName.TryGetValue name with
-                    | true, existing when existing <> key -> mismatches.Add($"U+{scalar:X4} has a different key from an OrdinalIgnoreCase-equal name.")
+                    match keyByIdentity.TryGetValue identity with
+                    | true, existing when existing <> key -> mismatches.Add($"U+{scalar:X4} has a different key from a name the table calls equal.")
                     | true, _ -> ()
-                    | false, _ -> keyByName[name] <- key
+                    | false, _ -> keyByIdentity[identity] <- key
 
-                    match nameByKey.TryGetValue key with
-                    | true, other when not (String.Equals(other, name, StringComparison.OrdinalIgnoreCase)) ->
-                        mismatches.Add($"U+{scalar:X4} shares a key with a name OrdinalIgnoreCase calls different.")
+                    match identityByKey.TryGetValue key with
+                    | true, other when other <> identity -> mismatches.Add($"U+{scalar:X4} shares a key with a name the table calls different.")
                     | true, _ -> ()
-                    | false, _ -> nameByKey[key] <- name
+                    | false, _ -> identityByKey[key] <- identity
 
-                    let upper = name.ToUpperInvariant()
+                    match firstByOrdinalIgnoreCase.TryGetValue name with
+                    | true, first when pinnedIdentity first <> identity ->
+                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to OrdinalIgnoreCase, different to the rule")
+                    | true, _ -> ()
+                    | false, _ -> firstByOrdinalIgnoreCase[name] <- name
 
-                    if
-                        upper <> name
-                        && not (String.Equals(upper, name, StringComparison.OrdinalIgnoreCase))
-                    then
-                        disagreements.Add name
+                    match firstByIdentity.TryGetValue identity with
+                    | true, first when not (String.Equals(first, name, StringComparison.OrdinalIgnoreCase)) ->
+                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to the rule, different to OrdinalIgnoreCase")
+                    | true, _ -> ()
+                    | false, _ -> firstByIdentity[identity] <- name
                 | Error _ -> ()
+
+        TestContext.Out.WriteLine($"{oldRuleDisagreements.Count} groups where this host's OrdinalIgnoreCase and the pinned rule disagree:")
+
+        for disagreement in oldRuleDisagreements do
+            TestContext.Out.WriteLine(disagreement)
 
         Assert.Multiple(
             Action (fun () ->
                 Assert.That(checkedNames, Is.GreaterThan(1000000))
-                Assert.That(disagreements, Does.Contain("ſ"), "The check must reach the characters where the two disagree.")
-                Assert.That(mismatches, Is.Empty, $"{mismatches.Count} characters disagree with OrdinalIgnoreCase."))
+                Assert.That(mismatches, Is.Empty, $"{mismatches.Count} characters don't follow the pinned rule."))
         )
 
-    /// #1134: the casing groups come from the comparison alone, never from this runtime's Unicode categories. .NET asks
-    /// the host's ICU about BMP characters, and Linux CI's ICU pairs U+A7CE/U+A7CF, U+A7D2/U+A7D3 and U+A7D4/U+A7D5,
-    /// which this runtime's data calls unassigned. This comparer stands in for that ICU, plus a noncharacter pair that
-    /// stays unassigned in every Unicode version.
-    [<Test>]
-    member _.CaseGroupsComeFromTheComparisonEvenForCharactersThisRuntimeCallsUnassigned() =
-        let extraPairs =
-            [
-                '꟎', '꟏'
-                '꟒', 'ꟓ'
-                '꟔', 'ꟕ'
-                '﷐', '﷑'
-            ]
-
-        let fold (text: string) =
-            extraPairs
-            |> List.fold (fun (folded: string) (first, second) -> folded.Replace(second, first)) text
-
-        let newerIcu =
-            { new IEqualityComparer<string> with
-                member _.Equals(left, right) = String.Equals(fold left, fold right, StringComparison.OrdinalIgnoreCase)
-                member _.GetHashCode text = StringComparer.OrdinalIgnoreCase.GetHashCode(fold text)
-            }
-
-        let representatives = Library.caseGroupRepresentatives newerIcu
-        let representativeOf (character: char) = representatives.GetValueOrDefault(int character, int character)
-
-        Assert.Multiple(
-            Action (fun () ->
-                for first, second in extraPairs do
-                    Assert.That(representativeOf second, Is.EqualTo(int first), $"U+{int second:X4} joins U+{int first:X4}.")
-                    Assert.That(representativeOf first, Is.EqualTo(int first), $"U+{int first:X4} leads its group.")
-
-                Assert.That(representativeOf 's', Is.EqualTo(int 'S'))
-                Assert.That(representativeOf 'ſ', Is.EqualTo(int 'ſ')))
-        )
-
-    /// #1134: slot keys are durable record addresses, so every process computes the same key for the same spelling. The
-    /// expected keys are pinned, which also catches a key built from a process-seeded hash. These names use only
-    /// characters whose case groups don't depend on the host's ICU.
+    /// #1134: slot keys are durable record addresses, so every process computes the same key for the same spelling, under
+    /// any culture or globalization mode. The expected keys are pinned, which also catches a key built from a
+    /// process-seeded hash or from the host's casing data. The names include pairs some hosts' ICU doesn't case yet.
     [<Test>]
     member _.SlotKeysAreTheSameInEveryProcess() =
-        let root path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
-        let media = root "Media"
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = rootParent "Media"
         let folder = { Kind = "item"; LibraryPath = None; ItemId = Some(Guid.Parse("0d4b3bd5-1f0e-4f4b-9a55-6c5d2c4f1e7a")) }
-
-        let photos = "1a255ed5c75c9bfa8913a84a463611fc22d8717b9a017f3f6ce58311be6e81e2"
-        let letterS = "a5a697a823b4779f86f4cb80d9cbc1c33481078ed8e543b73449791733cb036f"
-        let arger = "deef74810282529e9bf2d5a0c03cfae11fe4159cddbb9327463141c61c8aa516"
-        let garay = "41cc45e996dc65cb82db1234036ac9fbd1811945d7386d45ca5010f2fac8777a"
 
         let cases =
             [
-                "Media/Photos", media, "Photos", photos
-                "Media/PHOTOS", media, "PHOTOS", photos
-                "Media/photos", media, "photos", photos
-                "MEDIA/Photos", root "MEDIA", "Photos", photos
-                "Media/S", media, "S", letterS
-                "Media/s", media, "s", letterS
-                "Media/ſ", media, "ſ", "2bd03f4b10b348537e8b151e7db1fc3165f88a14cd104e2a1831a5039f26d094"
-                "ſ/Photos", root "ſ", "Photos", "0cc55c9fbc394ef83b984f1a48b510b578faf8096f02b831b8c391ba97a1eee3"
-                "Media/Ärger", media, "Ärger", arger
-                "Media/ÄRGER", media, "ÄRGER", arger
-                "Media/Garay capital", media, Rune(0x10D50).ToString(), garay
-                "Media/Garay small", media, Rune(0x10D70).ToString(), garay
-                "folder/写真", folder, "写真", "e29450da07dc28d188a704385087cbd58cfb2ca4b2e02034a1cddcb1c9363fb6"
+                "Media/Photos", media, "Photos", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "Media/PHOTOS", media, "PHOTOS", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "Media/photos", media, "photos", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "MEDIA/Photos", rootParent "MEDIA", "Photos", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "Media/S", media, "S", "c112bd9c8fa5d2e9736fadf79721becd3e63688c2a2b5a4e27266f0e36342f8e"
+                "Media/s", media, "s", "c112bd9c8fa5d2e9736fadf79721becd3e63688c2a2b5a4e27266f0e36342f8e"
+                "Media/ſ", media, "ſ", "5c0c30d46d1cfbc6ede0619817457c26e2c6f2f0c17149bf4a2dab696f49f61b"
+                "ſ/Photos", rootParent "ſ", "Photos", "81982b1880a247d98dc5a2e734983d3baafb8f79ee20f72bf78c09cb029eb7e2"
+                "Media/Ärger", media, "Ärger", "5df36a64f79e92e5523bd4f10d7a3a7ae8eb4f69a62ad746e5c5906fa3f65c2c"
+                "Media/ÄRGER", media, "ÄRGER", "5df36a64f79e92e5523bd4f10d7a3a7ae8eb4f69a62ad746e5c5906fa3f65c2c"
+                "Media/Garay capital", media, Rune(0x10D50).ToString(), "a22e83dbbbf4e87bb97c26734fc6f5ad6f0a344f3828dd67672668e6f30bcc73"
+                "Media/Garay small", media, Rune(0x10D70).ToString(), "a22e83dbbbf4e87bb97c26734fc6f5ad6f0a344f3828dd67672668e6f30bcc73"
+                "Media/U+019B", media, "\u019B", "a40c55dd86f33dfb9f1164fa4a749efbd22466f90c05386fb3eba009c1a3c4c5"
+                "Media/U+A7DC", media, "\uA7DC", "a40c55dd86f33dfb9f1164fa4a749efbd22466f90c05386fb3eba009c1a3c4c5"
+                "Media/U+A7CE", media, "\uA7CE", "eb0c1885464b321d969529298e9ee18207dc8ace0daee4afa47255824b8bca31"
+                "Media/U+A7CF", media, "\uA7CF", "eb0c1885464b321d969529298e9ee18207dc8ace0daee4afa47255824b8bca31"
+                "folder/写真", folder, "写真", "fc6578db8c46bf144d1d1e9883bb7d416e940faf956795b233d42c28e3cc3a2c"
             ]
 
         Assert.Multiple(
@@ -1190,8 +1236,120 @@ type LibraryActorTests() =
                     Assert.That(actual, Is.EqualTo(expected), label))
         )
 
-    /// #1134: S and ſ are different names to OrdinalIgnoreCase and to Windows, so each gets its own slot and both creates
-    /// are accepted. Creating s afterward lands on the slot S already holds, so it adds no slot.
+    /// #1134: the current culture never changes a slot key. Turkish, Azerbaijani and Lithuanian have their own casing
+    /// rules for i and I, and Greek for sigma, so a key that went through culture-aware casing would move here.
+    [<TestCase("")>]
+    [<TestCase("tr-TR")>]
+    [<TestCase("az-Latn-AZ")>]
+    [<TestCase("lt-LT")>]
+    [<TestCase("el-GR")>]
+    [<TestCase("ja-JP")>]
+    member _.SlotKeysDontDependOnTheCurrentCulture(cultureName: string) =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+
+        let names =
+            [
+                "Photos"
+                "IMAGE"
+                "image"
+                "ıI"
+                "İi"
+                "ſS"
+                "ΣΑΣ"
+                "σας"
+                "\u019B\uA7DC"
+            ]
+
+        let media = rootParent "Media"
+        let underInvariant = names |> List.map (LibraryDecision.slotKey media)
+        let culture = Globalization.CultureInfo.GetCultureInfo(cultureName)
+        let savedCulture = Globalization.CultureInfo.CurrentCulture
+        let savedUiCulture = Globalization.CultureInfo.CurrentUICulture
+
+        try
+            Globalization.CultureInfo.CurrentCulture <- culture
+            Globalization.CultureInfo.CurrentUICulture <- culture
+            let underCulture = names |> List.map (LibraryDecision.slotKey media)
+            Assert.That(underCulture, Is.EqualTo(underInvariant))
+        finally
+            Globalization.CultureInfo.CurrentCulture <- savedCulture
+            Globalization.CultureInfo.CurrentUICulture <- savedUiCulture
+
+    /// #1134: a slot key starts with the version of the name identity rule. A key made under any other version of the
+    /// rule is a different address, so a record written under another version is never read as this version's slot for
+    /// a name that version may judge differently. Changing the rule version therefore re-keys every slot, which needs a
+    /// data reset or a migration.
+    [<Test>]
+    member _.SlotKeyCarriesTheNameIdentityRuleVersion() =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = rootParent "Media"
+        let identity = LibraryDecision.slotIdentity media "Photos"
+        let currentVersion = $"name-rule:{LibraryNameIdentityTable.RuleVersion}"
+        let encodedVersion = $"{currentVersion.Length}:{currentVersion}"
+
+        let keyUnder (version: int) =
+            let otherVersion = $"name-rule:{version}"
+
+            identity.Replace(encodedVersion, $"{otherVersion.Length}:{otherVersion}")
+            |> Encoding.UTF8.GetBytes
+            |> Security.Cryptography.SHA256.HashData
+            |> Convert.ToHexString
+            |> fun value -> value.ToLowerInvariant()
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(identity, Does.StartWith(encodedVersion))
+                Assert.That(keyUnder LibraryNameIdentityTable.RuleVersion, Is.EqualTo(LibraryDecision.slotKey media "Photos"))
+                Assert.That(keyUnder 2, Is.Not.EqualTo(LibraryDecision.slotKey media "Photos"))
+                Assert.That(keyUnder 0, Is.Not.EqualTo(LibraryDecision.slotKey media "Photos")))
+        )
+
+    /// #1134: a slot record found at a name's key whose stored name the rule calls a different name is never treated as
+    /// that name's slot. Here the record says ſ but sits at S's key, as a record written under an older rule that folded
+    /// ſ into S would. The create fails loudly instead of overwriting the record or placing S on top of ſ.
+    [<Test>]
+    member _.SlotRecordForANameTheRuleCallsDifferentIsNeverTakenForThisName() =
+        task {
+            let longS = liveItem (Guid.NewGuid()) ItemKind.Directory longRootParent "ſ" (Guid.NewGuid())
+
+            let seed (storage: LibraryMemoryTestStorage) =
+                seedItem storage longS
+
+                storage.Store(
+                    "Grace.Library.Slot.v2",
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "slot"
+                                         LibraryDecision.slotKey longRootParent "S" ],
+                    { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = "ſ"; OccupantItemId = Some longS.ItemId }; LastCursor = 1L }
+                )
+
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) seed
+            use _provider = provider
+
+            let! failure =
+                task {
+                    try
+                        let! _ = actor.Submit (createDirectory (Guid.NewGuid()) "S") "user:test" authorization "corr-folded-record"
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(failure.IsSome, Is.True, "The create must fail.")
+                    Assert.That(failure.Value.Message, Does.Contain("slot hash collision"))
+                    Assert.That(control.CommittedCursor, Is.EqualTo(1L))
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(1))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(1)))
+            )
+        }
+
+    /// #1134: S and ſ are different names under the rule, as they are on Windows, so each gets its own slot and both
+    /// creates are accepted. Creating s afterward lands on the slot S already holds, so it adds no slot. These are actor
+    /// identity assertions; whether a local filesystem can hold both names is a separate client check.
     [<Test>]
     member _.SiblingsThatOnlyToUpperInvariantFoldsTogetherEachGetASlot() =
         task {
@@ -1210,6 +1368,72 @@ type LibraryActorTests() =
                     Assert.That((receiptOf lower).Outcome, Is.EqualTo(OutcomeKind.Accepted))
                     Assert.That(control.SlotRecordCount, Is.EqualTo(2), "s shares S's slot; ſ has its own.")
                     Assert.That(control.ItemRecordCount, Is.EqualTo(2), "Creating directory s merges into directory S."))
+            )
+        }
+
+    /// #1134: renaming a file between two spellings the pinned rule calls one name is a case-only rename, on every host.
+    /// U+019B and U+A7DC are one name under the rule even where the host's ICU doesn't pair them, so the rename meets
+    /// the slot the file already holds and is refused like Photos to PHOTOS, and no second slot appears. A host comparer
+    /// that didn't pair them would have moved the file to a second slot for the same name.
+    [<Test>]
+    member _.RenameBetweenSpellingsThePinnedRuleCallsEqualFindsTheSameSlot() =
+        task {
+            let rename (fromName: string) (toName: string) =
+                task {
+                    let namespaceVersion = Guid.NewGuid()
+                    let file = liveItem (Guid.NewGuid()) ItemKind.File longRootParent fromName namespaceVersion
+                    let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) (fun storage -> seedOccupant storage file)
+                    use _provider = provider
+
+                    let command =
+                        LibraryChangeCommand.Rename(
+                            Guid.NewGuid(),
+                            $"rename-{toName}",
+                            file.ItemId,
+                            { ItemId = file.ItemId; ExpectedNamespaceVersion = namespaceVersion },
+                            toName
+                        )
+
+                    let! receipt = actor.Submit command "user:test" authorization $"corr-rename-{toName}"
+                    return receiptOf receipt, storedControl storage
+                }
+
+            let! lambda, lambdaControl = rename "\u019B" "\uA7DC"
+            let! photos, photosControl = rename "Photos" "PHOTOS"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(lambda.ReasonCode, Is.EqualTo(Some RejectionReason.SlotOccupied))
+                    Assert.That(lambdaControl.SlotRecordCount, Is.EqualTo(1))
+                    Assert.That(lambdaControl.CommittedCursor, Is.EqualTo(1L))
+                    Assert.That(photos.ReasonCode, Is.EqualTo(Some RejectionReason.SlotOccupied), "The same refusal as a case-only rename.")
+                    Assert.That(photosControl.SlotRecordCount, Is.EqualTo(1)))
+            )
+        }
+
+    /// #1134: a root parent's identity in a slot key goes through the same rule, so two spellings of one configured root
+    /// lead to one slot. Creating PHOTOS under MEDIA after Photos under media merges into the first folder.
+    [<Test>]
+    member _.RootSpellingsThePinnedRuleCallsEqualLeadToOneSlot() =
+        task {
+            let catalog = { longRootCatalog with Libraries = [| "Media" |] }
+            let actor, storage, provider = memoryActor (controlWith catalog 0L 0 0) ignore
+            use _provider = provider
+
+            let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+
+            let create root (name: string) = LibraryChangeCommand.CreateDirectory(Guid.NewGuid(), $"create-{root}-{name}", rootParent root, name)
+
+            let! first = actor.Submit (create "media" "Photos") "user:test" authorization "corr-root-lower"
+            let! second = actor.Submit (create "MEDIA" "PHOTOS") "user:test" authorization "corr-root-upper"
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That((receiptOf first).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That((receiptOf second).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(1))
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(1)))
             )
         }
 
