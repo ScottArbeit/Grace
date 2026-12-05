@@ -1262,7 +1262,15 @@ type LibraryActorTests() =
 
         let media = rootParent "Media"
         let underInvariant = names |> List.map (LibraryDecision.slotKey media)
-        let culture = Globalization.CultureInfo.GetCultureInfo(cultureName)
+        // A process in globalization-invariant mode has only the invariant culture, so there is nothing to switch to.
+        let culture =
+            try
+                Globalization.CultureInfo.GetCultureInfo(cultureName)
+            with
+            | :? Globalization.CultureNotFoundException ->
+                Assert.Inconclusive($"This process can't create the {cultureName} culture.")
+                Globalization.CultureInfo.InvariantCulture
+
         let savedCulture = Globalization.CultureInfo.CurrentCulture
         let savedUiCulture = Globalization.CultureInfo.CurrentUICulture
 
