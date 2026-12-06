@@ -1325,6 +1325,12 @@ module internal PhysicalDeletionRestartScenarios =
                             "The decrement is durable and its pending entry unconfirmed."
                         )
 
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds prepared.CounterAfterInterveningAdd,
+                            Is.EqualTo [ releaseOperationId ],
+                            "The release's pending entry is still the only one after the intervening add."
+                        )
+
                         Assert.That(prepared.EdgePresentAfterPass, Is.True, "The pass stopped before removing the manifest edge.")
                         Assert.That(Some prepared.WorkflowAfterPass, Is.EqualTo prepared.StagedWorkflow, "The refused start changed no workflow state.")
                         Assert.That(isCleared prepared.RecordAfterPass, Is.False, "The DirectoryVersion's record was not cleared.")

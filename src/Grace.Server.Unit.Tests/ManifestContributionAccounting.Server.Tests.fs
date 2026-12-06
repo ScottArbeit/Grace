@@ -1255,6 +1255,7 @@ type ManifestContributionAccountingServerTests() =
             dto.DirectoryVersion.Files.Clear()
             let mutable incomingChecks = 0
             let mutable outgoingCalls = 0
+            let mutable confirmationCalls = 0
 
             let dependencies: Grace.Actors.DirectoryVersion.PhysicalDeletionDependencies =
                 {
@@ -1277,6 +1278,7 @@ type ManifestContributionAccountingServerTests() =
                     ConfirmManifestRelease =
                         fun _ _ _ ->
                             outgoingCalls <- outgoingCalls + 1
+                            confirmationCalls <- confirmationCalls + 1
                             Task.CompletedTask
                 }
 
@@ -1289,6 +1291,7 @@ type ManifestContributionAccountingServerTests() =
 
             Assert.That(disposition, Is.EqualTo(Grace.Actors.DirectoryVersion.PhysicalDeletionDisposition.ReadyToClear))
             Assert.That(incomingChecks, Is.EqualTo(1))
+            Assert.That(confirmationCalls, Is.Zero, "No release confirmation without outgoing evidence.")
             Assert.That(outgoingCalls, Is.Zero)
         }
 
