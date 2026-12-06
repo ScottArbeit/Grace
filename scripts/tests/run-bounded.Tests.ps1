@@ -79,7 +79,11 @@ function Invoke-Bounded {
     try {
         if ($WhileRunning) { & $WhileRunning $process $pidDirectory }
         if (-not $process.WaitForExit($WaitSeconds * 1000)) { throw "FAIL: $Case did not finish within ${WaitSeconds}s." }
-        if (-not ($stdout.Wait(30000) -and $stderr.Wait(30000))) { throw "FAIL: $Case's output streams stayed open." }
+        if (-not ($stdout.Wait(30000) -and $stderr.Wait(30000))) {
+            # Only a process that inherited the runner's output pipes can hold them open after it exits.
+            $survivors = @(Get-RunningFakeProcesses $pidDirectory | ForEach-Object Id) -join ', '
+            throw "FAIL: $Case's output streams stayed open; fake processes still running: $survivors"
+        }
     } finally {
         if (-not $process.HasExited) { $process.Kill($true) }
     }
@@ -101,20 +105,25 @@ function Wait-PidFiles([string]$PidDirectory, [int]$Count) {
     }
 }
 
-# Every fake process the case started must have stopped. A running process with that ID that started after the PID
-# file was written is a reused ID, not a survivor.
+# The fake processes under $Directory that are still running. A running process with a recorded ID that started after
+# its PID file was written is a reused ID, not a fake process.
+function Get-RunningFakeProcesses([string]$Directory) {
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Filter *.pid -Recurse -ErrorAction SilentlyContinue)) {
+        $id = [int][IO.File]::ReadAllText($file.FullName)
+        Get-Process -Id $id -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -le $file.CreationTime.AddSeconds(1) }
+    }
+}
+
+# Every fake process the case started must have stopped.
 function Assert-NothingLeftRunning($Result, [int]$ExpectedProcesses, [string]$Case) {
     $files = @(Get-ChildItem -LiteralPath $Result.PidDirectory -Filter *.pid)
     Assert-True ($files.Count -eq $ExpectedProcesses) "$Case expected $ExpectedProcesses fake process(es), found $($files.Count)"
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    foreach ($file in $files) {
-        $id = [int][IO.File]::ReadAllText($file.FullName)
-        do {
-            $running = Get-Process -Id $id -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -le $file.CreationTime.AddSeconds(1) }
-            if ($running) { Start-Sleep -Milliseconds 100 }
-        } while ($running -and [DateTime]::UtcNow -lt $deadline)
-        Assert-True (-not $running) "$Case left fake process $id running"
-    }
+    do {
+        $running = @(Get-RunningFakeProcesses $Result.PidDirectory)
+        if ($running.Count -gt 0) { Start-Sleep -Milliseconds 100 }
+    } while ($running.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline)
+    Assert-True ($running.Count -eq 0) "$Case left fake process(es) running: $(@($running | ForEach-Object Id) -join ', ')"
 }
 
 function Assert-Bounded($Result, [string]$Case) {
@@ -349,6 +358,12 @@ try {
 } finally {
     if (-not $sentinel.HasExited) { $sentinel.Kill() }
     $sentinel.WaitForExit()
+    # A failed case can leave fake processes behind; they are this suite's own, so it stops them.
+    foreach ($survivor in @(Get-RunningFakeProcesses $script:workRoot)) {
+        Write-Output "Stopping fake process $($survivor.Id) that a failed case left running."
+        $survivor.Kill()
+    }
+
     Remove-Item -LiteralPath $script:workRoot -Recurse -ErrorAction SilentlyContinue
 }
 
