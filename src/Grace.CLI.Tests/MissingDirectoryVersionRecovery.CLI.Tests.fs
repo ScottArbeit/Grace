@@ -131,9 +131,26 @@ module MissingDirectoryVersionRecoveryTests =
         /// losing it would.
         member val AlwaysMissing: DirectoryVersionId option = None with get, set
 
+        /// File content the server holds only as a manifest, with no whole-file blob, by BLAKE3 hash.
+        member val ManifestOnly = Dictionary<Blake3Hash, FileManifest>()
+
+        /// Answers /directory/get gives for an id instead of reading the store, as a misbehaving or stale server would.
+        member val ReadOverrides = Dictionary<DirectoryVersionId, Result<DirectoryVersionDto, GraceError>>()
+
         member this.IsPresent(id: DirectoryVersionId) =
             this.Store.ContainsKey id
             && not (this.Condemned.Contains id)
+
+        /// Applies the server's content check: a manifest reference needs the manifest, whole-file content needs the blob.
+        member this.HasContent(fileVersion: FileVersion) =
+            if
+                not (isNull (box fileVersion.ContentReference))
+                && fileVersion.ContentReference.ReferenceType = FileContentReferenceType.FileManifest
+            then
+                this.ManifestOnly.ContainsKey fileVersion.Blake3Hash
+                || this.Content.ContainsKey fileVersion.Blake3Hash
+            else
+                this.Content.ContainsKey fileVersion.Blake3Hash
 
         /// Applies the server's SaveDirectoryVersions rules.
         member this.SaveDirectoryVersions(directoryVersions: List<DirectoryVersion>) =
@@ -164,7 +181,7 @@ module MissingDirectoryVersionRecoveryTests =
 
                         let missingContent =
                             directoryVersion.Files
-                            |> Seq.filter (fun fileVersion -> not (this.Content.ContainsKey fileVersion.Blake3Hash))
+                            |> Seq.filter (fun fileVersion -> not (this.HasContent fileVersion))
                             |> Seq.toList
 
                         if not missingChildren.IsEmpty then
@@ -192,20 +209,26 @@ module MissingDirectoryVersionRecoveryTests =
 
             let transferred =
                 files
-                |> List.filter (fun fileVersion -> not (this.Content.ContainsKey fileVersion.Blake3Hash))
+                |> List.filter (fun fileVersion ->
+                    not (this.Content.ContainsKey fileVersion.Blake3Hash)
+                    && not (this.ManifestOnly.ContainsKey fileVersion.Blake3Hash))
 
             for fileVersion in transferred do
                 this.Content[ fileVersion.Blake3Hash ] <- localBytes[fileVersion.RelativePath]
 
             this.UploadRequests.Add((files, transferred))
 
-            Task.FromResult(
-                Ok(
-                    files
-                    |> List.map (fun fileVersion -> fileVersion.ToFileVersion)
-                    |> List.toArray
-                )
-            )
+            // The storage path answers with the reference the server holds: a manifest when that is all it has.
+            let referenced (fileVersion: LocalFileVersion) =
+                let serverFileVersion = fileVersion.ToFileVersion
+
+                match this.ManifestOnly.TryGetValue fileVersion.Blake3Hash with
+                | true, manifest -> serverFileVersion.ContentReference <- FileContentReference.FileManifest manifest
+                | _ -> ()
+
+                serverFileVersion
+
+            Task.FromResult(Ok(files |> List.map referenced |> List.toArray))
 
         /// Applies the Reference rules: the Reference actor's root check, then the Reference route's check that its
         /// existing recursive traversal of the root is complete.
@@ -233,8 +256,9 @@ module MissingDirectoryVersionRecoveryTests =
         member this.GetDirectoryVersion(directoryVersionId: DirectoryVersionId) =
             this.DirectoryReads.Add directoryVersionId
 
-            match this.Store.TryGetValue directoryVersionId with
-            | true, directoryVersion ->
+            match this.ReadOverrides.TryGetValue directoryVersionId, this.Store.TryGetValue directoryVersionId with
+            | (true, answer), _ -> Task.FromResult answer
+            | _, (true, directoryVersion) ->
                 let deletedAt =
                     if this.Condemned.Contains directoryVersionId then
                         Some(Grace.Shared.Utilities.getCurrentInstant ())
@@ -1052,6 +1076,195 @@ module MissingDirectoryVersionRecoveryTests =
             fixture.Server.DirectoryReads
             |> Seq.toList
             |> should equal [ fixture.GrandchildId ]
+
+    /// Moves a file's content on the fake server from a whole-file blob to a manifest only, as large files are stored.
+    let private storeAsManifestOnly (fixture: Fixture) (fileVersion: LocalFileVersion) =
+        fixture.Server.Content.Remove fileVersion.Blake3Hash
+        |> ignore
+
+        fixture.Server.ManifestOnly[ fileVersion.Blake3Hash ] <- FileManifest.Create($"manifest-{fileVersion.RelativePath}", fileVersion.Size, [])
+
+    /// Returns the stored file at a path among the DirectoryVersions reachable from a root.
+    let private storedFile (reached: DirectoryVersion list) (directoryPath: string) (filePath: string) =
+        (atPath reached directoryPath).Files
+        |> Seq.find (fun fileVersion -> string fileVersion.RelativePath = filePath)
+
+    /// Finding 2: when the previous root is gone, a changed save cannot take an unchanged file's reference from the
+    /// previous tree. It resends that file through the storage path, so a manifest-only file keeps its manifest reference
+    /// instead of claiming a whole-file blob the server does not have.
+    [<Test>]
+    let ``a changed save whose previous root is gone keeps a manifest-only file's reference`` () =
+        let fixture = fixture ()
+
+        let rootFile =
+            (getRootDirectoryVersion fixture.UpdatedStatus)
+                .Files
+            |> Seq.find (fun fileVersion -> string fileVersion.RelativePath = "root.txt")
+
+        storeAsManifestOnly fixture rootFile
+
+        fixture.Server.Store.Remove fixture.PreviousRootId
+        |> ignore
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to succeed, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            (storedFile reached "." "root.txt")
+                .ContentReference
+                .ReferenceType
+            |> should equal FileContentReferenceType.FileManifest
+
+            fixture.Counters.EnsureCalls
+            |> Seq.map string
+            |> Seq.toList
+            |> should equal [ "root.txt" ]
+
+    /// Finding 2: watch recovery has no saved tree, so an existing ancestor it relinks resends its files through the
+    /// storage path; a manifest-only file keeps its manifest reference and the single retry succeeds.
+    [<Test>]
+    let ``a watch save that relinks an ancestor keeps its manifest-only file's reference`` () =
+        let fixture = fixture ()
+
+        let childFile =
+            fixture.PreviousStatus.Index[fixture.ChildId]
+                .Files
+            |> Seq.exactlyOne
+
+        storeAsManifestOnly fixture childFile
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        match saveWithWatch fixture fixture.PreviousRootId with
+        | Error error -> Assert.Fail($"Expected the watch save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 2
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            (atPath reached "a").DirectoryVersionId
+            |> should not' (equal fixture.ChildId)
+
+            (storedFile reached "a" "a/child.txt")
+                .ContentReference
+                .ReferenceType
+            |> should equal FileContentReferenceType.FileManifest
+
+    /// Runs the "a" missing, "a/b" surviving recovery with the server's answer for "a/b" replaced, and returns the result.
+    let private saveWithGrandchildRead (answer: Fixture -> Result<DirectoryVersionDto, GraceError>) =
+        let fixture, _ = siblingChangeFixture ()
+
+        fixture.Server.Store.Remove fixture.ChildId
+        |> ignore
+
+        fixture.Server.ReadOverrides[ fixture.GrandchildId ] <- answer fixture
+        fixture, save fixture fixture.Differences
+
+    /// Asserts a recovery stopped after classifying, before any new id, retry, or Reference.
+    let private assertStoppedBeforeRebuild (fixture: Fixture) (result: Result<_, GraceError>) =
+        match result with
+        | Ok _ -> Assert.Fail("Expected recovery to stop.")
+        | Error error ->
+            error.Error
+            |> should contain "stopped before creating a Reference"
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            fixture.Counters.FreshIds |> should be Empty
+
+            fixture.Server.ReferenceRequests
+            |> should be Empty
+
+    /// Finding 3: a condemned record for a different id is not evidence that the queried DirectoryVersion is gone.
+    [<Test>]
+    let ``recovery stops when a read returns a condemned record for a different id`` () =
+        let fixture, result =
+            saveWithGrandchildRead (fun fixture ->
+                Ok
+                    { DirectoryVersionDto.Default with
+                        DirectoryVersion = fixture.Server.Store[fixture.SiblingId]
+                        DeletedAt = Some(Grace.Shared.Utilities.getCurrentInstant ())
+                    })
+
+        assertStoppedBeforeRebuild fixture result
+
+    /// Finding 3: a typed missing answer must name exactly the queried id; one naming others too is not trusted.
+    [<Test>]
+    let ``recovery stops when a read's missing answer names other ids too`` () =
+        let fixture, result =
+            saveWithGrandchildRead (fun fixture ->
+                GraceError.Create "The directory was not found." correlationId
+                |> MissingDirectoryVersions.addTo [ fixture.GrandchildId
+                                                    fixture.SiblingId ]
+                |> Error)
+
+        assertStoppedBeforeRebuild fixture result
+
+    /// Finding 5: a 200 carrying the default record (a stale existence cache) counts as missing, explicitly.
+    [<Test>]
+    let ``recovery treats a default record from a read as missing`` () =
+        let fixture, result = saveWithGrandchildRead (fun _ -> Ok DirectoryVersionDto.Default)
+
+        match result with
+        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.SaveRequests.Count
+            |> should equal 2
+
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            fixture.Counters.FreshIds
+            |> should contain (atPath reached "a/b").DirectoryVersionId
+
+    /// Finding 4: a relinked DirectoryVersion whose local file has no BLAKE3 picks up the server's populated one through
+    /// manifest matching. That changes the directory hash, so recovery stops instead of sending a different hash.
+    [<Test>]
+    let ``recovery stops when relinking would change a directory hash`` () =
+        let fixture, _ = siblingChangeFixture ()
+        let localChild = fixture.UpdatedStatus.Index[fixture.ChildId]
+        let localFile = localChild.Files |> Seq.exactlyOne
+        localChild.Files[ 0 ] <- { localFile with Blake3Hash = Blake3Hash String.Empty }
+
+        withRealHashes [ localChild
+                         fixture.UpdatedStatus.Index[fixture.GrandchildId] ]
+        |> ignore
+
+        let serverFile =
+            fixture.Server.Store[fixture.ChildId].Files
+            |> Seq.exactlyOne
+
+        serverFile.ContentReference <- FileContentReference.FileManifest(FileManifest.Create("manifest-a-child", serverFile.Size, []))
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        match save fixture fixture.Differences with
+        | Ok _ -> Assert.Fail("Expected recovery to stop when a hash would change.")
+        | Error error ->
+            error.Error
+            |> should contain "changed their hashes"
+
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 1
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            fixture.Counters.AppliedStatuses
+            |> should be Empty
 
     /// When the watch's root is not the root local status records, the save cannot rebuild the watch's tree, so it returns
     /// the server's answer without saving or retrying.

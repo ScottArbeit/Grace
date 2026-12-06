@@ -1339,3 +1339,22 @@ type SaveBoundaryActorTests() =
                 [ queriedId ]
 
         Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get otherFailure, Is.Empty)
+
+    /// Verifies a single DirectoryVersion read that finds only the default state (a stale existence cache passed
+    /// validation) answers with the typed missing id, while a real record passes through unchanged.
+    [<Test>]
+    member _.DirectoryGetNamesTheQueriedDirectoryVersionWhenTheActorHoldsNoState() =
+        let queriedId = Guid.Parse("d1e2f3a4-0000-4000-8000-000000000002")
+
+        match Grace.Server.DirectoryVersion.directoryVersionGetResult "corr-get" [ queriedId ] Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+        | Ok _ -> Assert.Fail("Expected the default DTO to be answered as missing.")
+        | Error error -> Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error, Is.EqualTo([| queriedId |]))
+
+        let present = DirectoryVersion()
+        present.DirectoryVersionId <- queriedId
+
+        let presentDto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = present }
+
+        match Grace.Server.DirectoryVersion.directoryVersionGetResult "corr-get" [ queriedId ] presentDto with
+        | Ok returned -> Assert.That(returned.DirectoryVersion.DirectoryVersionId, Is.EqualTo(queriedId))
+        | Error error -> Assert.Fail($"Expected a present DirectoryVersion to pass through, got: {error.Error}")

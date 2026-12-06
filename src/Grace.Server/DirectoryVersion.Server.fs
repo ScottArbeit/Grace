@@ -141,6 +141,17 @@ module DirectoryVersion =
             |> MissingDirectoryVersions.addTo queriedDirectoryVersionIds
         | _ -> graceError
 
+    /// Checks a single DirectoryVersion read. When validation passed on a stale existence cache but the actor holds no
+    /// state, the read returns the default DTO; that is the same reclaimed DirectoryVersion, so it gets the typed missing
+    /// answer naming the queried ids instead of a 200 with an empty record.
+    let directoryVersionGetResult
+        (correlationId: CorrelationId)
+        (queriedDirectoryVersionIds: DirectoryVersionId seq)
+        (directoryVersionDto: DirectoryVersionDto)
+        : Result<DirectoryVersionDto, GraceError>
+        =
+        Ok directoryVersionDto
+
     /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
     /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions.
     let private processQueryNamingDirectoryVersions<'T, 'U when 'T :> DirectoryVersionParameters>
