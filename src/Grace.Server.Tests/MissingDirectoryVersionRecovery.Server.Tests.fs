@@ -23,13 +23,15 @@ module MissingDirectoryVersionRecoveryHelpers =
     /// The repository a test saved once through the CLI.
     type SavedRepository = { RepositoryId: RepositoryId; BranchId: BranchId; RootDirectory: string }
 
-    /// Every file the first save stores. `a/b` is the grandchild under the unchanged parent `a`; `c` is the sibling a later save edits.
+    /// Every file the first save stores. `a/b` is the grandchild under the unchanged parent `a`; `c` is the sibling a later
+    /// save edits; `d` is a sibling no save changes, so recovery must keep its id.
     let savedFiles =
         [
             "root.txt"
             "a/child.txt"
             "a/b/grand.txt"
             "c/sibling.txt"
+            "d/kept.txt"
         ]
 
     /// Runs `grace branch save` in Normal output, the mode that records local status.
@@ -314,6 +316,7 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 let a0 = MissingDirectoryVersionRecoveryHelpers.idInStatus firstStatus "a"
                 let g0 = MissingDirectoryVersionRecoveryHelpers.idInStatus firstStatus "a/b"
                 let c0 = MissingDirectoryVersionRecoveryHelpers.idInStatus firstStatus "c"
+                let d0 = MissingDirectoryVersionRecoveryHelpers.idInStatus firstStatus "d"
                 let a1 = Guid.NewGuid()
 
                 let! a1Response = MissingDirectoryVersionRecoveryHelpers.getDirectoryVersionResponseAsync saved.RepositoryId a1
@@ -330,8 +333,10 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 Assert.That([ a0; a1 ], Does.Not.Contain(a2), "The rebuilt `a` gets a fresh id.")
                 Assert.That(MissingDirectoryVersionRecoveryHelpers.idInStatus status "a/b", Is.EqualTo(g0), "The surviving `a/b` keeps its id.")
                 Assert.That(MissingDirectoryVersionRecoveryHelpers.idInStatus status "c", Is.Not.EqualTo(c0))
+                Assert.That(MissingDirectoryVersionRecoveryHelpers.idInStatus status "d", Is.EqualTo(d0), "The unchanged sibling `d` keeps its id.")
                 Assert.That(treeIds, Does.Contain(a2))
                 Assert.That(treeIds, Does.Contain(g0))
+                Assert.That(treeIds, Does.Contain(d0))
                 Assert.That(treeIds, Does.Not.Contain(a1))
 
                 let! savesAfter = MissingDirectoryVersionRecoveryHelpers.saveCountAsync saved
@@ -349,6 +354,7 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 let! firstStatus = Grace.CLI.Services.readGraceStatusFile ()
                 let a0 = MissingDirectoryVersionRecoveryHelpers.idInStatus firstStatus "a"
                 let g0 = MissingDirectoryVersionRecoveryHelpers.idInStatus firstStatus "a/b"
+                let d0 = MissingDirectoryVersionRecoveryHelpers.idInStatus firstStatus "d"
                 let a1 = Guid.NewGuid()
                 let g1 = Guid.NewGuid()
 
@@ -395,8 +401,10 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 let g2 = MissingDirectoryVersionRecoveryHelpers.idInStatus status "a/b"
                 Assert.That([ a0; a1 ], Does.Not.Contain(a2), "The relinked `a` gets a fresh id.")
                 Assert.That([ g0; g1 ], Does.Not.Contain(g2), "The rebuilt `a/b` gets a fresh id.")
+                Assert.That(MissingDirectoryVersionRecoveryHelpers.idInStatus status "d", Is.EqualTo(d0), "The unchanged sibling `d` keeps its id.")
                 Assert.That(treeIds, Does.Contain(a2))
                 Assert.That(treeIds, Does.Contain(g2))
+                Assert.That(treeIds, Does.Contain(d0))
                 Assert.That(treeIds, Does.Not.Contain(a1))
                 Assert.That(treeIds, Does.Not.Contain(g1))
 
