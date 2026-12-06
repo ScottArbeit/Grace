@@ -287,7 +287,9 @@ module Reference =
     let planManifestSaveBoundary repositoryId referenceId (directoryVersion: DirectoryVersion) correlationId =
         planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId [ directoryVersion ] correlationId
 
-    /// Completes ordered Reference physical-deletion effects without changing DirectoryVersion-owned manifest retention.
+    /// Completes Reference physical deletion in order: remove its `ReferenceRoot` edge, run `afterRootRemoval` (which
+    /// hands a logically deleted Reference's root to reclaim), then clear its state. Because the clear is last, a retry
+    /// after a crash anywhere before it repeats the hand-off. The DirectoryVersion's own reclaim releases manifests.
     let internal completeReferencePhysicalDeletion (removeReferenceRoot: unit -> Task) (afterRootRemoval: unit -> Task) (clearReferenceState: unit -> Task) =
         task {
             do! removeReferenceRoot ()
@@ -585,14 +587,33 @@ module Reference =
                                             invalidOp $"Reference-root relationship remained present for Reference {referenceId}."
                                     })
                                 (fun () ->
-                                    // Mark the branch as needing to update its latest references.
-                                    let branchActorProxy =
-                                        Branch.CreateActorProxy
-                                            physicalDeletionReminderState.BranchId
-                                            physicalDeletionReminderState.RepositoryId
-                                            this.correlationId
+                                    task {
+                                        // A logically deleted Reference (the branch cascade) hands its root to reclaim.
+                                        // Save and Checkpoint expiry has no DeletedAt and leaves the tree.
+                                        if referenceDto.DeletedAt.IsSome then
+                                            do!
+                                                DirectoryVersion.scheduleReclaimAsync
+                                                    (DirectoryVersion.rootReclaimReminderId
+                                                        physicalDeletionReminderState.RepositoryId
+                                                        referenceId
+                                                        physicalDeletionReminderState.DirectoryVersionId)
+                                                    physicalDeletionReminderState.DirectoryVersionId
+                                                    referenceDto.OwnerId
+                                                    referenceDto.OrganizationId
+                                                    physicalDeletionReminderState.RepositoryId
+                                                    $"Reference {referenceId} was physically deleted."
+                                                    physicalDeletionReminderState.CorrelationId
 
-                                    branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId)
+                                        // Mark the branch as needing to update its latest references.
+                                        let branchActorProxy =
+                                            Branch.CreateActorProxy
+                                                physicalDeletionReminderState.BranchId
+                                                physicalDeletionReminderState.RepositoryId
+                                                this.correlationId
+
+                                        do! branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId
+                                    }
+                                    :> Task)
                                 (fun () -> state.ClearStateAsync())
 
                         log.LogInformation(
@@ -906,20 +927,35 @@ module Reference =
                                         )
                         }
 
-                    /// Validates root directory version hashes before the operation continues.
-                    let validateRootDirectoryVersionHashes repositoryId directoryId sha256Hash blake3Hash =
+                    /// Pins the root DirectoryVersion through its own grain, so a reclaim of that root either sees this
+                    /// Reference's edge or has already condemned the root and the create fails with "does not exist".
+                    /// It then validates the root's hashes and removes the pin when they don't match, since nothing
+                    /// persisted. A pin left by a persist that then fails stays: that write may have committed, and a
+                    /// stray pin only holds the tree.
+                    let pinAndValidateRootDirectoryVersion referenceId repositoryId directoryId sha256Hash blake3Hash =
                         task {
                             let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId metadata.CorrelationId
-                            let! directoryVersionDto = directoryVersionActorProxy.Get metadata.CorrelationId
 
-                            return
-                                validateReferenceRootDirectoryVersionHashes
-                                    metadata.CorrelationId
-                                    repositoryId
-                                    directoryId
-                                    sha256Hash
-                                    blake3Hash
-                                    directoryVersionDto.DirectoryVersion
+                            match! directoryVersionActorProxy.PinAsReferenceRoot repositoryId referenceId metadata.CorrelationId with
+                            | Error graceError -> return Error graceError
+                            | Ok pinned ->
+                                match
+                                    validateReferenceRootDirectoryVersionHashes
+                                        metadata.CorrelationId
+                                        repositoryId
+                                        directoryId
+                                        sha256Hash
+                                        blake3Hash
+                                        pinned.ReturnValue.DirectoryVersion
+                                    with
+                                | Ok () -> return Ok()
+                                | Error graceError ->
+                                    let relationship =
+                                        ExactRelationship.ReferenceRoot
+                                            { RepositoryId = repositoryId; RootDirectoryVersionId = directoryId; ReferenceId = referenceId }
+
+                                    let! _ = exactRelationships.EnsureAbsentAsync(relationship, CancellationToken.None)
+                                    return Error graceError
                         }
 
                     task {
@@ -940,7 +976,7 @@ module Reference =
                                               referenceType,
                                               referenceText,
                                               links) ->
-                                        match! validateRootDirectoryVersionHashes repositoryId directoryId sha256Hash blake3Hash with
+                                        match! pinAndValidateRootDirectoryVersion referenceId repositoryId directoryId sha256Hash blake3Hash with
                                         | Ok () ->
                                             return
                                                 Ok(

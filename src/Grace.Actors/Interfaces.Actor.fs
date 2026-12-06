@@ -223,6 +223,13 @@ module Interfaces =
         /// Validates incoming commands and converts them to events that are stored in the database.
         abstract member Handle: command: DirectoryVersionCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
+        /// Records this DirectoryVersion as the root of a Reference that is about to persist. It refuses a missing,
+        /// condemned, or other-repository DirectoryVersion with "does not exist", and otherwise writes the
+        /// `ReferenceRoot` edge and returns this DirectoryVersion. Because the pin and physical deletion run in this
+        /// grain's turns, a pin either lands before a reclaim, which then finds it and keeps the tree, or is refused.
+        abstract member PinAsReferenceRoot:
+            repositoryId: RepositoryId -> referenceId: ReferenceId -> correlationId: CorrelationId -> Task<GraceResult<DirectoryVersionDto>>
+
     /// Defines the operations for the FileAppearance actor.
     [<Interface>]
     type IFileAppearanceActor =
