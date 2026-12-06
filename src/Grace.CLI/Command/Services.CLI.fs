@@ -2947,6 +2947,28 @@ module Services =
         Seq.append savedDirectoryVersions unreturnedDirectoryVersions
         |> Seq.toArray
 
+    /// Reads one DirectoryVersion's state. A DirectoryVersion the server does not have answers with the typed missing id.
+    let getDirectoryVersionForRecovery (directoryVersionId: DirectoryVersionId) (correlationId: CorrelationId) =
+        task {
+            let current = Current()
+
+            let parameters =
+                GetParameters(
+                    OwnerId = $"{current.OwnerId}",
+                    OwnerName = current.OwnerName,
+                    OrganizationId = $"{current.OrganizationId}",
+                    OrganizationName = current.OrganizationName,
+                    RepositoryId = $"{current.RepositoryId}",
+                    RepositoryName = current.RepositoryName,
+                    DirectoryVersionId = $"{directoryVersionId}",
+                    CorrelationId = correlationId
+                )
+
+            match! DirectoryVersion.Get parameters with
+            | Ok returnValue -> return Ok returnValue.ReturnValue
+            | Error error -> return Error error
+        }
+
     /// The server calls and local steps a save uses to recover from DirectoryVersions the server no longer has.
     /// Injected so tests can count every call a save makes.
     type MissingDirectoryVersionRecoveryOperations =
@@ -2960,6 +2982,8 @@ module Services =
             UploadFileVersions: seq<LocalFileVersion> -> Task<Result<FileVersion array, GraceError>>
             /// Creates a fresh DirectoryVersionId for a rebuilt DirectoryVersion.
             NewDirectoryVersionId: unit -> DirectoryVersionId
+            /// Reads one DirectoryVersion's state, to classify a DirectoryVersion under a missing one during recovery.
+            GetDirectoryVersion: DirectoryVersionId -> Task<Result<Grace.Types.DirectoryVersion.DirectoryVersionDto, GraceError>>
         }
 
     /// The local status and DirectoryVersions a save holds after its DirectoryVersion upload.
@@ -4135,6 +4159,8 @@ module Services =
             CreateSaveReference: LocalDirectoryVersion -> string -> Task<Result<ReferenceId, GraceError>>
             EnsureLocalFileContent: LocalFileVersion -> Task<bool>
             NewDirectoryVersionId: unit -> DirectoryVersionId
+            /// Reads one DirectoryVersion's state, to classify a DirectoryVersion under a missing one during recovery.
+            GetDirectoryVersion: DirectoryVersionId -> Task<Result<Grace.Types.DirectoryVersion.DirectoryVersionDto, GraceError>>
         }
 
     /// Projects the capture operations a save's missing-DirectoryVersion recovery uses.
@@ -4144,6 +4170,7 @@ module Services =
             EnsureLocalFileContent = operations.EnsureLocalFileContent
             UploadFileVersions = operations.UploadFileVersions
             NewDirectoryVersionId = operations.NewDirectoryVersionId
+            GetDirectoryVersion = operations.GetDirectoryVersion
         }
 
     /// Checks whether reference has root on branch is true for the parsed command input.
@@ -4723,6 +4750,7 @@ module Services =
             CreateSaveReference = createSaveReferenceForCapture
             EnsureLocalFileContent = ensureLocalFileContentInObjectCache
             NewDirectoryVersionId = fun () -> DirectoryVersionId.NewGuid()
+            GetDirectoryVersion = fun directoryVersionId -> getDirectoryVersionForRecovery directoryVersionId correlationId
         }
 
     let branchAnnotateImplicitSaveMessage = "Created during `grace branch annotate` operation."

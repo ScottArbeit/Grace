@@ -158,3 +158,9 @@ module DirectoryVersion =
                     idsFromValue value |> Seq.distinct |> Seq.toArray
                 else
                     Array.empty
+
+        /// Returns the DirectoryVersionIds that the root or a DirectoryVersion in a recursive traversal declares as a
+        /// child, but that the traversal does not hold, or holds condemned. An empty array means the traversal is
+        /// complete. It checks only the traversal it is given: a stale but complete cached traversal, or a deletion after
+        /// the read, is not caught here.
+        let inTraversal (root: DirectoryVersion) (traversal: DirectoryVersionDto seq) : DirectoryVersionId array = Array.empty

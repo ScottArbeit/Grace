@@ -124,6 +124,8 @@ module MissingDirectoryVersionRecoveryTests =
         member val ReferenceRequests = List<DirectoryVersionId>()
         /// Every GetSavedDirectoryVersions request.
         member val SavedReads = List<DirectoryVersionId>()
+        /// Every single-DirectoryVersion read, which only recovery makes.
+        member val DirectoryReads = List<DirectoryVersionId>()
 
         /// When set, SaveDirectoryVersions always answers that this DirectoryVersion is missing, as a server that keeps
         /// losing it would.
@@ -205,16 +207,45 @@ module MissingDirectoryVersionRecoveryTests =
                 )
             )
 
-        /// Applies the Reference actor's root rule.
+        /// Applies the Reference rules: the Reference actor's root check, then the Reference route's check that its
+        /// existing recursive traversal of the root is complete.
         member this.CreateReference(root: LocalDirectoryVersion) =
             this.ReferenceRequests.Add root.DirectoryVersionId
 
             if this.IsPresent root.DirectoryVersionId then
-                Task.FromResult(Ok(Guid.NewGuid()))
+                match this.Traverse root.DirectoryVersionId with
+                | _, [] -> Task.FromResult(Ok(Guid.NewGuid()))
+                | _, unreachable ->
+                    let error =
+                        GraceError.Create "Reference root DirectoryVersion's tree is missing DirectoryVersions." correlationId
+                        |> MissingDirectoryVersions.addTo unreachable
+
+                    Task.FromResult(Error error)
             else
                 let error =
                     GraceError.Create "Reference root DirectoryVersion does not exist." correlationId
                     |> MissingDirectoryVersions.addTo [ root.DirectoryVersionId ]
+
+                Task.FromResult(Error error)
+
+        /// Applies /directory/get: a held DirectoryVersion's state, with DeletedAt when condemned, or the typed missing
+        /// answer naming the queried id.
+        member this.GetDirectoryVersion(directoryVersionId: DirectoryVersionId) =
+            this.DirectoryReads.Add directoryVersionId
+
+            match this.Store.TryGetValue directoryVersionId with
+            | true, directoryVersion ->
+                let deletedAt =
+                    if this.Condemned.Contains directoryVersionId then
+                        Some(Grace.Shared.Utilities.getCurrentInstant ())
+                    else
+                        None
+
+                Task.FromResult(Ok { DirectoryVersionDto.Default with DirectoryVersion = directoryVersion; DeletedAt = deletedAt })
+            | _ ->
+                let error =
+                    GraceError.Create "The directory was not found." correlationId
+                    |> MissingDirectoryVersions.addTo [ directoryVersionId ]
 
                 Task.FromResult(Error error)
 
@@ -390,6 +421,64 @@ module MissingDirectoryVersionRecoveryTests =
             SiblingFile = siblingFile
         }
 
+    /// The same working copy, but the next save changes a file in "c": the root and "c" get new DirectoryVersions while
+    /// "a" and "a/b" are unchanged, so the new root points at the existing "a". Returns the new "c" id too.
+    let private siblingChangeFixture () =
+        let baseFixture = fixture ()
+        let siblingFileAfter = file "c/sibling.txt" "sibling bytes after the edit"
+        let newSiblingId = Guid.NewGuid()
+        let newRootId = Guid.NewGuid()
+        let previousStatus = baseFixture.PreviousStatus
+        let previousRoot = getRootDirectoryVersion previousStatus
+        let child = previousStatus.Index[baseFixture.ChildId]
+        let grandchild = previousStatus.Index[baseFixture.GrandchildId]
+        let newSibling = directory newSiblingId "c" [] [ siblingFileAfter ]
+
+        let newRoot =
+            LocalDirectoryVersion.CreateWithHashes
+                newRootId
+                OwnerId.Empty
+                OrganizationId.Empty
+                RepositoryId.Empty
+                (RelativePath ".")
+                (Sha256Hash "placeholder")
+                (Blake3Hash "placeholder")
+                (List<DirectoryVersionId>([ baseFixture.ChildId; newSiblingId ]))
+                (List<LocalFileVersion>(previousRoot.Files))
+                previousRoot.Size
+                DateTime.UtcNow
+
+        withRealHashes [ newRoot
+                         newSibling
+                         child
+                         grandchild ]
+        |> ignore
+
+        baseFixture.LocalBytes[ siblingFileAfter.Path ] <- siblingFileAfter.Bytes
+
+        { baseFixture with
+            UpdatedStatus =
+                statusOf
+                    newRoot
+                    [
+                        newRoot
+                        child
+                        grandchild
+                        newSibling
+                    ]
+            NewDirectoryVersions = List<LocalDirectoryVersion>([ newSibling; newRoot ])
+            Differences =
+                List<FileSystemDifference>(
+                    [
+                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File (RelativePath "c/sibling.txt")
+                    ]
+                )
+            ChangedFiles = [ siblingFileAfter.Version ]
+            NewChildId = Guid.Empty
+            NewRootId = newRootId
+        },
+        newSiblingId
+
     /// Builds the capture operations over the fake server and the fixture's local bytes.
     let private operationsFor (fixture: Fixture) (differences: List<FileSystemDifference>) =
         let branchDto = { BranchDto.Default with SaveEnabled = true }
@@ -423,6 +512,7 @@ module MissingDirectoryVersionRecoveryTests =
                     let id = Guid.NewGuid()
                     fixture.Counters.FreshIds.Add id
                     id
+            GetDirectoryVersion = fixture.Server.GetDirectoryVersion
         }
 
     /// Runs one save through the real CLI capture path.
@@ -712,6 +802,7 @@ module MissingDirectoryVersionRecoveryTests =
 
             fixture.Counters.EnsureCalls |> should be Empty
             fixture.Counters.FreshIds |> should be Empty
+            fixture.Server.DirectoryReads |> should be Empty
 
             captured.RootDirectoryId
             |> should equal fixture.NewRootId
@@ -724,10 +815,10 @@ module MissingDirectoryVersionRecoveryTests =
                 (List.sort [ fixture.NewChildId
                              fixture.NewRootId ])
 
-    /// A save whose previous root the server reclaimed (the expired-Save case) rebuilds the whole tree with fresh ids and
-    /// saves once, instead of failing on the read of its previous root.
+    /// A save whose previous root the server reclaimed (the expired-Save case) does not fail on the read of its previous
+    /// root: the save's own answer names what is missing, and recovery rebuilds only that and its ancestors.
     [<Test>]
-    let ``a save whose previous root is gone rebuilds the whole tree and saves once`` () =
+    let ``a save whose previous root is gone rebuilds only what is missing and keeps the surviving sibling`` () =
         let fixture = fixture ()
         // The previous Save was reclaimed top-down: root, "a", and "a/b" are gone; "c" is held elsewhere.
         for id in
@@ -742,15 +833,18 @@ module MissingDirectoryVersionRecoveryTests =
         | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
         | Ok captured ->
             fixture.Server.SaveRequests.Count
-            |> should equal 1
+            |> should equal 2
 
             let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
             unreachable |> should be Empty
             reached.Length |> should equal 4
 
-            for directoryVersion in reached do
+            for path in [ "."; "a"; "a/b" ] do
                 fixture.Counters.FreshIds
-                |> should contain directoryVersion.DirectoryVersionId
+                |> should contain (atPath reached path).DirectoryVersionId
+
+            (atPath reached "c").DirectoryVersionId
+            |> should equal fixture.SiblingId
 
     /// A save with no local changes whose root the server reclaimed rebuilds the tree, then retries the Reference once.
     [<Test>]
@@ -780,8 +874,22 @@ module MissingDirectoryVersionRecoveryTests =
             fixture.Server.SaveRequests.Count
             |> should equal 1
 
-            let _, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
             unreachable |> should be Empty
+
+            // Every DirectoryVersion under the missing root is read once to classify it; the surviving "c" is reused.
+            fixture.Server.DirectoryReads
+            |> Seq.sort
+            |> Seq.toList
+            |> should
+                equal
+                (List.sort [ fixture.ChildId
+                             fixture.GrandchildId
+                             fixture.SiblingId ])
+
+            (atPath reached "c").DirectoryVersionId
+            |> should equal fixture.SiblingId
+
             let appliedStatus, _ = fixture.Counters.AppliedStatuses |> Seq.exactlyOne
 
             appliedStatus.RootDirectoryId
@@ -813,13 +921,137 @@ module MissingDirectoryVersionRecoveryTests =
             fixture.Server.SaveRequests.Count
             |> should equal 1
 
-            let _, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
             unreachable |> should be Empty
+
+            (atPath reached "c").DirectoryVersionId
+            |> should equal fixture.SiblingId
 
             let appliedStatus, _ = fixture.Counters.AppliedStatuses |> Seq.exactlyOne
 
             appliedStatus.RootDirectoryId
             |> should equal captured.RootDirectoryId
+
+    /// F1: a save that changes only "c" keeps pointing at the unchanged "a", but the server lost "a/b" under it. The
+    /// Reference route's existing traversal finds the gap and answers with the typed id; recovery rebuilds "a/b" and
+    /// relinks "a" and the root, keeping the new "c".
+    [<Test>]
+    let ``a save whose unchanged parent sits above a missing grandchild rebuilds it and relinks its ancestors`` () =
+        let fixture, newSiblingId = siblingChangeFixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        fixture.Server.Content.Remove fixture.GrandchildFile.Version.Blake3Hash
+        |> ignore
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 2
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 2
+
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            for path, oldIds in
+                [
+                    "a/b", [ fixture.GrandchildId ]
+                    "a", [ fixture.ChildId ]
+                    ".",
+                    [
+                        fixture.PreviousRootId
+                        fixture.NewRootId
+                    ]
+                ] do
+                let rebuilt = atPath reached path
+
+                oldIds
+                |> should not' (contain rebuilt.DirectoryVersionId)
+
+                fixture.Counters.FreshIds
+                |> should contain rebuilt.DirectoryVersionId
+
+            (atPath reached "c").DirectoryVersionId
+            |> should equal newSiblingId
+
+            fixture.Server.DirectoryReads |> should be Empty
+
+            fixture.Counters.EnsureCalls
+            |> Seq.map string
+            |> Seq.toList
+            |> should equal [ "a/b/grand.txt" ]
+
+    /// F3: when "a" is lost but "a/b" survives, recovery reads "a/b" once, reuses it, and rebuilds only "a" and the root.
+    [<Test>]
+    let ``a save rebuilds a missing parent and reuses the surviving child under it`` () =
+        let fixture, newSiblingId = siblingChangeFixture ()
+
+        fixture.Server.Store.Remove fixture.ChildId
+        |> ignore
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.SaveRequests.Count
+            |> should equal 2
+
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            (atPath reached "a/b").DirectoryVersionId
+            |> should equal fixture.GrandchildId
+
+            (atPath reached "c").DirectoryVersionId
+            |> should equal newSiblingId
+
+            fixture.Counters.FreshIds
+            |> should contain (atPath reached "a").DirectoryVersionId
+
+            fixture.Server.DirectoryReads
+            |> Seq.toList
+            |> should equal [ fixture.GrandchildId ]
+
+            fixture.Counters.EnsureCalls
+            |> Seq.map string
+            |> Seq.toList
+            |> should equal [ "a/child.txt" ]
+
+    /// F3: when "a" and "a/b" are both lost, the server names only "a"; recovery classifies "a/b" with one read and
+    /// rebuilds both before its one retry.
+    [<Test>]
+    let ``a save classifies a multi-depth loss in one attempt`` () =
+        let fixture, newSiblingId = siblingChangeFixture ()
+
+        for id in
+            [
+                fixture.ChildId
+                fixture.GrandchildId
+            ] do
+            fixture.Server.Store.Remove id |> ignore
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.SaveRequests.Count
+            |> should equal 2
+
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            for path in [ "."; "a"; "a/b" ] do
+                fixture.Counters.FreshIds
+                |> should contain (atPath reached path).DirectoryVersionId
+
+            (atPath reached "c").DirectoryVersionId
+            |> should equal newSiblingId
+
+            fixture.Server.DirectoryReads
+            |> Seq.toList
+            |> should equal [ fixture.GrandchildId ]
 
     /// When the watch's root is not the root local status records, the save cannot rebuild the watch's tree, so it returns
     /// the server's answer without saving or retrying.

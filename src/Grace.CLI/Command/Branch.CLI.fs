@@ -1437,6 +1437,7 @@ module Branch =
                         | Error error -> return Error error
                     }
             EnsureLocalFileContent = ensureLocalFileContentInObjectCache
+            GetDirectoryVersion = fun directoryVersionId -> getDirectoryVersionForRecovery directoryVersionId correlationId
             UploadFileVersions =
                 fun fileVersions ->
                     task {

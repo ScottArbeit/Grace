@@ -1010,6 +1010,7 @@ module CurrentStateCaptureCliTests =
             CreateSaveReference = fun _ _ -> Task.FromResult(Ok(Guid.NewGuid()))
             EnsureLocalFileContent = fun _ -> Task.FromResult(true)
             NewDirectoryVersionId = fun () -> Guid.NewGuid()
+            GetDirectoryVersion = fun _ -> Task.FromResult(Error(GraceError.Create "Not used by these tests." "current-state-tests"))
         }
 
     /// Verifies that explicit reference bypasses local state capture.
