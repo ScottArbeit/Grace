@@ -6,27 +6,31 @@
   A worktree's stack is named by its run id, which comes from the worktree's full path. The AppHost treats it like a
   hosted test run's id: it suffixes the emulator containers and the Orleans cluster and service ids with it, leases
   Orleans ports for it, keeps the run's Azurite data and Grace.Server address under its own folder, and lets Aspire pick
-  every emulator host port. The run id doesn't have the hosted harness's `<pid>-<scope>-<start>-<guid>` shape, so the
-  harness's orphan cleanup never takes an isolated stack's containers or folders.
+  every emulator host port. The hosted harness's orphan cleanup never takes a `wt-` run's containers or folders.
 
   Stop and cleanup find what a stack owns by its run id: the processes it recorded at launch (process id plus creation
   time, so a reused process id doesn't count), the processes whose command line carries the run's marker, their
   descendants, and the containers whose names the AppHost derives from the run id. Nothing is found by port.
+
+  The PAT a launch creates stays in memory: no file, state, or log the launcher writes holds it.
 #>
 
 Set-StrictMode -Version Latest
 
-# Every port the default DebugLocal profile or a nearby tool fixes. An isolated stack never asks for one of them, so it
-# can't take the default stack's ports or whatever holds 1234 on this machine.
-$script:ReservedPorts = @(1234, 5000, 5001, 6379, 8081, 10000, 10001, 10002, 11111, 15009, 15010, 16196, 18888, 18889, 30000)
-
 $script:ContainerPrefixes = @('cosmosdb-emulator', 'azurite', 'redis')
 $script:ServiceBusSubscription = 'grace-server'
-$script:ServiceBusApiVersion = '2021-05'
-$script:ServiceBusLifetime = 'PT1H'
 $script:MarkerName = '--grace-isolated-run-id'
+$script:ServiceBusScript = Join-Path $PSScriptRoot 'DebugLocalServiceBus.fsx'
 
-function Get-IsolatedReservedPorts { return , $script:ReservedPorts }
+# Settings an isolated AppHost never takes from the developer's shell or the launch profile: the dashboard's and a
+# telemetry collector's addresses, and the test namespace's connection string under its launcher name.
+$script:ClearedSettings = @(
+  'ASPNETCORE_URLS', 'DOTNET_DASHBOARD_OTLP_ENDPOINT_URL', 'DOTNET_DASHBOARD_OTLP_HTTP_ENDPOINT_URL', 'DOTNET_RESOURCE_SERVICE_ENDPOINT_URL',
+  'ASPIRE_DASHBOARD_URL', 'ASPIRE_ALLOW_UNSECURED_TRANSPORT', 'OTLP_ENDPOINT_URL', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING'
+)
+
+# Two creation times name the same process when they differ by less than this. Win32_Process reports microseconds.
+$script:CreationTolerance = [TimeSpan]::FromMilliseconds(10).Ticks
 
 <# Returns a worktree's run id: `wt-` and 12 hex characters of a hash of its full path, case-insensitively. #>
 function Get-IsolatedRunId {
@@ -59,13 +63,14 @@ function Get-IsolatedRunPaths {
   $aspireRoot = Join-Path (Join-Path $UserProfile '.grace') 'aspire'
   $stateRoot = Join-Path (Join-Path $aspireRoot 'test-runs') $RunId
   return [pscustomobject]@{
-    StateRoot      = $stateRoot
-    AzuriteData    = Join-Path $stateRoot 'azurite'
-    AddressFile    = Join-Path $stateRoot 'grace-server.address'
-    LauncherState  = Join-Path $stateRoot 'debuglocal-isolated.json'
-    CliEnvironment = Join-Path $stateRoot 'cli-environment.ps1'
+    StateRoot        = $stateRoot
+    AzuriteData      = Join-Path $stateRoot 'azurite'
+    AddressFile      = Join-Path $stateRoot 'grace-server.address'
+    LauncherState    = Join-Path $stateRoot 'debuglocal-isolated.json'
+    LauncherLock     = Join-Path $stateRoot 'launcher.lock'
+    CliEnvironment   = Join-Path $stateRoot 'cli-environment.ps1'
     CliEnvironmentSh = Join-Path $stateRoot 'cli-environment.sh'
-    LogDirectory   = Join-Path (Join-Path (Join-Path $aspireRoot 'logs') 'test-runs') $RunId
+    LogDirectory     = Join-Path (Join-Path (Join-Path $aspireRoot 'logs') 'test-runs') $RunId
   }
 }
 
@@ -75,31 +80,66 @@ function Get-IsolatedContainerNames {
   return , @($script:ContainerPrefixes | ForEach-Object { "$_-$RunId" })
 }
 
-<# Asks the OS for a free loopback TCP port. #>
-function Get-FreeLoopbackPort {
-  $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+# ----- One start or stop at a time per worktree -----
+
+<#
+  Takes the worktree's launcher lock: its lock file opened with no sharing. A second start or stop of the same
+  worktree's stack fails at once instead of racing this one. The OS releases the lock when this process exits.
+#>
+function Enter-IsolatedRunLock {
+  param([Parameter(Mandatory)] $Paths)
+
+  New-Item -ItemType Directory -Path $Paths.StateRoot -Force | Out-Null
   try {
-    $listener.Start()
-    return ([Net.IPEndPoint] $listener.LocalEndpoint).Port
-  } finally {
-    $listener.Stop()
+    return [IO.File]::Open($Paths.LauncherLock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  } catch [IO.IOException] {
+    throw "Another start or stop of this worktree's isolated stack is running (it holds $($Paths.LauncherLock)). Wait for it to finish."
   }
 }
 
-<# Picks $Count different ports from $PortPicker, skipping every reserved port. #>
-function Select-IsolatedPorts {
-  param([int] $Count, [scriptblock] $PortPicker = { Get-FreeLoopbackPort })
+function Exit-IsolatedRunLock {
+  param($Lock)
+  if ($null -ne $Lock) { $Lock.Dispose() }
+}
 
-  $chosen = [Collections.Generic.List[int]]::new()
-  for ($attempt = 0; $chosen.Count -lt $Count; $attempt++) {
-    if ($attempt -ge 100) { throw "Could not find $Count free loopback ports outside the reserved DebugLocal ports." }
-    $port = [int] (& $PortPicker)
-    if ($port -le 0 -or $script:ReservedPorts -contains $port -or $chosen.Contains($port)) { continue }
-    $chosen.Add($port)
+# ----- Command lines -----
+
+<# Quotes one argument the way CommandLineToArgvW reads it back. #>
+function ConvertTo-CommandLineArgument {
+  param([AllowEmptyString()][string] $Value)
+
+  if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+
+  $builder = [Text.StringBuilder]::new('"')
+  $backslashes = 0
+  foreach ($character in $Value.ToCharArray()) {
+    if ($character -eq '\') {
+      $backslashes++
+      continue
+    }
+
+    if ($character -eq '"') {
+      [void] $builder.Append('\', $backslashes * 2 + 1)
+    } elseif ($backslashes -gt 0) {
+      [void] $builder.Append('\', $backslashes)
+    }
+
+    $backslashes = 0
+    [void] $builder.Append($character)
   }
 
-  return , $chosen.ToArray()
+  [void] $builder.Append('\', $backslashes * 2)
+  [void] $builder.Append('"')
+  return $builder.ToString()
 }
+
+<# Joins arguments into one command line for Start-Process, quoting each so paths with spaces arrive whole. #>
+function Join-CommandLine {
+  param([string[]] $Arguments)
+  return (@($Arguments | ForEach-Object { ConvertTo-CommandLineArgument -Value $_ }) -join ' ')
+}
+
+# ----- The launch plan -----
 
 <# Returns the environment the DebugLocal launch profile sets, or an empty table when it can't be read. #>
 function Get-LaunchProfileEnvironment {
@@ -120,9 +160,11 @@ function Get-LaunchProfileEnvironment {
 }
 
 <#
-  Returns what an isolated launch from $RepoRoot starts: the run id, its ports, the AppHost command, and the environment
-  for the AppHost process. A $null value removes a variable the developer's shell may carry. The Service Bus connection
-  string isn't in the plan; the launch adds it from GRACE_TEST_SERVICEBUS_CONNECTION_STRING.
+  Returns what an isolated launch from $RepoRoot starts: the run id, the AppHost command, and the environment for the
+  AppHost process. A $null value removes a variable the developer's shell or the launch profile may carry. The stack
+  runs without the Aspire dashboard, so it needs no dashboard, OTLP, or resource service port. The Service Bus
+  connection string isn't in the plan: the launcher adds it to the AppHost process's environment at launch, and
+  Grace.Server inherits it from there.
 #>
 function New-IsolatedDebugLocalPlan {
   param(
@@ -131,7 +173,6 @@ function New-IsolatedDebugLocalPlan {
     [string] $LaunchSettingsPath = 'src/Grace.Aspire.AppHost/Properties/launchSettings.json',
     [string] $BootstrapUsers = 'test-admin',
     [switch] $NoBuild,
-    [scriptblock] $PortPicker = { Get-FreeLoopbackPort },
     [string] $UserProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
   )
 
@@ -139,8 +180,6 @@ function New-IsolatedDebugLocalPlan {
   $runId = Get-IsolatedRunId -RepoRoot $root
   $project = if ([IO.Path]::IsPathRooted($ProjectPath)) { $ProjectPath } else { Join-Path $root $ProjectPath }
   $launchSettings = if ([IO.Path]::IsPathRooted($LaunchSettingsPath)) { $LaunchSettingsPath } else { Join-Path $root $LaunchSettingsPath }
-  $ports = Select-IsolatedPorts -Count 3 -PortPicker $PortPicker
-  $dashboardPort, $otlpPort, $resourceServicePort = $ports[0], $ports[1], $ports[2]
   $topic = "grace-test-$([guid]::NewGuid().ToString('N'))"
 
   $environment = Get-LaunchProfileEnvironment -LaunchSettingsPath $launchSettings
@@ -149,21 +188,18 @@ function New-IsolatedDebugLocalPlan {
   }
 
   $environment['ASPIRE_RESOURCE_MODE'] = 'Local'
-  $environment['ASPIRE_ALLOW_UNSECURED_TRANSPORT'] = 'true'
   $environment['GRACE_TESTING'] = '1'
   $environment['GRACE_TEST_RUN_ID'] = $runId
   $environment['GRACE_TEST_FIXED_PORTS'] = $null
-  $environment['ASPNETCORE_URLS'] = "http://localhost:$dashboardPort"
-  $environment['DOTNET_DASHBOARD_OTLP_ENDPOINT_URL'] = "http://localhost:$otlpPort"
-  $environment['DOTNET_RESOURCE_SERVICE_ENDPOINT_URL'] = "http://localhost:$resourceServicePort"
+  # No dashboard, and no telemetry sink another stack shares.
+  foreach ($name in $script:ClearedSettings) { $environment[$name] = $null }
   $environment['grace__authz__bootstrap__system_admin_users'] = $BootstrapUsers
   $environment['grace__azure_service_bus__namespace'] = $null
   $environment['grace__azure_service_bus__topic'] = $topic
   $environment['grace__azure_service_bus__subscription'] = $script:ServiceBusSubscription
-  # The CLI's settings and the test namespace's Manage key are never the stack's own.
+  # The CLI's settings are never the stack's own.
   $environment['GRACE_SERVER_URI'] = $null
   $environment['GRACE_TOKEN'] = $null
-  $environment['GRACE_TEST_SERVICEBUS_CONNECTION_STRING'] = $null
 
   $dotnetArgs = @('run', '--project', $project, '--no-launch-profile')
   if ($NoBuild) { $dotnetArgs += '--no-build' }
@@ -174,14 +210,15 @@ function New-IsolatedDebugLocalPlan {
     RepoRoot               = $root
     Paths                  = Get-IsolatedRunPaths -RunId $runId -UserProfile $UserProfile
     ContainerNames         = Get-IsolatedContainerNames -RunId $runId
-    DashboardUrl           = "http://localhost:$dashboardPort"
-    Ports                  = [pscustomobject]@{ Dashboard = $dashboardPort; Otlp = $otlpPort; ResourceService = $resourceServicePort }
     ServiceBusTopic        = $topic
     ServiceBusSubscription = $script:ServiceBusSubscription
     DotnetArgs             = $dotnetArgs
+    DotnetCommandLine      = Join-CommandLine -Arguments $dotnetArgs
     Environment            = $environment
   }
 }
+
+# ----- The stack's endpoint -----
 
 <# Reads the http address a run's Grace.Server recorded, or $null while it has recorded none. #>
 function Read-IsolatedServerAddress {
@@ -202,120 +239,102 @@ function Read-IsolatedServerAddress {
   return $null
 }
 
-<# Parses a Service Bus connection string for the hosted-test namespace, the way the hosted test harness checks it. #>
-function ConvertFrom-TestServiceBusConnectionString {
-  param([string] $ConnectionString)
-
-  $setting = 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING'
-  if ([string]::IsNullOrWhiteSpace($ConnectionString)) {
-    throw "Isolated DebugLocal needs ${setting}: a Manage connection string for the Azure Service Bus test namespace."
-  }
-
-  $segments = @{}
-  foreach ($segment in $ConnectionString.Split(';', [StringSplitOptions]::RemoveEmptyEntries)) {
-    $index = $segment.IndexOf('=')
-    if ($index -gt 0) { $segments[$segment.Substring(0, $index).Trim()] = $segment.Substring($index + 1).Trim() }
-  }
-
-  $endpoint = $null
-  $valid =
-    $segments.ContainsKey('Endpoint') -and
-    [Uri]::TryCreate($segments['Endpoint'], [UriKind]::Absolute, [ref] $endpoint) -and
-    $endpoint.Host.EndsWith('.servicebus.windows.net', [StringComparison]::OrdinalIgnoreCase) -and
-    -not $segments.ContainsKey('EntityPath') -and
-    -not $ConnectionString.Contains('UseDevelopmentEmulator=true', [StringComparison]::OrdinalIgnoreCase) -and
-    -not [string]::IsNullOrWhiteSpace($segments['SharedAccessKeyName']) -and
-    -not [string]::IsNullOrWhiteSpace($segments['SharedAccessKey'])
-
-  if (-not $valid) { throw "$setting must be a SAS connection string for an Azure Service Bus namespace." }
-
-  return [pscustomobject]@{ Namespace = $endpoint.Host.ToLowerInvariant(); KeyName = $segments['SharedAccessKeyName']; Key = $segments['SharedAccessKey'] }
-}
-
-<# Returns a SAS authorization header value for one resource URI. #>
-function New-ServiceBusSasToken {
-  param(
-    [Parameter(Mandatory)][string] $ResourceUri,
-    [Parameter(Mandatory)][string] $KeyName,
-    [Parameter(Mandatory)][string] $Key,
-    [DateTimeOffset] $Now = [DateTimeOffset]::UtcNow,
-    [int] $LifetimeSeconds = 3600
-  )
-
-  $encodedUri = [Uri]::EscapeDataString($ResourceUri.ToLowerInvariant())
-  $expiry = $Now.ToUnixTimeSeconds() + $LifetimeSeconds
-  $hmac = [Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($Key))
-  try {
-    $signature = [Convert]::ToBase64String($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("$encodedUri`n$expiry")))
-  } finally {
-    $hmac.Dispose()
-  }
-
-  return "SharedAccessSignature sr=$encodedUri&sig=$([Uri]::EscapeDataString($signature))&se=$expiry&skn=$KeyName"
+<# Returns the ids of the processes listening on a TCP port. #>
+function Get-TcpListenerProcessIds {
+  param([Parameter(Mandatory)][int] $Port)
+  return @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [int] $_.OwningProcess } | Sort-Object -Unique)
 }
 
 <#
-  Returns the requests that create a run's topic and its Grace.Server subscription, in order. They match the hosted
-  test harness: Azure deletes the topic after an hour without use if the stop path never runs.
+  Reports whether the address a run's address file names belongs to this launch's stack: Grace.Server wrote the file
+  after the launch started, and every process listening on its port is one the run owns. Until then the launcher
+  sends nothing, PAT creation least of all, to that address.
 #>
-function New-ServiceBusTopicCreateRequests {
-  param([Parameter(Mandatory)][string] $Namespace, [Parameter(Mandatory)][string] $Topic, [string] $Subscription = $script:ServiceBusSubscription)
-
-  $connect = 'http://schemas.microsoft.com/netservices/2010/10/servicebus/connect'
-  $topicBody =
-    "<entry xmlns=""http://www.w3.org/2005/Atom""><content type=""application/xml"">" +
-    "<TopicDescription xmlns:i=""http://www.w3.org/2001/XMLSchema-instance"" xmlns=""$connect"">" +
-    "<DefaultMessageTimeToLive>$script:ServiceBusLifetime</DefaultMessageTimeToLive>" +
-    "<AutoDeleteOnIdle>$script:ServiceBusLifetime</AutoDeleteOnIdle>" +
-    "</TopicDescription></content></entry>"
-  $subscriptionBody =
-    "<entry xmlns=""http://www.w3.org/2005/Atom""><content type=""application/xml"">" +
-    "<SubscriptionDescription xmlns:i=""http://www.w3.org/2001/XMLSchema-instance"" xmlns=""$connect"">" +
-    "<LockDuration>PT1M</LockDuration>" +
-    "<DefaultMessageTimeToLive>$script:ServiceBusLifetime</DefaultMessageTimeToLive>" +
-    "</SubscriptionDescription></content></entry>"
-
-  return , @(
-    [pscustomobject]@{ Method = 'PUT'; Uri = "https://$Namespace/$Topic`?api-version=$script:ServiceBusApiVersion"; Resource = "https://$Namespace/$Topic"; Body = $topicBody }
-    [pscustomobject]@{ Method = 'PUT'; Uri = "https://$Namespace/$Topic/subscriptions/$Subscription`?api-version=$script:ServiceBusApiVersion"; Resource = "https://$Namespace/$Topic"; Body = $subscriptionBody }
+function Test-IsolatedEndpointOwned {
+  param(
+    [Parameter(Mandatory)][string] $RunId,
+    $State,
+    [Parameter(Mandatory)][string] $Address,
+    [Parameter(Mandatory)][datetime] $AddressWrittenAtUtc,
+    [Parameter(Mandatory)][datetime] $LaunchedAtUtc,
+    [Parameter(Mandatory)] $ProcessTable,
+    [int[]] $ListenerProcessIds
   )
+
+  if ($AddressWrittenAtUtc.ToUniversalTime() -lt $LaunchedAtUtc.ToUniversalTime()) {
+    return [pscustomobject]@{ Owned = $false; Reason = "the address file predates this launch" }
+  }
+
+  $listeners = @($ListenerProcessIds)
+  if ($listeners.Count -eq 0) { return [pscustomobject]@{ Owned = $false; Reason = "nothing listens on $Address yet" } }
+
+  $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable | ForEach-Object { [int] $_.ProcessId })
+  $foreign = @($listeners | Where-Object { $owned -notcontains $_ })
+  if ($foreign.Count -gt 0) {
+    return [pscustomobject]@{ Owned = $false; Reason = "process(es) $($foreign -join ', ') outside this stack listen on $Address" }
+  }
+
+  return [pscustomobject]@{ Owned = $true; Reason = "this stack's Grace.Server listens on $Address" }
 }
 
-<# Returns the request that deletes a run's topic and its subscriptions. #>
-function New-ServiceBusTopicDeleteRequest {
-  param([Parameter(Mandatory)][string] $Namespace, [Parameter(Mandatory)][string] $Topic)
-  return [pscustomobject]@{ Method = 'DELETE'; Uri = "https://$Namespace/$Topic`?api-version=$script:ServiceBusApiVersion"; Resource = "https://$Namespace/$Topic"; Body = $null }
-}
+# ----- Service Bus -----
 
 <#
-  Sends one Service Bus management request. $Send replaces the HTTP call in tests. A failure names the method, the
-  topic URI, and the status, never the key or the authorization header. A delete of a topic that's already gone counts
-  as done.
+  Runs the Service Bus helper with the Azure SDK, the same operations and options as the hosted test harness. The helper
+  reads GRACE_TEST_SERVICEBUS_CONNECTION_STRING from the inherited environment; no argument or output carries it.
+  $Runner replaces the `dotnet fsi` call in tests.
 #>
-function Invoke-ServiceBusManagementRequest {
+function Invoke-IsolatedServiceBus {
   param(
-    [Parameter(Mandatory)] $Request,
-    [Parameter(Mandatory)] $Credential,
-    [scriptblock] $Send = {
-      param($Method, $Uri, $Headers, $Body)
-      $parameters = @{ Method = $Method; Uri = $Uri; Headers = $Headers; TimeoutSec = 60; SkipHttpErrorCheck = $true }
-      if ($null -ne $Body) { $parameters.Body = $Body; $parameters.ContentType = 'application/atom+xml;type=entry;charset=utf-8' }
-      [int] (Invoke-WebRequest @parameters).StatusCode
+    [Parameter(Mandatory)][string[]] $Arguments,
+    [scriptblock] $Runner = {
+      param($ScriptPath, $Arguments)
+      $errorFile = [IO.Path]::GetTempFileName()
+      try {
+        $output = @(& dotnet fsi --quiet $ScriptPath @Arguments 2> $errorFile)
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Error = (Get-Content -Raw -LiteralPath $errorFile) }
+      } finally {
+        Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+      }
     }
   )
 
-  $headers = @{ Authorization = New-ServiceBusSasToken -ResourceUri $Request.Resource -KeyName $Credential.KeyName -Key $Credential.Key }
-  $status = $null
-  try {
-    $status = [int] (& $Send $Request.Method $Request.Uri $headers $Request.Body)
-  } catch {
-    throw "Service Bus $($Request.Method) $($Request.Uri) failed: $($_.Exception.GetType().Name)."
-  }
-
-  if ($status -ge 200 -and $status -lt 300) { return $status }
-  if ($Request.Method -eq 'DELETE' -and $status -eq 404) { return $status }
-  throw "Service Bus $($Request.Method) $($Request.Uri) returned HTTP $status."
+  return & $Runner $script:ServiceBusScript $Arguments
 }
+
+<# Checks the test namespace setting without any network call and returns the namespace it names. #>
+function Get-IsolatedServiceBusNamespace {
+  param([scriptblock] $Runner)
+  $parameters = @{ Arguments = @('describe') }
+  if ($null -ne $Runner) { $parameters.Runner = $Runner }
+  $result = Invoke-IsolatedServiceBus @parameters
+  if ($result.ExitCode -ne 0) { throw "$($result.Error)".Trim() }
+  return (@($result.Output) | Where-Object { $_ -like 'namespace=*' } | Select-Object -First 1).Substring('namespace='.Length)
+}
+
+<# Creates a run's topic and its grace-server subscription, and returns the namespace it created them in. #>
+function New-IsolatedServiceBusTopic {
+  param([Parameter(Mandatory)][string] $Topic, [scriptblock] $Runner)
+  $parameters = @{ Arguments = @('create', $Topic) }
+  if ($null -ne $Runner) { $parameters.Runner = $Runner }
+  $result = Invoke-IsolatedServiceBus @parameters
+  if ($result.ExitCode -ne 0) { throw "$($result.Error)".Trim() }
+  return (@($result.Output) | Where-Object { $_ -like 'namespace=*' } | Select-Object -First 1).Substring('namespace='.Length)
+}
+
+<# Deletes a run's topic from the namespace it was created in. Returns 'deleted' or 'absent', or throws and deletes nothing. #>
+function Remove-IsolatedServiceBusTopic {
+  param([Parameter(Mandatory)][string] $Topic, [Parameter(Mandatory)][string] $Namespace, [scriptblock] $Runner)
+  $parameters = @{ Arguments = @('delete', $Topic, $Namespace) }
+  if ($null -ne $Runner) { $parameters.Runner = $Runner }
+  $result = Invoke-IsolatedServiceBus @parameters
+  if ($result.ExitCode -ne 0) { throw "$($result.Error)".Trim() }
+  $outcome = @($result.Output) | Where-Object { $_ -in 'deleted', 'absent' } | Select-Object -First 1
+  if ($null -eq $outcome) { throw "The Service Bus helper didn't report what happened to topic $Topic." }
+  return $outcome
+}
+
+# ----- Launcher state -----
 
 <# Reads a run's launcher state, or $null when the run has none. #>
 function Read-IsolatedLauncherState {
@@ -324,7 +343,7 @@ function Read-IsolatedLauncherState {
   return Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json -Depth 10
 }
 
-<# Writes a run's launcher state. It holds no credential. #>
+<# Writes a run's launcher state. It holds no credential and no PAT. #>
 function Write-IsolatedLauncherState {
   param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)] $State)
   New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force | Out-Null
@@ -333,12 +352,22 @@ function Write-IsolatedLauncherState {
   Move-Item -LiteralPath $temporary -Destination $Path -Force
 }
 
+# ----- Processes -----
+
+function Get-CreationTicks { param($Value) return ([datetime] $Value).ToUniversalTime().Ticks }
+
+<# Reports whether two creation times name the same process. #>
+function Test-SameCreation {
+  param([long] $Left, [long] $Right)
+  return [Math]::Abs($Left - $Right) -lt $script:CreationTolerance
+}
+
 <# Describes one process for the launcher state: its id and creation time, which together name it even after its id is reused. #>
 function ConvertTo-ProcessRecord {
   param([Parameter(Mandatory)] $Process)
   return [pscustomobject]@{
     ProcessId    = [int] $Process.ProcessId
-    CreatedTicks = ([datetime] $Process.CreationDate).ToUniversalTime().Ticks
+    CreatedTicks = Get-CreationTicks $Process.CreationDate
     Name         = [string] $Process.Name
   }
 }
@@ -357,153 +386,269 @@ function Get-ProcessTable {
     })
 }
 
-<# Reports whether a command line is `dotnet run`, the launcher that builds and starts the AppHost. #>
-function Test-DotnetRunCommandLine {
+<#
+  Reports whether a command line is a build server: an MSBuild node, the C# compiler server, or the Razor compiler
+  server. The AppHost's build starts them, but other builds on the machine share them, so a stack never owns one.
+#>
+function Test-SharedBuildServerCommandLine {
   param([string] $CommandLine)
-  return -not [string]::IsNullOrWhiteSpace($CommandLine) -and [regex]::IsMatch($CommandLine, '(?i)(^|[\\/\s"])dotnet(\.exe)?"?\s+run\s')
+  return -not [string]::IsNullOrWhiteSpace($CommandLine) -and
+    [regex]::IsMatch($CommandLine, '(?i)(MSBuild(\.dll|\.exe)?"?\s.*[/-]nodemode:|VBCSCompiler|rzc(\.dll)?"?\s+server)')
 }
 
 <#
-  Returns the processes a run owns, from a process table: each process the launcher recorded that still has the same id
-  and creation time, each process whose command line carries the run's marker, and every descendant of those that
-  started no earlier than its parent. Descendants of `dotnet run` itself don't count: they are build servers that
-  other builds on the machine share. A process id the OS has reused, another worktree's stack, the default DebugLocal
-  stack, and whatever listens on a reserved port are never in it.
+  Adds to $Known (process id -> process) every process in $ProcessTable the run owns: each one the launcher recorded
+  that still has the same id and creation time, each one whose command line carries the run's marker, and every
+  descendant of a known process that started no earlier than it. A known parent that has exited still counts, so a
+  child it started after an earlier look is found. A shared build server never counts, and neither do its descendants.
 #>
-function Select-IsolatedOwnedProcesses {
-  param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable)
+function Add-IsolatedOwnedProcesses {
+  param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable, [Parameter(Mandatory)] $Known)
 
   $byId = [Collections.Generic.Dictionary[int, object]]::new()
   foreach ($process in $ProcessTable) { $byId[[int] $process.ProcessId] = $process }
-  $ticksOf = { param($process) ([datetime] $process.CreationDate).ToUniversalTime().Ticks }
-
-  $owned = [Collections.Generic.Dictionary[int, object]]::new()
-  $order = [Collections.Generic.List[int]]::new()
-  $add = { param($process) if (-not $owned.ContainsKey([int] $process.ProcessId)) { $owned[[int] $process.ProcessId] = $process; $order.Add([int] $process.ProcessId) } }
 
   if ($null -ne $State -and $State.RunId -eq $RunId) {
     foreach ($record in @($State.Processes)) {
       if ($null -eq $record) { continue }
       $process = $null
-      if ($byId.TryGetValue([int] $record.ProcessId, [ref] $process) -and (& $ticksOf $process) -eq [long] $record.CreatedTicks) { & $add $process }
+      if ($byId.TryGetValue([int] $record.ProcessId, [ref] $process) -and (Test-SameCreation (Get-CreationTicks $process.CreationDate) ([long] $record.CreatedTicks))) {
+        if (-not $Known.ContainsKey([int] $process.ProcessId)) { $Known[[int] $process.ProcessId] = $process }
+      }
     }
   }
 
   foreach ($process in $ProcessTable) {
-    if (Test-IsolatedRunMarker -CommandLine $process.CommandLine -RunId $RunId) { & $add $process }
+    if ((Test-IsolatedRunMarker -CommandLine $process.CommandLine -RunId $RunId) -and -not $Known.ContainsKey([int] $process.ProcessId)) {
+      $Known[[int] $process.ProcessId] = $process
+    }
   }
 
   do {
     $added = $false
     foreach ($process in $ProcessTable) {
-      if ($owned.ContainsKey([int] $process.ProcessId)) { continue }
-      $parent = $null
-      if (-not $owned.TryGetValue([int] $process.ParentProcessId, [ref] $parent)) { continue }
-      if (Test-DotnetRunCommandLine -CommandLine $parent.CommandLine) { continue }
-      if ((& $ticksOf $process) -ge (& $ticksOf $parent)) {
-        & $add $process
+      $id = [int] $process.ProcessId
+      if ($Known.ContainsKey($id)) { continue }
+      $parentId = [int] $process.ParentProcessId
+      if (-not $Known.ContainsKey($parentId)) { continue }
+      $parent = $Known[$parentId]
+      if (Test-SharedBuildServerCommandLine -CommandLine $process.CommandLine) { continue }
+
+      # A live process now holding the parent's id with another creation time isn't the parent we know.
+      $liveParent = $null
+      if ($byId.TryGetValue($parentId, [ref] $liveParent) -and -not (Test-SameCreation (Get-CreationTicks $liveParent.CreationDate) (Get-CreationTicks $parent.CreationDate))) { continue }
+
+      if ((Get-CreationTicks $process.CreationDate) -ge (Get-CreationTicks $parent.CreationDate) - $script:CreationTolerance) {
+        $Known[$id] = $process
         $added = $true
       }
     }
   } while ($added)
+}
 
-  return @($order | ForEach-Object { $owned[$_] })
+<# Returns the processes a run owns in a process table. #>
+function Select-IsolatedOwnedProcesses {
+  param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable)
+
+  $known = [Collections.Generic.Dictionary[int, object]]::new()
+  Add-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable -Known $known
+  return @($known.Values)
+}
+
+<# Returns the known processes that are still running: same id, same creation time. #>
+function Get-RunningKnownProcesses {
+  param([Parameter(Mandatory)] $Known, [Parameter(Mandatory)] $ProcessTable)
+
+  $byId = @{}
+  foreach ($process in $ProcessTable) { $byId[[int] $process.ProcessId] = $process }
+  return @($Known.Values | Where-Object {
+      $live = $byId[[int] $_.ProcessId]
+      $null -ne $live -and (Test-SameCreation (Get-CreationTicks $live.CreationDate) (Get-CreationTicks $_.CreationDate))
+    })
+}
+
+<#
+  Stops one process, but only if its id still names the process with the given creation time. Returns 'killed' when it
+  asked the OS to end the process, or 'gone' when that process had already exited, and throws when the OS refuses.
+#>
+function Stop-OwnedProcess {
+  param([Parameter(Mandatory)] $Process)
+
+  $live = $null
+  try {
+    $live = [Diagnostics.Process]::GetProcessById([int] $Process.ProcessId)
+  } catch [ArgumentException] {
+    return 'gone'
+  }
+
+  try {
+    if (-not (Test-SameCreation $live.StartTime.ToUniversalTime().Ticks (Get-CreationTicks $Process.CreationDate))) { return 'gone' }
+    $live.Kill()
+    return 'killed'
+  } finally {
+    $live.Dispose()
+  }
 }
 
 <# Returns the run's own containers among the names Docker lists: exact names only. #>
 function Select-IsolatedOwnedContainers {
   param([Parameter(Mandatory)][string] $RunId, [string[]] $ContainerNames)
   $own = Get-IsolatedContainerNames -RunId $RunId
-  return @($ContainerNames | Where-Object { $own -ccontains $_.Trim() } | ForEach-Object { $_.Trim() })
+  return @($ContainerNames | Where-Object { $null -ne $_ -and $own -ccontains $_.Trim() } | ForEach-Object { $_.Trim() })
 }
 
 <#
   Stops one run's stack and keeps its data. It stops the marked AppHost processes first so Aspire's orchestrator can
-  remove the run's containers, waits for the run's other processes to exit, stops any that remain, removes any of the
-  run's own containers that are left, and deletes the run's Service Bus topic. Every effect goes through a parameter so
-  tests can replace it. Returns a list of what it did.
+  remove the run's containers, waits for the run's other processes to exit, stops any that remain (including any
+  started since), removes any of the run's own containers that are left, and deletes the run's Service Bus topic from
+  the namespace it was created in. It reports only what it verified, and returns what is still left so the launcher
+  state keeps it for the next stop. Every effect goes through a parameter so tests can replace it.
 #>
 function Stop-IsolatedDebugLocal {
   param(
     [Parameter(Mandatory)][string] $RunId,
     $State,
     [scriptblock] $GetProcessTable = { Get-ProcessTable },
-    [scriptblock] $StopProcess = { param($ProcessId) Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue },
+    [scriptblock] $StopProcess = { param($Process) Stop-OwnedProcess -Process $Process },
     [scriptblock] $ListContainers = {
       $names = & docker ps -a --format '{{.Names}}' 2>$null
       if ($LASTEXITCODE -ne 0) { throw "docker ps exited with code $LASTEXITCODE." }
       , @($names)
     },
-    [scriptblock] $RemoveContainer = { param($Name) & docker rm -f $Name 2>$null | Out-Null; $LASTEXITCODE -eq 0 },
+    [scriptblock] $RemoveContainer = { param($Name) & docker rm -f $Name 2>$null | Out-Null },
     [scriptblock] $DeleteTopic = $null,
     [scriptblock] $Wait = { param($Seconds) Start-Sleep -Seconds $Seconds },
-    [int] $ExitWaitSeconds = 30
+    [int] $ExitWaitSeconds = 30,
+    [int] $KillWaitSeconds = 10
   )
 
   $actions = [Collections.Generic.List[string]]::new()
-  $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable (& $GetProcessTable))
-  $marked = @($owned | Where-Object { Test-IsolatedRunMarker -CommandLine $_.CommandLine -RunId $RunId })
-  foreach ($process in $marked) {
-    & $StopProcess ([int] $process.ProcessId)
-    $actions.Add("stopped process $($process.ProcessId) ($($process.Name))")
-  }
+  $complete = $true
+  $known = [Collections.Generic.Dictionary[int, object]]::new()
+  $killed = [Collections.Generic.HashSet[int]]::new()
+  $errors = @{}
 
-  $remaining = @()
-  for ($waited = 0; $waited -le $ExitWaitSeconds; $waited++) {
+  $refresh = {
     $table = & $GetProcessTable
-    $liveIds = @{}
-    foreach ($process in $table) { $liveIds[[int] $process.ProcessId] = $process }
-    $remaining = @($owned | Where-Object {
-        $live = $liveIds[[int] $_.ProcessId]
-        $null -ne $live -and ([datetime] $live.CreationDate).ToUniversalTime().Ticks -eq ([datetime] $_.CreationDate).ToUniversalTime().Ticks
-      })
-    if ($remaining.Count -eq 0 -or $waited -eq $ExitWaitSeconds) { break }
-    & $Wait 1
+    $table = @($table)
+    Add-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $table -Known $known
+    return , @(Get-RunningKnownProcesses -Known $known -ProcessTable $table)
   }
 
-  foreach ($process in $remaining) {
-    & $StopProcess ([int] $process.ProcessId)
-    $actions.Add("stopped process $($process.ProcessId) ($($process.Name)) that outlived its AppHost")
-  }
-
-  try {
-    foreach ($name in (Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames (& $ListContainers))) {
-      if (& $RemoveContainer $name) { $actions.Add("removed container $name") } else { $actions.Add("could not remove container $name") }
-    }
-  } catch {
-    $actions.Add("could not list containers: $($_.Exception.Message)")
-  }
-
-  if ($null -ne $State -and $State.RunId -eq $RunId -and -not [string]::IsNullOrWhiteSpace([string] $State.ServiceBusTopic)) {
-    if ($null -eq $DeleteTopic) {
-      $actions.Add("left Service Bus topic $($State.ServiceBusTopic) for Azure to delete after an hour idle: no test namespace connection string")
-    } else {
+  $kill = {
+    param($Processes)
+    foreach ($process in $Processes) {
       try {
-        & $DeleteTopic ([string] $State.ServiceBusTopic)
-        $actions.Add("deleted Service Bus topic $($State.ServiceBusTopic)")
+        if ((& $StopProcess $process) -eq 'killed') { [void] $killed.Add([int] $process.ProcessId) }
       } catch {
-        $actions.Add("could not delete Service Bus topic $($State.ServiceBusTopic): $($_.Exception.Message)")
+        $errors[[int] $process.ProcessId] = $_.Exception.Message
       }
     }
   }
 
-  return , $actions.ToArray()
-}
+  $running = & $refresh
+  & $kill @($running | Where-Object { Test-IsolatedRunMarker -CommandLine $_.CommandLine -RunId $RunId })
 
-<# Writes the CLI environment for a run's stack, for PowerShell and for bash / zsh, under the run's own folder. #>
-function Write-IsolatedCliEnvironment {
-  param([Parameter(Mandatory)] $Paths, [Parameter(Mandatory)][string] $GraceServerUri, [string] $Token)
-
-  New-Item -ItemType Directory -Path $Paths.StateRoot -Force | Out-Null
-  $powerShell = @("`$env:GRACE_SERVER_URI = '$GraceServerUri'")
-  $shell = @("export GRACE_SERVER_URI='$GraceServerUri'")
-  if (-not [string]::IsNullOrWhiteSpace($Token)) {
-    $powerShell += "`$env:GRACE_TOKEN = '$Token'"
-    $shell += "export GRACE_TOKEN='$Token'"
+  for ($waited = 0; $waited -lt $ExitWaitSeconds; $waited++) {
+    $running = & $refresh
+    if ($running.Count -eq 0) { break }
+    # Aspire's orchestrator removes what the AppHost started after the AppHost exits; give it this long.
+    & $Wait 1
   }
 
-  Set-Content -LiteralPath $Paths.CliEnvironment -Value $powerShell -Encoding utf8NoBOM
-  Set-Content -LiteralPath $Paths.CliEnvironmentSh -Value $shell -Encoding utf8NoBOM
+  for ($round = 0; $round -le $KillWaitSeconds; $round++) {
+    $running = & $refresh
+    if ($running.Count -eq 0) { break }
+    if ($round -lt $KillWaitSeconds) {
+      & $kill $running
+      & $Wait 1
+    }
+  }
+
+  $stillRunning = & $refresh
+  $stillRunningIds = @($stillRunning | ForEach-Object { [int] $_.ProcessId })
+  foreach ($process in $known.Values) {
+    $id = [int] $process.ProcessId
+    if ($stillRunningIds -contains $id) {
+      $reason = if ($errors.Contains($id)) { ": $($errors[$id])" } else { '' }
+      $actions.Add("could not stop process $id ($($process.Name))$reason")
+      $complete = $false
+    } elseif ($killed.Contains($id)) {
+      $actions.Add("stopped process $id ($($process.Name))")
+    } else {
+      $actions.Add("process $id ($($process.Name)) exited")
+    }
+  }
+
+  try {
+    $listed = & $ListContainers
+    $own = Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed)
+    foreach ($name in $own) { & $RemoveContainer $name }
+    $listed = & $ListContainers
+    $left = Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed)
+    foreach ($name in $own) {
+      if ($left -ccontains $name) { $actions.Add("could not remove container $name"); $complete = $false } else { $actions.Add("removed container $name") }
+    }
+  } catch {
+    $actions.Add("could not check this stack's containers: $($_.Exception.Message)")
+    $complete = $false
+  }
+
+  $topicCleared = $true
+  if ($null -ne $State -and $State.RunId -eq $RunId -and -not [string]::IsNullOrWhiteSpace([string] $State.ServiceBusTopic)) {
+    $topicCleared = $false
+    if ($null -eq $DeleteTopic) {
+      $actions.Add("left Service Bus topic $($State.ServiceBusTopic) in place: GRACE_TEST_SERVICEBUS_CONNECTION_STRING isn't set. Azure deletes it after an hour idle, or a later stop retries")
+      $complete = $false
+    } else {
+      try {
+        $outcome = & $DeleteTopic ([string] $State.ServiceBusTopic) ([string] $State.ServiceBusNamespace)
+        $actions.Add("$outcome Service Bus topic $($State.ServiceBusTopic)")
+        $topicCleared = $true
+      } catch {
+        $actions.Add("could not delete Service Bus topic $($State.ServiceBusTopic): $($_.Exception.Message)")
+        $complete = $false
+      }
+    }
+  }
+
+  return [pscustomobject]@{
+    Actions            = $actions.ToArray()
+    Complete           = $complete
+    TopicCleared       = $topicCleared
+    RemainingProcesses = @($stillRunning | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
+  }
+}
+
+# ----- What the CLI uses -----
+
+<#
+  Writes this stack's endpoint for other shells, under the run's own folder. The PAT isn't in these files: it stays in
+  the launching session's GRACE_TOKEN.
+#>
+function Write-IsolatedCliEnvironment {
+  param([Parameter(Mandatory)] $Paths, [Parameter(Mandatory)][string] $GraceServerUri)
+
+  New-Item -ItemType Directory -Path $Paths.StateRoot -Force | Out-Null
+  Set-Content -LiteralPath $Paths.CliEnvironment -Value "`$env:GRACE_SERVER_URI = '$GraceServerUri'" -Encoding utf8NoBOM
+  Set-Content -LiteralPath $Paths.CliEnvironmentSh -Value "export GRACE_SERVER_URI='$GraceServerUri'" -Encoding utf8NoBOM
+}
+
+<#
+  Hands a started stack to the CLI: writes the endpoint files, then asks $CreateToken for a PAT and puts the endpoint
+  and the PAT in this process's GRACE_SERVER_URI and GRACE_TOKEN, where the session that ran the launcher and its child
+  processes find them. The PAT is never written anywhere.
+#>
+function Publish-IsolatedCliAccess {
+  param([Parameter(Mandatory)] $Paths, [Parameter(Mandatory)][string] $GraceServerUri, [scriptblock] $CreateToken)
+
+  Write-IsolatedCliEnvironment -Paths $Paths -GraceServerUri $GraceServerUri
+  $env:GRACE_SERVER_URI = $GraceServerUri
+  if ($null -ne $CreateToken) {
+    $token = & $CreateToken
+    if ([string]::IsNullOrWhiteSpace($token)) { throw 'Token creation succeeded but no token was returned.' }
+    $env:GRACE_TOKEN = $token
+  }
 }
 
 Export-ModuleMember -Function *

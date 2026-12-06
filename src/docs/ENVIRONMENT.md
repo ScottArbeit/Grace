@@ -200,37 +200,41 @@ pwsh ./scripts/start-debuglocal.ps1 \
 their own stack beside each other and beside a default DebugLocal stack. It needs PowerShell 7.4 or later and
 `GRACE_TEST_SERVICEBUS_CONNECTION_STRING`, the same test-namespace setting the hosted tests use.
 
-PowerShell:
+Run it with `&` from PowerShell, so the stack's `GRACE_SERVER_URI` and `GRACE_TOKEN` land in your session. From bash or
+zsh, start `pwsh` first. The PAT stays in that session's memory; no file, log, or state the launcher writes holds it.
 
 ```powershell
-pwsh ./scripts/start-debuglocal.ps1 -Isolated
-. "$HOME/.grace/aspire/test-runs/<run-id>/cli-environment.ps1"
-pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop
+& ./scripts/start-debuglocal.ps1 -Isolated
+& ./scripts/start-debuglocal.ps1 -Isolated -Stop
 ```
 
-bash / zsh:
+To point another shell at the stack's endpoint, dot-source the file the script prints:
+`~/.grace/aspire/test-runs/<run-id>/cli-environment.ps1`, or `cli-environment.sh` for bash / zsh. It sets
+`GRACE_SERVER_URI` only.
 
-```bash
-pwsh ./scripts/start-debuglocal.ps1 -Isolated
-. "$HOME/.grace/aspire/test-runs/<run-id>/cli-environment.sh"
-pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop
-```
-
-The run id is `wt-` plus a hash of the worktree's path, and the script prints it along with the exact file to
-dot-source. An isolated stack:
+The run id is `wt-` plus a hash of the worktree's path. An isolated stack:
 
 - asks for no fixed port: Aspire picks the emulator host ports, including Cosmos Data Explorer's, Grace.Server binds port
   `0` and records the port in the run folder, and Orleans gets a leased silo and gateway pair;
 - names its containers, Orleans cluster, and Orleans service with the run id, and keeps Azurite data, the
-  Grace.Server address, launcher state, and the CLI files under `~/.grace/aspire/test-runs/<run-id>`, with
-  Grace.Server logs under `~/.grace/aspire/logs/test-runs/<run-id>`;
-- creates a `grace-test-<guid>` topic with a `grace-server` subscription in the test namespace, as the hosted tests
-  do, and never uses the developer's namespace, topic, or user secrets for Service Bus;
-- writes the PAT only to the CLI files, never to the console.
+  Grace.Server address, launcher state, the endpoint files, and Grace.Server's request logs (its `TEMP`) under
+  `~/.grace/aspire/test-runs/<run-id>`, with Grace.Server logs under `~/.grace/aspire/logs/test-runs/<run-id>`;
+- creates a `grace-test-<guid>` topic with a `grace-server` subscription in the test namespace, with the same Azure SDK
+  calls and options as the hosted tests (`scripts/DebugLocalServiceBus.fsx`), and never uses the developer's namespace,
+  topic, or user secrets for Service Bus;
+- runs without the Aspire dashboard: Grace.Server inherits the connection string from the AppHost process, and the
+  dashboard would show it among Grace.Server's environment variables. Grace.Server sends no traces and no Azure Monitor
+  telemetry.
 
-A restart binds the port Grace.Server recorded last time, unless another process now holds it, and reuses the run's
-Azurite data. `-Isolated -Stop` stops only the processes the launch recorded or that carry the run's marker, and their
-descendants, then removes only the run's own containers and deletes its topic. It keeps the run's data.
+The launcher sends the PAT request only to an address that Grace.Server wrote after this launch started, and only when
+every process listening on it belongs to the stack. One start or stop of a worktree's stack runs at a time; a second one
+stops with a message. A restart binds the port Grace.Server recorded last time, unless another process now holds it,
+and reuses the run's Azurite data.
+
+`-Isolated -Stop` stops only the processes the launch recorded or that carry the run's marker, and their descendants,
+then removes only the run's own containers and deletes its topic from the namespace it was created in. It keeps the
+run's data. It reports only what it verified. When something is left, it keeps that in the launcher state, exits with
+an error, and the next stop retries it; a start refuses to run until that stop finishes.
 
 ## DebugLocal Diagnostics Artifacts
 

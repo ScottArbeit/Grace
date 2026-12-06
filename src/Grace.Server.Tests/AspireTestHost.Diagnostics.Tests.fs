@@ -313,6 +313,8 @@ type IsolatedLaunchPlan =
         AzuriteData: string
         LogDirectory: string
         ServiceBusTopic: string
+        /// The argument that marks the AppHost as this run's isolated stack.
+        Marker: string
         Environment: (string * string) list
     }
 
@@ -405,8 +407,9 @@ type TestRunIsolationTests() =
               5672
               5300 ]
 
-    /// Builds the AppHost model, without starting it, under the given environment, and reads it with `read`.
-    let readAppHostModelAsync (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
+    /// Builds the AppHost model, without starting it, from the given arguments under the given environment, and reads it
+    /// with `read`.
+    let readAppHostModelWithArgsAsync (args: string array) (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
         task {
             let originals =
                 environment
@@ -416,12 +419,16 @@ type TestRunIsolationTests() =
                 environment
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
+                use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>(args, System.Threading.CancellationToken.None)
                 return read builder
             finally
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
         }
+
+    /// Builds the AppHost model, without starting it, under the given environment, and reads it with `read`.
+    let readAppHostModelAsync (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
+        readAppHostModelWithArgsAsync [||] environment read
 
     /// Returns each emulator endpoint's host port by name, with the run id left out of the name.
     let emulatorHostPortsAsync (environment: (string * string) list) =
@@ -454,13 +461,70 @@ type TestRunIsolationTests() =
                 |> Seq.toList)
             |> Map.ofSeq)
 
+    /// Runs every environment and argument callback of each resource for its first launch and returns what they set, by
+    /// resource name. Callbacks that wait for endpoint allocation never finish in a model that hasn't started, so this
+    /// reads what the others set and then cancels the waiting ones.
+    let launchSettingsOfEveryResourceAsync (args: string array) (environment: (string * string) list) =
+        task {
+            let! model =
+                readAppHostModelWithArgsAsync args environment (fun builder ->
+                    builder.ExecutionContext,
+                    builder.Resources
+                    |> Seq.map (fun resource ->
+                        resource,
+                        resource.Annotations.OfType<EnvironmentCallbackAnnotation>()
+                        |> Seq.toList,
+                        resource.Annotations.OfType<CommandLineArgsCallbackAnnotation>()
+                        |> Seq.toList)
+                    |> Seq.toList)
+
+            let executionContext, resources = model
+            use cancellation = new System.Threading.CancellationTokenSource()
+
+            let settings =
+                resources
+                |> List.map (fun (resource: IResource, environmentCallbacks, argumentCallbacks) ->
+                    let variables = Dictionary<string, obj>()
+                    let context = EnvironmentCallbackContext(executionContext, resource, variables, cancellation.Token)
+
+                    // A callback that needs the running app's services can't run here; whatever it set before failing
+                    // is still read, and the test names the resource.
+                    let failures = List<string>()
+
+                    for annotation in environmentCallbacks do
+                        try
+                            annotation.Callback.Invoke(context) |> ignore
+                        with
+                        | error -> failures.Add(error.GetType().Name)
+
+                    let arguments = List<obj>()
+                    let argumentContext = CommandLineArgsCallbackContext(arguments, resource, cancellation.Token)
+
+                    for annotation in argumentCallbacks do
+                        try
+                            annotation.Callback.Invoke(argumentContext)
+                            |> ignore
+                        with
+                        | error -> failures.Add(error.GetType().Name)
+
+                    resource,
+                    (variables
+                     |> Seq.map (fun pair -> pair.Value)
+                     |> Seq.append arguments
+                     |> Seq.toList),
+                    Seq.toList failures)
+
+            cancellation.Cancel()
+            return settings
+        }
+
     /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values. Callbacks
     /// that wait for endpoint allocation never finish in a model that hasn't started, so this reads what the others set
     /// and then cancels the waiting ones.
-    let graceServerLaunchEnvironmentAsync (environment: (string * string) list) (names: string list) =
+    let graceServerLaunchEnvironmentWithArgsAsync (args: string array) (environment: (string * string) list) (names: string list) =
         task {
             let! callbacks =
-                readAppHostModelAsync environment (fun builder ->
+                readAppHostModelWithArgsAsync args environment (fun builder ->
                     let resource =
                         builder.Resources
                         |> Seq.find (fun resource -> resource.Name = "grace-server")
@@ -490,6 +554,10 @@ type TestRunIsolationTests() =
             cancellation.Cancel()
             return values
         }
+
+    /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values.
+    let graceServerLaunchEnvironmentAsync (environment: (string * string) list) (names: string list) =
+        graceServerLaunchEnvironmentWithArgsAsync [||] environment names
 
     /// The endpoints DebugLocal gives Grace.Server: http on 5000 and https on 5001.
     let graceServerDebugLocalEndpoints =
@@ -747,6 +815,10 @@ type TestRunIsolationTests() =
                     AzuriteData = paths.GetProperty("AzuriteData").GetString()
                     LogDirectory = paths.GetProperty("LogDirectory").GetString()
                     ServiceBusTopic = element.GetProperty("ServiceBusTopic").GetString()
+                    Marker =
+                        element.GetProperty("DotnetArgs").EnumerateArray()
+                        |> Seq.last
+                        |> fun argument -> argument.GetString()
                     Environment =
                         element
                             .GetProperty("Environment")
@@ -762,8 +834,8 @@ type TestRunIsolationTests() =
         }
 
     /// Returns every container name and every endpoint host port the AppHost model asks for.
-    let containerNamesAndHostPortsAsync (environment: (string * string) list) =
-        readAppHostModelAsync environment (fun builder ->
+    let containerNamesAndHostPortsAsync (args: string array) (environment: (string * string) list) =
+        readAppHostModelWithArgsAsync args environment (fun builder ->
             let names =
                 builder.Resources
                 |> Seq.collect (fun resource -> resource.Annotations.OfType<ContainerNameAnnotation>())
@@ -783,6 +855,33 @@ type TestRunIsolationTests() =
                 |> Seq.toList
 
             names, hostPorts)
+
+    /// Describes a launch setting's value, with a parameter's own value in place of the parameter.
+    let rec describeSettingValue (value: obj) =
+        match value with
+        | null -> ""
+        | :? string as text -> text
+        | :? ParameterResource as parameter ->
+            try
+                parameter.ValueExpression
+                + " "
+                + parameter
+                    .GetValueAsync(
+                        System.Threading.CancellationToken.None
+                    )
+                    .AsTask()
+                    .Result
+            with
+            | _ -> parameter.ValueExpression
+        | :? ReferenceExpression as expression ->
+            expression.ValueExpression
+            + " "
+            + String.Join(
+                " ",
+                expression.ValueProviders
+                |> Seq.map (fun provider -> describeSettingValue (box provider))
+            )
+        | other -> string other
 
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
@@ -1497,17 +1596,18 @@ type TestRunIsolationTests() =
         }
 
     /// Isolated DebugLocal launches from two worktrees on one machine give their stacks different container names,
-    /// Orleans identities and ports, Azurite data, logs, Grace.Server addresses, and Service Bus topics, and ask for no
-    /// fixed host port, so neither can take the other's, the default stack's, or LM Studio's port 1234. The containers a
-    /// stop removes are exactly the ones the AppHost creates for the run.
+    /// Orleans identities and ports, Azurite data, logs, request-log folders, Grace.Server addresses, and Service Bus
+    /// topics, and ask for no fixed host port, so neither can take the other's, the default stack's, or LM Studio's port
+    /// 1234. Neither sends telemetry to a sink another stack shares. The containers a stop removes are exactly the ones
+    /// the AppHost creates for the run.
     [<Test>]
     member _.IsolatedLaunchesFromTwoWorktreesShareNothing() =
         task {
             let scratch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-1258-{Guid.NewGuid():N}")
             let! planA = isolatedLaunchPlanAsync (System.IO.Path.Combine(scratch, "worktree-a"))
-            let! planB = isolatedLaunchPlanAsync (System.IO.Path.Combine(scratch, "worktree-b"))
+            let! planB = isolatedLaunchPlanAsync (System.IO.Path.Combine(scratch, "worktree b"))
 
-            /// The AppHost's environment for a launch: the plan, plus the connection string the launch adds.
+            /// The AppHost's environment for a launch: the plan, plus the connection string the launcher adds.
             let launchEnvironment (plan: IsolatedLaunchPlan) =
                 plan.Environment
                 @ [
@@ -1522,14 +1622,18 @@ type TestRunIsolationTests() =
                       Constants.EnvironmentVariables.OrleansServiceId
                       Constants.EnvironmentVariables.GraceListenAddressFile
                       Constants.EnvironmentVariables.GraceLogDirectory
+                      Constants.EnvironmentVariables.ApplicationInsightsConnectionString
                       "ASPNETCORE_URLS"
+                      "OTLP_ENDPOINT_URL"
+                      "TEMP"
+                      "TMP"
                   ]
 
             try
-                let! namesA, hostPortsA = containerNamesAndHostPortsAsync (launchEnvironment planA)
-                let! namesB, hostPortsB = containerNamesAndHostPortsAsync (launchEnvironment planB)
-                let! launchA = graceServerLaunchEnvironmentAsync (launchEnvironment planA) launchSettings
-                let! launchB = graceServerLaunchEnvironmentAsync (launchEnvironment planB) launchSettings
+                let! namesA, hostPortsA = containerNamesAndHostPortsAsync [| planA.Marker |] (launchEnvironment planA)
+                let! namesB, hostPortsB = containerNamesAndHostPortsAsync [| planB.Marker |] (launchEnvironment planB)
+                let! launchA = graceServerLaunchEnvironmentWithArgsAsync [| planA.Marker |] (launchEnvironment planA) launchSettings
+                let! launchB = graceServerLaunchEnvironmentWithArgsAsync [| planB.Marker |] (launchEnvironment planB) launchSettings
                 let! azuriteA = azuriteDataFolderAsync (launchEnvironment planA)
                 let! azuriteB = azuriteDataFolderAsync (launchEnvironment planB)
 
@@ -1539,6 +1643,7 @@ type TestRunIsolationTests() =
                 Assert.Multiple(
                     Action (fun () ->
                         Assert.That(planA.RunId, Is.Not.EqualTo planB.RunId)
+                        Assert.That(planA.Marker, Is.EqualTo(Program.IsolatedRunArgumentPrefix + planA.RunId))
                         Assert.That(namesA, Is.EquivalentTo planA.ContainerNames, "A stop removes the containers the AppHost creates.")
                         Assert.That(namesB, Is.EquivalentTo planB.ContainerNames, "A stop removes the containers the AppHost creates.")
 
@@ -1559,6 +1664,7 @@ type TestRunIsolationTests() =
                                 Constants.EnvironmentVariables.OrleansGatewayPort
                                 Constants.EnvironmentVariables.GraceLogDirectory
                                 Constants.EnvironmentVariables.AzureServiceBusTopic
+                                "TEMP"
                             ] do
                             Assert.That(setting name launchA, Is.Not.EqualTo(setting name launchB), $"{name} differs between worktrees.")
 
@@ -1575,7 +1681,22 @@ type TestRunIsolationTests() =
 
                         Assert.That(
                             setting Constants.EnvironmentVariables.AzureServiceBusConnectionString launchA,
-                            Is.EqualTo(Some fakeServiceBusConnectionString)
+                            Is.EqualTo(None: string option),
+                            "Grace.Server inherits the connection string from the AppHost process; the model never carries it."
+                        )
+
+                        // Grace.Server writes its W3C request logs under TEMP, sends traces to OTLP_ENDPOINT_URL, and sends
+                        // metrics to Azure Monitor when it has a connection string. An isolated stack's go nowhere shared.
+                        Assert.That(setting "TEMP" launchA, Is.EqualTo(Some(Program.GetIsolatedRunTempDirectory planA.RunId)))
+                        Assert.That(setting "TMP" launchA, Is.EqualTo(setting "TEMP" launchA))
+                        Assert.That(setting "OTLP_ENDPOINT_URL" launchA, Is.EqualTo(Some Program.UnsetValue))
+                        Assert.That(setting Constants.EnvironmentVariables.ApplicationInsightsConnectionString launchA, Is.EqualTo(Some Program.UnsetValue))
+
+                        Assert.That(
+                            String.IsNullOrWhiteSpace Program.UnsetValue
+                            && Program.UnsetValue <> String.Empty,
+                            Is.True,
+                            "Windows keeps the value, and Grace.Server reads it as unset."
                         ))
                 )
             finally
@@ -1583,9 +1704,190 @@ type TestRunIsolationTests() =
                 removeRunFolders planB.RunId
         }
 
+    /// An isolated stack's Service Bus connection string never becomes a setting of the AppHost's model: no resource's
+    /// environment, argument, or parameter carries it, so nothing that shows the model can show it. The AppHost runs
+    /// without the Aspire dashboard, which would otherwise list the environment Grace.Server inherits.
+    [<Test>]
+    member _.IsolatedStackKeepsTheServiceBusKeyOutOfItsModel() =
+        task {
+            let runId = "wt-000000001258"
+            let marker = Program.IsolatedRunArgumentPrefix + runId
+
+            let isolatedLaunch =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    Constants.EnvironmentVariables.AzureServiceBusConnectionString, fakeServiceBusConnectionString
+                    "GRACE_TEST_SERVICEBUS_CONNECTION_STRING", fakeServiceBusConnectionString
+                    Constants.EnvironmentVariables.AzureServiceBusTopic, "grace-test-1258"
+                ]
+
+            try
+                let! settings = launchSettingsOfEveryResourceAsync [| marker |] isolatedLaunch
+
+                let! parameters =
+                    readAppHostModelWithArgsAsync [| marker |] isolatedLaunch (fun builder ->
+                        builder.Resources.OfType<ParameterResource>()
+                        |> Seq.map (fun parameter -> describeSettingValue (box parameter))
+                        |> Seq.toList)
+
+                let carriers =
+                    settings
+                    |> List.collect (fun (resource, values, _) ->
+                        values
+                        |> List.map describeSettingValue
+                        |> List.filter (fun value ->
+                            value.Contains(fakeServiceBusConnectionString, StringComparison.Ordinal)
+                            || value.Contains("SharedAccessKey", StringComparison.OrdinalIgnoreCase))
+                        |> List.map (fun _ -> resource.Name))
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(
+                            settings
+                            |> List.map (fun (resource, _, _) -> resource.Name),
+                            Does.Contain "grace-server"
+                        )
+
+                        Assert.That(
+                            settings
+                            |> List.filter (fun (resource, _, failures) ->
+                                resource.Name = "grace-server"
+                                && not (List.isEmpty failures)),
+                            Is.Empty,
+                            "Every Grace.Server callback ran, so every Grace.Server setting was read."
+                        )
+
+                        Assert.That(carriers, Is.Empty, "No resource setting carries the Service Bus connection string.")
+
+                        Assert.That(
+                            parameters
+                            |> List.filter (fun value -> value.Contains("SharedAccessKey", StringComparison.OrdinalIgnoreCase)),
+                            Is.Empty,
+                            "No parameter carries the Service Bus connection string."
+                        ))
+                )
+            finally
+                removeRunFolders runId
+        }
+
+    /// Only an isolated DebugLocal launch runs the AppHost without the Aspire dashboard, and only with its own run id.
+    [<Test>]
+    member _.OnlyAnIsolatedLaunchRunsWithoutTheDashboard() =
+        let marker =
+            Program.IsolatedRunArgumentPrefix
+            + "wt-000000001258"
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(
+                    Program
+                        .CreateBuilderOptions(
+                            [| marker |]
+                        )
+                        .DisableDashboard,
+                    Is.True
+                )
+
+                Assert.That(
+                    Program
+                        .CreateBuilderOptions(
+                            [| "--other"; marker |]
+                        )
+                        .Args,
+                    Is.EqualTo([| "--other"; marker |])
+                )
+
+                Assert.That(
+                    Program
+                        .CreateBuilderOptions(
+                            [||]
+                        )
+                        .DisableDashboard,
+                    Is.False,
+                    "DebugLocal keeps its dashboard."
+                )
+
+                Assert.That(
+                    Program
+                        .CreateBuilderOptions(
+                            [| Program.IsolatedRunArgumentPrefix |]
+                        )
+                        .DisableDashboard,
+                    Is.False
+                )
+
+                Assert.That(Program.GetIsolatedRunId([| marker |]), Is.EqualTo "wt-000000001258")
+                Assert.That(Program.GetIsolatedRunId([| "--grace-isolated-run-idx=wt-1" |]), Is.Null))
+        )
+
+    /// An isolated launch whose marker names another run than GRACE_TEST_RUN_ID stops before it builds a model.
+    [<Test>]
+    member _.AnIsolatedLaunchMustBeItsOwnRun() =
+        task {
+            let launch =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", "wt-000000001259"
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                ]
+
+            // The AppHost reports why it stopped on its console and exits without building a model.
+            let console = new System.IO.StringWriter()
+            let original = Console.Out
+            Console.SetOut console
+
+            let! failure =
+                task {
+                    try
+                        try
+                            let! _ =
+                                readAppHostModelWithArgsAsync
+                                    [|
+                                        Program.IsolatedRunArgumentPrefix
+                                        + "wt-000000001258"
+                                    |]
+                                    launch
+                                    (fun _ -> ())
+
+                            return None
+                        with
+                        | error -> return Some(string error)
+                    finally
+                        Console.SetOut original
+                }
+
+            removeRunFolders "wt-000000001259"
+            Assert.That(failure, Is.Not.EqualTo(None: string option))
+            Assert.That(console.ToString(), Does.Contain "An isolated DebugLocal stack runs only")
+        }
+
+    /// The hosted test harness's orphan cleanup never takes an isolated stack's containers: a `wt-` run id names no
+    /// test host, so the harness can't judge it finished, however it judges runs.
+    [<Test>]
+    member _.HostedOrphanCleanupLeavesIsolatedStacks() =
+        let isolatedRunId = "wt-0123456789ab"
+        let everyRunHasFinished (_: AspireTestHost.TestRunResources.RunIdentity) = true
+        let isolatedContainers = containersFor isolatedRunId
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(AspireTestHost.TestRunResources.isOrphaned everyRunHasFinished isolatedRunId, Is.False)
+                Assert.That(AspireTestHost.TestRunResources.orphanedContainers everyRunHasFinished isolatedContainers, Is.Empty)
+
+                Assert.That(
+                    AspireTestHost.TestRunResources.orphanedContainers everyRunHasFinished (isolatedContainers @ containersFor exitedRunId),
+                    Is.EqualTo(containersFor exitedRunId)
+                ))
+        )
+
     /// A run with its own run id hands Grace.Server only the Service Bus settings its launcher supplied, and never the
-    /// developer's namespace or the default topic, so two stacks can't receive each other's events. The DebugLocal
-    /// profile keeps resolving the developer's own settings.
+    /// developer's namespace or the default topic, so two stacks can't receive each other's events. Its model never
+    /// carries a connection string: the hosted harness adds its own, and an isolated stack's Grace.Server inherits it.
+    /// The DebugLocal profile keeps resolving the developer's own settings.
     [<Test>]
     member _.RunScopedServiceBusNeverFallsBackToTheDevelopersSettings() =
         task {
@@ -1625,7 +1927,7 @@ type TestRunIsolationTests() =
                         Assert.That(
                             isolated,
                             Is.EqualTo(
-                                Map.ofList [ Constants.EnvironmentVariables.AzureServiceBusConnectionString, Some fakeServiceBusConnectionString
+                                Map.ofList [ Constants.EnvironmentVariables.AzureServiceBusConnectionString, None
                                              Constants.EnvironmentVariables.AzureServiceBusNamespace, Some ""
                                              Constants.EnvironmentVariables.AzureServiceBusTopic, Some "grace-test-1258"
                                              Constants.EnvironmentVariables.AzureServiceBusSubscription, Some "grace-server" ]

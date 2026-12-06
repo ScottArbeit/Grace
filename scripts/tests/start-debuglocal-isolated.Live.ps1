@@ -5,7 +5,10 @@
   reads it back only from its own stack, restarts the first stack, and stops the second while the first stays healthy.
   Throughout, it checks that whatever listens on port 1234 or 5000 keeps the same process.
 
-  It needs Docker and GRACE_TEST_SERVICEBUS_CONNECTION_STRING in the environment, and it never prints a token.
+  It needs Docker and GRACE_TEST_SERVICEBUS_CONNECTION_STRING in the environment. It refuses to start while either
+  worktree's isolated stack is already running, and at the end it stops only the stacks it started. Each PAT stays in
+  memory: a launch runs in a background job, which hands back the endpoint and PAT it set, and the gate passes them to
+  the CLI's process environment. It never prints or writes a PAT.
 
     pwsh ./scripts/tests/start-debuglocal-isolated.Live.ps1 -WorktreeA <path> -WorktreeB <path>
 #>
@@ -26,10 +29,12 @@ $WorktreeB = (Resolve-Path $WorktreeB).Path
 if ($WorktreeA -eq $WorktreeB) { throw 'Pass two different worktrees.' }
 if ([string]::IsNullOrWhiteSpace($env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING)) { throw 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING is not set.' }
 
-$logRoot = Join-Path ([IO.Path]::GetTempPath()) "grace-1258-live-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+$logRoot = Join-Path ([IO.Path]::GetTempPath()) "grace-1258-live-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+$ownerNotFound = 'The owner was not found.'
 $script:failures = [Collections.Generic.List[string]]::new()
+$script:started = [Collections.Generic.List[object]]::new()
 
 function Assert-That([string] $Case, [bool] $Condition, [string] $Detail = '') {
   if ($Condition) { Write-Host "PASS: $Case" -ForegroundColor Green } else { $script:failures.Add("$Case $Detail"); Write-Host "FAIL: $Case $Detail" -ForegroundColor Red }
@@ -40,39 +45,48 @@ function Get-Stack([string] $Root) {
   [pscustomobject]@{ Root = $Root; RunId = $runId; Paths = Get-IsolatedRunPaths -RunId $runId; Cli = Join-Path $Root 'src/Grace.CLI/bin/Debug/net11.0/grace.exe' }
 }
 
-# Runs start-debuglocal.ps1 in a worktree with its output in a log file, and returns the process.
+<#
+  Starts `start-debuglocal.ps1` from a worktree in a background job, with all its output in a log file. The job hands
+  back the GRACE_SERVER_URI and GRACE_TOKEN the script set in its session, in memory, or the error that stopped it.
+#>
 function Start-Launcher($Stack, [string[]] $Arguments, [string] $Label) {
+  if ($Arguments -notcontains '-Stop' -and -not ($script:started | Where-Object { $_.RunId -eq $Stack.RunId })) { $script:started.Add($Stack) }
   $log = Join-Path $logRoot "$Label.log"
-  $process = Start-Process -FilePath pwsh -WorkingDirectory $Stack.Root -PassThru -NoNewWindow `
-    -ArgumentList (@('-NoProfile', '-NonInteractive', '-File', (Join-Path $Stack.Root 'scripts/start-debuglocal.ps1')) + $Arguments + @('-StartupTimeoutSeconds', $StartupTimeoutSeconds)) `
-    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-  $null = $process.Handle # keeps the exit code readable after exit
-  return $process
-}
-
-function Wait-Launchers([object[]] $Processes) {
-  foreach ($process in $Processes) { $process.WaitForExit(); }
-  return @($Processes | ForEach-Object { $_.ExitCode })
-}
-
-# Reads a stack's endpoint and token from its CLI file without printing either.
-function Read-CliEnvironment($Stack) {
-  $text = Get-Content -Raw -LiteralPath $Stack.Paths.CliEnvironment
-  [pscustomobject]@{
-    Uri   = [regex]::Match($text, "GRACE_SERVER_URI = '([^']+)'").Groups[1].Value
-    Token = [regex]::Match($text, "GRACE_TOKEN = '([^']+)'").Groups[1].Value
+  Start-Job -WorkingDirectory $Stack.Root -ArgumentList (Join-Path $Stack.Root 'scripts/start-debuglocal.ps1'), $Arguments, $StartupTimeoutSeconds, $log -ScriptBlock {
+    param($Script, $Arguments, $Timeout, $Log)
+    $parameters = @{ StartupTimeoutSeconds = $Timeout }
+    foreach ($argument in $Arguments) { $parameters[$argument.TrimStart('-')] = $true }
+    try {
+      & $Script @parameters *> $Log
+      [pscustomobject]@{ Ok = $true; Uri = $env:GRACE_SERVER_URI; Token = $env:GRACE_TOKEN; Error = $null }
+    } catch {
+      [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = $_.Exception.Message }
+    }
   }
 }
 
-# Runs this worktree's Grace CLI against one stack from a scratch folder and returns its exit code.
-function Invoke-Grace($Stack, $Cli, [string[]] $Arguments, [string] $Label) {
+function Wait-Launchers([object[]] $Jobs) {
+  $results = foreach ($job in $Jobs) {
+    $result = Receive-Job -Job $job -Wait -AutoRemoveJob | Select-Object -Last 1
+    if ($null -eq $result) { [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = 'the launcher job returned nothing' } } else { $result }
+  }
+  foreach ($result in @($results)) { if (-not $result.Ok) { Write-Host "Launcher failed: $($result.Error)" -ForegroundColor Yellow } }
+  return @($results)
+}
+
+<# Runs this worktree's Grace CLI against one stack from a scratch folder and returns its exit code and output. #>
+function Invoke-Grace($Stack, $Access, [string[]] $Arguments, [string] $Label) {
   $work = Join-Path $logRoot "cli-$($Stack.RunId)"
   New-Item -ItemType Directory -Path $work -Force | Out-Null
   $log = Join-Path $logRoot "$Label.log"
-  $process = Start-Process -FilePath $Stack.Cli -ArgumentList $Arguments -WorkingDirectory $work -NoNewWindow -Wait -PassThru `
-    -Environment @{ GRACE_SERVER_URI = $Cli.Uri; GRACE_TOKEN = $Cli.Token } -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-  return $process.ExitCode
+  $process = Start-Process -FilePath $Stack.Cli -ArgumentList (Join-CommandLine -Arguments $Arguments) -WorkingDirectory $work -NoNewWindow -Wait -PassThru `
+    -Environment @{ GRACE_SERVER_URI = $Access.Uri; GRACE_TOKEN = $Access.Token } -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+  $output = (Get-Content -Raw -LiteralPath $log) + (Get-Content -Raw -LiteralPath "$log.err")
+  return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = "$output" }
 }
+
+<# Reports whether a CLI run failed because the owner isn't on that stack, and not for any other reason. #>
+function Test-OwnerNotFound($Run) { return $Run.ExitCode -ne 0 -and $Run.Output.Contains($ownerNotFound) }
 
 function Test-Healthy([string] $Uri) {
   try { return (Invoke-WebRequest -Uri "$Uri/healthz" -TimeoutSec 5).StatusCode -eq 200 } catch { return $false }
@@ -91,6 +105,10 @@ function Get-ListenerOwner([int] $Port) {
   @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | ForEach-Object OwningProcess | Sort-Object -Unique) -join ','
 }
 
+function Get-RunningProcesses($Stack) {
+  return @(Select-IsolatedOwnedProcesses -RunId $Stack.RunId -State (Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState) -ProcessTable (Get-ProcessTable))
+}
+
 $a = Get-Stack $WorktreeA
 $b = Get-Stack $WorktreeB
 Write-Host "Logs: $logRoot"
@@ -101,6 +119,13 @@ $port5000Owner = Get-ListenerOwner 5000
 Write-Host "Before: port 1234 owner '$port1234Owner'; port 5000 owner '$port5000Owner'"
 
 try {
+  foreach ($stack in $a, $b) {
+    $running = Get-RunningProcesses $stack
+    if ($running.Count -gt 0) {
+      throw "Worktree $($stack.Root)'s isolated stack $($stack.RunId) is already running ($($running.Count) process(es)). Stop it first; this gate stops only the stacks it starts."
+    }
+  }
+
   if (-not $NoBuild) {
     foreach ($stack in $a, $b) {
       & dotnet build (Join-Path $stack.Root 'src/Grace.CLI/Grace.CLI.fsproj') -c Debug -v q -nologo | Out-File (Join-Path $logRoot "build-cli-$($stack.RunId).log")
@@ -109,64 +134,64 @@ try {
   }
 
   # 1. Both stacks start at the same time.
-  $codes = Wait-Launchers @((Start-Launcher $a @('-Isolated') 'start-a'), (Start-Launcher $b @('-Isolated') 'start-b'))
-  Assert-That 'both isolated stacks start at the same time' (($codes -join ',') -eq '0,0') "exit codes: $($codes -join ',')"
-  $cliA = Read-CliEnvironment $a
-  $cliB = Read-CliEnvironment $b
-  Assert-That 'each stack publishes its own endpoint and token' ($cliA.Uri -ne $cliB.Uri -and $cliA.Token -ne '' -and $cliB.Token -ne '' -and $cliA.Token -ne $cliB.Token)
-  Assert-That 'both stacks are healthy' ((Test-Healthy $cliA.Uri) -and (Test-Healthy $cliB.Uri))
+  $accessA, $accessB = Wait-Launchers @((Start-Launcher $a @('-Isolated') 'start-a'), (Start-Launcher $b @('-Isolated') 'start-b'))
+  Assert-That 'both isolated stacks start at the same time' ($accessA.Ok -and $accessB.Ok)
+  Assert-That 'each stack hands back its own endpoint and PAT' ($accessA.Uri -ne $accessB.Uri -and -not [string]::IsNullOrWhiteSpace($accessA.Token) -and -not [string]::IsNullOrWhiteSpace($accessB.Token) -and $accessA.Token -ne $accessB.Token)
+  Assert-That 'both stacks are healthy' ((Test-Healthy $accessA.Uri) -and (Test-Healthy $accessB.Uri))
   $containersA = Get-ContainerIds $a
   $containersB = Get-ContainerIds $b
   Assert-That 'each stack runs its own three containers' (@($containersA.Values + $containersB.Values | Where-Object { $_ -ne '' }).Count -eq 6)
-  foreach ($log in 'start-a.log', 'start-b.log') {
-    Assert-That "$log carries no token" (-not (Get-Content -Raw (Join-Path $logRoot $log)).Contains($cliA.Token) -and -not (Get-Content -Raw (Join-Path $logRoot $log)).Contains($cliB.Token))
+  foreach ($stack in $a, $b) {
+    $holding = @(Get-ChildItem -LiteralPath $stack.Paths.StateRoot, $logRoot -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $text = Get-Content -Raw -LiteralPath $_.FullName -ErrorAction SilentlyContinue; $null -ne $text -and ($text.Contains($accessA.Token) -or $text.Contains($accessB.Token)) } |
+        ForEach-Object FullName)
+    Assert-That "no file of stack $($stack.RunId) or of this gate holds a PAT" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
   }
 
   # 2. Each stack takes a distinct owner through the real CLI and sees only its own.
   $ownerA = "fixture-a-$suffix"
   $ownerB = "fixture-b-$suffix"
-  Assert-That 'stack A creates its owner' ((Invoke-Grace $a $cliA @('owner', 'create', '--owner-name', $ownerA, '--do-not-switch') 'create-a') -eq 0)
-  Assert-That 'stack B creates its owner' ((Invoke-Grace $b $cliB @('owner', 'create', '--owner-name', $ownerB, '--do-not-switch') 'create-b') -eq 0)
-  Assert-That 'stack A reads its owner' ((Invoke-Grace $a $cliA @('owner', 'get', '--owner-name', $ownerA) 'get-a-a') -eq 0)
-  Assert-That 'stack B reads its owner' ((Invoke-Grace $b $cliB @('owner', 'get', '--owner-name', $ownerB) 'get-b-b') -eq 0)
-  Assert-That 'stack A does not have B''s owner' ((Invoke-Grace $a $cliA @('owner', 'get', '--owner-name', $ownerB) 'get-a-b') -ne 0)
-  Assert-That 'stack B does not have A''s owner' ((Invoke-Grace $b $cliB @('owner', 'get', '--owner-name', $ownerA) 'get-b-a') -ne 0)
+  Assert-That 'stack A creates its owner' ((Invoke-Grace $a $accessA @('owner', 'create', '--owner-name', $ownerA, '--do-not-switch') 'create-a').ExitCode -eq 0)
+  Assert-That 'stack B creates its owner' ((Invoke-Grace $b $accessB @('owner', 'create', '--owner-name', $ownerB, '--do-not-switch') 'create-b').ExitCode -eq 0)
+  Assert-That 'stack A reads its owner' ((Invoke-Grace $a $accessA @('owner', 'get', '--owner-name', $ownerA) 'get-a-a').ExitCode -eq 0)
+  Assert-That 'stack B reads its owner' ((Invoke-Grace $b $accessB @('owner', 'get', '--owner-name', $ownerB) 'get-b-b').ExitCode -eq 0)
+  Assert-That 'stack A says B''s owner was not found' (Test-OwnerNotFound (Invoke-Grace $a $accessA @('owner', 'get', '--owner-name', $ownerB) 'get-a-b'))
+  Assert-That 'stack B says A''s owner was not found' (Test-OwnerNotFound (Invoke-Grace $b $accessB @('owner', 'get', '--owner-name', $ownerA) 'get-b-a'))
 
   # 3. Stack A restarts; B keeps serving its data from the same containers.
   $stopA = Wait-Launchers @(Start-Launcher $a @('-Isolated', '-Stop') 'restart-stop-a')
-  Assert-That 'stack A stops for its restart' ($stopA[0] -eq 0)
-  Assert-That 'stack B stays healthy while A is down' (Test-Healthy $cliB.Uri)
-  Assert-That 'stack B still reads its owner while A is down' ((Invoke-Grace $b $cliB @('owner', 'get', '--owner-name', $ownerB) 'get-b-b-during') -eq 0)
-  $startA = Wait-Launchers @(Start-Launcher $a @('-Isolated', '-NoBuild') 'restart-start-a')
-  Assert-That 'stack A starts again' ($startA[0] -eq 0)
-  $cliA2 = Read-CliEnvironment $a
-  Assert-That 'stack A keeps its endpoint across the restart' ($cliA2.Uri -eq $cliA.Uri) "before $($cliA.Uri), after $($cliA2.Uri)"
-  Assert-That 'stack A is healthy after its restart' (Test-Healthy $cliA2.Uri)
+  Assert-That 'stack A stops for its restart' ($stopA[0].Ok)
+  Assert-That 'stack B stays healthy while A is down' (Test-Healthy $accessB.Uri)
+  Assert-That 'stack B still reads its owner while A is down' ((Invoke-Grace $b $accessB @('owner', 'get', '--owner-name', $ownerB) 'get-b-b-during').ExitCode -eq 0)
+  $accessA2 = (Wait-Launchers @(Start-Launcher $a @('-Isolated', '-NoBuild') 'restart-start-a'))[0]
+  Assert-That 'stack A starts again' ($accessA2.Ok)
+  Assert-That 'stack A keeps its endpoint across the restart' ($accessA2.Uri -eq $accessA.Uri) "before $($accessA.Uri), after $($accessA2.Uri)"
+  Assert-That 'stack A is healthy after its restart' (Test-Healthy $accessA2.Uri)
   Assert-That 'stack A keeps its Azurite folder' (Test-Path -LiteralPath $a.Paths.AzuriteData)
   $ownerA2 = "fixture-a2-$suffix"
-  Assert-That 'stack A takes a write after its restart' ((Invoke-Grace $a $cliA2 @('owner', 'create', '--owner-name', $ownerA2, '--do-not-switch') 'create-a2') -eq 0)
-  Assert-That 'restarted stack A still does not have B''s owner' ((Invoke-Grace $a $cliA2 @('owner', 'get', '--owner-name', $ownerB) 'get-a2-b') -ne 0)
-  $keptA = (Invoke-Grace $a $cliA2 @('owner', 'get', '--owner-name', $ownerA) 'get-a2-a') -eq 0
+  Assert-That 'stack A takes a write after its restart' ((Invoke-Grace $a $accessA2 @('owner', 'create', '--owner-name', $ownerA2, '--do-not-switch') 'create-a2').ExitCode -eq 0)
+  Assert-That 'restarted stack A says B''s owner was not found' (Test-OwnerNotFound (Invoke-Grace $a $accessA2 @('owner', 'get', '--owner-name', $ownerB) 'get-a2-b'))
+  $keptA = (Invoke-Grace $a $accessA2 @('owner', 'get', '--owner-name', $ownerA) 'get-a2-a').ExitCode -eq 0
   Write-Host "INFO: stack A's pre-restart owner after the restart: $(if ($keptA) { 'present' } else { 'gone (the Cosmos emulator keeps no data across a restart, as in default DebugLocal)' })"
   $containersB2 = Get-ContainerIds $b
   Assert-That 'stack B''s containers are the same ones after A''s restart' ((($containersB2.Values) -join ',') -eq (($containersB.Values) -join ','))
 
   # 4. Stack B stops; A keeps going.
   $stopB = Wait-Launchers @(Start-Launcher $b @('-Isolated', '-Stop') 'stop-b')
-  Assert-That 'stack B stops' ($stopB[0] -eq 0)
-  Assert-That 'stack B is down' (-not (Test-Healthy $cliB.Uri))
+  Assert-That 'stack B stops' ($stopB[0].Ok)
+  Assert-That 'stack B is down' (-not (Test-Healthy $accessB.Uri))
   Assert-That 'stack B''s containers are gone' (@((Get-ContainerIds $b).Values | Where-Object { $_ -ne '' }).Count -eq 0)
-  Assert-That 'stack B''s processes are gone' (@(Select-IsolatedOwnedProcesses -RunId $b.RunId -State (Read-IsolatedLauncherState -Path $b.Paths.LauncherState) -ProcessTable (Get-ProcessTable)).Count -eq 0)
+  Assert-That 'stack B''s processes are gone' ((Get-RunningProcesses $b).Count -eq 0)
   Assert-That 'stack B keeps its data folder' (Test-Path -LiteralPath $b.Paths.AzuriteData)
   Assert-That 'stack B''s stop deleted its topic' ((Get-Content -Raw (Join-Path $logRoot 'stop-b.log')) -match 'deleted Service Bus topic grace-test-')
-  Assert-That 'stack A stays healthy after B stops' (Test-Healthy $cliA2.Uri)
-  Assert-That 'stack A still reads its owner after B stops' ((Invoke-Grace $a $cliA2 @('owner', 'get', '--owner-name', $ownerA2) 'get-a2-a2') -eq 0)
+  Assert-That 'stack A stays healthy after B stops' (Test-Healthy $accessA2.Uri)
+  Assert-That 'stack A still reads its owner after B stops' ((Invoke-Grace $a $accessA2 @('owner', 'get', '--owner-name', $ownerA2) 'get-a2-a2').ExitCode -eq 0)
   $containersA2 = Get-ContainerIds $a
   Assert-That 'stack A''s containers survive B''s stop' (@($containersA2.Values | Where-Object { $_ -ne '' }).Count -eq 3)
 } finally {
-  foreach ($stack in $a, $b) {
-    $final = Wait-Launchers @(Start-Launcher $stack @('-Isolated', '-Stop') "final-stop-$($stack.RunId)")
-    Write-Host "Final stop of $($stack.RunId): exit $($final[0])"
+  foreach ($stack in $script:started) {
+    $final = (Wait-Launchers @(Start-Launcher $stack @('-Isolated', '-Stop') "final-stop-$($stack.RunId)"))[0]
+    Write-Host "Final stop of $($stack.RunId): $(if ($final.Ok) { 'done' } else { "incomplete: $($final.Error)" })"
   }
 
   Assert-That 'whatever held port 1234 still holds it' ((Get-ListenerOwner 1234) -eq $port1234Owner) "before '$port1234Owner', after '$(Get-ListenerOwner 1234)'"
