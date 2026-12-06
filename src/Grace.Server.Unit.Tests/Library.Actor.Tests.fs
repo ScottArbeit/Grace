@@ -3257,7 +3257,7 @@ type LibraryActorTests() =
             let folder = this.ItemIn storage folderIds[0]
             let file = this.ItemIn storage fileId
             let folderChange = (Array.head (this.Journaled storage)).Change
-            let expectedName = Validation.Library.conflictName "F1" (LibraryDecision.operationId edit) 0
+            let expectedName = Validation.Library.conflictName "Shared" "F1" (LibraryDecision.operationId edit) 0
 
             Assert.Multiple(
                 Action (fun () ->
@@ -3685,7 +3685,7 @@ type LibraryActorTests() =
 
             let conflicted =
                 "Shared/"
-                + Validation.Library.conflictName outerName operationId 0
+                + Validation.Library.conflictName "Shared" outerName operationId 0
                 + "/"
                 + String.concat "/" names[1..]
                 + "/notes.txt"
