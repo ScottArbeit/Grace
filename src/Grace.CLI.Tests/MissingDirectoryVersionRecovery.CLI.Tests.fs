@@ -342,7 +342,7 @@ module MissingDirectoryVersionRecoveryTests =
 
     /// Builds a working copy whose previous save (root -> a -> a/b, and c) is fully on the server, and whose next save
     /// changes a file in "a", so "a" and the root get new DirectoryVersions while "a/b" and "c" stay unchanged.
-    let private fixture () =
+    let private fixtureWithChildFiles (extraChildFiles: TestFile list) =
         let grandchildFile = file "a/b/grand.txt" "grandchild bytes that stay the same"
         let siblingFile = file "c/sibling.txt" "sibling bytes"
         let childFileBefore = file "a/child.txt" "child bytes before"
@@ -358,7 +358,7 @@ module MissingDirectoryVersionRecoveryTests =
 
         let grandchild = directory grandchildId "a/b" [] [ grandchildFile ]
         let sibling = directory siblingId "c" [] [ siblingFile ]
-        let child = directory childId "a" [ grandchildId ] [ childFileBefore ]
+        let child = directory childId "a" [ grandchildId ] (childFileBefore :: extraChildFiles)
         let previousRoot = directory previousRootId "." [ childId; siblingId ] [ rootFile ]
 
         let server = FakeServer()
@@ -376,7 +376,8 @@ module MissingDirectoryVersionRecoveryTests =
                 siblingFile
                 childFileBefore
                 rootFile
-            ] do
+            ]
+            @ extraChildFiles do
             server.Content[ testFile.Version.Blake3Hash ] <- testFile.Bytes
 
         let previousStatus =
@@ -390,7 +391,7 @@ module MissingDirectoryVersionRecoveryTests =
                 ]
 
         // The next save: "a/child.txt" changed, so "a" and the root are new; "a/b" and "c" keep their ids.
-        let newChild = directory newChildId "a" [ grandchildId ] [ childFileAfter ]
+        let newChild = directory newChildId "a" [ grandchildId ] (childFileAfter :: extraChildFiles)
         let newRoot = directory newRootId "." [ newChildId; siblingId ] [ rootFile ]
 
         withRealHashes [ newRoot
@@ -417,7 +418,8 @@ module MissingDirectoryVersionRecoveryTests =
                 siblingFile
                 childFileAfter
                 rootFile
-            ] do
+            ]
+            @ extraChildFiles do
             localBytes[testFile.Path] <- testFile.Bytes
 
         {
@@ -444,6 +446,9 @@ module MissingDirectoryVersionRecoveryTests =
             GrandchildFile = grandchildFile
             SiblingFile = siblingFile
         }
+
+    /// The standard working copy.
+    let private fixture () = fixtureWithChildFiles []
 
     /// The same working copy, but the next save changes a file in "c": the root and "c" get new DirectoryVersions while
     /// "a" and "a/b" are unchanged, so the new root points at the existing "a". Returns the new "c" id too.
@@ -1160,6 +1165,101 @@ module MissingDirectoryVersionRecoveryTests =
                 .ContentReference
                 .ReferenceType
             |> should equal FileContentReferenceType.FileManifest
+
+    /// A working copy whose "a" also holds an unchanged large file the server stores only as a manifest, and whose server
+    /// lost the old "a" while keeping the previous root, so the previous-tree read answers 200 without "a".
+    let private partialPreviousTreeFixture () =
+        let largeFile = file "a/large.bin" "large bytes stored only as a manifest"
+        let fixture = fixtureWithChildFiles [ largeFile ]
+        storeAsManifestOnly fixture largeFile.Version
+
+        fixture.Server.Store.Remove fixture.ChildId
+        |> ignore
+
+        fixture
+
+    /// Asserts the save sent "a/large.bin" with the reference the storage path answered, resending only that file.
+    let private assertLargeFileResent (fixture: Fixture) =
+        let sentLargeFile =
+            fixture.Server.SaveRequests[0]
+            |> Seq.collect (fun directoryVersion -> directoryVersion.Files)
+            |> Seq.find (fun fileVersion -> string fileVersion.RelativePath = "a/large.bin")
+
+        sentLargeFile.ContentReference.ReferenceType
+        |> should equal FileContentReferenceType.FileManifest
+
+        fixture.Counters.EnsureCalls
+        |> Seq.map string
+        |> Seq.toList
+        |> should equal [ "a/large.bin" ]
+
+        fixture.Server.DirectoryReads |> should be Empty
+
+    /// Finding 2 (round 4), capture path: a 200 previous-tree read that leaves out "a" is detected in memory, and the new
+    /// "a"'s unchanged manifest-only file is resent instead of being sent as whole-file content the server lacks. The fake
+    /// uploader answers with the stored manifest; this proves the resend and the use of its answer, not production manifest
+    /// identity or transfer counts.
+    [<Test>]
+    let ``a changed save whose previous tree read is partial resends the affected unchanged files`` () =
+        let fixture = partialPreviousTreeFixture ()
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to succeed, got: {error.Error}")
+        | Ok _ ->
+            fixture.Server.SavedReads.Count |> should equal 1
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            assertLargeFileResent fixture
+
+    /// Finding 2 (round 4), `grace branch save` path: the same partial read is detected before the DirectoryVersion upload.
+    [<Test>]
+    let ``branch save upload resends the affected unchanged files when the previous tree read is partial`` () =
+        let fixture = partialPreviousTreeFixture ()
+
+        let recoveryOperations =
+            {
+                SaveDirectoryVersions = fixture.Server.SaveDirectoryVersions
+                EnsureLocalFileContent =
+                    fun fileVersion ->
+                        fixture.Counters.EnsureCalls.Add fileVersion.RelativePath
+                        Task.FromResult(not (fixture.UnavailableLocally.Contains fileVersion.RelativePath))
+                UploadFileVersions = fixture.Server.UploadFileVersions fixture.LocalBytes
+                NewDirectoryVersionId =
+                    fun () ->
+                        let id = Guid.NewGuid()
+                        fixture.Counters.FreshIds.Add id
+                        id
+                GetDirectoryVersion = fixture.Server.GetDirectoryVersion
+            }
+
+        let uploadedFileVersions =
+            match (fixture.Server.UploadFileVersions fixture.LocalBytes fixture.ChangedFiles)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Ok fileVersions -> fileVersions
+            | Error error -> failwith error.Error
+
+        let outcome =
+            (Grace.CLI.Command.Branch.uploadSaveDirectoryVersionsWith
+                recoveryOperations
+                fixture.Server.GetSavedDirectoryVersions
+                fixture.PreviousStatus
+                fixture.UpdatedStatus
+                fixture.NewDirectoryVersions
+                uploadedFileVersions)
+                .GetAwaiter()
+                .GetResult()
+
+        outcome.Recovered |> should equal false
+        fixture.Server.SavedReads.Count |> should equal 1
+
+        fixture.Server.SaveRequests.Count
+        |> should equal 1
+
+        assertLargeFileResent fixture
 
     /// Runs the "a" missing, "a/b" surviving recovery with the server's answer for "a/b" replaced, and returns the result.
     let private saveWithGrandchildRead (answer: Fixture -> Result<DirectoryVersionDto, GraceError>) =

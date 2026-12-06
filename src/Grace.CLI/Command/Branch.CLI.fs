@@ -1463,32 +1463,32 @@ module Branch =
             NewDirectoryVersionId = fun () -> DirectoryVersionId.NewGuid()
         }
 
-    /// Uploads a save's new DirectoryVersions. A previous root the server no longer has is read as the typed missing
-    /// answer, so the save proceeds from local status and its own answer names what to rebuild.
-    let private uploadSaveDirectoryVersions
+    /// Uploads a save's new DirectoryVersions, reading the previous tree through `readSavedTree`. A previous root the
+    /// server no longer has is read as the typed missing answer, so the save proceeds from local status and its own
+    /// answer names what to rebuild.
+    let internal uploadSaveDirectoryVersionsWith
         (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
+        (readSavedTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
         (previousGraceStatus: GraceStatus)
         (newGraceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
         (uploadedFileVersions: FileVersion array)
-        correlationId
         =
         task {
-            let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId correlationId
+            let! savedDirectoryVersionsResult = readSavedTree previousGraceStatus.RootDirectoryId
 
-            let! savedDirectoryVersions, uploadedFileVersions =
-                match savedDirectoryVersionsResult with
-                | Ok returnValue -> Task.FromResult(returnValue, uploadedFileVersions)
-                | Error error ->
-                    match missingDirectoryVersionIds error with
-                    | [||] -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
-                    | _ ->
-                        // The previous tree is gone, so unchanged files are resent to recover their references.
-                        task {
-                            match! reconstructFileVersionsWithoutSavedTree recoveryOperations newDirectoryVersions uploadedFileVersions with
-                            | Ok fileVersions -> return (Array.empty<DirectoryVersion>, fileVersions)
-                            | Error reconstructError -> return raise (InvalidOperationException($"Error uploading files: {reconstructError.Error}"))
-                        }
+            let! savedTreeResult =
+                resolveSavedTreeFileVersions
+                    recoveryOperations
+                    previousGraceStatus.RootDirectoryId
+                    savedDirectoryVersionsResult
+                    newDirectoryVersions
+                    uploadedFileVersions
+
+            let savedDirectoryVersions, uploadedFileVersions =
+                match savedTreeResult with
+                | Ok resolved -> resolved
+                | Error error -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
 
             let directoryVersionsToSave =
                 applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
@@ -1507,6 +1507,23 @@ module Branch =
             | Ok outcome -> return { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
             | Error error -> return raise (InvalidOperationException($"Error uploading directory versions: {error.Error}"))
         }
+
+    /// Uploads a save's new DirectoryVersions, reading the previous tree from Grace Server.
+    let private uploadSaveDirectoryVersions
+        (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
+        (previousGraceStatus: GraceStatus)
+        (newGraceStatus: GraceStatus)
+        (newDirectoryVersions: List<LocalDirectoryVersion>)
+        (uploadedFileVersions: FileVersion array)
+        correlationId
+        =
+        uploadSaveDirectoryVersionsWith
+            recoveryOperations
+            (fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId)
+            previousGraceStatus
+            newGraceStatus
+            newDirectoryVersions
+            uploadedFileVersions
 
     /// Creates a save's Reference, recovering once if the server no longer has its root, and then writes the local
     /// status the Reference names.

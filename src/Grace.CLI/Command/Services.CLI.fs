@@ -3102,6 +3102,30 @@ module Services =
                     | Ok resentFileVersions -> return Ok(Array.append uploadedFileVersions resentFileVersions)
         }
 
+    /// Resolves a changed save's previous-tree read into the saved DirectoryVersions and the FileVersions to build its new
+    /// DirectoryVersions from. A typed missing answer is not a failure: the save proceeds from local status, resending
+    /// unchanged files it has no reference for, and its own answer names what the server lacks. Any other failure is
+    /// returned.
+    let resolveSavedTreeFileVersions
+        (operations: MissingDirectoryVersionRecoveryOperations)
+        (previousRootDirectoryId: DirectoryVersionId)
+        (savedDirectoryVersionsResult: Result<DirectoryVersion array, GraceError>)
+        (newDirectoryVersions: seq<LocalDirectoryVersion>)
+        (uploadedFileVersions: FileVersion array)
+        : Task<Result<DirectoryVersion array * FileVersion array, GraceError>>
+        =
+        task {
+            match savedDirectoryVersionsResult with
+            | Ok savedDirectoryVersions -> return Ok(savedDirectoryVersions, uploadedFileVersions)
+            | Error error ->
+                match missingDirectoryVersionIds error with
+                | [||] -> return Error error
+                | _ ->
+                    match! reconstructFileVersionsWithoutSavedTree operations newDirectoryVersions uploadedFileVersions with
+                    | Ok fileVersions -> return Ok(Array.empty<DirectoryVersion>, fileVersions)
+                    | Error reconstructError -> return Error reconstructError
+        }
+
     /// Classifies the DirectoryVersions under the reported missing ones and returns every missing id, reported or found.
     ///
     /// The server names only the missing DirectoryVersions it saw: a child of what a save sent, or a gap in a Reference's
@@ -4655,21 +4679,13 @@ module Services =
                             | Ok uploadedFileVersions ->
                                 let! savedDirectoryVersionsResult = operations.GetSavedDirectoryVersions previousGraceStatus
 
-                                // A previous root the server no longer has is the typed missing answer, not a failure: the
-                                // save proceeds from local status, resending unchanged files it has no reference for, and
-                                // its own answer names what the server lacks.
                                 let! savedTreeResult =
-                                    match savedDirectoryVersionsResult with
-                                    | Ok savedDirectoryVersions -> Task.FromResult(Ok(savedDirectoryVersions, uploadedFileVersions))
-                                    | Error error ->
-                                        match missingDirectoryVersionIds error with
-                                        | [||] -> Task.FromResult(Error error)
-                                        | _ ->
-                                            task {
-                                                match! reconstructFileVersionsWithoutSavedTree recoveryOperations newDirectoryVersions uploadedFileVersions with
-                                                | Ok fileVersions -> return Ok(Array.empty<DirectoryVersion>, fileVersions)
-                                                | Error reconstructError -> return Error reconstructError
-                                            }
+                                    resolveSavedTreeFileVersions
+                                        recoveryOperations
+                                        previousGraceStatus.RootDirectoryId
+                                        savedDirectoryVersionsResult
+                                        newDirectoryVersions
+                                        uploadedFileVersions
 
                                 match savedTreeResult with
                                 | Error error -> return Error error
