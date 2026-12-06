@@ -3094,7 +3094,7 @@ module Services =
                     return
                         Error(
                             GraceError.Create
-                                $"The server no longer has DirectoryVersions this save needs, and the working copy no longer has these files to rebuild them: {pathsText}. Nothing was saved."
+                                $"The server no longer has DirectoryVersions this save needs, and the working copy no longer has these files to rebuild them: {pathsText}. The save stopped before creating a Reference, so the branch and local status are unchanged; file contents and DirectoryVersions it already sent stay on the server without a Reference."
                                 correlationId
                         )
                 else
@@ -3152,7 +3152,7 @@ module Services =
                             return
                                 Error(
                                     GraceError.Create
-                                        $"Rebuilding DirectoryVersions the server no longer has changed their hashes, so nothing was saved: {pathsText}."
+                                        $"Rebuilding DirectoryVersions the server no longer has changed their hashes: {pathsText}. The save stopped before creating a Reference, so the branch and local status are unchanged."
                                         correlationId
                                 )
                         else
@@ -3244,6 +3244,28 @@ module Services =
                     | missingIds -> return! rebuildAndRetrySave operations graceStatus newDirectoryVersions directoryVersionsToSave missingIds
         }
 
+    /// After a Reference create answered that its root is missing, rebuilds the whole tree `graceStatus` records with fresh
+    /// ids, saves it once, and retries the Reference once.
+    let private recoverMissingReferenceRoot
+        (operations: MissingDirectoryVersionRecoveryOperations)
+        (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
+        (graceStatus: GraceStatus)
+        (newDirectoryVersions: List<LocalDirectoryVersion>)
+        : Task<Result<'T * DirectoryVersionUploadOutcome, GraceError>>
+        =
+        task {
+            let rootId =
+                (getRootDirectoryVersion graceStatus)
+                    .DirectoryVersionId
+
+            match! rebuildAndRetrySave operations graceStatus newDirectoryVersions (List<DirectoryVersion>()) [| rootId |] with
+            | Error error -> return Error error
+            | Ok recovered ->
+                match! createReference (getRootDirectoryVersion recovered.GraceStatus) with
+                | Ok created -> return Ok(created, recovered)
+                | Error error -> return Error error
+        }
+
     /// Creates a save's Reference. When the server answers that the root DirectoryVersion is missing, and the save has
     /// not already recovered, rebuilds the tree from the working copy with fresh ids and retries once.
     let createReferenceWithRecovery
@@ -3259,17 +3281,39 @@ module Services =
             | Error error ->
                 match missingDirectoryVersionIds error with
                 | [||] -> return Error error
-                | _ ->
-                    let rootId =
-                        (getRootDirectoryVersion outcome.GraceStatus)
-                            .DirectoryVersionId
+                | _ -> return! recoverMissingReferenceRoot operations createReference outcome.GraceStatus outcome.NewDirectoryVersions
+        }
 
-                    match! rebuildAndRetrySave operations outcome.GraceStatus outcome.NewDirectoryVersions (List<DirectoryVersion>()) [| rootId |] with
-                    | Error error -> return Error error
-                    | Ok recovered ->
-                        match! createReference (getRootDirectoryVersion recovered.GraceStatus) with
-                        | Ok created -> return Ok(created, recovered)
-                        | Error error -> return Error error
+    /// Creates the Reference for the root a running `grace watch` reports. When the server no longer has that root and
+    /// local status records the same root, rebuilds the tree from local status with fresh ids, saves once, and retries the
+    /// Reference once; the outcome is then the status to write locally. Local status is read only after that failure, so
+    /// a healthy watch save costs nothing extra.
+    let createWatchReferenceWithRecovery
+        (operations: MissingDirectoryVersionRecoveryOperations)
+        (readGraceStatus: unit -> Task<GraceStatus>)
+        (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
+        (watchRoot: LocalDirectoryVersion)
+        : Task<Result<'T * DirectoryVersionUploadOutcome option, GraceError>>
+        =
+        task {
+            match! createReference watchRoot with
+            | Ok created -> return Ok(created, None)
+            | Error error ->
+                match missingDirectoryVersionIds error with
+                | [||] -> return Error error
+                | _ ->
+                    let! graceStatus = readGraceStatus ()
+
+                    if graceStatus.RootDirectoryId
+                       <> watchRoot.DirectoryVersionId
+                       || (getRootDirectoryVersion graceStatus)
+                           .DirectoryVersionId
+                          <> watchRoot.DirectoryVersionId then
+                        return Error error
+                    else
+                        match! recoverMissingReferenceRoot operations createReference graceStatus (List<LocalDirectoryVersion>()) with
+                        | Ok (created, outcome) -> return Ok(created, Some outcome)
+                        | Error recoveryError -> return Error recoveryError
         }
 
     /// Computes a stable path segment from repository identity text without leaking local paths into temp directory names.
@@ -4222,19 +4266,31 @@ module Services =
             if not branchDto.SaveEnabled then
                 return Error(saveDisabledError correlationId)
             else
-                match! operations.CreateSaveReference rootDirectoryVersion saveMessage with
-                | Ok referenceId ->
+                let createReference root = operations.CreateSaveReference root saveMessage
+
+                match! createWatchReferenceWithRecovery (captureRecoveryOperations operations) operations.ReadGraceStatus createReference rootDirectoryVersion
+                    with
+                | Error error -> return Error error
+                | Ok (referenceId, recovered) ->
+                    let finalRoot =
+                        match recovered with
+                        | None -> rootDirectoryVersion
+                        | Some outcome -> getRootDirectoryVersion outcome.GraceStatus
+
+                    match recovered with
+                    | Some outcome -> do! operations.ApplyGraceStatusIncremental outcome.GraceStatus outcome.NewDirectoryVersions (List<FileSystemDifference>())
+                    | None -> ()
+
                     return
                         Ok(
                             createCaptureResult
                                 CreatedSave
                                 (Some saveMessage)
-                                rootDirectoryVersion.DirectoryVersionId
-                                rootDirectoryVersion.Sha256Hash
-                                rootDirectoryVersion.Blake3Hash
+                                finalRoot.DirectoryVersionId
+                                finalRoot.Sha256Hash
+                                finalRoot.Blake3Hash
                                 referenceId
                         )
-                | Error error -> return Error error
         }
 
     /// Resolves cli current state target reference from command options, configuration, or local state.

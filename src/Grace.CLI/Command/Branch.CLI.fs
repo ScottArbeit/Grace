@@ -1704,7 +1704,44 @@ module Branch =
 
                                         let! result =
                                             match localUploadOutcome with
-                                            | None -> createReference rootDirectoryVersion.Value
+                                            | None ->
+                                                task {
+                                                    let watchRootId, watchRootSha256Hash, watchRootBlake3Hash = rootDirectoryVersion.Value
+
+                                                    let watchRoot =
+                                                        LocalDirectoryVersion.CreateWithHashes
+                                                            watchRootId
+                                                            graceIds.OwnerId
+                                                            graceIds.OrganizationId
+                                                            graceIds.RepositoryId
+                                                            Constants.RootDirectoryPath
+                                                            watchRootSha256Hash
+                                                            watchRootBlake3Hash
+                                                            (List<DirectoryVersionId>())
+                                                            (List<LocalFileVersion>())
+                                                            0L
+                                                            DateTime.UtcNow
+
+                                                    match!
+                                                        createWatchReferenceWithRecovery
+                                                            recoveryOperations
+                                                            readGraceStatusFile
+                                                            (fun root -> createReference (root.DirectoryVersionId, root.Sha256Hash, root.Blake3Hash))
+                                                            watchRoot
+                                                        with
+                                                    | Error error -> return Error error
+                                                    | Ok (returnValue, recovered) ->
+                                                        match recovered with
+                                                        | Some outcome ->
+                                                            do!
+                                                                applyGraceStatusIncremental
+                                                                    outcome.GraceStatus
+                                                                    outcome.NewDirectoryVersions
+                                                                    (List<FileSystemDifference>())
+                                                        | None -> ()
+
+                                                        return Ok returnValue
+                                                }
                                             | Some outcome ->
                                                 createReferenceAndApplyStatus
                                                     recoveryOperations
