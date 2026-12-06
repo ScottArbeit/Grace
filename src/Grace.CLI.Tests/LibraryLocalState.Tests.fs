@@ -2181,7 +2181,12 @@ module LibraryLocalStateTests =
             let relative = crowdedRelative + "/" + name
             Assert.That(Text.Encoding.UTF8.GetByteCount relative, Is.GreaterThan(Grace.Shared.Validation.Library.MaximumPathBytes))
 
-            let outcome = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+            let outcome = ref Unchecked.defaultof<LibrarySynchronization.CaptureOutcome>
+
+            Assert.DoesNotThrow (fun () ->
+                outcome.Value <- LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration)
+
+            let outcome = outcome.Value
 
             Assert.Multiple(
                 Action (fun () ->
@@ -2217,7 +2222,9 @@ module LibraryLocalStateTests =
                 LibrarySynchronization.composeNamesWith ignore configuration
                 File.WriteAllText(Path.Combine(deep, decomposed), "saved just after composing")
 
-            let deferred = LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration
+            let deferred = ref Unchecked.defaultof<LibrarySynchronization.CaptureOutcome>
+            Assert.DoesNotThrow(fun () -> deferred.Value <- LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration)
+            let deferred = deferred.Value
 
             Assert.Multiple(
                 Action (fun () ->

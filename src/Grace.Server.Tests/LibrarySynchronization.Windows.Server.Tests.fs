@@ -4299,7 +4299,7 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// #1126: when the folder a file sits in leaves no room for any conflict-copy name under the 1,024-byte Library limit,
-    /// a save B keeps as an incoming edit replaces the file stays on B where sync put it. The next run submits it, the
+    /// a save B keeps as an incoming edit replaces the file stays on B where sync put it. The same run submits it, the
     /// server refuses it as too long, and 'grace library sync status' reports that refusal with the copy's path. A never
     /// gets it. The command output is written to the test log as the transcript.
     [<Test>]
@@ -4334,8 +4334,13 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(File.ReadAllText(pathB), Is.EqualTo("first version"))
             File.WriteAllText(pathA, "edited on A")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
-            let! applied = runWithSaveBeforeDisplaceAsync copyB proxy.BaseAddress "saved on B" name
-            Assert.That(applied.ExitCode, Is.Zero, applied.StandardOutput + applied.StandardError)
+            // The run that applies A's edit keeps B's save, then, in the same run, captures that copy and submits it, and
+            // the server refuses it as too long. So this run is the refusal step and fails with that refusal.
+            let! refused = runWithSaveBeforeDisplaceAsync copyB proxy.BaseAddress "saved on B" name
+            let refusedOutput = refused.StandardOutput + refused.StandardError
+            Console.WriteLine($"> grace library sync run (B){Environment.NewLine}{refusedOutput}")
+            Assert.That(refused.ExitCode, Is.Not.Zero, refusedOutput)
+            Assert.That(refusedOutput, Does.Contain("pathTooLong"), refusedOutput)
             Assert.That(File.ReadAllText(pathB), Is.EqualTo("edited on A"))
 
             let kept =
@@ -4346,10 +4351,6 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(kept.Length, Is.EqualTo(1), "B's save wasn't kept next to the file.")
             let keptRelative = folderRelative + "/" + kept[0]
             Assert.That(Text.Encoding.UTF8.GetByteCount keptRelative, Is.GreaterThan(Grace.Shared.Validation.Library.MaximumPathBytes))
-
-            let! refused = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
-            Console.WriteLine($"> grace library sync run (B){Environment.NewLine}{refused.StandardOutput}{refused.StandardError}")
-            Assert.That(refused.ExitCode, Is.Not.Zero, refused.StandardOutput + refused.StandardError)
 
             let! status = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "status")
             Console.WriteLine($"> grace library sync status (B){Environment.NewLine}{status}")
