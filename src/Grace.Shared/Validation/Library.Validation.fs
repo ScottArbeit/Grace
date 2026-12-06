@@ -41,11 +41,9 @@ module Library =
               '*' ]
 
     /// Returns true when a segment names a portable Windows device name. Windows counts the superscript digits ¹, ² and ³
-    /// as digits in COM and LPT names, so COM¹.txt is as reserved as COM1.txt, and it ignores spaces before the extension,
-    /// so "COM1 .txt" is too.
+    /// as digits in COM and LPT names, so COM¹.txt is as reserved as COM1.txt.
     let private isDeviceName (segment: string) =
-        // Windows ignores spaces before the extension when it matches device names, so "Con .txt" is the console too.
-        let stem = (segment.Split('.')[0]).TrimEnd(' ')
+        let stem = segment.Split('.')[0]
 
         Regex.IsMatch(
             stem,
@@ -53,6 +51,11 @@ module Library =
             RegexOptions.IgnoreCase
             ||| RegexOptions.CultureInvariant
         )
+
+    /// Returns true when Windows would open a name Grace generates as a device. Windows also ignores spaces before the
+    /// extension, so "Con .txt" is the console. Only names Grace makes itself are held to this; names people chose are
+    /// validated by isDeviceName alone.
+    let private opensAsDevice (segment: string) = isDeviceName ((segment.Split('.')[0]).TrimEnd(' '))
 
     /// Normalizes one repository-relative path and rejects every unsupported Product V1 input.
     let normalizeRepositoryRelativePath (path: string) =
@@ -240,7 +243,7 @@ module Library =
             let rec avoidingDevices (kept: string) =
                 let candidate = kept + suffix + extension
 
-                if kept.Length > 0 && isDeviceName candidate then
+                if kept.Length > 0 && opensAsDevice candidate then
                     avoidingDevices (utf8Prefix (bytes kept - 1) kept)
                 else
                     candidate
@@ -256,7 +259,7 @@ module Library =
         let keepsExtension =
             bytes (suffix + originalExtension) < MaximumSegmentBytes
             && not (
-                isDeviceName (
+                opensAsDevice (
                     utf8Prefix
                         (MaximumSegmentBytes
                          - bytes (suffix + originalExtension))
