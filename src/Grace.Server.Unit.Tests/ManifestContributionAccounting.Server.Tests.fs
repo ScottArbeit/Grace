@@ -1620,11 +1620,14 @@ type ManifestContributionAccountingServerTests() =
     /// save that names the condemned root as a child is refused too. In the last case the condemn's write commits but
     /// its reply is lost, and the create reaches the same activation before any reload. In the case after it the
     /// condemn's write never commits, the reclaim's retry on that activation is interrupted after releasing the
-    /// manifest, and the root then reloads: the create must not pin a tree whose content is already released.
+    /// manifest, and the root then reloads: the create must not pin a tree whose content is already released. The
+    /// stale-read case loses the condemn's reply too, and the activation's next read reaches a replica that hasn't seen
+    /// the condemn, as a Session-consistency point read can: that read must not make the root look live.
     [<TestCase("reclaim-after-the-root-check")>]
     [<TestCase("reclaim-before-the-root-check")>]
     [<TestCase("reclaim-condemned-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-before-the-root-check")>]
+    [<TestCase("condemn-reply-lost-then-stale-read-before-the-root-check")>]
     [<TestCase("condemn-write-failed-then-release-interrupted")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferenceCreatedWhileItsRootIsReclaimedKeepsTheTreeOrFails(case: string) =
@@ -1810,10 +1813,12 @@ type ManifestContributionAccountingServerTests() =
                             let reclaim = reclaimRoot ()
                             let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> reclaim :> Task))
                             ()
-                        | "condemn-reply-lost-before-the-root-check" ->
+                        | "condemn-reply-lost-before-the-root-check"
+                        | "condemn-reply-lost-then-stale-read-before-the-root-check" ->
                             // The condemn's write commits and its reply is lost. The root's activation stays the one
                             // the create reaches.
                             let rootDocument = directoryDocuments[currentDirectoryVersionId]
+                            rootDocument.EnforceEtag <- true
                             let loseReply = ref true
 
                             rootDocument.AfterCommit <-
@@ -1835,7 +1840,12 @@ type ManifestContributionAccountingServerTests() =
                                 }
 
                             Assert.That(completed, Is.False, "A reclaim whose condemn reply was lost doesn't complete.")
+                            Assert.That(loseReply.Value, Is.False, "The condemn's reply was lost.")
                             Assert.That(storedDirectoryVersionEvents rootDocument, Has.Length.EqualTo 2, "Storage holds the condemn.")
+
+                            if case = "condemn-reply-lost-then-stale-read-before-the-root-check" then
+                                // The activation's next read reaches a replica that hasn't seen the condemn yet.
+                                rootDocument.StaleReads <- 1
                         | "condemn-write-failed-then-release-interrupted" ->
                             // The condemn's write never reaches storage.
                             let rootDocument = directoryDocuments[currentDirectoryVersionId]
@@ -1867,6 +1877,7 @@ type ManifestContributionAccountingServerTests() =
                             failNextConfirm.Value <- true
                             let! second = attempt ()
                             Assert.That(second, Is.False, "The interrupted retry doesn't complete.")
+                            Assert.That(failNextConfirm.Value, Is.False, "The retry reached the release's confirmation.")
 
                             // The root's activation reloads before the create reaches it.
                             heldRoot.Value <- None
@@ -1917,6 +1928,7 @@ type ManifestContributionAccountingServerTests() =
                                 let! reclaimed = reclaimRoot ()
                                 Assert.That(Result.isOk reclaimed, Is.True, $"The retried reclaim answered {reclaimed}.")
                             elif case = "condemn-reply-lost-before-the-root-check"
+                                 || case = "condemn-reply-lost-then-stale-read-before-the-root-check"
                                  || case = "condemn-write-failed-then-release-interrupted" then
                                 // A later activation reads what storage holds, and the reclaim's retry completes it.
                                 heldRoot.Value <- None
@@ -1935,11 +1947,15 @@ type ManifestContributionAccountingServerTests() =
     /// hand-off comes after the root edge is gone and before the Reference's state is cleared, under a stable id. A
     /// Save's expiry that fires after its branch was deleted does nothing: the deletion's own reminder, due when the
     /// repository's logical-delete period ends, deletes the Reference and hands off its root. That holds when the
-    /// delete's write committed but its reply was lost, and the expiry reaches the same activation before any reload.
+    /// delete's write committed but its reply was lost, and the expiry reaches the same activation before any reload,
+    /// including when that activation's next read reaches a replica that hasn't seen the delete. A deletion reminder whose
+    /// logical delete never reached storage does nothing: the Reference is retained.
     [<TestCase("save-expiry")>]
     [<TestCase("branch-cascade")>]
     [<TestCase("save-expiry-after-branch-delete")>]
     [<TestCase("save-expiry-after-a-lost-delete-reply")>]
+    [<TestCase("save-expiry-after-a-lost-delete-reply-and-a-stale-read")>]
+    [<TestCase("deletion-reminder-after-an-uncommitted-delete")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferencePhysicalDeletionHandsItsRootToReclaimOnlyWhenLogicallyDeleted(case: string) =
         task {
@@ -1974,7 +1990,9 @@ type ManifestContributionAccountingServerTests() =
             let events =
                 match case with
                 | "save-expiry"
-                | "save-expiry-after-a-lost-delete-reply" -> [ created ]
+                | "save-expiry-after-a-lost-delete-reply"
+                | "save-expiry-after-a-lost-delete-reply-and-a-stale-read"
+                | "deletion-reminder-after-an-uncommitted-delete" -> [ created ]
                 | _ ->
                     [
                         created
@@ -2037,7 +2055,8 @@ type ManifestContributionAccountingServerTests() =
             // Expiry fires the Save's stable automatic reminder; the branch delete schedules a reminder of its own.
             let reminderId =
                 match case with
-                | "branch-cascade" -> Guid.NewGuid()
+                | "branch-cascade"
+                | "deletion-reminder-after-an-uncommitted-delete" -> Guid.NewGuid()
                 | _ -> Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId referenceId
 
             let reminder =
@@ -2062,47 +2081,112 @@ type ManifestContributionAccountingServerTests() =
                         })
                     correlationId
 
+            let answered = ref None
+
             do!
                 ActorTestHarness.withActorContext factory.Value (fun () ->
                     task {
-                        let grain = Grace.Actors.Reference.ReferenceActor(storedReference.Activate(), exactRelationships)
+                        let activateReference () =
+                            task {
+                                let grain = Grace.Actors.Reference.ReferenceActor(storedReference.Activate(), exactRelationships)
 
-                        ActorTestHarness.attachGrain
-                            grain
-                            (GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(referenceId)))
-                            factory.Value
-                            ignore
+                                ActorTestHarness.attachGrain
+                                    grain
+                                    (GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(referenceId)))
+                                    factory.Value
+                                    ignore
 
-                        do! grain.OnActivateAsync CancellationToken.None
+                                do! grain.OnActivateAsync CancellationToken.None
+                                return grain :> IReferenceActor
+                            }
 
-                        if case = "save-expiry-after-a-lost-delete-reply" then
-                            // The branch delete's write commits, and its reply is lost.
-                            let loseReply = ref true
+                        let! grain = activateReference ()
 
-                            storedReference.AfterCommit <-
-                                fun _ ->
-                                    if loseReply.Value then
-                                        loseReply.Value <- false
-                                        raise (TimeoutException "The delete's reply was lost.")
-
+                        let deleteLogical () =
                             let deleteMetadata = EventMetadata.New $"{correlationId}-delete" "unit-test"
                             deleteMetadata.Properties[ "RepositoryLogicalDeleteDays" ] <- "30.00"
+                            grain.Handle (ReferenceCommand.DeleteLogical(true, "Branch is being deleted.")) deleteMetadata
 
-                            let! deleted = (grain :> IReferenceActor).Handle (ReferenceCommand.DeleteLogical(true, "Branch is being deleted.")) deleteMetadata
+                        let! reminderTarget =
+                            task {
+                                match case with
+                                | "save-expiry-after-a-lost-delete-reply"
+                                | "save-expiry-after-a-lost-delete-reply-and-a-stale-read" ->
+                                    // The branch delete's write commits, and its reply is lost.
+                                    storedReference.EnforceEtag <- true
+                                    let loseReply = ref true
 
-                            Assert.That(Result.isOk deleted, Is.False, "The delete's caller saw a failure.")
-                            Assert.That(storedReference.Document.IsSome, Is.True)
+                                    storedReference.AfterCommit <-
+                                        fun _ ->
+                                            if loseReply.Value then
+                                                loseReply.Value <- false
+                                                raise (TimeoutException "The delete's reply was lost.")
+
+                                    let! deleted = deleteLogical ()
+
+                                    Assert.That(Result.isOk deleted, Is.False, "The delete's caller saw a failure.")
+                                    Assert.That(loseReply.Value, Is.False, "The delete's reply was lost.")
+
+                                    let storedEvents = unbox<List<ReferenceEvent>> storedReference.Document.Value
+
+                                    Assert.That(
+                                        storedEvents
+                                        |> Seq.exists (fun stored ->
+                                            match stored.Event with
+                                            | ReferenceEventType.LogicalDeleted _ -> true
+                                            | _ -> false),
+                                        Is.True,
+                                        "Storage holds the logical delete."
+                                    )
+
+                                    if case = "save-expiry-after-a-lost-delete-reply-and-a-stale-read" then
+                                        // The next read reaches a replica that hasn't seen the delete yet.
+                                        storedReference.StaleReads <- 1
+
+                                    return grain
+                                | "deletion-reminder-after-an-uncommitted-delete" ->
+                                    // The branch delete schedules its deletion reminder, and its write never reaches storage.
+                                    let failWrite = ref true
+
+                                    storedReference.BeforeCommit <-
+                                        fun _ ->
+                                            if failWrite.Value then
+                                                failWrite.Value <- false
+                                                raise (TimeoutException "The delete's write never reached storage.")
+
+                                    let! deleted = deleteLogical ()
+
+                                    Assert.That(Result.isOk deleted, Is.False, "The delete's caller saw a failure.")
+                                    Assert.That(failWrite.Value, Is.False, "The delete's write failed.")
+
+                                    Assert.That(
+                                        unbox<List<ReferenceEvent>> storedReference.Document.Value,
+                                        Has.Count.EqualTo 1,
+                                        "Storage holds only the create."
+                                    )
+
+                                    // The deletion reminder is due when the logical-delete period ends, long after this
+                                    // activation is gone.
+                                    return! activateReference ()
+                                | _ -> return grain
+                            }
 
                         let! result =
-                            (grain :> IReferenceActor)
-                                .ReceiveReminderAsync reminder
+                            task {
+                                try
+                                    return! reminderTarget.ReceiveReminderAsync reminder
+                                with
+                                | ex -> return Error(GraceError.Create $"The reminder threw {ex.GetType().Name}: {ex.Message}" correlationId)
+                            }
 
-                        Assert.That(Result.isOk result, Is.True, $"The reminder answered {result}.")
+                        answered.Value <- Some result
                     })
 
             match case with
             | "save-expiry-after-branch-delete"
-            | "save-expiry-after-a-lost-delete-reply" ->
+            | "save-expiry-after-a-lost-delete-reply"
+            | "save-expiry-after-a-lost-delete-reply-and-a-stale-read"
+            | "deletion-reminder-after-an-uncommitted-delete" ->
                 Assert.That(present.Contains rootEdge, Is.True, "The Reference keeps its root until its logical-delete period ends.")
                 Assert.That(storedReference.Document.IsSome, Is.True, "The Reference stays stored until its own deletion reminder.")
                 Assert.That(scheduled, Is.Empty, "Nothing is handed to reclaim early.")
@@ -2137,6 +2221,10 @@ type ManifestContributionAccountingServerTests() =
                 match handOff.State with
                 | ReminderState.DirectoryVersionPhysicalDeletion _ -> ()
                 | other -> Assert.Fail($"The hand-off carries {other}.")
+
+            match answered.Value with
+            | Some result -> Assert.That(Result.isOk result, Is.True, $"The reminder answered {result}.")
+            | None -> Assert.Fail("The reminder never answered.")
         }
 
     /// #1158: the reclaim's incoming check follows a page's continuation token. Cosmos can answer a partition query

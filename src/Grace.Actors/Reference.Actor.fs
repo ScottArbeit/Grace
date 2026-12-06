@@ -513,9 +513,9 @@ module Reference =
 
         let mutable referenceDto = ReferenceDto.Default
 
-        /// True from the start of a state write until it is known to have committed. A failed write leaves it set:
-        /// storage may or may not hold the write, so this activation's state isn't known until it reads storage again.
-        let mutable stateWriteUnresolved = false
+        /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
+        /// until a later turn resolves it.
+        let mutable stateWrite = StateWriteOutcome.Known
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -579,6 +579,24 @@ module Reference =
                         )
 
                         return Ok()
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        referenceDto.DeletedAt.IsNone
+                        && reminder.ReminderId
+                           <> automaticPhysicalDeletionReminderId physicalDeletionReminderState.RepositoryId (this.GetPrimaryKey())
+                        ->
+                        // Only a logical delete schedules a deletion reminder under another id, and it does so before it
+                        // writes the delete. Arriving at a Reference that isn't logically deleted, this reminder outlived a
+                        // delete that never committed, or one that was undone, so the Reference is retained.
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a reference whose logical delete isn't stored; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            physicalDeletionReminderState.CorrelationId,
+                            physicalDeletionReminderState.RepositoryId,
+                            this.GetPrimaryKey()
+                        )
+
+                        return Ok()
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState ->
 
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
@@ -636,7 +654,7 @@ module Reference =
                                         do! branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId
                                     }
                                     :> Task)
-                                (fun () -> state.ClearStateAsync())
+                                (fun () -> this.ClearStateWhenKnownAsync())
 
                         log.LogInformation(
                             "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for reference; RepositoryId: {RepositoryId}; BranchId: {BranchId}; ReferenceId: {ReferenceId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
@@ -662,20 +680,29 @@ module Reference =
                             )
                 }
 
-        /// Reads storage again after a state write whose outcome is unknown, and rebuilds this activation from it. Until
-        /// that read succeeds this throws. A logical delete whose reply was lost reads back as deleted, so an earlier
-        /// expiry can't delete the Reference before its logical-delete period ends or skip its root's reclaim.
+        /// Resolves a state write whose outcome is unknown before this activation acts on its state or answers a read of
+        /// it. Storage then holds this activation's state, including the failed write, so a logical delete whose write
+        /// failed is durable before a reminder decides anything from it. Until storage answers, this throws.
         member private this.EnsureStateResolvedAsync() : Task =
             task {
-                if stateWriteUnresolved then
-                    do! state.ReadStateAsync()
+                if stateWrite <> StateWriteOutcome.Known then
+                    let! knowledge =
+                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: ReferenceEvent) right ->
+                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+
+                    stateWrite <- knowledge
 
                     referenceDto <-
                         state.State
                         |> Seq.fold (fun referenceDto event -> ReferenceDto.UpdateDto event referenceDto) ReferenceDto.Default
-
-                    stateWriteUnresolved <- false
             }
+
+        /// Clears this Reference's state once storage is known to hold it under a current ETag.
+        member private this.ClearStateWhenKnownAsync() : Task =
+            if stateWrite <> StateWriteOutcome.Known then
+                Task.FromException(InvalidOperationException "Reference state is still being confirmed after a failed write; retry.")
+            else
+                state.ClearStateAsync()
 
         /// Applies one persisted Reference event to this activation's in-memory state.
         member private this.ApplyEvent(referenceEvent: ReferenceEvent) =
@@ -686,10 +713,15 @@ module Reference =
                     /// Persists the event and refreshes this activation before any publication attempt.
                     let persistEvent () =
                         task {
+                            // A write waits until storage is known to hold this activation's state and its ETag is
+                            // current.
+                            if stateWrite <> StateWriteOutcome.Known then
+                                invalidOp "Reference state is still being confirmed after a failed write; retry."
+
                             state.State.Add(referenceEvent)
-                            stateWriteUnresolved <- true
+                            stateWrite <- StateWriteOutcome.Unknown
                             do! state.WriteStateAsync()
-                            stateWriteUnresolved <- false
+                            stateWrite <- StateWriteOutcome.Known
 
                             referenceDto <-
                                 referenceDto
@@ -1114,7 +1146,7 @@ module Reference =
                                                     })
                                                 (fun () ->
                                                     publishGraceEvent (GraceEvent.ReferenceEvent { Event = PhysicalDeleted; Metadata = metadata }) metadata)
-                                                (fun () -> state.ClearStateAsync())
+                                                (fun () -> this.ClearStateWhenKnownAsync())
 
                                         this.DeactivateActorOnIdle()
                                         return Ok PhysicalDeleted

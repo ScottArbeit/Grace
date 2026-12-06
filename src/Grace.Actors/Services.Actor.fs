@@ -4497,3 +4497,73 @@ module Services =
             grainIdentity,
             message
         )
+
+/// What a grain activation knows about its last state write. A write can fail after storage committed it, when only its
+/// reply was lost, and a read right after it can come from a replica that hasn't caught up. So neither the failure nor
+/// a reload proves what storage holds.
+module StateWriteOutcome =
+
+    /// What this activation knows about storage after its last state write.
+    type Knowledge =
+        /// Storage holds this activation's state, and its ETag is current.
+        | Known
+        /// The last write failed, and storage may or may not hold it.
+        | Unknown
+        /// Storage holds this activation's state, but no read has returned it yet, so the ETag is out of date and the
+        /// next write must wait for a read that does.
+        | StoredButEtagStale
+
+    /// Reads storage and keeps what it returns only if that is `expected`. A read that returns anything else came from a
+    /// replica that hasn't caught up: this restores `expected` and reports the ETag as still out of date.
+    let private refreshAsync (state: IPersistentState<List<'Event>>) (expected: List<'Event>) (sameEvent: 'Event -> 'Event -> bool) =
+        task {
+            do! state.ReadStateAsync()
+            let read = state.State
+
+            let holdsExpected =
+                not (isNull read)
+                && read.Count = expected.Count
+                && (expected.Count = 0
+                    || sameEvent read[read.Count - 1] expected[expected.Count - 1])
+
+            if holdsExpected then
+                return Known
+            else
+                state.State <- expected
+                return StoredButEtagStale
+        }
+
+    /// Learns what storage holds after a failed write, using the storage provider's ETag precondition. It writes this
+    /// activation's state again under the ETag from before the failed write. If that succeeds, the failed write never
+    /// landed and storage now holds this state. If the precondition fails, the failed write landed (or this write did,
+    /// and its own reply was lost), so storage holds this state either way, and a read refreshes the ETag. Only a read
+    /// that returns this state is trusted. A first write has no earlier ETag to test, so it is read back instead.
+    /// Writes whose reply arrives never come here, so a healthy write costs nothing more.
+    let resolveAsync (state: IPersistentState<List<'Event>>) (knowledge: Knowledge) (sameEvent: 'Event -> 'Event -> bool) =
+        task {
+            match knowledge with
+            | Known -> return Known
+            | StoredButEtagStale -> return! refreshAsync state (List<'Event>(state.State)) sameEvent
+            | Unknown ->
+                if String.IsNullOrEmpty state.Etag then
+                    do! state.ReadStateAsync()
+                    return Known
+                else
+                    let intended = List<'Event>(state.State)
+
+                    let! landed =
+                        task {
+                            try
+                                do! state.WriteStateAsync()
+                                return false
+                            with
+                            | :? Orleans.Storage.InconsistentStateException -> return true
+                        }
+
+                    if landed then return! refreshAsync state intended sameEvent else return Known
+        }
+
+    /// Two events are the same stored event when they carry the same metadata.
+    let sameMetadata (left: EventMetadata) (right: EventMetadata) =
+        left.CorrelationId = right.CorrelationId
+        && left.Timestamp = right.Timestamp

@@ -632,6 +632,15 @@ module DirectoryVersion =
 
                                     logToConsole $"{exceptionResponse}"
 
+                                    // The entry wasn't confirmed saved, so the save must fail and the caller retry it.
+                                    results.Enqueue(
+                                        Error(
+                                            GraceError.Create
+                                                $"DirectoryVersion '{directoryVersion.RelativePath}' ({directoryVersion.DirectoryVersionId}) wasn't saved; retry the save."
+                                                correlationId
+                                        )
+                                    )
+
                         let firstError =
                             results
                             |> Seq.tryFind (fun result ->

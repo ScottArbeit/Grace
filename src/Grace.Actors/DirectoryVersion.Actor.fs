@@ -829,9 +829,9 @@ module DirectoryVersion =
         let mutable directoryVersionDto = DirectoryVersionDto.Default
         let mutable currentCommand = String.Empty
 
-        /// True from the start of a state write until it is known to have committed. A failed write leaves it set:
-        /// storage may or may not hold the write, so this activation's state isn't known until it reads storage again.
-        let mutable stateWriteUnresolved = false
+        /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
+        /// until a later turn resolves it.
+        let mutable stateWrite = StateWriteOutcome.Known
 
         /// Gets the name of the blob file that holds the cached recursive directory version list.
         let getRecursiveDirectoryVersionsCacheFileName (directoryVersionId: DirectoryVersionId) = $"{directoryVersionId}.msgpack"
@@ -1182,6 +1182,16 @@ module DirectoryVersion =
                                 )
 
                                 return Ok()
+                            | ReadyToClear when stateWrite <> StateWriteOutcome.Known ->
+                                // Storage holds the condemn, but no read has returned it yet. Clearing under an
+                                // out-of-date ETag would fail, so this waits for a later pass.
+                                return
+                                    Error(
+                                        (GraceError.Create
+                                            "DirectoryVersion state is still being confirmed after a failed write; retry."
+                                            reminderState.CorrelationId)
+                                            .enhance ("IsRetryable", "true")
+                                    )
                             | ReadyToClear ->
                                 do! state.ClearStateAsync()
 
@@ -1215,14 +1225,17 @@ module DirectoryVersion =
                             )
                 }
 
-        /// Reads storage again after a state write whose outcome is unknown, and rebuilds this activation from it. Until
-        /// that read succeeds this throws, so the activation never acts on, or admits a new reference to, state that
-        /// storage may not hold. A condemn that committed reads back as condemned; one that didn't reads back as live,
-        /// and the reclaim checks for incoming relationships again.
+        /// Resolves a state write whose outcome is unknown before this activation acts on its state, admits a new
+        /// reference, or answers a read of it. Storage then holds this activation's state, including the failed write,
+        /// so a condemn whose write failed is durable before anything is released. Until storage answers, this throws.
         member private this.EnsureStateResolvedAsync() : Task =
             task {
-                if stateWriteUnresolved then
-                    do! state.ReadStateAsync()
+                if stateWrite <> StateWriteOutcome.Known then
+                    let! knowledge =
+                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: DirectoryVersionEvent) right ->
+                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+
+                    stateWrite <- knowledge
 
                     directoryVersionDto <-
                         state.State
@@ -1231,19 +1244,21 @@ module DirectoryVersion =
                                 directoryVersionDto
                                 |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
                             DirectoryVersionDto.Default
-
-                    stateWriteUnresolved <- false
             }
 
         /// Applies one persisted DirectoryVersion event to this activation's in-memory state.
         member private this.ApplyEvent directoryVersionEvent =
             task {
                 try
+                    // A write waits until storage is known to hold this activation's state and its ETag is current.
+                    if stateWrite <> StateWriteOutcome.Known then
+                        invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."
+
                     // Add the event to the list of events, and save it to actor state.
                     state.State.Add(directoryVersionEvent)
-                    stateWriteUnresolved <- true
+                    stateWrite <- StateWriteOutcome.Unknown
                     do! state.WriteStateAsync()
-                    stateWriteUnresolved <- false
+                    stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
                     directoryVersionDto <-
@@ -1931,6 +1946,10 @@ module DirectoryVersion =
                                 let directoryVersion = directoryVersionDto.DirectoryVersion
                                 let directoryVersionEvent: DirectoryVersionEvent = { Event = PhysicalDeleted; Metadata = metadata }
                                 do! publishGraceEvent (GraceEvent.DirectoryVersionEvent directoryVersionEvent) metadata
+
+                                if stateWrite <> StateWriteOutcome.Known then
+                                    invalidOp "DirectoryVersion state is still being confirmed after a failed write; retry."
+
                                 do! state.ClearStateAsync()
                                 directoryVersionDto <- DirectoryVersionDto.Default
                                 this.DeactivateActorOnIdle()
