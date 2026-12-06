@@ -698,6 +698,13 @@ module internal LibrarySynchronization =
             afterIntent ()
             operation
 
+    /// Reports whether a terminal rejected rename left this copy blocked. Red-phase stub: always false.
+    let internal rejectedRenameLeftBlocked (current: RepositoryState) (health: unit -> SyncHealth) (operations: unit -> PendingOperation array) =
+        ignore current
+        ignore health
+        ignore operations
+        false
+
     /// Distinguishes server rejection, unresolved receipt, accepted obstruction, and completed local filenames.
     let internal renameResult (operation: PendingOperation) reason =
         let outcome =

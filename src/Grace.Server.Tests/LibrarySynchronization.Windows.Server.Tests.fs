@@ -1460,6 +1460,17 @@ module LibrarySynchronizationWindowsServerTests =
                 // Someone frees the taken name; the rejected rename was withdrawn, so running it again tries again.
                 do! freeDirectoryAsync repositoryId obstruction.Value.Value
 
+            /// Reads this copy's repository state, which a failed run leaves blocked.
+            let copyState () =
+                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
+                    .Value
+                    .State
+
+            if rejected && scenario <> "lost-rejection" then
+                Assert.That(copyState (), Is.EqualTo("blocked"))
+
+            let submissionsBeforeRerun = proxy.SubmitRequestCount
+
             if moved then
                 // This copy learns that the source moved or went away before the person runs the rename again.
                 let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
@@ -1468,9 +1479,12 @@ module LibrarySynchronizationWindowsServerTests =
             let! resumed = runGraceAsync copyA proxy.BaseAddress command
 
             if scenario = "occupied" then
-                // The rerun is a fresh attempt under a new operation; the rejected one stays retired with its receipt.
+                // The rejection left this copy blocked, so the rerun syncs first, then makes a fresh attempt under a new
+                // operation with one submission. The rejected one stays retired with its receipt.
                 Assert.That(resumed.ExitCode, Is.Zero, resumed.StandardOutput + resumed.StandardError)
                 Assert.That(resumed.StandardOutput, Does.Contain("completed"))
+                Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submissionsBeforeRerun + 1))
+                Assert.That(copyState (), Is.EqualTo("current"))
                 Assert.That(renames().Length, Is.EqualTo(2))
                 Assert.That(renameOperation selected.OperationId, Is.EqualTo(retiredRecord.Value))
 
@@ -1499,21 +1513,20 @@ module LibrarySynchronizationWindowsServerTests =
                 assertWithdrawn selected.OperationId
                 let retired = renameOperation selected.OperationId
 
-                // A third run is a fresh attempt under a new operation. This copy still holds the old namespace, so the
-                // server rejects it on its own receipt, and the first rejection stays retired with its receipt.
+                // The retired rejection left this copy blocked, so the third run syncs first. The sync brings in the
+                // competing rename, so first-run checks find no source and nothing is submitted or recorded.
+                Assert.That(copyState (), Is.EqualTo("blocked"))
+                let submissions = proxy.SubmitRequestCount
                 let! third = runGraceAsync copyA proxy.BaseAddress command
-                Assert.That(third.ExitCode, Is.Not.Zero)
-                Assert.That(third.StandardOutput, Does.Contain("rejected"))
-                Assert.That(renames().Length, Is.EqualTo(2))
+                let output = third.StandardOutput + third.StandardError
+                Assert.That(third.ExitCode, Is.Not.Zero, output)
+                Assert.That(output, Does.Contain("Library rename requires a materialized file."))
+                Assert.That(output, Does.Not.Contain(selected.OperationId.ToString()))
+                Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submissions))
+                Assert.That(renames().Length, Is.EqualTo(1))
                 Assert.That(renameOperation selected.OperationId, Is.EqualTo(retired))
-
-                let retry =
-                    renames ()
-                    |> Array.find (fun operation -> operation.OperationId <> selected.OperationId)
-
-                Assert.That(third.StandardOutput, Does.Contain(retry.OperationId.ToString()))
-                Assert.That(third.StandardOutput, Does.Not.Contain(selected.OperationId.ToString()))
-                assertWithdrawn retry.OperationId
+                Assert.That(File.Exists(pathA), Is.False)
+                Assert.That(File.ReadAllText(Path.Combine(copyA, "Library", "renamed.txt")), Is.EqualTo("original nonempty bytes"))
                 File.WriteAllText(Path.Combine(copyB, "Library", "unrelated.txt"), "later unrelated content")
             else
                 // An unknown or obstructed outcome resumes the same operation and never sends a second rename.
