@@ -173,20 +173,28 @@ module MissingDirectoryVersionRecoveryHelpers =
             Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get (deserialize<GraceError> body), Is.EqualTo(expected), body)
         }
 
-    /// Checks that the branch's latest Save is the local root, and that the server's tree from that root holds every
-    /// DirectoryVersion it names and every saved file. Returns the tree's DirectoryVersion ids.
+    /// Checks that the branch's latest Save is the local root, and that the server's tree from that Save's Reference holds
+    /// every DirectoryVersion it names and every saved file. Returns the tree's DirectoryVersion ids.
+    ///
+    /// The tree is read through the Save's ReferenceId, not by root hashes: a recovery after a refused Reference leaves
+    /// the refused attempt's root stored with the same hash pair as the recovered root, and a lookup by hash answers that
+    /// two DirectoryVersions with one hash pair are ambiguous.
     let assertLatestSaveIsCompleteAsync (saved: SavedRepository) =
         task {
             let! status = Grace.CLI.Services.readGraceStatusFile ()
             let! branch = BranchServerTestHelpers.getBranchAsync (string saved.RepositoryId) (string saved.BranchId)
             Assert.That(branch.LatestSave.DirectoryId, Is.EqualTo(status.RootDirectoryId))
+            Assert.That(branch.LatestSave.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty))
 
-            let! response =
-                BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync
-                    (string saved.RepositoryId)
-                    branch
-                    status.RootDirectorySha256Hash
-                    status.RootDirectoryBlake3Hash
+            let parameters = Parameters.Branch.ListContentsParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- string saved.RepositoryId
+            parameters.BranchId <- string saved.BranchId
+            parameters.ReferenceId <- string branch.LatestSave.ReferenceId
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            let! response = Client.PostAsync("/branch/listContents", createJsonContent parameters)
 
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
@@ -301,6 +309,40 @@ module MissingDirectoryVersionRecoveryHelpers =
             Assert.That(response.IsSuccessStatusCode, Is.True, $"Storing the copied grain document failed with {response.StatusCode}: {response.ErrorMessage}")
         }
 
+    /// The ids of the stored root DirectoryVersions with exactly this hash pair, read from the repository's partition.
+    let rootDirectoryVersionIdsWithHashesAsync (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) =
+        task {
+            use cosmos = AspireTestHost.createCosmosClient HostState.Value
+            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
+            let partitionKey = Microsoft.Azure.Cosmos.PartitionKey(string repositoryId)
+
+            let query =
+                Microsoft
+                    .Azure
+                    .Cosmos
+                    .QueryDefinition(
+                        "SELECT VALUE c.State[0].Event.created.DirectoryVersionId FROM c WHERE c.PartitionKey = @repositoryId AND c.GrainType = @grainType AND STRINGEQUALS(c.State[0].Event.created.RelativePath, @root) AND STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true) AND STRINGEQUALS(c.State[0].Event.created.Blake3Hash, @blake3Hash, true)"
+                    )
+                    .WithParameter("@repositoryId", string repositoryId)
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
+                    .WithParameter("@root", string Constants.RootDirectoryPath)
+                    .WithParameter("@sha256Hash", string sha256Hash)
+                    .WithParameter("@blake3Hash", string blake3Hash)
+
+            use iterator =
+                container.GetItemQueryIterator<JsonElement>(query, requestOptions = Microsoft.Azure.Cosmos.QueryRequestOptions(PartitionKey = partitionKey))
+
+            let ids = ResizeArray<DirectoryVersionId>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for id in page do
+                    ids.Add(Guid.Parse(id.GetString()))
+
+            return ids |> Set.ofSeq
+        }
+
 /// Issue 1161: a real CLI save against the hosted server recovers when the server is missing a DirectoryVersion the save
 /// reaches, and the branch never gets a Save whose tree is incomplete.
 type MissingDirectoryVersionRecoveryServerTests() =
@@ -407,6 +449,35 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 Assert.That(treeIds, Does.Contain(d0))
                 Assert.That(treeIds, Does.Not.Contain(a1))
                 Assert.That(treeIds, Does.Not.Contain(g1))
+
+                // The refused attempt stored its root before the Reference handler refused it. The recovered root has the
+                // same content under a fresh id, so the two share one hash pair. That is why the tree is read through the
+                // Save's Reference rather than by root hashes.
+                let! rootsWithSaveHashes =
+                    MissingDirectoryVersionRecoveryHelpers.rootDirectoryVersionIdsWithHashesAsync
+                        saved.RepositoryId
+                        status.RootDirectorySha256Hash
+                        status.RootDirectoryBlake3Hash
+
+                Assert.That(rootsWithSaveHashes.Count, Is.EqualTo(2), $"Roots with the saved hash pair: {rootsWithSaveHashes}.")
+                Assert.That(rootsWithSaveHashes, Does.Contain(status.RootDirectoryId))
+
+                let refusedRoot =
+                    rootsWithSaveHashes
+                    |> Set.remove status.RootDirectoryId
+                    |> Seq.exactlyOne
+
+                Assert.That(refusedRoot, Is.Not.EqualTo(status.RootDirectoryId))
+
+                Assert.That(
+                    [
+                        firstStatus.RootDirectoryId
+                        probeRoot.DirectoryVersionId
+                    ],
+                    Does.Not.Contain(refusedRoot)
+                )
+
+                Assert.That(treeIds, Does.Not.Contain(refusedRoot), "The refused attempt's root isn't part of the stored Save.")
 
                 let! savesAfter = MissingDirectoryVersionRecoveryHelpers.saveCountAsync saved
                 Assert.That(savesAfter, Is.EqualTo(savesBefore + 1), "Recovery creates exactly one Save.")
