@@ -131,7 +131,7 @@ module ManifestContributionWorkflow =
         }
 
     /// Represents manifest contribution workflow command.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
+    [<KnownType("GetKnownTypes")>]
     type ManifestContributionWorkflowCommand =
         | Start of
             operationId: ManifestContributionWorkflowOperationId *

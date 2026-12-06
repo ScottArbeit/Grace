@@ -10,6 +10,158 @@ open System.Text.Json
 
 module ManifestContributionWorkflowActor = Grace.Actors.ManifestContributionWorkflow
 
+/// Handle requests an older build wrote, read the way a silo reads a request body, and delivered to the real grain.
+module ManifestContributionWorkflowLegacyRequest =
+
+    open Grace.Actors.Interfaces
+    open Microsoft.Extensions.DependencyInjection
+    open Microsoft.Extensions.Logging
+    open Orleans
+    open Orleans.Runtime
+    open Orleans.Serialization
+    open Orleans.Serialization.Invocation
+    open Orleans.Serialization.NodaTime
+    open System.Threading
+    open System.Threading.Tasks
+
+    /// IManifestContributionWorkflowActor.Handle requests written by 58b5811a, which serialized the command with a
+    /// generated codec that wrote none of its case fields. Each carries EventMetadata with correlation id
+    /// `corr-legacy-<case>`.
+    let requests =
+        dict [ "Start",
+               "MAF2uhnIzygiaW52IixbR3JhaW5SZWZdLFtHcmFjZS5BY3RvcnMuSW50ZXJmYWNlcytJTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvd0FjdG9yLEdyYWNlLkFjdG9yc10sIjg0MDdGMTEwIikwAYxSUNW9R3JhY2UuVHlwZXMuTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvdytNYW5pZmVzdENvbnRyaWJ1dGlvbldvcmtmbG93Q29tbWFuZCtTdGFydCxHcmFjZS5UeXBlc+jgMQHBrzyECWpzb25AWUdyYWNlLlR5cGVzLkNvbW1vbitFdmVudE1ldGFkYXRhLEdyYWNlLlR5cGVzQRoCeyJUaW1lc3RhbXAiOiIyMDI2LTEyLTA1VDAwOjAwOjAwWiIsIkNvcnJlbGF0aW9uSWQiOiJjb3JyLWxlZ2FjeS1TdGFydCIsIlByaW5jaXBhbCI6ImxlZ2FjeS1jYWxsZXIiLCJDbGllbnRUeXBlIjpudWxsLCJQcm9wZXJ0aWVzIjp7fX3g4A=="
+               "RecordRangeSucceeded",
+               "MAF2uhnIzygiaW52IixbR3JhaW5SZWZdLFtHcmFjZS5BY3RvcnMuSW50ZXJmYWNlcytJTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvd0FjdG9yLEdyYWNlLkFjdG9yc10sIjg0MDdGMTEwIikwAUC37jfbR3JhY2UuVHlwZXMuTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvdytNYW5pZmVzdENvbnRyaWJ1dGlvbldvcmtmbG93Q29tbWFuZCtSZWNvcmRSYW5nZVN1Y2NlZWRlZCxHcmFjZS5UeXBlc+jgMQHBrzyECWpzb25AWUdyYWNlLlR5cGVzLkNvbW1vbitFdmVudE1ldGFkYXRhLEdyYWNlLlR5cGVzQVYCeyJUaW1lc3RhbXAiOiIyMDI2LTEyLTA1VDAwOjAwOjAwWiIsIkNvcnJlbGF0aW9uSWQiOiJjb3JyLWxlZ2FjeS1SZWNvcmRSYW5nZVN1Y2NlZWRlZCIsIlByaW5jaXBhbCI6ImxlZ2FjeS1jYWxsZXIiLCJDbGllbnRUeXBlIjpudWxsLCJQcm9wZXJ0aWVzIjp7fX3g4A=="
+               "RecordRangeFailed",
+               "MAF2uhnIzygiaW52IixbR3JhaW5SZWZdLFtHcmFjZS5BY3RvcnMuSW50ZXJmYWNlcytJTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvd0FjdG9yLEdyYWNlLkFjdG9yc10sIjg0MDdGMTEwIikwAWxttaXVR3JhY2UuVHlwZXMuTWFuaWZlc3RDb250cmlidXRpb25Xb3JrZmxvdytNYW5pZmVzdENvbnRyaWJ1dGlvbldvcmtmbG93Q29tbWFuZCtSZWNvcmRSYW5nZUZhaWxlZCxHcmFjZS5UeXBlc+jgMQHBrzyECWpzb25AWUdyYWNlLlR5cGVzLkNvbW1vbitFdmVudE1ldGFkYXRhLEdyYWNlLlR5cGVzQUoCeyJUaW1lc3RhbXAiOiIyMDI2LTEyLTA1VDAwOjAwOjAwWiIsIkNvcnJlbGF0aW9uSWQiOiJjb3JyLWxlZ2FjeS1SZWNvcmRSYW5nZUZhaWxlZCIsIlByaW5jaXBhbCI6ImxlZ2FjeS1jYWxsZXIiLCJDbGllbnRUeXBlIjpudWxsLCJQcm9wZXJ0aWVzIjp7fX3g4A==" ]
+
+    /// The serializer registration Grace.Server uses: generated codecs, NodaTime codecs and the Grace JSON fallback.
+    let private serializer =
+        lazy
+            (let services = ServiceCollection()
+
+             services.AddSerializer (fun builder ->
+                 builder.AddAssembly(typeof<ManifestContributionWorkflowDto>.Assembly)
+                 |> ignore
+
+                 builder.AddAssembly(Reflection.Assembly.Load("Grace.Orleans.CodeGen"))
+                 |> ignore
+
+                 builder.AddNodaTimeSerializers() |> ignore
+
+                 builder.AddJsonSerializer(
+                     isSupported =
+                         (fun candidateType ->
+                             not (String.IsNullOrEmpty(candidateType.Namespace))
+                             && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                     jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
+                 )
+                 |> ignore)
+             |> ignore
+
+             services
+                 .BuildServiceProvider()
+                 .GetRequiredService<Serializer>())
+
+    /// Reads one retained request as a silo reads a request body, and returns the two arguments Handle receives.
+    let decode case =
+        let request = serializer.Value.Deserialize<obj>(Convert.FromBase64String requests[case]) :?> IInvokable
+
+        Assert.That(request.GetInterfaceType(), Is.EqualTo(typeof<IManifestContributionWorkflowActor>))
+        Assert.That(request.GetMethodName(), Is.EqualTo("Handle"))
+
+        // F# refuses to cast null to these types, but null is what this build reads.
+        let argument index : 'T =
+            match request.GetArgument index with
+            | null -> Unchecked.defaultof<'T>
+            | value -> value :?> 'T
+
+        let command: ManifestContributionWorkflowCommand = argument 0
+        let metadata: EventMetadata = argument 1
+        command, metadata
+
+    /// One log entry the grain wrote, with the structured values its rejection warning carries.
+    type LogRecord = { Level: LogLevel; Command: string; Error: string; CorrelationId: string }
+
+    /// What one Handle call did: its reply or the exception it threw, its log entries, and the stored document.
+    type Delivery =
+        {
+            Outcome: Choice<GraceResult<ManifestContributionWorkflowDecision>, exn>
+            Logs: LogRecord list
+            Document: StoredGrainDocument<ManifestContributionWorkflowDto>
+        }
+
+    /// Activates the real grain over an empty stored document and calls Handle with the given arguments. A non-empty
+    /// `callerCorrelationId` is set in the request context first, as `CreateActorProxyWithCorrelationId` does for a caller.
+    let deliver (primaryKey: string) (callerCorrelationId: string) (command: ManifestContributionWorkflowCommand) (metadata: EventMetadata) =
+        task {
+            let document =
+                StoredGrainDocument<ManifestContributionWorkflowDto>(
+                    (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
+                    (fun stored -> ActorTestHarness.fromCosmosGrainDocument<ManifestContributionWorkflowDto> (unbox<string> stored)),
+                    (fun () -> ManifestContributionWorkflowDto.Default)
+                )
+
+            let logs = ResizeArray<LogRecord>()
+
+            let logger =
+                { new ILogger with
+                    member _.BeginScope<'TState>(_: 'TState) = null
+                    member _.IsEnabled _ = true
+
+                    member _.Log<'TState>(level, _, state: 'TState, _: exn, _: Func<'TState, exn, string>) =
+                        let value name =
+                            match box state with
+                            | :? IReadOnlyList<KeyValuePair<string, obj>> as pairs ->
+                                pairs
+                                |> Seq.tryFind (fun pair -> pair.Key = name)
+                                |> Option.map (fun pair -> string pair.Value)
+                                |> Option.defaultValue "<absent>"
+                            | _ -> "<absent>"
+
+                        lock logs (fun () -> logs.Add { Level = level; Command = value "Command"; Error = value "Error"; CorrelationId = value "CorrelationId" })
+                }
+
+            let loggerFactory =
+                { new ILoggerFactory with
+                    member _.CreateLogger _ = logger
+                    member _.AddProvider _ = ()
+                    member _.Dispose() = ()
+                }
+
+            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Handle made an unexpected grain call to {grainInterface.Name}.")
+            let mutable outcome = Choice2Of2(InvalidOperationException "Handle never ran.": exn)
+
+            do!
+                ActorTestHarness.withActorContextLogging factory loggerFactory (fun () ->
+                    task {
+                        RequestContext.Clear()
+
+                        if not (String.IsNullOrEmpty callerCorrelationId) then
+                            RequestContext.Set(Grace.Shared.Constants.CorrelationId, callerCorrelationId)
+
+                        let grain = Grace.Actors.ManifestContributionWorkflow.ManifestContributionWorkflowActor(document.Activate())
+                        ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create("manifestcontributionworkflow"), primaryKey)) factory ignore
+                        do! grain.OnActivateAsync(CancellationToken.None)
+
+                        try
+                            let! result =
+                                (grain :> IManifestContributionWorkflowActor)
+                                    .Handle
+                                    command
+                                    metadata
+
+                            outcome <- Choice1Of2 result
+                        with
+                        | ex -> outcome <- Choice2Of2 ex
+
+                        RequestContext.Clear()
+                    }
+                    :> Task)
+
+            return { Outcome = outcome; Logs = List.ofSeq logs; Document = document }
+        }
+
 /// Covers manifest Contribution Workflow Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
 type ManifestContributionWorkflowActorTests() =
@@ -701,3 +853,84 @@ type ManifestContributionWorkflowActorTests() =
 
         Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion range1Done.Workflow range0, Is.False)
         Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion range1Done.Workflow range1, Is.False)
+
+    /// A Handle request from a build that still wrote commands with the generated codec arrives here with its command
+    /// unreadable. The grain gives the typed refusal that build gave the same request, and writes nothing.
+    [<TestCase("request", "Start")>]
+    [<TestCase("request", "RecordRangeSucceeded")>]
+    [<TestCase("request", "RecordRangeFailed")>]
+    [<TestCase("request-without-caller-correlation", "Start")>]
+    [<TestCase("request-without-caller-correlation", "RecordRangeSucceeded")>]
+    [<TestCase("request-without-caller-correlation", "RecordRangeFailed")>]
+    [<TestCase("command-with-metadata", "Start")>]
+    [<TestCase("command-with-metadata", "RecordRangeSucceeded")>]
+    [<TestCase("command-with-metadata", "RecordRangeFailed")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LegacyHandleRequestGetsThePriorTypedRefusalAndWritesNothing(shape: string, case: string) =
+        task {
+            let primaryKey = ManifestContributionWorkflowActor.primaryKey repositoryId storagePoolId manifestAddress
+            let decodedCommand, decodedMetadata = ManifestContributionWorkflowLegacyRequest.decode case
+
+            // This build reads the older build's command as null, and the request's EventMetadata after it as null too.
+            Assert.That(isNull (box decodedCommand), Is.True, "The older build's command reads as null.")
+            Assert.That(isNull (box decodedMetadata), Is.True, "The EventMetadata after that command reads as null.")
+
+            // "request" is the request as it arrives over RPC, from a caller that set its correlation id in the request
+            // context; "command-with-metadata" is the same unreadable command with the metadata intact.
+            let callerCorrelationId, metadataArgument, expectedCorrelationId =
+                match shape with
+                | "request" -> $"corr-caller-{case}", decodedMetadata, $"corr-caller-{case}"
+                | "request-without-caller-correlation" -> String.Empty, decodedMetadata, String.Empty
+                | "command-with-metadata" -> String.Empty, metadata $"corr-metadata-{case}", $"corr-metadata-{case}"
+                | other -> failwith $"Unknown shape {other}."
+
+            // The older build read the same request as this case with every field empty, and its decider refused that.
+            let emptyCase =
+                match case with
+                | "Start" -> ManifestContributionWorkflowCommand.Start(null, Guid.Empty, null, null, Unchecked.defaultof<_>, null, 0L)
+                | "RecordRangeSucceeded" -> ManifestContributionWorkflowCommand.RecordRangeSucceeded(null, Guid.Empty, null, null, Unchecked.defaultof<_>)
+                | "RecordRangeFailed" -> ManifestContributionWorkflowCommand.RecordRangeFailed(null, Guid.Empty, null, null, Unchecked.defaultof<_>, null)
+                | other -> failwith $"Unknown case {other}."
+
+            let priorRefusal =
+                match
+                    ManifestContributionWorkflowActor.decideCommandForKey
+                        (Some primaryKey)
+                        Seq.empty
+                        ManifestContributionWorkflowDto.Default
+                        emptyCase
+                        (metadata expectedCorrelationId)
+                    with
+                | Error error -> error
+                | Ok _ -> failwith "The decider accepted a command with every field empty."
+
+            let! delivery = ManifestContributionWorkflowLegacyRequest.deliver primaryKey callerCorrelationId decodedCommand metadataArgument
+
+            let thrown =
+                match delivery.Outcome with
+                | Choice2Of2 ex -> ex.GetType().FullName
+                | Choice1Of2 _ -> "nothing"
+
+            Assert.That(thrown, Is.EqualTo("nothing"), "Handle refuses a command it cannot read instead of throwing.")
+
+            match delivery.Outcome with
+            | Choice1Of2 (Error error) ->
+                Assert.That(error.Error, Is.EqualTo("ManifestContributionWorkflow command requires a non-empty operation id."))
+                Assert.That(error.Error, Is.EqualTo(priorRefusal.Error))
+                Assert.That(error.Exception, Is.EqualTo(priorRefusal.Exception))
+                Assert.That(error.Properties, Is.Empty)
+                Assert.That(error.CorrelationId, Is.EqualTo(expectedCorrelationId))
+            | other -> Assert.Fail($"Expected the typed refusal, got {other}.")
+
+            Assert.That(delivery.Document.Writes, Is.Zero, "Nothing is written.")
+            Assert.That(delivery.Document.Document.IsNone, Is.True, "The stored document is unchanged.")
+
+            let warnings =
+                delivery.Logs
+                |> List.filter (fun record -> record.Level = Microsoft.Extensions.Logging.LogLevel.Warning)
+
+            Assert.That(warnings, Has.Length.EqualTo(1), "The refusal logs one warning, as before.")
+            Assert.That(warnings.Head.Error, Is.EqualTo(priorRefusal.Error))
+            Assert.That(warnings.Head.CorrelationId, Is.EqualTo(expectedCorrelationId))
+            Assert.That(warnings.Head.Command, Is.EqualTo(nameof ManifestContributionWorkflowCommand))
+        }

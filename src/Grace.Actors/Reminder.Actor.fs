@@ -51,14 +51,67 @@ module Reminder =
     let internal persistGetOrAddWith recordExists (writeState: unit -> Task) (reminderState: ReminderWrapper) (requestedReminder: ReminderDto) =
         persistReminderWith false recordExists writeState reminderState requestedReminder
 
+    /// Reports whether a DirectoryVersion answered a physical-deletion reminder with its typed retryable error, so the
+    /// reminder should wait `CounterCapacityRetryDelay` before its next attempt.
+    let internal defersPhysicalDeletion (reminder: ReminderDto) (result: Result<unit, GraceError>) =
+        match result with
+        | Error error when
+            reminder.ActorName = ActorName.DirectoryVersion
+            && reminder.ReminderType = ReminderTypes.PhysicalDeletion
+            ->
+            match error.Properties.TryGetValue "IsRetryable" with
+            | true, value -> String.Equals(string value, "true", StringComparison.OrdinalIgnoreCase)
+            | _ -> false
+        | Ok _
+        | Error _ -> false
+
     /// Orleans implementation of the ReminderActor.
     type ReminderActor([<PersistentState(StateName.Reminder, Constants.GraceActorStorage)>] reminderState: IPersistentState<ReminderWrapper>) =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("Reminder.Actor")
 
+        /// True after a deferral write whose outcome is unknown, until a reload of the persisted state succeeds. Storage
+        /// may have committed that write without its reply, so this activation's ETag may be stale.
+        let mutable persistedStateIsUncertain = false
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
+
+        /// Reloads the persisted reminder and its ETag when a deferral write's outcome is unknown, so no delivery, write or
+        /// clear runs on stale metadata. A failed reload is logged, keeps the state uncertain, and propagates, so the
+        /// caller reports failure and writes and clears nothing; the stored reminder stays as it is and the next delivery
+        /// tries the reload again.
+        member private this.EnsurePersistedStateIsCurrentAsync() =
+            task {
+                if persistedStateIsUncertain then
+                    let! reloadFailure =
+                        task {
+                            try
+                                do! reminderState.ReadStateAsync()
+                                return None
+                            with
+                            | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                        }
+
+                    match reloadFailure with
+                    | None -> persistedStateIsUncertain <- false
+                    | Some reloadFailure ->
+                        let reminder = reminderState.State.Reminder
+
+                        log.LogWarning(
+                            reloadFailure.SourceException,
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload reminder {ReminderId} after its deferral's outcome was lost. It answers no delivery and writes and clears nothing until a reload succeeds. Actor {ActorName}||{ActorId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            this.correlationId,
+                            reminder.ReminderId,
+                            reminder.ActorName,
+                            reminder.ActorId
+                        )
+
+                        reloadFailure.Throw()
+            }
 
         /// Persists one ReminderActor operation, logging and propagating the original storage failure.
         member private _.PersistStrictly(persist: unit -> Task<ReminderDto>, requestedReminder: ReminderDto, correlationId: CorrelationId) =
@@ -94,6 +147,59 @@ module Reminder =
                     return Unchecked.defaultof<ReminderDto>
             }
 
+        /// Moves this reminder's own due time forward by `CounterCapacityRetryDelay` and saves it, so the same reminder
+        /// retries later without staying at the head of the reminder service's due queue. A failed save restores the
+        /// previous time and propagates; the reminder then stays stored, due at whichever time storage kept. Because a
+        /// failed save may still have committed, this activation then reloads the persisted reminder and its ETag before
+        /// any later write or clear.
+        member private this.DeferAsync(reminder: ReminderDto, correlationId: CorrelationId) =
+            task {
+                let deferred = { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay }
+
+                let! _ =
+                    this.PersistStrictly(
+                        (fun () ->
+                            task {
+                                do! this.EnsurePersistedStateIsCurrentAsync()
+                                reminderState.State.Reminder <- deferred
+
+                                let! writeFailure =
+                                    task {
+                                        try
+                                            do! reminderState.WriteStateAsync()
+                                            return None
+                                        with
+                                        | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                                    }
+
+                                match writeFailure with
+                                | None -> ()
+                                | Some writeFailure ->
+                                    persistedStateIsUncertain <- true
+                                    reminderState.State.Reminder <- reminder
+
+                                    // A failed reload is logged there and leaves the state uncertain; the write's own
+                                    // failure is what this deferral reports.
+                                    let! _ =
+                                        task {
+                                            try
+                                                do! this.EnsurePersistedStateIsCurrentAsync()
+                                                return true
+                                            with
+                                            | _ -> return false
+                                        }
+
+                                    writeFailure.Throw()
+
+                                return deferred
+                            }),
+                        deferred,
+                        correlationId
+                    )
+
+                return ()
+            }
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -107,7 +213,11 @@ module Reminder =
                 task {
                     let! _ =
                         this.PersistStrictly(
-                            (fun () -> persistCreateWith (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder),
+                            (fun () ->
+                                task {
+                                    do! this.EnsurePersistedStateIsCurrentAsync()
+                                    return! persistCreateWith (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder
+                                }),
                             reminder,
                             correlationId
                         )
@@ -119,18 +229,26 @@ module Reminder =
             /// Returns existing durable state or persists the caller's requested reminder when absent.
             member this.GetOrAdd (reminder: ReminderDto) (correlationId: CorrelationId) =
                 this.PersistStrictly(
-                    (fun () -> persistGetOrAddWith reminderState.RecordExists (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder),
+                    (fun () ->
+                        task {
+                            do! this.EnsurePersistedStateIsCurrentAsync()
+
+                            return! persistGetOrAddWith reminderState.RecordExists (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder
+                        }),
                     reminder,
                     correlationId
                 )
 
-            /// Removes or invalidates delete data from the Reminder actor state.
+            /// Removes or invalidates delete data from the Reminder actor state. After a deferral whose outcome was lost, it
+            /// first reloads the persisted reminder and its ETag; if that reload fails, the call fails without clearing, so
+            /// the caller never takes the reminder as deleted and it stays stored for a later delivery.
             member this.Delete(correlationId: CorrelationId) =
                 task {
                     let reminderDto = reminderState.State.Reminder
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
 
                     try
-                        this.correlationId <- correlationId
                         do! reminderState.ClearStateAsync()
 
                         if not reminderState.RecordExists then
@@ -194,6 +312,10 @@ module Reminder =
                     try
                         this.correlationId <- correlationId
 
+                        // While a lost deferral outcome is unresolved, the reminder answers no delivery: a failed reload
+                        // returns the error below, so the reminder service neither deletes it nor takes it as done.
+                        do! this.EnsurePersistedStateIsCurrentAsync()
+
                         // Parse the Guid from the ActorId. Example: "referenceactor/da3926330c394275813d95e390a5c374"
                         let actorId =
                             if reminderDto.ActorName = ActorName.Diff then
@@ -218,7 +340,15 @@ module Reminder =
                         | ActorName.DirectoryVersion ->
                             let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy actorId reminderDto.RepositoryId correlationId
 
-                            return! directoryVersionActorProxy.ReceiveReminderAsync reminderDto
+                            let! result = directoryVersionActorProxy.ReceiveReminderAsync reminderDto
+
+                            // A physical deletion that must wait defers this same reminder from its own turn, after the
+                            // DirectoryVersion has answered. The error still goes back, so the reminder service keeps
+                            // the reminder; it is due again only once the saved time passes.
+                            if defersPhysicalDeletion reminderDto result then
+                                do! this.DeferAsync(reminderDto, correlationId)
+
+                            return result
                         | ActorName.Reference ->
                             let referenceActorProxy = Reference.CreateActorProxy actorId reminderDto.RepositoryId correlationId
                             return! referenceActorProxy.ReceiveReminderAsync reminderDto
