@@ -3057,18 +3057,45 @@ module Services =
         |> Seq.distinctBy (fun fileVersion -> fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash)
         |> Seq.toArray
 
-    /// When a changed save cannot read its previous tree (the server no longer has the previous root), its new
-    /// DirectoryVersions' unchanged files have no FileVersion to reuse. Resends them through the storage path, which answers
-    /// with the reference the server holds (a manifest, when that is all it has) and transfers only bytes it lacks. Runs only
-    /// on that error path. Returns the FileVersions to use, or names every file the working copy no longer has.
-    let reconstructFileVersionsWithoutSavedTree
+    /// The DirectoryVersionIds a previous-tree read declares, through the root or a returned DirectoryVersion's children,
+    /// but does not return. Checked in memory on the response the save already has; an empty array means it is complete.
+    let savedTreeGaps (rootDirectoryId: DirectoryVersionId) (savedDirectoryVersions: DirectoryVersion array) =
+        let returned =
+            HashSet<DirectoryVersionId>(
+                savedDirectoryVersions
+                |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
+            )
+
+        Seq.append
+            [ rootDirectoryId ]
+            (savedDirectoryVersions
+             |> Seq.collect (fun directoryVersion -> directoryVersion.Directories))
+        |> Seq.filter (fun directoryVersionId ->
+            directoryVersionId <> DirectoryVersionId.Empty
+            && not (returned.Contains directoryVersionId))
+        |> Seq.distinct
+        |> Seq.toArray
+
+    /// When a changed save's previous-tree read is missing DirectoryVersions (the root is gone, or a 200 leaves some
+    /// out), unchanged files that lived only in the missing ones have no FileVersion to reuse. Resends just those files,
+    /// the ones neither this save's upload nor the read holds, through the storage path, which answers with a reference the
+    /// server accepts and transfers only bytes it lacks. Runs only on that path. Returns the FileVersions to use, or names
+    /// every file the working copy no longer has.
+    let reconstructFileVersionsForIncompleteSavedTree
         (operations: MissingDirectoryVersionRecoveryOperations)
         (newDirectoryVersions: seq<LocalDirectoryVersion>)
+        (savedDirectoryVersions: DirectoryVersion array)
         (uploadedFileVersions: FileVersion array)
         : Task<Result<FileVersion array, GraceError>>
         =
         task {
-            let heldByPathAndSha = indexFileVersions uploadedFileVersions
+            let heldByPathAndSha =
+                indexFileVersions (
+                    Seq.append
+                        uploadedFileVersions
+                        (savedDirectoryVersions
+                         |> Seq.collect (fun directoryVersion -> directoryVersion.Files))
+                )
 
             let unreferencedFiles =
                 newDirectoryVersions
@@ -3093,7 +3120,7 @@ module Services =
                     return
                         Error(
                             GraceError.Create
-                                $"The server no longer has this save's previous tree, and the working copy no longer has these unchanged files to resend: {pathsText}. {recoveryStoppedText}"
+                                $"The server no longer has all of this save's previous tree, and the working copy no longer has these unchanged files to resend: {pathsText}. {recoveryStoppedText}"
                                 (generateCorrelationId ())
                         )
                 else
@@ -3103,9 +3130,9 @@ module Services =
         }
 
     /// Resolves a changed save's previous-tree read into the saved DirectoryVersions and the FileVersions to build its new
-    /// DirectoryVersions from. A typed missing answer is not a failure: the save proceeds from local status, resending
-    /// unchanged files it has no reference for, and its own answer names what the server lacks. Any other failure is
-    /// returned.
+    /// DirectoryVersions from. A typed missing answer is not a failure, and neither is a 200 that leaves DirectoryVersions
+    /// out: the save proceeds, resending unchanged files it has no reference for, and its own answer names what the server
+    /// lacks. A complete read costs nothing extra. Any other failure is returned.
     let resolveSavedTreeFileVersions
         (operations: MissingDirectoryVersionRecoveryOperations)
         (previousRootDirectoryId: DirectoryVersionId)
@@ -3116,12 +3143,20 @@ module Services =
         =
         task {
             match savedDirectoryVersionsResult with
-            | Ok savedDirectoryVersions -> return Ok(savedDirectoryVersions, uploadedFileVersions)
+            | Ok savedDirectoryVersions when
+                (savedTreeGaps previousRootDirectoryId savedDirectoryVersions)
+                    .Length = 0
+                ->
+                return Ok(savedDirectoryVersions, uploadedFileVersions)
+            | Ok savedDirectoryVersions ->
+                match! reconstructFileVersionsForIncompleteSavedTree operations newDirectoryVersions savedDirectoryVersions uploadedFileVersions with
+                | Ok fileVersions -> return Ok(savedDirectoryVersions, fileVersions)
+                | Error reconstructError -> return Error reconstructError
             | Error error ->
                 match missingDirectoryVersionIds error with
                 | [||] -> return Error error
                 | _ ->
-                    match! reconstructFileVersionsWithoutSavedTree operations newDirectoryVersions uploadedFileVersions with
+                    match! reconstructFileVersionsForIncompleteSavedTree operations newDirectoryVersions Array.empty uploadedFileVersions with
                     | Ok fileVersions -> return Ok(Array.empty<DirectoryVersion>, fileVersions)
                     | Error reconstructError -> return Error reconstructError
         }
