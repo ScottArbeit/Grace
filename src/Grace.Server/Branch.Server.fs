@@ -1101,6 +1101,36 @@ module Branch =
     let private tryResolveDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
         task { return! Services.getDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
 
+    /// Checks every path under one resolved root against the Library catalog in a single read. A path the catalog owns
+    /// is recorded as this request's rejection, so the Branch command is never sent. Otherwise the command carries the
+    /// Library anchor from that same read. A failed read throws, and the request fails before anything is sent.
+    let internal libraryCheckedReferenceCommand
+        (context: HttpContext)
+        (readLibrary: string seq -> Task<string option * Grace.Types.Library.LibraryAnchor>)
+        (createCommand: ReferenceId * DirectoryVersionId * Sha256Hash * Blake3Hash * ReferenceText * Grace.Types.Library.LibraryAnchor option -> BranchCommand)
+        referenceId
+        (directoryVersion: DirectoryVersion)
+        candidatePaths
+        referenceText
+        correlationId
+        =
+        task {
+            let! libraryPath, libraryAnchor = readLibrary candidatePaths
+
+            libraryPath
+            |> Option.iter (fun path -> setLibraryPolicyError context path correlationId)
+
+            return
+                createCommand (
+                    referenceId,
+                    directoryVersion.DirectoryVersionId,
+                    directoryVersion.Sha256Hash,
+                    directoryVersion.Blake3Hash,
+                    referenceText,
+                    Some libraryAnchor
+                )
+        }
+
     /// Implements reference command from root for the server request pipeline.
     let private referenceCommandFromRoot
         (context: HttpContext)
@@ -1139,20 +1169,16 @@ module Branch =
                                 })
                     }
 
-                let! libraryPath, libraryAnchor = Services.tryFindLibraryPathAndAnchor repositoryId correlationId candidatePaths
-
-                libraryPath
-                |> Option.iter (fun path -> setLibraryPolicyError context path correlationId)
-
-                return
-                    createCommand (
-                        referenceId,
-                        directoryVersion.DirectoryVersionId,
-                        directoryVersion.Sha256Hash,
-                        directoryVersion.Blake3Hash,
-                        referenceText,
-                        Some libraryAnchor
-                    )
+                return!
+                    libraryCheckedReferenceCommand
+                        context
+                        (Services.tryFindLibraryPathAndAnchor repositoryId correlationId)
+                        createCommand
+                        referenceId
+                        directoryVersion
+                        candidatePaths
+                        referenceText
+                        correlationId
             // These paths never read the Library catalog, so the Reference is left unanchored rather than inferred.
             | Services.NoMatches -> return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
             | Services.AmbiguousMatches _ ->
