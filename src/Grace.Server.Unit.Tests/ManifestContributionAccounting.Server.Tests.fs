@@ -124,7 +124,7 @@ type ManifestContributionAccountingServerTests() =
                     referenceType,
                     ReferenceText "tracer",
                     [],
-                    None
+                    System.Text.Json.Serialization.Skippable.Skip
                 )
             Metadata = EventMetadata.New "mca-tracer" "unit-test"
         }

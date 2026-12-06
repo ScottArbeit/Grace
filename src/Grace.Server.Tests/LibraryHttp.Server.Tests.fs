@@ -700,12 +700,17 @@ module LibraryContentReuseServerTests =
                 Assert.That(status, Does.Contain("\"PendingOperationCount\": 0"), status))
         }
 
-/// #1114: References created through routes that already read the Library catalog record the Library state they were
-/// created against: the committed cursor and the catalog version, taken together from that one read.
+/// #1114: References created through routes that already read the Library catalog store the Library state they were
+/// created against, as internal metadata on their own Created event: the committed cursor and the catalog version, taken
+/// together from that one read.
 [<NonParallelizable>]
 module ReferenceLibraryAnchorServerTests =
+    open System.Collections.Generic
+    open System.Text.Json
+    open System.Text.Json.Serialization
     open Grace.Types.Branch
     open Grace.Types.Reference
+    open Microsoft.Azure.Cosmos
 
     /// Creates an isolated repository with one Library named "Library" and saves enabled on its main branch. Returns the
     /// repository and its main branch.
@@ -757,6 +762,41 @@ module ReferenceLibraryAnchorServerTests =
             return current.Version
         }
 
+    /// Reads the anchor a Reference stored on its Created event, from that Reference's own event stream in its
+    /// repository's partition. The anchor is internal metadata, so no public route returns it.
+    let private storedAnchorAsync (repository: string) (referenceId: ReferenceId) =
+        task {
+            let state = HostState.Value
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let query =
+                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.Reference)
+
+            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey(repository)))
+            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+            let anchors = ResizeArray<Skippable<LibraryAnchor>>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for document in page do
+                    let id = document.GetProperty("id").GetString()
+
+                    if
+                        id.Contains($"{referenceId:N}", StringComparison.OrdinalIgnoreCase)
+                        || id.Contains($"{referenceId:D}", StringComparison.OrdinalIgnoreCase)
+                    then
+                        for referenceEvent in deserialize<List<ReferenceEvent>> (document.GetProperty("State").GetRawText()) do
+                            match referenceEvent.Event with
+                            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> anchors.Add libraryAnchor
+                            | _ -> ()
+
+            Assert.That(anchors.Count, Is.EqualTo(1), $"Reference {referenceId} should have exactly one stored Created event.")
+            return anchors[0]
+        }
+
     /// Saves the root of the branch's first promotion as a new Reference through /branch/save, then reads that Reference back.
     let private saveAndReadAsync repository (branch: BranchDto) =
         task {
@@ -776,8 +816,9 @@ module ReferenceLibraryAnchorServerTests =
             get.BranchId <- string branch.BranchId
             get.ReferenceId <- string referenceId
             get.CorrelationId <- generateCorrelationId ()
-            let! reference, _ = LibraryHttp.post<ReferenceDto> "/branch/getReference" get
-            return reference
+            let! reference, body = LibraryHttp.post<ReferenceDto> "/branch/getReference" get
+            let! anchor = storedAnchorAsync repository referenceId
+            return reference, body, anchor
         }
 
     /// Creates one directory at the Library root through the public change route: one committed Library change.
@@ -795,18 +836,19 @@ module ReferenceLibraryAnchorServerTests =
             Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.Accepted), serialize receipt)
         }
 
-    /// A Save after a Library change records a cursor one change later than a Save before it, with the current catalog
-    /// version. A Save after a catalog change, with no item change between, records the new catalog version and the
-    /// same cursor. The repository's first promotion never read the catalog, so it stays unanchored.
+    /// A Save after a Library change stores a cursor one change later than a Save before it, with the current catalog
+    /// version. A Save after a catalog change, with no item change between, stores the new catalog version and the same
+    /// cursor. The repository's first promotion never read the catalog, so it stays unanchored. The anchor is stored
+    /// only on each Reference's own Created event: the Reference and Branch the public routes return carry none.
     [<Test>]
-    let ``a saved Reference records the Library cursor and catalog version from its catalog read`` () =
+    let ``a saved Reference stores the Library cursor and catalog version from its catalog read`` () =
         task {
             let! repository, branch = createRepositoryAsync ()
             let! firstVersion = catalogVersionAsync repository
-            let! beforeChange = saveAndReadAsync repository branch
+            let! _, beforeBody, beforeChange = saveAndReadAsync repository branch
 
             do! createLibraryDirectoryAsync repository "photos"
-            let! afterChange = saveAndReadAsync repository branch
+            let! _, afterBody, afterChange = saveAndReadAsync repository branch
 
             let add = Parameters.Library.AddLibraryParameters()
             LibraryHttp.scope repository add
@@ -816,19 +858,31 @@ module ReferenceLibraryAnchorServerTests =
             add.CorrelationId <- generateCorrelationId ()
             let! added, _ = LibraryHttp.post<LibraryCatalogChangeResultDto> "/libraries/add" add
             let! secondVersion = catalogVersionAsync repository
-            let! afterCatalogChange = saveAndReadAsync repository branch
+            let! _, afterCatalogBody, afterCatalogChange = saveAndReadAsync repository branch
+            let! firstPromotionAnchor = storedAnchorAsync repository branch.LatestPromotion.ReferenceId
 
-            let anchorOf (reference: ReferenceDto) =
-                match reference.LibraryAnchor with
-                | Some anchor -> anchor
-                | None -> failwith $"Reference {reference.ReferenceId} has no Library anchor: {serialize reference}"
+            let getBranch = Parameters.Branch.GetBranchParameters()
+            LibraryHttp.scope repository getBranch
+            getBranch.BranchId <- string branch.BranchId
+            getBranch.CorrelationId <- generateCorrelationId ()
+            let! _, branchBody = LibraryHttp.post<BranchDto> "/branch/get" getBranch
 
             Assert.Multiple (fun () ->
                 Assert.That(added.Outcome, Is.EqualTo(OutcomeKind.Accepted), serialize added)
                 Assert.That(secondVersion, Is.Not.EqualTo(firstVersion))
-                Assert.That(anchorOf beforeChange, Is.EqualTo({ CommittedCursor = 0L; CatalogVersion = firstVersion }: LibraryAnchor))
-                Assert.That(anchorOf afterChange, Is.EqualTo({ CommittedCursor = 1L; CatalogVersion = firstVersion }: LibraryAnchor))
-                Assert.That(anchorOf afterCatalogChange, Is.EqualTo({ CommittedCursor = 1L; CatalogVersion = secondVersion }: LibraryAnchor))
+                Assert.That(beforeChange, Is.EqualTo(Include({ CommittedCursor = 0L; CatalogVersion = firstVersion }: LibraryAnchor)))
+                Assert.That(afterChange, Is.EqualTo(Include({ CommittedCursor = 1L; CatalogVersion = firstVersion }: LibraryAnchor)))
+                Assert.That(afterCatalogChange, Is.EqualTo(Include({ CommittedCursor = 1L; CatalogVersion = secondVersion }: LibraryAnchor)))
                 Assert.That(branch.LatestPromotion.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
-                Assert.That(branch.LatestPromotion.LibraryAnchor, Is.EqualTo(Option<LibraryAnchor>.None), "The first promotion never read the catalog."))
+                Assert.That(firstPromotionAnchor, Is.EqualTo(Skippable<LibraryAnchor>.Skip), "The first promotion never read the catalog.")
+
+                for body in
+                    [
+                        beforeBody
+                        afterBody
+                        afterCatalogBody
+                        branchBody
+                    ] do
+                    Assert.That(body, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                    Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
         }

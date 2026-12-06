@@ -92,7 +92,7 @@ type ServicesEffectivePromotionTests() =
                     ReferenceType.Commit,
                     ReferenceText "legacy projection commit",
                     Seq.empty,
-                    None
+                    System.Text.Json.Serialization.Skippable.Skip
                 )
             Metadata =
                 {

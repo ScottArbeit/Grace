@@ -385,15 +385,12 @@ type BranchActorReferenceRetryTests() =
         Assert.That(shouldPublishBranchEvent (Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)), Is.False)
 
     /// #1114: a retry after an unknown outcome reads the Library catalog again, so it can carry a later anchor than the
-    /// Reference that the first attempt already wrote. It is still an exact retry, so nothing is written again, and the
-    /// Branch projection recovers the Reference with the anchor from the write that created it.
+    /// Reference that the first attempt already wrote. It is still an exact retry, so nothing is written again and the
+    /// Reference keeps the anchor its first write stored.
     [<Test>]
     member _.RetryCarryingLaterLibraryAnchorIsExactRetryAndKeepsFirstAnchor() =
-        let firstAnchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 7L; CatalogVersion = Guid.Parse("a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1") }
-
         let laterAnchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 9L; CatalogVersion = Guid.Parse("b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2") }
-
-        let durableCommit = { persistedCommit () with LibraryAnchor = Some firstAnchor }
+        let durableCommit = persistedCommit ()
 
         let retry =
             match referenceCommand (string referenceText) with
@@ -407,7 +404,7 @@ type BranchActorReferenceRetryTests() =
             Action (fun () ->
                 Assert.That(disposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
                 Assert.That(shouldApplyReferenceEvent disposition, Is.False)
-                Assert.That(recovered.LatestCommit.LibraryAnchor, Is.EqualTo(Some firstAnchor)))
+                Assert.That(recovered.LatestCommit, Is.EqualTo(durableCommit)))
         )
 
     /// Verifies eligible Watch transitions persist in Branch order without duplicating Reference-owned publication.
@@ -1642,14 +1639,24 @@ type ReferenceEventReplayTests() =
         | Error failure -> Assert.That(failure, Is.EqualTo(ReferenceReplayCursorFailure.BranchMismatch))
 
 /// Wraps Library test storage so a proof can fail every write of one record type, as a crash or a lost storage call
-/// would at that step of a Library turn.
+/// would at that step of a Library turn, and can count the storage reads and writes a call makes.
 type private FailingLibraryStorage(inner: IGrainStorage) =
     member val FailWritesOf: string option = None with get, set
 
+    /// Storage reads since the count was last reset.
+    member val Reads = 0 with get, set
+
+    /// Storage writes, including failed ones, since the count was last reset.
+    member val Writes = 0 with get, set
+
     interface IGrainStorage with
-        member _.ReadStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) = inner.ReadStateAsync(grainType, grainId, state)
+        member this.ReadStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) =
+            this.Reads <- this.Reads + 1
+            inner.ReadStateAsync(grainType, grainId, state)
 
         member this.WriteStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) =
+            this.Writes <- this.Writes + 1
+
             if this.FailWritesOf = Some grainType then
                 Task.FromException(InvalidOperationException($"Simulated {grainType} write failure."))
             else
@@ -1676,6 +1683,9 @@ type ReferenceLibraryAnchorProofTests() =
     let timestamp = Instant.FromUtc(2026, 12, 6, 9, 0)
     let controlType = "Grace.Library.Control.v2"
     let changeType = "Grace.Library.Change.v2"
+
+    /// The anchor a Created event stores when its creation path read the Library catalog.
+    let anchoredWith (anchor: Grace.Types.Library.LibraryAnchor) = System.Text.Json.Serialization.Include anchor
 
     let authorization: Grace.Types.Library.LibraryWriteAuthorization =
         { OwnerId = Guid.Empty; OrganizationId = Guid.Empty; Principals = Array.empty; EffectiveClaims = Array.empty }
@@ -1979,10 +1989,10 @@ type ReferenceLibraryAnchorProofTests() =
             )
         }
 
-    /// (c) A Reference that reactivates replays its stored events back to the anchor it was created with; a retry that
-    /// read a later anchor is still an exact retry; and a Branch that replays its stored Saved event carries the same
-    /// anchor. Each replay folds the stored events the way the actor's activation does, after the JSON round trip that
-    /// grain storage takes.
+    /// (c) A Reference that reactivates loads its stored Created event with the anchor it was created with, and a retry
+    /// that read a later anchor is still an exact retry, so the first anchor is the one kept. The anchor stays internal:
+    /// the replayed Reference and the stored Branch event that embeds it carry no anchor. Each replay folds the stored
+    /// events the way the actor's activation does, after the JSON round trip that grain storage takes.
     [<Test>]
     member _.ReferenceAndBranchRestartKeepTheFirstRecordedAnchor() =
         let first: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 3L; CatalogVersion = Guid.Parse("3a475182-c5d6-4fe2-b304-7f8091a2b3c4") }
@@ -2003,13 +2013,18 @@ type ReferenceLibraryAnchorProofTests() =
                         ReferenceType.Save,
                         ReferenceText "anchored save",
                         [],
-                        Some first
+                        anchoredWith first
                     )
                 Metadata = EventMetadata.New "anchor-reference-created" "user:test"
             }
 
-        let storedReferenceEvents =
-            Grace.Shared.Utilities.deserialize<List<ReferenceEvent>> (Grace.Shared.Utilities.serialize (List<ReferenceEvent>([ created ])))
+        let storedReferenceJson = Grace.Shared.Utilities.serialize (List<ReferenceEvent>([ created ]))
+        let storedReferenceEvents = Grace.Shared.Utilities.deserialize<List<ReferenceEvent>> storedReferenceJson
+
+        let storedAnchor =
+            match storedReferenceEvents[0].Event with
+            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+            | other -> failwith $"Expected a Created event, got {other}."
 
         let replayedReference =
             storedReferenceEvents
@@ -2037,7 +2052,8 @@ type ReferenceLibraryAnchorProofTests() =
                 Metadata = EventMetadata.New "anchor-branch-saved" GraceSystemUser
             }
 
-        let storedBranchEvents = Grace.Shared.Utilities.deserialize<List<BranchEvent>> (Grace.Shared.Utilities.serialize (List<BranchEvent>([ saved ])))
+        let storedBranchJson = Grace.Shared.Utilities.serialize (List<BranchEvent>([ saved ]))
+        let storedBranchEvents = Grace.Shared.Utilities.deserialize<List<BranchEvent>> storedBranchJson
 
         let replayedBranch =
             storedBranchEvents
@@ -2045,10 +2061,61 @@ type ReferenceLibraryAnchorProofTests() =
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(replayedReference.LibraryAnchor, Is.EqualTo(Some first))
+                Assert.That(storedAnchor, Is.EqualTo(anchoredWith first))
+                Assert.That(storedReferenceJson, Does.Contain("\"CommittedCursor\": 3"))
                 Assert.That(classifyReferenceOperation retry (Some replayedReference), Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
-                Assert.That(replayedBranch.LatestSave.LibraryAnchor, Is.EqualTo(Some first))
-                Assert.That(replayedBranch.LatestReference.LibraryAnchor, Is.EqualTo(Some first)))
+                Assert.That(Grace.Shared.Utilities.serialize replayedReference, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                Assert.That(storedBranchJson, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                Assert.That(replayedBranch.LatestSave.ReferenceId, Is.EqualTo(referenceId))
+                Assert.That(replayedBranch.LatestReference.ReferenceId, Is.EqualTo(referenceId)))
+        )
+
+    /// The Reference actor stores a Create command's anchor on the Created event it writes, and a command from a path
+    /// that never read the catalog stores a Created event with none, which writes no anchor field at all.
+    [<Test>]
+    member _.CreateCommandStoresItsAnchorOnTheCreatedEventOnly() =
+        let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 6L; CatalogVersion = catalog.Version }
+
+        let command libraryAnchor =
+            ReferenceCommand.Create(
+                referenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                branchId,
+                directoryVersionId,
+                sha256Hash,
+                blake3Hash,
+                ReferenceType.Save,
+                ReferenceText "anchored save",
+                [],
+                libraryAnchor
+            )
+
+        let anchorOf eventType =
+            match eventType with
+            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+            | other -> failwith $"Expected a Created event, got {other}."
+
+        let anchored = Grace.Actors.Reference.createdEventFor (command (Some anchor))
+        let unanchored = Grace.Actors.Reference.createdEventFor (command None)
+
+        let storedUnanchored =
+            Grace.Shared.Utilities.serialize ({ Event = unanchored; Metadata = EventMetadata.New "anchor-unanchored" "user:test" }: ReferenceEvent)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(anchorOf anchored, Is.EqualTo(anchoredWith anchor))
+
+                Assert.That(
+                    anchorOf unanchored,
+                    Is.EqualTo(
+                        System.Text.Json.Serialization.Skippable<Grace.Types.Library.LibraryAnchor>
+                            .Skip
+                    )
+                )
+
+                Assert.That(storedUnanchored, Does.Not.Contain("LibraryAnchor").IgnoreCase))
         )
 
     /// (d) A catalog read that fails fails the Save exactly as before: the request answers 500 with the read's own
@@ -2087,5 +2154,171 @@ type ReferenceLibraryAnchorProofTests() =
                     )
 
                     Assert.That(built, Is.True, "The command is built, as on main, but the rejection stops it before the Branch actor."))
+            )
+        }
+
+    /// (iii) The `/branch/getReference` body, written by the result writer that route uses, has exactly the Reference
+    /// fields it had before anchors, even for a Reference whose Created event recorded an anchor.
+    [<Test>]
+    member _.GetReferenceBodyCarriesNoLibraryAnchor() =
+        task {
+            let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 9L; CatalogVersion = catalog.Version }
+
+            let created: ReferenceEvent =
+                {
+                    Event =
+                        ReferenceEventType.Created(
+                            referenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            branchId,
+                            directoryVersionId,
+                            sha256Hash,
+                            blake3Hash,
+                            ReferenceType.Save,
+                            ReferenceText "anchored save",
+                            [],
+                            anchoredWith anchor
+                        )
+                    Metadata = EventMetadata.New "anchor-get-reference" "user:test"
+                }
+
+            let referenceDto = ReferenceDto.UpdateDto created ReferenceDto.Default
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            use activity = (new Activity("anchor-get-reference")).Start()
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-get-reference"
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let! _ = Grace.Server.Services.result200Ok (GraceReturnValue.Create referenceDto "anchor-get-reference") context
+            let body = Encoding.UTF8.GetString(response.ToArray())
+            use json = System.Text.Json.JsonDocument.Parse(body)
+
+            let returnedFields =
+                json
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .EnumerateObject()
+                |> Seq.map (fun property -> property.Name)
+                |> Seq.toList
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK))
+
+                    Assert.That(
+                        returnedFields,
+                        Is.EqualTo(
+                            [
+                                "Class"
+                                "ReferenceId"
+                                "OwnerId"
+                                "OrganizationId"
+                                "RepositoryId"
+                                "BranchId"
+                                "DirectoryId"
+                                "Sha256Hash"
+                                "Blake3Hash"
+                                "ReferenceType"
+                                "ReferenceText"
+                                "Links"
+                                "CreatedBy"
+                                "CreatedAt"
+                                "UpdatedAt"
+                                "DeletedAt"
+                                "DeleteReason"
+                            ]
+                        )
+                    )
+
+                    Assert.That(body, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                    Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
+            )
+        }
+
+    /// (iv) The anchored read is the catalog read a save already made, not an extra one. Through the server's Library
+    /// read, it replaces the one GetCatalog call with one GetAnchoredCatalog call and makes no other Library call; on the
+    /// real Library actor, it reads and writes Library storage exactly as GetCatalog does, which is never a write. The
+    /// server's Library read goes through the process-wide grain factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnchoredReadReplacesTheOneCatalogReadWithNoOtherLibraryCallOrWrite() =
+        task {
+            let calls = List<string>()
+
+            let anchoredCatalog: Grace.Types.Library.LibraryAnchoredCatalogDto =
+                { Catalog = catalog; Anchor = { CommittedCursor = 4L; CatalogVersion = catalog.Version } }
+
+            let library =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryLibraryActor> (fun methodInfo _ ->
+                    calls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "GetCatalog" -> box (Task.FromResult catalog)
+                    | "GetAnchoredCatalog" -> box (Task.FromResult anchoredCatalog)
+                    | name -> failwith $"Unexpected Library call {name}.")
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryLibraryActor> then
+                        box library
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let paths =
+                [
+                    "."
+                    "src/app.fs"
+                    "Library/notes.txt"
+                ]
+
+            let observed = ref None
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let! mainPath = Grace.Server.Services.tryFindLibraryPath repositoryId "count-main-read" paths
+                        let mainCalls = List.ofSeq calls
+                        calls.Clear()
+                        let! anchoredPath, anchoredAnchor = Grace.Server.Services.tryFindLibraryPathAndAnchor repositoryId "count-anchored-read" paths
+                        observed.Value <- Some(mainPath, mainCalls, anchoredPath, anchoredAnchor, List.ofSeq calls)
+                    }
+                    :> Task)
+
+            let mainPath, mainCalls, anchoredPath, anchoredAnchor, anchoredCalls = observed.Value.Value
+
+            let storage, memory = seededStorage ()
+            let! actor = activate storage
+            let controlBefore = durableControl memory
+
+            storage.Reads <- 0
+            storage.Writes <- 0
+            let! _ = actor.GetCatalog "count-catalog-io"
+            let catalogIo = storage.Reads, storage.Writes
+
+            storage.Reads <- 0
+            storage.Writes <- 0
+            let! anchored = actor.GetAnchoredCatalog "count-anchored-io"
+            let anchoredIo = storage.Reads, storage.Writes
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(mainCalls, Is.EqualTo([ "GetCatalog" ]))
+                    Assert.That(anchoredCalls, Is.EqualTo([ "GetAnchoredCatalog" ]))
+                    Assert.That(anchoredPath, Is.EqualTo(mainPath))
+                    Assert.That(anchoredPath, Is.EqualTo(Some "Library/notes.txt"))
+                    Assert.That(anchoredAnchor, Is.EqualTo(anchoredCatalog.Anchor))
+                    Assert.That(anchoredIo, Is.EqualTo(catalogIo), "Reads and writes match GetCatalog's.")
+                    Assert.That(snd anchoredIo, Is.EqualTo(0), "The anchored read writes nothing.")
+                    Assert.That(durableControl memory, Is.EqualTo(controlBefore))
+                    Assert.That(anchored.Anchor, Is.EqualTo({ CommittedCursor = 0L; CatalogVersion = catalog.Version }: Grace.Types.Library.LibraryAnchor)))
             )
         }

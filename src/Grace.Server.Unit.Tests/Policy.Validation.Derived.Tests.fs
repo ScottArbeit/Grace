@@ -51,7 +51,7 @@ type PolicyValidationDerivedTests() =
                     ReferenceType.Commit,
                     ReferenceText "quick-scan replay",
                     [],
-                    None
+                    System.Text.Json.Serialization.Skippable.Skip
                 )
             Metadata = metadata "quick-scan-correlation" createdAt
         }

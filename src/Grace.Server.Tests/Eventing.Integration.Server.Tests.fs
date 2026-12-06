@@ -156,7 +156,7 @@ module private EventingIntegrationHelpers =
                         referenceType,
                         $"{referenceType}-reference",
                         Seq.empty,
-                        Option<_>.None
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata = eventMetadata
             }

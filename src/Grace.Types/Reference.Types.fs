@@ -64,7 +64,9 @@ module Reference =
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
             Links: ReferenceLinkType seq *
-            LibraryAnchor: Library.LibraryAnchor option
+            /// Internal metadata: the Library state the Reference was created against, when its creation path read the
+            /// Library catalog. Skippable so Created events stored before anchors existed still load, as Skip.
+            LibraryAnchor: System.Text.Json.Serialization.Skippable<Library.LibraryAnchor>
         | LinkAdded of link: ReferenceLinkType
         | LinkRemoved of link: ReferenceLinkType
         | LogicalDeleted of force: bool * DeleteReason: DeleteReason
@@ -98,8 +100,6 @@ module Reference =
             ReferenceType: ReferenceType
             ReferenceText: ReferenceText
             Links: ReferenceLinkType seq
-            /// The Library state this Reference was created against, when its creation path read the Library catalog.
-            LibraryAnchor: Library.LibraryAnchor option
             CreatedBy: string option
             CreatedAt: Instant
             UpdatedAt: Instant option
@@ -122,7 +122,6 @@ module Reference =
                 ReferenceType = Save
                 ReferenceText = ReferenceText String.Empty
                 Links = Seq.empty
-                LibraryAnchor = None
                 CreatedBy = None
                 CreatedAt = Constants.DefaultTimestamp
                 UpdatedAt = None
@@ -145,7 +144,7 @@ module Reference =
                            referenceType,
                            referenceText,
                            links,
-                           libraryAnchor) ->
+                           _) ->
                     if String.IsNullOrWhiteSpace(string sha256Hash) then
                         invalidArg (nameof Sha256Hash) "Reference Created events must include the root DirectoryVersion Sha256Hash."
 
@@ -164,7 +163,6 @@ module Reference =
                         ReferenceType = referenceType
                         ReferenceText = referenceText
                         Links = links
-                        LibraryAnchor = libraryAnchor
                         CreatedBy =
                             if String.IsNullOrWhiteSpace referenceEvent.Metadata.Principal then
                                 None

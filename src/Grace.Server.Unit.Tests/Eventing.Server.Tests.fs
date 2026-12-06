@@ -59,7 +59,7 @@ type AutomationEventingTests() =
                             ReferenceLinkType.IncludedInPromotionSet promotionSetId
                             ReferenceLinkType.PromotionSetTerminal promotionSetId
                         ],
-                        Option<_>.None
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata = metadata "corr-terminal" repositoryId
             }
@@ -117,7 +117,7 @@ type AutomationEventingTests() =
                         [
                             ReferenceLinkType.IncludedInPromotionSet(Guid.NewGuid())
                         ],
-                        Option<_>.None
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata = metadata "corr-non-terminal" repositoryId
             }

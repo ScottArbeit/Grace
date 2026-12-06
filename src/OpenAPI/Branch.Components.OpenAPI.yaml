@@ -392,12 +392,6 @@
           type: array
           items:
             type: string
-        LibraryAnchor:
-          description: >-
-            The Library state this Reference was created against. Null when the path that created it didn't read the
-            Library catalog (Assign, Rebase, branch creation, PromotionSet apply, and the repository's first promotion).
-          $ref: 'Libraries.Components.OpenAPI.yaml#/LibraryAnchor'
-          nullable: true
         CreatedAt:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
         UpdatedAt:
@@ -436,9 +430,6 @@
         ReferenceType: Save
         ReferenceText: Current branch reference
         Links: []
-        LibraryAnchor:
-          CommittedCursor: 12
-          CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
         CreatedAt: '2026-06-04T18:15:00Z'
         DeleteReason: ''
     ReferenceDefaultSentinel:
@@ -490,12 +481,6 @@
           maxItems: 0
           items:
             type: string
-        LibraryAnchor:
-          description: Null-only value from ReferenceDto.Default; non-null objects cannot have at least one and at most zero properties.
-          type: object
-          nullable: true
-          minProperties: 1
-          maxProperties: 0
         CreatedBy:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
           type: string

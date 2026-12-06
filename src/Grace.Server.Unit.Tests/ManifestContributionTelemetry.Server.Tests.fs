@@ -45,7 +45,7 @@ type ManifestContributionTelemetryServerTests() =
                         ReferenceType.Commit,
                         "reference-created",
                         [],
-                        None
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata = EventMetadata.New "reference-created-correlation" "unit-test"
             }

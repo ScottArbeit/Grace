@@ -368,6 +368,38 @@ module Reference =
             && (referenceDto.Links |> Seq.toArray) = (links |> Seq.toArray)
         | _ -> false
 
+    /// Builds the Created event that a validated Create command stores. The command's Library anchor, present when its
+    /// creation path read the Library catalog, is stored on the event as internal metadata; no public route returns it.
+    let internal createdEventFor command =
+        match command with
+        | Create (referenceId,
+                  ownerId,
+                  organizationId,
+                  repositoryId,
+                  branchId,
+                  directoryId,
+                  sha256Hash,
+                  blake3Hash,
+                  referenceType,
+                  referenceText,
+                  links,
+                  libraryAnchor) ->
+            Created(
+                referenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                branchId,
+                directoryId,
+                sha256Hash,
+                blake3Hash,
+                referenceType,
+                referenceText,
+                links,
+                System.Text.Json.Serialization.Skippable.ofOption libraryAnchor
+            )
+        | other -> invalidArg (nameof command) $"Only a Create command builds a Created event, not {getDiscriminatedUnionCaseName other}."
+
     /// Derives the versioned stable reminder identity for one Reference's automatic physical deletion.
     let internal automaticPhysicalDeletionReminderId (repositoryId: RepositoryId) (referenceId: ReferenceId) =
         let seed = $"grace.reference-automatic-physical-deletion.v1|{repositoryId:N}|{referenceId:N}"
@@ -862,7 +894,7 @@ module Reference =
                                 referenceDto.ReferenceType,
                                 referenceDto.ReferenceText,
                                 referenceDto.Links,
-                                referenceDto.LibraryAnchor
+                                System.Text.Json.Serialization.Skippable.Skip
                             )
                         )
 
@@ -922,37 +954,9 @@ module Reference =
                             let! (referenceEventTypeResult: Result<ReferenceEventType, GraceError>) =
                                 task {
                                     match command with
-                                    | Create (referenceId,
-                                              ownerId,
-                                              organizationId,
-                                              repositoryId,
-                                              branchId,
-                                              directoryId,
-                                              sha256Hash,
-                                              blake3Hash,
-                                              referenceType,
-                                              referenceText,
-                                              links,
-                                              libraryAnchor) ->
+                                    | Create (_, _, _, repositoryId, _, directoryId, sha256Hash, blake3Hash, _, _, _, _) ->
                                         match! validateRootDirectoryVersionHashes repositoryId directoryId sha256Hash blake3Hash with
-                                        | Ok () ->
-                                            return
-                                                Ok(
-                                                    Created(
-                                                        referenceId,
-                                                        ownerId,
-                                                        organizationId,
-                                                        repositoryId,
-                                                        branchId,
-                                                        directoryId,
-                                                        sha256Hash,
-                                                        blake3Hash,
-                                                        referenceType,
-                                                        referenceText,
-                                                        links,
-                                                        libraryAnchor
-                                                    )
-                                                )
+                                        | Ok () -> return Ok(createdEventFor command)
                                         | Error graceError -> return Error graceError
                                     | AddLink link -> return Ok(LinkAdded link)
                                     | RemoveLink link -> return Ok(LinkRemoved link)

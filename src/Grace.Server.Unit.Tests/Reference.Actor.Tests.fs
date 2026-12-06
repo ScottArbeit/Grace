@@ -229,7 +229,7 @@ type ReferenceActorHashValidationTests() =
                         ReferenceType.Commit,
                         ReferenceText "invalid commit",
                         Seq.empty,
-                        None
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata =
                     {
@@ -369,7 +369,7 @@ type ReferenceActorHashValidationTests() =
                             referenceType,
                             referenceText,
                             [],
-                            None
+                            System.Text.Json.Serialization.Skippable.Skip
                         )
                     Metadata = metadata
                 }

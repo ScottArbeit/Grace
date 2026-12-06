@@ -7225,23 +7225,6 @@ components:
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/annotate
-    LibraryAnchor:
-      description: The Library state a Reference was created against. CommittedCursor is the position of the last committed Library change in the repository's journal (not an opaque LibraryCursor), and CatalogVersion is the catalog in force. A catalog change doesn't advance the cursor, so both are recorded.
-      type: object
-      additionalProperties: false
-      properties:
-        CommittedCursor:
-          type: integer
-          format: int64
-          minimum: 0
-        CatalogVersion:
-          $ref: '#/components/schemas/LibraryCatalogVersion'
-      required:
-        - CommittedCursor
-        - CatalogVersion
-      example:
-        CommittedCursor: 12
-        CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
     ReferenceApiDto:
       description: Public reference DTO returned through branch reference endpoints.
       type: object
@@ -7276,10 +7259,6 @@ components:
           type: array
           items:
             type: string
-        LibraryAnchor:
-          description: The Library state this Reference was created against. Null when the path that created it didn't read the Library catalog (Assign, Rebase, branch creation, PromotionSet apply, and the repository's first promotion).
-          $ref: '#/components/schemas/LibraryAnchor'
-          nullable: true
         CreatedAt:
           $ref: '#/components/schemas/Instant'
         UpdatedAt:
@@ -7318,9 +7297,6 @@ components:
         ReferenceType: Save
         ReferenceText: Current branch reference
         Links: []
-        LibraryAnchor:
-          CommittedCursor: 12
-          CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
         CreatedAt: '2026-06-04T18:15:00Z'
         DeleteReason: ''
     ReferenceDefaultSentinel:
@@ -7383,12 +7359,6 @@ components:
           maxItems: 0
           items:
             type: string
-        LibraryAnchor:
-          description: Null-only value from ReferenceDto.Default; non-null objects cannot have at least one and at most zero properties.
-          type: object
-          nullable: true
-          minProperties: 1
-          maxProperties: 0
         CreatedBy:
           description: Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
           type: string
@@ -7582,9 +7552,6 @@ components:
             ReferenceType: Save
             ReferenceText: Current branch reference
             Links: []
-            LibraryAnchor:
-              CommittedCursor: 12
-              CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
             CreatedAt: '2026-06-04T18:15:00Z'
             DeleteReason: ''
           UserId: user:alice
@@ -7610,9 +7577,6 @@ components:
             ReferenceType: Save
             ReferenceText: Current branch reference
             Links: []
-            LibraryAnchor:
-              CommittedCursor: 12
-              CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
             CreatedAt: '2026-06-04T18:15:00Z'
             DeleteReason: ''
           LatestPromotion:
@@ -9832,9 +9796,6 @@ components:
                     ReferenceType: Save
                     ReferenceText: Current branch reference
                     Links: []
-                    LibraryAnchor:
-                      CommittedCursor: 12
-                      CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
                     CreatedAt: '2026-06-04T18:15:00Z'
                     DeleteReason: ''
                   UserId: user:alice
@@ -9860,9 +9821,6 @@ components:
                     ReferenceType: Save
                     ReferenceText: Current branch reference
                     Links: []
-                    LibraryAnchor:
-                      CommittedCursor: 12
-                      CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
                     CreatedAt: '2026-06-04T18:15:00Z'
                     DeleteReason: ''
                   LatestPromotion:
