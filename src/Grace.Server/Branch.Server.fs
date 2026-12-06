@@ -391,6 +391,56 @@ module Branch =
                 EventCursor = referenceEventCursor candidate.EventPosition
             })
 
+    /// Reports whether Connect asked for its default root instead of naming a DirectoryVersion, Reference, or Reference type.
+    let private isDefaultMaterializationSelection (parameters: GetReferenceMaterializationBoundaryParameters) =
+        parameters.DirectoryVersionId = DirectoryVersionId.Empty
+        && String.IsNullOrWhiteSpace parameters.ReferenceId
+        && String.IsNullOrWhiteSpace parameters.ReferenceType
+
+    /// Selects a root and ordered boundary, using the Branch's latest Promotion when the snapshot carries no Reference at all.
+    /// Promotions are written by the Reference actor and have no position in the Branch stream, so a new repository's
+    /// main branch has no candidate. With no Reference in the snapshot, Watch has nothing to replay up to its tail, so the
+    /// tail is a truthful cursor and any later Save, Checkpoint, or Commit still replays after it.
+    let internal trySelectReferenceMaterializationBoundaryOrLatestPromotion
+        repositoryId
+        branchId
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        (branchEventCount: int)
+        (candidates: ReferenceMaterializationBoundaryCandidate array)
+        (getLatestPromotion: unit -> Task<Reference.ReferenceDto>)
+        =
+        task {
+            match trySelectReferenceMaterializationBoundary parameters candidates with
+            | Some boundary -> return Some boundary
+            | None when
+                isDefaultMaterializationSelection parameters
+                && Array.isEmpty candidates
+                && branchEventCount > 0
+                ->
+                let! latestPromotion = getLatestPromotion ()
+
+                if latestPromotion.ReferenceId <> ReferenceId.Empty
+                   && latestPromotion.RepositoryId = repositoryId
+                   && latestPromotion.BranchId = branchId
+                   && latestPromotion.ReferenceType = ReferenceType.Promotion
+                   && latestPromotion.DeletedAt.IsNone
+                   && latestPromotion.DirectoryId
+                      <> DirectoryVersionId.Empty then
+                    return
+                        Some
+                            { Reference.ReferenceMaterializationBoundaryDto.Default with
+                                RepositoryId = repositoryId
+                                BranchId = branchId
+                                DirectoryId = latestPromotion.DirectoryId
+                                Sha256Hash = latestPromotion.Sha256Hash
+                                Blake3Hash = latestPromotion.Blake3Hash
+                                EventCursor = referenceEventCursor (int64 branchEventCount - 1L)
+                            }
+                else
+                    return None
+            | None -> return None
+        }
+
     /// Rebuilds a selected Reference boundary from the current durable root DirectoryVersion while retaining its event cursor.
     let internal tryCreateCanonicalReferenceMaterializationBoundary
         (selectedBoundary: Reference.ReferenceMaterializationBoundaryDto)
@@ -2185,7 +2235,14 @@ module Branch =
 
                     let! candidates = getReferenceMaterializationBoundaryCandidates repositoryId branchId correlationId branchEvents
 
-                    match trySelectReferenceMaterializationBoundary parameters candidates with
+                    let! selected =
+                        trySelectReferenceMaterializationBoundaryOrLatestPromotion repositoryId branchId parameters branchEvents.Count candidates (fun () ->
+                            task {
+                                let! branchDto = actorProxy.Get correlationId
+                                return branchDto.LatestPromotion
+                            })
+
+                    match selected with
                     | Some selectedBoundary ->
                         let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
 

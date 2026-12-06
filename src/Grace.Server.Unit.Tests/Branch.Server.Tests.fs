@@ -2894,3 +2894,327 @@ type ReferenceLibraryAnchorProofTests() =
                     Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
             )
         }
+
+/// Proves default Connect on a new repository selects the Branch's latest Promotion only when the snapshot carries no Reference.
+[<Parallelizable(ParallelScope.All)>]
+type FreshRepositoryDefaultConnectTests() =
+    let repositoryId = Guid.Parse("11111111-1191-4000-8000-0000000000f1")
+    let ownerId = Guid.Parse("22222222-1191-4000-8000-0000000000f1")
+    let organizationId = Guid.Parse("33333333-1191-4000-8000-0000000000f1")
+    let branchId = Grace.Actors.Repository.buildInitialWorkflowId "branch" repositoryId
+    let emptyRootId = Grace.Actors.Repository.buildInitialWorkflowId "directory-version" repositoryId
+
+    let initialPromotion =
+        { ReferenceDto.Default with
+            ReferenceId = Grace.Actors.Repository.buildInitialWorkflowId "promotion-reference" repositoryId
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = emptyRootId
+            Sha256Hash = Sha256Hash "empty-root-sha256"
+            Blake3Hash = Blake3Hash "empty-root-blake3"
+            ReferenceType = ReferenceType.Promotion
+        }
+
+    let laterPromotion =
+        { initialPromotion with
+            ReferenceId = Guid.Parse("44444444-1191-4000-8000-0000000000f1")
+            DirectoryId = Guid.Parse("55555555-1191-4000-8000-0000000000f1")
+            Sha256Hash = Sha256Hash "later-root-sha256"
+            Blake3Hash = Blake3Hash "later-root-blake3"
+        }
+
+    let created =
+        BranchEventType.Created(
+            branchId,
+            BranchName InitialBranchName,
+            DefaultParentBranchId,
+            ReferenceId.Empty,
+            ownerId,
+            organizationId,
+            repositoryId,
+            [|
+                ReferenceType.Promotion
+                ReferenceType.Tag
+                ReferenceType.External
+            |]
+        )
+
+    let promoted (referenceDto: ReferenceDto) =
+        BranchEventType.Promoted(referenceDto, referenceDto.DirectoryId, referenceDto.Sha256Hash, referenceDto.Blake3Hash, referenceDto.ReferenceText)
+
+    let branchEvent eventType =
+        let metadata = EventMetadata.New "fresh-connect-1191" GraceSystemUser
+
+        // Branch.Actor.ApplyEvent records the BasedOn Reference on Created before the event is applied or persisted.
+        match eventType with
+        | BranchEventType.Created _ -> metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
+        | _ -> ()
+
+        ({ Event = eventType; Metadata = metadata }: BranchEvent)
+
+    /// The durable Branch stream: only what shouldPersistBranchEvent admits.
+    let persisted (emitted: BranchEventType list) =
+        emitted
+        |> List.filter shouldPersistBranchEvent
+        |> List.map branchEvent
+        |> List<BranchEvent>
+        :> IReadOnlyList<BranchEvent>
+
+    /// The Branch's LatestPromotion after every emitted event is applied in grain order.
+    let latestPromotionAfter (emitted: BranchEventType list) =
+        (emitted
+         |> List.fold (fun dto eventType -> BranchDto.UpdateDto (branchEvent eventType) dto) BranchDto.Default)
+            .LatestPromotion
+
+    /// Invokes the private production candidate builder without changing its visibility.
+    let realCandidates (branchEvents: IReadOnlyList<BranchEvent>) =
+        let branchModule =
+            typeof<Grace.Server.Branch.ReferenceMaterializationBoundaryCandidate>
+                .DeclaringType
+
+        let builder =
+            branchModule.GetMethod(
+                "getReferenceMaterializationBoundaryCandidates",
+                System.Reflection.BindingFlags.NonPublic
+                ||| System.Reflection.BindingFlags.Static
+            )
+
+        Assert.That(builder, Is.Not.Null, "The private candidate builder was not found.")
+
+        builder.Invoke(
+            null,
+            [|
+                box repositoryId
+                box branchId
+                box "fresh-connect-1191"
+                box branchEvents
+            |]
+        )
+        :?> Task<Grace.Server.Branch.ReferenceMaterializationBoundaryCandidate array>
+
+    /// Counts how often the route would read the Branch, and returns the given Promotion.
+    let countingPromotionReader (referenceDto: ReferenceDto) =
+        let calls = ref 0
+
+        let read () =
+            calls.Value <- calls.Value + 1
+            Task.FromResult referenceDto
+
+        calls, read
+
+    let select parameters branchEventCount candidates read =
+        Grace.Server.Branch.trySelectReferenceMaterializationBoundaryOrLatestPromotion repositoryId branchId parameters branchEventCount candidates read
+
+    let candidate position referenceType establishesBranchBase : Grace.Server.Branch.ReferenceMaterializationBoundaryCandidate =
+        {
+            EventPosition = position
+            RepositoryId = repositoryId
+            BranchId = branchId
+            Reference =
+                { ReferenceDto.Default with
+                    ReferenceId = Guid.NewGuid()
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    DirectoryId = Guid.NewGuid()
+                    Sha256Hash = Sha256Hash $"sha-{position}"
+                    Blake3Hash = Blake3Hash $"blake3-{position}"
+                    ReferenceType = referenceType
+                }
+            EstablishesBranchBase = establishesBranchBase
+            EligibleForWatchReplay =
+                not establishesBranchBase
+                && (referenceType = ReferenceType.Save
+                    || referenceType = ReferenceType.Commit
+                    || referenceType = ReferenceType.Checkpoint)
+        }
+
+    /// #1191: Repository creation leaves main with only Created durable; default Connect selects the initial Promotion.
+    [<Test>]
+    member _.FreshRepositoryDefaultConnectSelectsTheInitialPromotion() =
+        task {
+            // Repository.Actor emits Created, then the initial Promotion; only Created is durable in the Branch stream.
+            let emitted = [ created; promoted initialPromotion ]
+            let branchEvents = persisted emitted
+
+            Assert.That(branchEvents.Count, Is.EqualTo(1), "Only Created is durable.")
+
+            let! candidates = realCandidates branchEvents
+            Assert.That(candidates, Is.Empty, "The persisted stream carries no Reference.")
+
+            let calls, read = countingPromotionReader (latestPromotionAfter emitted)
+            let! boundary = select (GetReferenceMaterializationBoundaryParameters()) branchEvents.Count candidates read
+
+            Assert.That(boundary.IsSome, Is.True, "Default connect on a new repository found no boundary.")
+            Assert.That(calls.Value, Is.EqualTo(1))
+            Assert.That(boundary.Value.RepositoryId, Is.EqualTo(repositoryId))
+            Assert.That(boundary.Value.BranchId, Is.EqualTo(branchId))
+            Assert.That(boundary.Value.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.Value.Sha256Hash, Is.EqualTo(initialPromotion.Sha256Hash))
+            Assert.That(boundary.Value.Blake3Hash, Is.EqualTo(initialPromotion.Blake3Hash))
+            Assert.That(boundary.Value.EventCursor, Is.EqualTo("branch-event-v1:0"))
+
+            // The cursor is an ordinary snapshot position: replay accepts it and finds nothing the client has not applied.
+            match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId boundary.Value.EventCursor branchEvents with
+            | Ok replay ->
+                Assert.That(replay.Events, Is.Empty)
+                Assert.That(replay.ScannedThroughCursor, Is.EqualTo(boundary.Value.EventCursor))
+            | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
+        }
+
+    /// Wherever today's selection finds a boundary, the result is unchanged and the Branch is never read.
+    [<Test>]
+    member _.PopulatedBranchSelectionIsUnchanged() =
+        task {
+            let branchBase = candidate 0L ReferenceType.Commit true
+            let promotion = candidate 3L ReferenceType.Promotion false
+            let save = candidate 5L ReferenceType.Save false
+            let commit = candidate 6L ReferenceType.Commit false
+
+            let byType referenceType =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.ReferenceType <- referenceType
+                parameters
+
+            let byReference (referenceId: ReferenceId) =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.ReferenceId <- string referenceId
+                parameters
+
+            let byDirectory directoryId =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.DirectoryVersionId <- directoryId
+                parameters
+
+            let cases =
+                [|
+                    "default with promotion",
+                    GetReferenceMaterializationBoundaryParameters(),
+                    [|
+                        branchBase
+                        promotion
+                        save
+                        commit
+                    |]
+                    "default with branch base only", GetReferenceMaterializationBoundaryParameters(), [| branchBase; save |]
+                    "by type",
+                    byType "Save",
+                    [|
+                        branchBase
+                        promotion
+                        save
+                        commit
+                    |]
+                    "by reference",
+                    byReference commit.Reference.ReferenceId,
+                    [|
+                        branchBase
+                        promotion
+                        save
+                        commit
+                    |]
+                    "by directory",
+                    byDirectory save.Reference.DirectoryId,
+                    [|
+                        branchBase
+                        promotion
+                        save
+                        commit
+                    |]
+                |]
+
+            for caseName, parameters, candidates in cases do
+                let today = Grace.Server.Branch.trySelectReferenceMaterializationBoundary parameters candidates
+                let calls, read = countingPromotionReader laterPromotion
+                let! result = select parameters 7 candidates read
+
+                Assert.That(today.IsSome, Is.True, caseName)
+                Assert.That(result, Is.EqualTo(today), caseName)
+                Assert.That(calls.Value, Is.EqualTo(0), caseName)
+        }
+
+    /// Every case that fails today still fails, without a Branch read, whenever the snapshot carries a Reference or a selector.
+    [<Test>]
+    member _.FailingSelectionsWithAReferenceOrSelectorStayFailing() =
+        task {
+            let byType referenceType =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.ReferenceType <- referenceType
+                parameters
+
+            let byReference () =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.ReferenceId <- string initialPromotion.ReferenceId
+                parameters
+
+            let byDirectory () =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.DirectoryVersionId <- emptyRootId
+                parameters
+
+            let cases =
+                [|
+                    // A durable Save with no Promotion in the snapshot: the Promotion's order against it is unknown here.
+                    "default with only a Save",
+                    GetReferenceMaterializationBoundaryParameters(),
+                    4,
+                    [|
+                        candidate 2L ReferenceType.Save false
+                    |]
+                    "explicit Promotion type", byType "Promotion", 1, Array.empty
+                    "explicit initial Promotion id", byReference (), 1, Array.empty
+                    "explicit empty root", byDirectory (), 1, Array.empty
+                    "empty Branch stream", GetReferenceMaterializationBoundaryParameters(), 0, Array.empty
+                |]
+
+            for caseName, parameters, branchEventCount, candidates in cases do
+                Assert.That(Grace.Server.Branch.trySelectReferenceMaterializationBoundary parameters candidates, Is.EqualTo(None), caseName)
+
+                let calls, read = countingPromotionReader initialPromotion
+                let! result = select parameters branchEventCount candidates read
+
+                Assert.That(result, Is.EqualTo(None), caseName)
+                Assert.That(calls.Value, Is.EqualTo(0), caseName)
+        }
+
+    /// The fallback takes the Branch's latest Promotion or nothing; it never picks an older root.
+    [<Test>]
+    member _.FallbackNeverSelectsAnOlderRoot() =
+        task {
+            // A later Promotion replaces the initial one in the Branch projection, and Connect follows it.
+            let emitted =
+                [
+                    created
+                    promoted initialPromotion
+                    promoted laterPromotion
+                ]
+
+            let branchEvents = persisted emitted
+            let! candidates = realCandidates branchEvents
+            let _, read = countingPromotionReader (latestPromotionAfter emitted)
+            let! boundary = select (GetReferenceMaterializationBoundaryParameters()) branchEvents.Count candidates read
+
+            Assert.That(boundary.IsSome, Is.True)
+            Assert.That(boundary.Value.DirectoryId, Is.EqualTo(laterPromotion.DirectoryId))
+            Assert.That(boundary.Value.Sha256Hash, Is.EqualTo(laterPromotion.Sha256Hash))
+            Assert.That(boundary.Value.Blake3Hash, Is.EqualTo(laterPromotion.Blake3Hash))
+
+            // Anything other than this Branch's live Promotion selects nothing rather than another root.
+            let rejected =
+                [|
+                    "no Promotion", ReferenceDto.Default
+                    "deleted Promotion", { initialPromotion with DeletedAt = Some(Instant.FromUnixTimeSeconds 1L) }
+                    "other branch", { initialPromotion with BranchId = Guid.NewGuid() }
+                    "other repository", { initialPromotion with RepositoryId = Guid.NewGuid() }
+                    "not a Promotion", { initialPromotion with ReferenceType = ReferenceType.Commit }
+                    "no root", { initialPromotion with DirectoryId = DirectoryVersionId.Empty }
+                |]
+
+            for caseName, latestPromotion in rejected do
+                let calls, read = countingPromotionReader latestPromotion
+                let! result = select (GetReferenceMaterializationBoundaryParameters()) branchEvents.Count candidates read
+
+                Assert.That(result, Is.EqualTo(None), caseName)
+                Assert.That(calls.Value, Is.EqualTo(1), caseName)
+        }
