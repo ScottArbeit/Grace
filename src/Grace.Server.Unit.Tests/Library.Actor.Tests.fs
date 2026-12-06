@@ -891,6 +891,24 @@ type LibraryActorTests() =
                 Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
         )
 
+    /// #1126 review: a conflict copy of an accepted "CON .txt" keeps its extension, under the shortest cut of the stem
+    /// that isn't a device name. Under a 998-byte folder the source path is 1,007 bytes and the copy's is exactly 1,024;
+    /// with room to spare the copy keeps the extension too.
+    [<Test>]
+    member _.ConflictCopyOfADeviceNameAndASpaceKeepsItsExtension() =
+        let parent = folderOfBytes 998
+        let copy = Library.conflictName parent "CON .txt" operationId 0
+        let copyPath = parent + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/CON .txt"), Is.EqualTo(1007))
+                Assert.That(copy, Is.EqualTo("CO.conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>))
+                Assert.That(Library.conflictName "Library" "CON .txt" operationId 0, Is.EqualTo("CO.conflict-6aa16ee48.txt")))
+        )
+
     /// #1126 review: keeping conflict names clear of a device name and a space doesn't change which names Grace accepts.
     /// Names it accepted before, such as "CON .txt", still pass, so slot keys and catalog checks over stored names can
     /// always be recomputed.
@@ -2376,93 +2394,111 @@ type LibraryActorTests() =
             Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo("Co" + suffix + ".txt"))
         }
 
-    /// Submits one change to a file named "CON .txt", a name Grace accepts, and returns the receipt, the stored control
-    /// record and the file's old slot, or why the turn failed.
+    /// The slot key main stored for "CON .txt" under longRoot. It's captured here, not computed by slotKey, so a stored
+    /// slot is seeded the way an earlier accepted change left it, whatever slotKey does now.
+    static member val private CapturedDeviceNameSlotKey = "b060314ccdf56029689e10d77dfa6cf972d40130b1955f4ca156c0d184ffe496"
+
+    /// Submits one change to a file named "CON .txt", a name Grace accepts, whose item and slot records are seeded as an
+    /// earlier accepted change left them. Returns the receipt's outcome, or why the turn failed, with the stored control
+    /// record and the file's old slot as they stand afterward.
     member private _.ChangeOfAcceptedDeviceNameAndASpace
         (change: Guid -> LibraryNamespacePreconditionDto -> LibraryContentPreconditionDto -> LibraryChangeCommand)
         =
         task {
-            try
-                let name = "CON .txt"
-                let fileId = Guid.NewGuid()
-                let namespaceVersion = Guid.NewGuid()
-                let contentVersionId = Guid.NewGuid()
+            let name = "CON .txt"
+            let fileId = Guid.NewGuid()
+            let namespaceVersion = Guid.NewGuid()
+            let contentVersionId = Guid.NewGuid()
 
-                let content =
-                    {
-                        ContentVersionId = contentVersionId
-                        Blake3Hash = String.replicate 64 "a"
-                        Sha256Hash = String.replicate 64 "b"
-                        Size = 3L
-                        CreatedAt = timestamp
-                    }
+            let content =
+                {
+                    ContentVersionId = contentVersionId
+                    Blake3Hash = String.replicate 64 "a"
+                    Sha256Hash = String.replicate 64 "b"
+                    Size = 3L
+                    CreatedAt = timestamp
+                }
 
-                let file = { liveItem fileId ItemKind.File longRootParent name namespaceVersion with Content = Some content; ContentRevision = Some "cursor-1" }
-                let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) (fun storage -> seedOccupant storage file)
-                use _provider = provider
+            let file = { liveItem fileId ItemKind.File longRootParent name namespaceVersion with Content = Some content; ContentRevision = Some "cursor-1" }
 
-                let command =
-                    change
-                        fileId
-                        { ItemId = fileId; ExpectedNamespaceVersion = namespaceVersion }
-                        { ItemId = fileId; ExpectedContentVersionId = contentVersionId; ExpectedContentRevision = "cursor-1" }
+            let slotRecordKey =
+                LibraryRecords.key [ repositoryId.ToString("D")
+                                     "slot"
+                                     LibraryActorTests.CapturedDeviceNameSlotKey ]
 
-                let! result = actor.Submit command "user:test" authorization "corr-device"
+            let seed (storage: LibraryMemoryTestStorage) =
+                seedItem storage file
 
-                let oldSlot =
-                    storage
-                        .TryGet<LibraryCurrentSlotDocument>(
-                            "Grace.Library.Slot.v2",
-                            LibraryRecords.key [ repositoryId.ToString("D")
-                                                 "slot"
-                                                 LibraryDecision.slotKey longRootParent name ]
-                        )
-                        .Value
+                storage.Store(
+                    "Grace.Library.Slot.v2",
+                    slotRecordKey,
+                    { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = name; OccupantItemId = Some fileId }; LastCursor = 1L }
+                )
 
-                return Ok(receiptOf result, storedControl storage, oldSlot)
-            with
-            | ex -> return Error ex.Message
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) seed
+            use _provider = provider
+
+            let command =
+                change
+                    fileId
+                    { ItemId = fileId; ExpectedNamespaceVersion = namespaceVersion }
+                    { ItemId = fileId; ExpectedContentVersionId = contentVersionId; ExpectedContentRevision = "cursor-1" }
+
+            let! outcome =
+                task {
+                    try
+                        let! result = actor.Submit command "user:test" authorization "corr-device"
+
+                        return
+                            result
+                            |> Result.map (fun receipt -> receipt.Outcome)
+                    with
+                    | ex -> return Error ex.Message
+                }
+
+            let oldSlot =
+                storage
+                    .TryGet<LibraryCurrentSlotDocument>(
+                        "Grace.Library.Slot.v2",
+                        slotRecordKey
+                    )
+                    .Value
+
+            return outcome, storedControl storage, oldSlot
         }
+
+    /// Asserts that a change to the "CON .txt" file was accepted and fully projected: the cursor moved, the decision
+    /// cleared, and the old name's slot is vacant.
+    static member private AssertFinished(outcome: Result<string, string>, control: LibraryControlDocument, oldSlot: LibraryCurrentSlotDocument) =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(outcome, Is.EqualTo(Ok OutcomeKind.Accepted: Result<string, string>), $"%A{outcome}")
+                Assert.That(control.CommittedCursor, Is.EqualTo(2L))
+                Assert.That(control.Pending, Is.EqualTo(None: LibraryPendingDecision option))
+                Assert.That(oldSlot.Slot.OccupantItemId, Is.EqualTo(None: Guid option)))
+        )
 
     /// #1126 review: a file already named "CON .txt" can be renamed. The decision's projection recomputes the old name's
     /// slot key, frees that slot, and clears the pending decision.
     [<Test>]
     member this.AnAcceptedDeviceNameAndASpaceCanBeRenamed() =
         task {
-            let! outcome =
+            let! finished =
                 this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition _ ->
                     LibraryChangeCommand.Rename(Guid.NewGuid(), "rename-device", fileId, precondition, "Notes.txt"))
 
-            match outcome with
-            | Error reason -> Assert.Fail($"The rename didn't finish: {reason}")
-            | Ok (receipt, control, oldSlot) ->
-                Assert.Multiple(
-                    Action (fun () ->
-                        Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.Accepted))
-                        Assert.That(control.Pending, Is.EqualTo(None: LibraryPendingDecision option))
-                        Assert.That(control.CommittedCursor, Is.EqualTo(2L))
-                        Assert.That(oldSlot.Slot.OccupantItemId, Is.EqualTo(None: Guid option)))
-                )
+            LibraryActorTests.AssertFinished finished
         }
 
     /// #1126 review: a file already named "CON .txt" can be deleted, with the same projection as a rename.
     [<Test>]
     member this.AnAcceptedDeviceNameAndASpaceCanBeDeleted() =
         task {
-            let! outcome =
+            let! finished =
                 this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition contentPrecondition ->
                     LibraryChangeCommand.Delete(Guid.NewGuid(), "delete-device", fileId, precondition, Some contentPrecondition))
 
-            match outcome with
-            | Error reason -> Assert.Fail($"The delete didn't finish: {reason}")
-            | Ok (receipt, control, oldSlot) ->
-                Assert.Multiple(
-                    Action (fun () ->
-                        Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.Accepted))
-                        Assert.That(control.Pending, Is.EqualTo(None: LibraryPendingDecision option))
-                        Assert.That(control.CommittedCursor, Is.EqualTo(2L))
-                        Assert.That(oldSlot.Slot.OccupantItemId, Is.EqualTo(None: Guid option)))
-                )
+            LibraryActorTests.AssertFinished finished
         }
 
     /// A create that meets a name whose conflict copy would cut the stem to a device name still keeps both. Before

@@ -255,11 +255,13 @@ module Library =
 
         // The segment limit chooses the name's form. A long extension can leave room for only a few bytes of the stem,
         // and those can spell a Windows device name: "Console." and a 232-byte extension would become "Con.conflict-…".
-        // Then, as when the extension alone is too long, the extension is dropped and the whole name is the stem.
+        // Then, as when the extension alone is too long, the extension is dropped and the whole name is the stem. A name
+        // that is a device name only because of spaces before its extension, such as "CON .txt", keeps its extension:
+        // withStem shortens its stem until it isn't one.
         let keepsExtension =
             bytes (suffix + originalExtension) < MaximumSegmentBytes
             && not (
-                opensAsDevice (
+                isDeviceName (
                     utf8Prefix
                         (MaximumSegmentBytes
                          - bytes (suffix + originalExtension))
