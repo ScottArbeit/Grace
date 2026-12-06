@@ -698,12 +698,21 @@ module internal LibrarySynchronization =
             afterIntent ()
             operation
 
-    /// Reports whether a terminal rejected rename left this copy blocked. Red-phase stub: always false.
+    /// Reports whether a terminal rejected rename left this copy blocked: the copy is blocked, and its latest failure is
+    /// a sync failure naming a rename operation that retired with a rejection. Only then does a rename attempt run the
+    /// normal sync before its first-run checks. It reads the failure record and operations only for a blocked copy, so
+    /// a healthy attempt reads nothing more.
     let internal rejectedRenameLeftBlocked (current: RepositoryState) (health: unit -> SyncHealth) (operations: unit -> PendingOperation array) =
-        ignore current
-        ignore health
-        ignore operations
-        false
+        current.State = "blocked"
+        && match (health ()).LastFailure with
+           | Some { Source = SyncFailureSource.Sync; OperationId = Some operationId } ->
+               operations ()
+               |> Array.exists (fun operation ->
+                   operation.OperationId = operationId
+                   && operation.Rename
+                   && operation.Terminal
+                   && (LibraryOperation.rejection operation).IsSome)
+           | _ -> false
 
     /// Distinguishes server rejection, unresolved receipt, accepted obstruction, and completed local filenames.
     let internal renameResult (operation: PendingOperation) reason =
@@ -2180,14 +2189,17 @@ module internal LibrarySynchronization =
     /// `grace library rename <path> <new-name>` selects one clean nonempty materialized file in its existing parent. Keep
     /// the selected intent, generated operation ID, frozen namespace-only request and genuine receipt in the existing
     /// operation row. Acceptance applies through ordered pull; a definitive rejected unprepared rename retires and
-    /// returns before pulling. Preserve saved-content rejection, exact prepared Watch classification and the four
-    /// human/JSON outcomes (RenameOutcome).
+    /// returns before pulling. When that rejection left the copy blocked, the next attempt runs the normal sync before
+    /// selecting. Preserve saved-content rejection, exact prepared Watch classification and the four human/JSON outcomes
+    /// (RenameOutcome).
     let rename (configuration: GraceConfiguration) correlationId sourcePath newName cancellationToken =
         task {
             if not (OperatingSystem.IsWindows()) then
                 invalidOp "Library rename requires Windows 11."
 
-            let! selected =
+            // Selects under the root lease. When syncFirst allows it and a terminal rejected rename left this copy
+            // blocked, it selects nothing, so the caller can run the normal sync outside the lease.
+            let select syncFirst =
                 task {
                     let scope =
                         WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
@@ -2195,11 +2207,34 @@ module internal LibrarySynchronization =
 
                     use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellationToken
                     do! initialize configuration.GraceStatusFile
-                    requireActive (state configuration)
-                    // Pick up any added Library first, so a rename right after an addition isn't refused.
-                    do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
-                    do! checkCatalog configuration correlationId (state configuration)
-                    return selectRenameWith ignore configuration sourcePath newName
+                    let current = state configuration
+                    requireActive current
+
+                    if syncFirst
+                       && rejectedRenameLeftBlocked
+                           current
+                           (fun () -> readHealth configuration.GraceStatusFile configuration.RepositoryId)
+                           (fun () -> readOperations configuration.GraceStatusFile configuration.RepositoryId) then
+                        return None
+                    else
+                        // Pick up any added Library first, so a rename right after an addition isn't refused.
+                        do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
+                        do! checkCatalog configuration correlationId (state configuration)
+                        return Some(selectRenameWith ignore configuration sourcePath newName)
+                }
+
+            let! first = select true
+
+            let! selected =
+                task {
+                    match first with
+                    | Some selected -> return selected
+                    | None ->
+                        // The normal sync clears the block and catches up, then the rename is selected with first-run
+                        // checks, so a source that moved or went away is refused before anything is submitted.
+                        let! _ = runCounted configuration correlationId cancellationToken
+                        let! retried = select false
+                        return retried.Value
                 }
 
             if selected.Terminal then
