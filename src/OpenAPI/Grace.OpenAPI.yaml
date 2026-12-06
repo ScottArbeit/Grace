@@ -1956,7 +1956,7 @@ paths:
         '200':
           $ref: '#/components/responses/DirectoryVersionResponse'
         '400':
-          $ref: '#/components/responses/400'
+          $ref: '#/components/responses/MissingDirectoryVersions400'
         '500':
           $ref: '#/components/responses/500'
   /directory/getDirectoryVersionsRecursive:

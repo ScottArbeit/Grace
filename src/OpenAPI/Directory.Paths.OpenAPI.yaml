@@ -70,7 +70,7 @@
         '200':
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryVersionResponse'
         '400':
-          $ref: './Responses.OpenAPI.yaml#/400'
+          $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 

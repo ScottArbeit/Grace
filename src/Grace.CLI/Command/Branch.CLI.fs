@@ -1464,7 +1464,7 @@ module Branch =
         }
 
     /// Uploads a save's new DirectoryVersions. A previous root the server no longer has is read as the typed missing
-    /// answer, so the upload rebuilds the tree instead of failing.
+    /// answer, so the save proceeds from local status and its own answer names what to rebuild.
     let private uploadSaveDirectoryVersions
         (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
         (previousGraceStatus: GraceStatus)
@@ -1476,13 +1476,13 @@ module Branch =
         task {
             let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId correlationId
 
-            let savedDirectoryVersions, knownMissingDirectoryVersionIds =
+            let savedDirectoryVersions =
                 match savedDirectoryVersionsResult with
-                | Ok returnValue -> returnValue, Array.empty<DirectoryVersionId>
+                | Ok returnValue -> returnValue
                 | Error error ->
                     match missingDirectoryVersionIds error with
                     | [||] -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
-                    | missingDirectoryVersionIds -> Array.empty<DirectoryVersion>, missingDirectoryVersionIds
+                    | _ -> Array.empty<DirectoryVersion>
 
             let directoryVersionsToSave =
                 applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
@@ -1496,7 +1496,7 @@ module Branch =
                     (syncGraceStatusRootDirectoryHash newGraceStatus)
                     newDirectoryVersions
                     directoryVersionsToSave
-                    knownMissingDirectoryVersionIds
+                    savedDirectoryVersions
                 with
             | Ok outcome -> return { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
             | Error error -> return raise (InvalidOperationException($"Error uploading directory versions: {error.Error}"))
@@ -1650,7 +1650,12 @@ module Branch =
                                             let mutable lastDirectoryVersionUpload = newGraceStatus.LastSuccessfulDirectoryVersionUpload
 
                                             let mutable outcome =
-                                                { GraceStatus = newGraceStatus; NewDirectoryVersions = newDirectoryVersions; Recovered = false }
+                                                {
+                                                    GraceStatus = newGraceStatus
+                                                    NewDirectoryVersions = newDirectoryVersions
+                                                    KnownDirectoryVersions = Array.empty
+                                                    Recovered = false
+                                                }
 
                                             if newDirectoryVersions.Count > 0 then
                                                 let! uploadOutcome =

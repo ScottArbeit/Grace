@@ -163,4 +163,29 @@ module DirectoryVersion =
         /// child, but that the traversal does not hold, or holds condemned. An empty array means the traversal is
         /// complete. It checks only the traversal it is given: a stale but complete cached traversal, or a deletion after
         /// the read, is not caught here.
-        let inTraversal (root: DirectoryVersion) (traversal: DirectoryVersionDto seq) : DirectoryVersionId array = Array.empty
+        let inTraversal (root: DirectoryVersion) (traversal: DirectoryVersionDto seq) : DirectoryVersionId array =
+            let held = System.Collections.Generic.Dictionary<DirectoryVersionId, DirectoryVersionDto>()
+
+            for directoryVersionDto in traversal do
+                let directoryVersionId = directoryVersionDto.DirectoryVersion.DirectoryVersionId
+
+                if directoryVersionId <> DirectoryVersionId.Empty then
+                    held[directoryVersionId] <- directoryVersionDto
+
+            // A missing or condemned entry declares nothing trustworthy, so only present entries add declared children.
+            let declaring =
+                Seq.append
+                    [ root ]
+                    (held.Values
+                     |> Seq.filter (fun directoryVersionDto -> not (isMissingOrCondemned directoryVersionDto))
+                     |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion))
+
+            declaring
+            |> Seq.collect (fun directoryVersion -> directoryVersion.Directories)
+            |> Seq.filter (fun childId ->
+                childId <> DirectoryVersionId.Empty
+                && match held.TryGetValue childId with
+                   | true, childDto -> isMissingOrCondemned childDto
+                   | _ -> true)
+            |> Seq.distinct
+            |> Seq.toArray

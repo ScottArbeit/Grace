@@ -2993,6 +2993,9 @@ module Services =
             GraceStatus: GraceStatus
             /// The DirectoryVersions to write into local status after the Reference is created.
             NewDirectoryVersions: List<LocalDirectoryVersion>
+            /// The server's DirectoryVersions this save already holds in memory: its saved-tree read and what it sent.
+            /// Recovery reuses their FileVersions when it relinks one; it never reads them again.
+            KnownDirectoryVersions: DirectoryVersion array
             /// True when this save already spent its one recovery.
             Recovered: bool
         }
@@ -3011,16 +3014,91 @@ module Services =
             DirectoryVersionsToSave: List<DirectoryVersion>
         }
 
-    /// Rebuilds, with fresh ids, every DirectoryVersion in the subtree of each missing id and every ancestor of one up to
-    /// the root. File bytes and hashes do not change, so directory hashes do not change either; only ids do. Unaffected
-    /// DirectoryVersions keep their ids. Fails, before any upload or new id, when the working copy no longer has a file
-    /// the rebuild needs, naming every such path.
+    /// The message tail for a recovery that stops: what the save did and did not change.
+    let private recoveryStoppedText =
+        "The save stopped before creating a Reference, so the branch and local status are unchanged; file contents and DirectoryVersions it already sent stay on the server without a Reference."
+
+    /// Classifies the DirectoryVersions under the reported missing ones and returns every missing id, reported or found.
+    ///
+    /// The server names only the missing DirectoryVersions it saw: a child of what a save sent, or a gap in a Reference's
+    /// traversal. Their descendants are unknown, so each is read once with /directory/get. A record that is absent or
+    /// carries DeletedAt is missing; a present one survives and keeps its id. Any other read failure stops recovery. This
+    /// runs only after a typed missing answer, so a healthy save makes none of these reads.
+    let private classifyMissingSubtrees
+        (operations: MissingDirectoryVersionRecoveryOperations)
+        (byId: Dictionary<DirectoryVersionId, LocalDirectoryVersion>)
+        (thisSaveIds: HashSet<DirectoryVersionId>)
+        (reportedMissingIds: DirectoryVersionId array)
+        (survivors: List<DirectoryVersion>)
+        correlationId
+        : Task<Result<HashSet<DirectoryVersionId>, GraceError>>
+        =
+        task {
+            let missing = HashSet<DirectoryVersionId>(reportedMissingIds)
+            let visited = HashSet<DirectoryVersionId>(reportedMissingIds)
+            let pending = Queue<DirectoryVersionId>()
+            let mutable failure = None
+
+            let enqueueChildren (id: DirectoryVersionId) =
+                for childId in byId[id].Directories do
+                    if byId.ContainsKey childId && visited.Add childId then pending.Enqueue childId
+
+            for reportedId in reportedMissingIds do
+                enqueueChildren reportedId
+
+            while failure.IsNone && pending.Count > 0 do
+                let id = pending.Dequeue()
+
+                // This save's own DirectoryVersions are in its request, not unknown, so they are not read.
+                if thisSaveIds.Contains id then
+                    enqueueChildren id
+                else
+                    match! operations.GetDirectoryVersion id with
+                    | Ok directoryVersionDto when Grace.Types.DirectoryVersion.MissingDirectoryVersions.isMissingOrCondemned directoryVersionDto ->
+                        missing.Add id |> ignore
+                        enqueueChildren id
+                    | Ok directoryVersionDto when directoryVersionDto.DirectoryVersion.DirectoryVersionId = id ->
+                        survivors.Add directoryVersionDto.DirectoryVersion
+                        enqueueChildren id
+                    | Ok directoryVersionDto ->
+                        failure <-
+                            Some(
+                                GraceError.Create
+                                    $"Reading DirectoryVersion '{id}' to recover a save returned DirectoryVersion '{directoryVersionDto.DirectoryVersion.DirectoryVersionId}' instead. {recoveryStoppedText}"
+                                    correlationId
+                            )
+                    | Error error when
+                        missingDirectoryVersionIds error
+                        |> Array.contains id
+                        ->
+                        missing.Add id |> ignore
+                        enqueueChildren id
+                    | Error error ->
+                        failure <-
+                            Some(
+                                GraceError.Create
+                                    $"Reading DirectoryVersion '{id}' to recover a save failed: {error.Error} {recoveryStoppedText}"
+                                    error.CorrelationId
+                            )
+
+            match failure with
+            | Some error -> return Error error
+            | None -> return Ok missing
+        }
+
+    /// Rebuilds the DirectoryVersions the server no longer has, and relinks their ancestors up to the root, with fresh
+    /// ids. A DirectoryVersion under a missing one is read once to learn whether the server still has it; survivors keep
+    /// their ids. File bytes and hashes do not change, so directory hashes do not change either; only ids do. Only the
+    /// missing DirectoryVersions' files are checked locally and uploaded; a relinked ancestor reuses the FileVersions the
+    /// save already holds. Fails, before any upload or new id, when the working copy no longer has a file the rebuild
+    /// needs, naming every such path.
     let private rebuildMissingDirectoryVersions
         (operations: MissingDirectoryVersionRecoveryOperations)
         (graceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
         (directoryVersionsToSave: List<DirectoryVersion>)
-        (missingIds: DirectoryVersionId array)
+        (knownDirectoryVersions: DirectoryVersion array)
+        (reportedMissingIds: DirectoryVersionId array)
         : Task<Result<RebuiltDirectoryVersions, GraceError>>
         =
         task {
@@ -3061,7 +3139,7 @@ module Services =
                 )
 
             let unknownIds =
-                missingIds
+                reportedMissingIds
                 |> Array.filter (fun id -> not (inTree.Contains id))
 
             if unknownIds.Length > 0 then
@@ -3074,112 +3152,112 @@ module Services =
                             correlationId
                     )
             else
-                // Affected: each missing DirectoryVersion's subtree, and its ancestors up to the root.
-                let affected = HashSet<DirectoryVersionId>()
+                let thisSaveIds =
+                    HashSet<DirectoryVersionId>(
+                        newDirectoryVersions
+                        |> Seq.map (fun ldv -> ldv.DirectoryVersionId)
+                    )
 
-                let subtree = Stack<DirectoryVersionId>()
+                let survivors = List<DirectoryVersion>()
 
-                for missingId in missingIds do
-                    subtree.Push missingId
+                match! classifyMissingSubtrees operations byId thisSaveIds reportedMissingIds survivors correlationId with
+                | Error error -> return Error error
+                | Ok missing ->
+                    // Affected: every missing DirectoryVersion and its ancestors up to the root. Survivors keep their ids.
+                    let affected = HashSet<DirectoryVersionId>(missing)
 
-                    while subtree.Count > 0 do
-                        let id = subtree.Pop()
+                    for missingId in missing do
+                        let mutable ancestor = missingId
 
-                        if affected.Add id then
-                            for childId in byId[id].Directories do
-                                if inTree.Contains childId then subtree.Push childId
+                        while parentOf.ContainsKey ancestor do
+                            ancestor <- parentOf[ancestor]
+                            affected.Add ancestor |> ignore
 
-                    let mutable ancestor = missingId
+                    let affectedInOrder =
+                        treeOrder
+                        |> Seq.filter (fun ldv -> affected.Contains ldv.DirectoryVersionId)
+                        |> Seq.toArray
 
-                    while parentOf.ContainsKey ancestor do
-                        ancestor <- parentOf[ancestor]
-                        affected.Add ancestor |> ignore
+                    // Only the missing DirectoryVersions' files may be gone from the server.
+                    let missingFiles =
+                        affectedInOrder
+                        |> Seq.filter (fun ldv -> missing.Contains ldv.DirectoryVersionId)
+                        |> Seq.collect (fun ldv -> ldv.Files)
+                        |> Seq.toArray
 
-                let affectedInOrder =
-                    treeOrder
-                    |> Seq.filter (fun ldv -> affected.Contains ldv.DirectoryVersionId)
-                    |> Seq.toArray
+                    let unavailablePaths = List<string>()
 
-                let affectedFiles =
-                    affectedInOrder
-                    |> Seq.collect (fun ldv -> ldv.Files)
-                    |> Seq.toArray
+                    for fileVersion in missingFiles do
+                        let! available = operations.EnsureLocalFileContent fileVersion
 
-                let unavailablePaths = List<string>()
+                        if not available then unavailablePaths.Add(string fileVersion.RelativePath)
 
-                for fileVersion in affectedFiles do
-                    let! available = operations.EnsureLocalFileContent fileVersion
+                    if unavailablePaths.Count > 0 then
+                        let pathsText = String.Join(", ", unavailablePaths |> Seq.distinct |> Seq.sort)
 
-                    if not available then unavailablePaths.Add(string fileVersion.RelativePath)
+                        return
+                            Error(
+                                GraceError.Create
+                                    $"The server no longer has DirectoryVersions this save needs, and the working copy no longer has these files to rebuild them: {pathsText}. {recoveryStoppedText}"
+                                    correlationId
+                            )
+                    else
+                        let! uploadResult =
+                            if missingFiles.Length = 0 then
+                                Task.FromResult(Ok Array.empty<FileVersion>)
+                            else
+                                operations.UploadFileVersions missingFiles
 
-                if unavailablePaths.Count > 0 then
-                    let pathsText = String.Join(", ", unavailablePaths |> Seq.distinct |> Seq.sort)
+                        match uploadResult with
+                        | Error error -> return Error error
+                        | Ok uploadedFileVersions ->
+                            let freshIds = Dictionary<DirectoryVersionId, DirectoryVersionId>()
 
-                    return
-                        Error(
-                            GraceError.Create
-                                $"The server no longer has DirectoryVersions this save needs, and the working copy no longer has these files to rebuild them: {pathsText}. The save stopped before creating a Reference, so the branch and local status are unchanged; file contents and DirectoryVersions it already sent stay on the server without a Reference."
-                                correlationId
-                        )
-                else
-                    match! operations.UploadFileVersions affectedFiles with
-                    | Error error -> return Error error
-                    | Ok uploadedFileVersions ->
-                        let freshIds = Dictionary<DirectoryVersionId, DirectoryVersionId>()
+                            for ldv in affectedInOrder do
+                                freshIds[ldv.DirectoryVersionId] <- operations.NewDirectoryVersionId()
 
-                        for ldv in affectedInOrder do
-                            freshIds[ldv.DirectoryVersionId] <- operations.NewDirectoryVersionId()
+                            let remap (id: DirectoryVersionId) =
+                                match freshIds.TryGetValue id with
+                                | true, freshId -> freshId
+                                | _ -> id
 
-                        let remap (id: DirectoryVersionId) =
-                            match freshIds.TryGetValue id with
-                            | true, freshId -> freshId
-                            | _ -> id
+                            let rebuiltLocals =
+                                affectedInOrder
+                                |> Array.map (fun ldv ->
+                                    LocalDirectoryVersion.CreateWithHashes
+                                        (remap ldv.DirectoryVersionId)
+                                        ldv.OwnerId
+                                        ldv.OrganizationId
+                                        ldv.RepositoryId
+                                        ldv.RelativePath
+                                        ldv.Sha256Hash
+                                        ldv.Blake3Hash
+                                        (List<DirectoryVersionId>(ldv.Directories |> Seq.map remap))
+                                        (List<LocalFileVersion>(ldv.Files))
+                                        ldv.Size
+                                        ldv.LastWriteTimeUtc)
 
-                        let rebuiltLocals =
-                            affectedInOrder
-                            |> Array.map (fun ldv ->
-                                LocalDirectoryVersion.CreateWithHashes
-                                    (remap ldv.DirectoryVersionId)
-                                    ldv.OwnerId
-                                    ldv.OrganizationId
-                                    ldv.RepositoryId
-                                    ldv.RelativePath
-                                    ldv.Sha256Hash
-                                    ldv.Blake3Hash
-                                    (List<DirectoryVersionId>(ldv.Directories |> Seq.map remap))
-                                    (List<LocalFileVersion>(ldv.Files))
-                                    ldv.Size
-                                    ldv.LastWriteTimeUtc)
+                            // A relinked DirectoryVersion's files are already on the server; reuse the FileVersions the
+                            // save holds for them, from what it sent, what it read, and the survivors it classified.
+                            let heldFileVersions =
+                                Seq.concat [ directoryVersionsToSave :> seq<DirectoryVersion>
+                                             knownDirectoryVersions
+                                             survivors ]
+                                |> Seq.collect (fun directoryVersion -> directoryVersion.Files)
 
-                        let unaffectedDirectoryVersions =
-                            byId.Values
-                            |> Seq.filter (fun ldv -> not (affected.Contains ldv.DirectoryVersionId))
-                            |> Seq.map (fun ldv -> ldv.ToDirectoryVersion)
-                            |> Seq.toArray
+                            let unaffectedDirectoryVersions =
+                                byId.Values
+                                |> Seq.filter (fun ldv -> not (affected.Contains ldv.DirectoryVersionId))
+                                |> Seq.map (fun ldv -> ldv.ToDirectoryVersion)
 
-                        let rebuiltDirectoryVersions =
-                            applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
-                                uploadedFileVersions
-                                unaffectedDirectoryVersions
-                                rebuiltLocals
+                            let rebuiltDirectoryVersions =
+                                applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
+                                    (Seq.append heldFileVersions uploadedFileVersions)
+                                    (Seq.concat [ knownDirectoryVersions :> seq<DirectoryVersion>
+                                                  survivors
+                                                  unaffectedDirectoryVersions ])
+                                    rebuiltLocals
 
-                        let changedHashes =
-                            Array.zip affectedInOrder rebuiltLocals
-                            |> Array.filter (fun (original, rebuilt) ->
-                                original.Sha256Hash <> rebuilt.Sha256Hash
-                                || original.Blake3Hash <> rebuilt.Blake3Hash)
-                            |> Array.map (fun (original, _) -> string original.RelativePath)
-
-                        if changedHashes.Length > 0 then
-                            let pathsText = String.Join(", ", changedHashes)
-
-                            return
-                                Error(
-                                    GraceError.Create
-                                        $"Rebuilding DirectoryVersions the server no longer has changed their hashes: {pathsText}. The save stopped before creating a Reference, so the branch and local status are unchanged."
-                                        correlationId
-                                )
-                        else
                             let index = GraceIndex()
 
                             for KeyValue (id, ldv) in graceStatus.Index do
@@ -3221,14 +3299,23 @@ module Services =
         (graceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
         (directoryVersionsToSave: List<DirectoryVersion>)
+        (knownDirectoryVersions: DirectoryVersion array)
         (missingIds: DirectoryVersionId array)
         =
         task {
-            match! rebuildMissingDirectoryVersions operations graceStatus newDirectoryVersions directoryVersionsToSave missingIds with
+            match! rebuildMissingDirectoryVersions operations graceStatus newDirectoryVersions directoryVersionsToSave knownDirectoryVersions missingIds with
             | Error error -> return Error error
             | Ok rebuilt ->
                 match! operations.SaveDirectoryVersions rebuilt.DirectoryVersionsToSave with
-                | Ok () -> return Ok { GraceStatus = rebuilt.GraceStatus; NewDirectoryVersions = rebuilt.NewDirectoryVersions; Recovered = true }
+                | Ok () ->
+                    return
+                        Ok
+                            {
+                                GraceStatus = rebuilt.GraceStatus
+                                NewDirectoryVersions = rebuilt.NewDirectoryVersions
+                                KnownDirectoryVersions = Array.append knownDirectoryVersions (rebuilt.DirectoryVersionsToSave.ToArray())
+                                Recovered = true
+                            }
                 | Error error ->
                     return
                         Error(
@@ -3241,48 +3328,47 @@ module Services =
     /// Uploads a save's DirectoryVersions. When the server answers that DirectoryVersions are missing, rebuilds them
     /// from the working copy with fresh ids and retries once. A healthy save makes exactly one call.
     ///
-    /// `knownMissingDirectoryVersionIds` is non-empty when an earlier read already learned the previous root is gone. The
-    /// save then cannot tell which of its unchanged DirectoryVersions the server still has, so it rebuilds the whole tree
-    /// before its only save.
+    /// `savedDirectoryVersions` is the save's earlier read of its previous tree, held only so recovery can reuse its
+    /// FileVersions; it may be empty when the server no longer has the previous root.
     let uploadDirectoryVersionsWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
         (graceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
         (directoryVersionsToSave: List<DirectoryVersion>)
-        (knownMissingDirectoryVersionIds: DirectoryVersionId array)
+        (savedDirectoryVersions: DirectoryVersion array)
         : Task<Result<DirectoryVersionUploadOutcome, GraceError>>
         =
         task {
-            if knownMissingDirectoryVersionIds.Length > 0 then
-                let rootId =
-                    (getRootDirectoryVersion graceStatus)
-                        .DirectoryVersionId
-
-                return! rebuildAndRetrySave operations graceStatus newDirectoryVersions directoryVersionsToSave [| rootId |]
-            else
-                match! operations.SaveDirectoryVersions directoryVersionsToSave with
-                | Ok () -> return Ok { GraceStatus = graceStatus; NewDirectoryVersions = newDirectoryVersions; Recovered = false }
-                | Error error ->
-                    match missingDirectoryVersionIds error with
-                    | [||] -> return Error error
-                    | missingIds -> return! rebuildAndRetrySave operations graceStatus newDirectoryVersions directoryVersionsToSave missingIds
+            match! operations.SaveDirectoryVersions directoryVersionsToSave with
+            | Ok () ->
+                return
+                    Ok
+                        {
+                            GraceStatus = graceStatus
+                            NewDirectoryVersions = newDirectoryVersions
+                            KnownDirectoryVersions = Array.append savedDirectoryVersions (directoryVersionsToSave.ToArray())
+                            Recovered = false
+                        }
+            | Error error ->
+                match missingDirectoryVersionIds error with
+                | [||] -> return Error error
+                | missingIds ->
+                    return! rebuildAndRetrySave operations graceStatus newDirectoryVersions directoryVersionsToSave savedDirectoryVersions missingIds
         }
 
-    /// After a Reference create answered that its root is missing, rebuilds the whole tree `graceStatus` records with fresh
-    /// ids, saves it once, and retries the Reference once.
-    let private recoverMissingReferenceRoot
+    /// After a Reference create answered that DirectoryVersions in its tree are missing, rebuilds those the answer names
+    /// and any missing ones under them with fresh ids, relinks their ancestors, saves once, and retries the Reference once.
+    let private recoverMissingReferenceTree
         (operations: MissingDirectoryVersionRecoveryOperations)
         (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
         (graceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
+        (knownDirectoryVersions: DirectoryVersion array)
+        (missingIds: DirectoryVersionId array)
         : Task<Result<'T * DirectoryVersionUploadOutcome, GraceError>>
         =
         task {
-            let rootId =
-                (getRootDirectoryVersion graceStatus)
-                    .DirectoryVersionId
-
-            match! rebuildAndRetrySave operations graceStatus newDirectoryVersions (List<DirectoryVersion>()) [| rootId |] with
+            match! rebuildAndRetrySave operations graceStatus newDirectoryVersions (List<DirectoryVersion>()) knownDirectoryVersions missingIds with
             | Error error -> return Error error
             | Ok recovered ->
                 match! createReference (getRootDirectoryVersion recovered.GraceStatus) with
@@ -3290,8 +3376,8 @@ module Services =
                 | Error error -> return Error error
         }
 
-    /// Creates a save's Reference. When the server answers that the root DirectoryVersion is missing, and the save has
-    /// not already recovered, rebuilds the tree from the working copy with fresh ids and retries once.
+    /// Creates a save's Reference. When the server answers that DirectoryVersions in the root's tree are missing, and the
+    /// save has not already recovered, rebuilds them from the working copy with fresh ids and retries once.
     let createReferenceWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
         (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
@@ -3305,13 +3391,21 @@ module Services =
             | Error error ->
                 match missingDirectoryVersionIds error with
                 | [||] -> return Error error
-                | _ -> return! recoverMissingReferenceRoot operations createReference outcome.GraceStatus outcome.NewDirectoryVersions
+                | missingIds ->
+                    return!
+                        recoverMissingReferenceTree
+                            operations
+                            createReference
+                            outcome.GraceStatus
+                            outcome.NewDirectoryVersions
+                            outcome.KnownDirectoryVersions
+                            missingIds
         }
 
-    /// Creates the Reference for the root a running `grace watch` reports. When the server no longer has that root and
-    /// local status records the same root, rebuilds the tree from local status with fresh ids, saves once, and retries the
-    /// Reference once; the outcome is then the status to write locally. Local status is read only after that failure, so
-    /// a healthy watch save costs nothing extra.
+    /// Creates the Reference for the root a running `grace watch` reports. When the server no longer has DirectoryVersions
+    /// in that tree and local status records the same root, rebuilds them from local status with fresh ids, saves once,
+    /// and retries the Reference once; the outcome is then the status to write locally. Local status is read only after
+    /// that failure, so a healthy watch save costs nothing extra.
     let createWatchReferenceWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
         (readGraceStatus: unit -> Task<GraceStatus>)
@@ -3325,7 +3419,7 @@ module Services =
             | Error error ->
                 match missingDirectoryVersionIds error with
                 | [||] -> return Error error
-                | _ ->
+                | missingIds ->
                     let! graceStatus = readGraceStatus ()
 
                     if graceStatus.RootDirectoryId
@@ -3335,7 +3429,7 @@ module Services =
                           <> watchRoot.DirectoryVersionId then
                         return Error error
                     else
-                        match! recoverMissingReferenceRoot operations createReference graceStatus (List<LocalDirectoryVersion>()) with
+                        match! recoverMissingReferenceTree operations createReference graceStatus (List<LocalDirectoryVersion>()) Array.empty missingIds with
                         | Ok (created, outcome) -> return Ok(created, Some outcome)
                         | Error recoveryError -> return Error recoveryError
         }
@@ -4424,7 +4518,12 @@ module Services =
                             | None ->
                                 return!
                                     createSaveAndApplyStatus
-                                        { GraceStatus = previousGraceStatus; NewDirectoryVersions = List<LocalDirectoryVersion>(); Recovered = false }
+                                        {
+                                            GraceStatus = previousGraceStatus
+                                            NewDirectoryVersions = List<LocalDirectoryVersion>()
+                                            KnownDirectoryVersions = Array.empty
+                                            Recovered = false
+                                        }
                         elif not branchDto.SaveEnabled then
                             return Error(saveDisabledError correlationId)
                         else
@@ -4437,18 +4536,19 @@ module Services =
                             | Ok uploadedFileVersions ->
                                 let! savedDirectoryVersionsResult = operations.GetSavedDirectoryVersions previousGraceStatus
 
-                                // A previous root the server no longer has is the typed missing answer, not a failure.
+                                // A previous root the server no longer has is the typed missing answer, not a failure: the
+                                // save proceeds from local status, and its own answer names what the server lacks.
                                 let savedDirectoryVersionsResult =
                                     match savedDirectoryVersionsResult with
-                                    | Ok savedDirectoryVersions -> Ok(savedDirectoryVersions, Array.empty<DirectoryVersionId>)
+                                    | Ok savedDirectoryVersions -> Ok savedDirectoryVersions
                                     | Error error ->
                                         match missingDirectoryVersionIds error with
                                         | [||] -> Error error
-                                        | missingDirectoryVersionIds -> Ok(Array.empty<DirectoryVersion>, missingDirectoryVersionIds)
+                                        | _ -> Ok Array.empty<DirectoryVersion>
 
                                 match savedDirectoryVersionsResult with
                                 | Error error -> return Error error
-                                | Ok (savedDirectoryVersions, knownMissingDirectoryVersionIds) ->
+                                | Ok savedDirectoryVersions ->
                                     let uploadedDirectoryVersions =
                                         applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
                                             uploadedFileVersions
@@ -4464,7 +4564,7 @@ module Services =
                                             updatedGraceStatus
                                             newDirectoryVersions
                                             uploadedDirectoryVersions
-                                            knownMissingDirectoryVersionIds
+                                            savedDirectoryVersions
                                         with
                                     | Error error -> return Error error
                                     | Ok outcome ->

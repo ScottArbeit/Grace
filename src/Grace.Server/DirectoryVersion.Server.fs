@@ -199,6 +199,13 @@ module DirectoryVersion =
         =
         processQueryNamingDirectoryVersions context parameters validations maxCount query (fun _ -> Seq.empty)
 
+    /// Names the DirectoryVersion a single-id query reads, so a client that reads a reclaimed DirectoryVersion learns
+    /// it is missing.
+    let private queriedDirectoryVersionId (parameters: GetParameters) =
+        match Guid.TryParse(parameters.DirectoryVersionId) with
+        | true, directoryVersionId -> Seq.singleton directoryVersionId
+        | false, _ -> Seq.empty
+
     /// Create a new directory version.
     let Create: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -272,7 +279,7 @@ module DirectoryVersion =
                     }
 
                 let! parameters = context |> parse<GetParameters>
-                return! processQuery context parameters validations 1 query
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId
             }
 
     /// Get a directory version and all of its children.
@@ -308,14 +315,9 @@ module DirectoryVersion =
                         return directoryVersionDtos :> IEnumerable<DirectoryVersionDto>
                     }
 
-                /// Names the DirectoryVersion this query reads, so a save that reads a reclaimed root learns it is missing.
-                let queriedDirectoryVersionIds (parameters: GetParameters) =
-                    match Guid.TryParse(parameters.DirectoryVersionId) with
-                    | true, directoryVersionId -> Seq.singleton directoryVersionId
-                    | false, _ -> Seq.empty
 
                 let! parameters = context |> parse<GetParameters>
-                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionIds
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId
             }
 
     /// Get a list of directory versions by directory ids.

@@ -207,6 +207,16 @@ module Branch =
         graceError.Properties.Add("Path", context.Request.Path.Value)
         context.Items[ branchHashLookupErrorItemKey ] <- graceError
 
+    /// Records a pre-change rejection when the selected root's recursive traversal is missing declared DirectoryVersions,
+    /// naming them so a client can rebuild exactly what is gone.
+    let private setMissingDirectoryVersionsError (context: HttpContext) (missingDirectoryVersionIds: DirectoryVersionId array) correlationId =
+        let graceError =
+            GraceError.Create "Reference root DirectoryVersion's tree is missing DirectoryVersions." correlationId
+            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo (List.ofArray missingDirectoryVersionIds)
+
+        graceError.Properties[ "Path" ] <- context.Request.Path.Value
+        context.Items[ branchHashLookupErrorItemKey ] <- graceError
+
     /// Gets try get branch hash lookup error data needed by the server flow.
     let private tryGetBranchHashLookupError (context: HttpContext) =
         let mutable item = null
@@ -1229,6 +1239,9 @@ module Branch =
                 let directoryVersionActor = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
                 let! descendants = directoryVersionActor.GetRecursiveDirectoryVersions false correlationId
 
+                // The traversal is already read for the Library check; checking it in memory adds no reads.
+                let missingDirectoryVersionIds = Grace.Types.DirectoryVersion.MissingDirectoryVersions.inTraversal directoryVersion descendants
+
                 let candidatePaths =
                     seq {
                         yield string directoryVersion.RelativePath
@@ -1249,7 +1262,7 @@ module Branch =
                                 })
                     }
 
-                return!
+                let! command =
                     libraryCheckedReferenceCommand
                         context
                         (Services.tryFindLibraryPathAndAnchor repositoryId correlationId)
@@ -1259,6 +1272,11 @@ module Branch =
                         candidatePaths
                         referenceText
                         correlationId
+
+                if missingDirectoryVersionIds.Length > 0 then
+                    setMissingDirectoryVersionsError context missingDirectoryVersionIds correlationId
+
+                return command
             // These paths never read the Library catalog, so the Reference is left unanchored rather than inferred.
             | Services.NoMatches -> return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
             | Services.AmbiguousMatches _ ->
