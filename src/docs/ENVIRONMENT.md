@@ -31,7 +31,9 @@ For `Grace.Server.Tests` and `scripts/validate.ps1 -Full`, supply
 `GRACE_TEST_SERVICEBUS_CONNECTION_STRING` from a Standard test namespace. Use a namespace-scoped SAS policy with
 Manage, Send, and Listen. The tests create a unique topic and two subscriptions and delete the topic at teardown.
 Azure deletes the topic after an hour of inactivity if teardown cannot run. Validate uses the repository secret of
-the same name. Pull requests from forks run the non-hosted test projects without that secret.
+the same name. Pull requests from forks run the non-hosted test projects without that secret. An
+[isolated DebugLocal stack](#isolated-debuglocal-for-parallel-worktrees) uses the same setting and the same topic
+pattern.
 
 ## Test Toggles
 
@@ -191,6 +193,44 @@ pwsh ./scripts/start-debuglocal.ps1 \
   --StartupTimeoutSeconds 300 \
   --CleanupWaitSeconds 10
 ```
+
+## Isolated DebugLocal For Parallel Worktrees
+
+`-Isolated` starts a DebugLocal stack that belongs to one worktree, so two worktrees on one Windows machine can each run
+their own stack beside each other and beside a default DebugLocal stack. It needs PowerShell 7.4 or later and
+`GRACE_TEST_SERVICEBUS_CONNECTION_STRING`, the same test-namespace setting the hosted tests use.
+
+PowerShell:
+
+```powershell
+pwsh ./scripts/start-debuglocal.ps1 -Isolated
+. "$HOME/.grace/aspire/test-runs/<run-id>/cli-environment.ps1"
+pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop
+```
+
+bash / zsh:
+
+```bash
+pwsh ./scripts/start-debuglocal.ps1 -Isolated
+. "$HOME/.grace/aspire/test-runs/<run-id>/cli-environment.sh"
+pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop
+```
+
+The run id is `wt-` plus a hash of the worktree's path, and the script prints it along with the exact file to
+dot-source. An isolated stack:
+
+- asks for no fixed port: Aspire picks the emulator host ports, including Cosmos Data Explorer's, Grace.Server binds port
+  `0` and records the port in the run folder, and Orleans gets a leased silo and gateway pair;
+- names its containers, Orleans cluster, and Orleans service with the run id, and keeps Azurite data, the
+  Grace.Server address, launcher state, and the CLI files under `~/.grace/aspire/test-runs/<run-id>`, with
+  Grace.Server logs under `~/.grace/aspire/logs/test-runs/<run-id>`;
+- creates a `grace-test-<guid>` topic with a `grace-server` subscription in the test namespace, as the hosted tests
+  do, and never uses the developer's namespace, topic, or user secrets for Service Bus;
+- writes the PAT only to the CLI files, never to the console.
+
+A restart binds the port Grace.Server recorded last time, unless another process now holds it, and reuses the run's
+Azurite data. `-Isolated -Stop` stops only the processes the launch recorded or that carry the run's marker, and their
+descendants, then removes only the run's own containers and deletes its topic. It keeps the run's data.
 
 ## DebugLocal Diagnostics Artifacts
 

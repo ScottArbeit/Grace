@@ -505,11 +505,25 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.GraceLogDirectory, logDirectory)
                         .WithEnvironment(EnvironmentVariables.DebugEnvironment, "Local");
 
-                    graceServer
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusConnectionString))
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
+                    if (testRunId is not null && !useFixedTestPorts)
+                    {
+                        // A run with its own run id, a hosted test run or an isolated DebugLocal stack, takes Service
+                        // Bus only from the settings its launcher put in this process: a connection string and a topic
+                        // only that run uses. It never falls back to user secrets, a default topic, or the developer's
+                        // namespace, so two stacks on one machine can't receive each other's events.
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusConnectionString, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusConnectionString), null);
+                        graceServer.WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, string.Empty);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusTopic, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic), null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusSubscription, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusSubscription), null);
+                    }
+                    else
+                    {
+                        graceServer
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusConnectionString))
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
+                    }
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
                     var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
                     Console.WriteLine(fixedPorts ? "  - Azurite at http://localhost:10000-10002" : "  - Azurite and Cosmos on Aspire-assigned host ports");
@@ -518,7 +532,9 @@ public partial class Program
                     {
                         Console.WriteLine("  - Cosmos emulator at http://localhost:8081");
                     }
-                    Console.WriteLine("  - Service Bus: Azure.");
+                    Console.WriteLine(testRunId is not null && !useFixedTestPorts
+                        ? $"  - Service Bus: Azure, this run's topic '{Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic) ?? "<none supplied>"}'."
+                        : "  - Service Bus: Azure.");
                     Console.WriteLine("  - Aspire dashboard at http://localhost:18888");
                     Console.WriteLine($"  - OTLP endpoint {otlpEndpoint}");
                 }
@@ -786,7 +802,7 @@ public partial class Program
         IResourceBuilder<T> resource,
         string name,
         string? value,
-        IList<string> forwardedKeys)
+        IList<string>? forwardedKeys)
         where T : IResourceWithEnvironment
     {
         if (!string.IsNullOrWhiteSpace(value))
