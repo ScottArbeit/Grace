@@ -10,8 +10,12 @@ open NodaTime
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.Diagnostics
+open System.IO
 open System.Net
 open System.Net.Http
+open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 
 /// Groups route helpers for the hosted Reference ordering scenarios.
@@ -368,4 +372,273 @@ type ReferenceServer() =
                         "getSaves MaxCount 3"
                     ))
             )
+        }
+
+/// Runs the public Grace CLI as a separate process against the hosted server for the newest-first Reference scenario.
+module ReferenceCliTestHelpers =
+
+    /// One Grace CLI process run: its arguments, exit code, and output.
+    type CliResult = { Arguments: string array; ExitCode: int; StandardOutput: string; StandardError: string }
+
+    /// Runs the Release grace.dll in a working copy, with the token and server address set for that process only.
+    let runGraceAsync (token: string) (workingDirectory: string) (arguments: string array) =
+        task {
+            let cliAssembly =
+                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+
+            let startInfo = ProcessStartInfo("dotnet")
+            startInfo.WorkingDirectory <- workingDirectory
+            startInfo.RedirectStandardOutput <- true
+            startInfo.RedirectStandardError <- true
+            startInfo.UseShellExecute <- false
+
+            startInfo.Environment[
+                Constants.EnvironmentVariables.GraceToken
+            ] <- token
+
+            startInfo.Environment[
+                Constants.EnvironmentVariables.GraceServerUri
+            ] <- graceServerBaseAddress
+
+            startInfo.ArgumentList.Add(cliAssembly)
+
+            for argument in arguments do
+                startInfo.ArgumentList.Add(argument)
+
+            use cliProcess = new Process(StartInfo = startInfo)
+
+            if not (cliProcess.Start()) then invalidOp "Grace CLI process did not start."
+
+            let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
+            let standardError = cliProcess.StandardError.ReadToEndAsync()
+            use timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2.0))
+
+            try
+                do! cliProcess.WaitForExitAsync(timeout.Token)
+            with
+            | :? OperationCanceledException ->
+                cliProcess.Kill(entireProcessTree = true)
+                invalidOp $"Grace CLI timed out: grace {String.Join(' ', arguments)}"
+
+            let! output = standardOutput
+            let! error = standardError
+            return { Arguments = arguments; ExitCode = cliProcess.ExitCode; StandardOutput = output; StandardError = error }
+        }
+
+    /// Writes one command and its trimmed output to the test log, with the token removed.
+    let report (token: string) (label: string) (result: CliResult) =
+        let clean (text: string) =
+            let redacted = text.Replace(token, "[redacted]").Trim()
+
+            if redacted.Length > 4000 then
+                redacted.Substring(0, 4000) + " [trimmed]"
+            else
+                redacted
+
+        TestContext.Out.WriteLine($"[{label}] grace {String.Join(' ', result.Arguments)}")
+        TestContext.Out.WriteLine($"[{label}] exit code {result.ExitCode}")
+        TestContext.Out.WriteLine($"[{label}] stdout: {clean result.StandardOutput}")
+
+        if not (String.IsNullOrWhiteSpace result.StandardError) then
+            TestContext.Out.WriteLine($"[{label}] stderr: {clean result.StandardError}")
+
+    /// Reads the branch ID and ReferenceIds, in output order, from `grace branch get-references|get-saves --output Json`.
+    /// The CLI returns (BranchDto, ReferenceDto array); a JSON array and Item1/Item2 are both accepted.
+    let parseReferenceList (output: string) =
+        let start = output.IndexOf('{')
+        let finish = output.LastIndexOf('}')
+
+        if start < 0 || finish < start then
+            invalidOp "The CLI printed no JSON document."
+
+        use document = JsonDocument.Parse(output.Substring(start, finish - start + 1))
+        let returnValue = document.RootElement.GetProperty("ReturnValue")
+
+        let branch, references =
+            if returnValue.ValueKind = JsonValueKind.Array then
+                returnValue[0], returnValue[1]
+            else
+                returnValue.GetProperty("Item1"), returnValue.GetProperty("Item2")
+
+        let branchId = branch.GetProperty("BranchId").GetGuid()
+
+        let referenceIds =
+            references.EnumerateArray()
+            |> Seq.map (fun reference -> reference.GetProperty("ReferenceId").GetGuid())
+            |> Seq.toArray
+
+        branchId, referenceIds
+
+/// Covers newest-first bounded Reference lists through the public Grace CLI, run as a separate process.
+type ReferenceCliServer() =
+
+    /// Verifies `grace branch get-references` and `grace branch get-saves` with --max-count return the newest References,
+    /// oldest first, for References created in sequence by real `grace branch save` and `grace branch checkpoint` commands.
+    [<Test>]
+    member _.CliBoundedReferenceListsReturnTheNewestReferencesOldestFirst() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
+
+            // `grace connect` starts a working copy from an existing Reference; this one holds an empty root directory.
+            let initialRoot = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath ".") []
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ initialRoot ]
+            use! seeded = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch initialRoot.DirectoryVersionId initialRoot.Sha256Hash
+            let! seededBody = seeded.Content.ReadAsStringAsync()
+            Assert.That(seeded.IsSuccessStatusCode, Is.True, seededBody)
+            let! seededBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            Assert.That(seededBranch.LatestSave.DirectoryId, Is.EqualTo(initialRoot.DirectoryVersionId))
+
+            let tokenParameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
+            tokenParameters.TokenName <- $"reference-cli-{Guid.NewGuid():N}"
+            tokenParameters.CorrelationId <- generateCorrelationId ()
+            use! tokenResponse = Client.PostAsync("/authenticate/token/create", createJsonContent tokenParameters)
+            Assert.That(tokenResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /authenticate/token/create")
+            let! tokenBody = tokenResponse.Content.ReadAsStringAsync()
+
+            let token =
+                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> tokenBody)
+                    .ReturnValue
+                    .Token
+
+            let copy = Path.Combine(Path.GetTempPath(), $"grace-reference-cli-{Guid.NewGuid():N}")
+            Directory.CreateDirectory(copy) |> ignore
+
+            try
+                /// Runs one CLI command, logs it, and requires it to succeed.
+                let run (label: string) (arguments: string array) =
+                    task {
+                        let! result = ReferenceCliTestHelpers.runGraceAsync token copy arguments
+                        ReferenceCliTestHelpers.report token label result
+                        Assert.That(result.ExitCode, Is.Zero, $"[{label}] failed; its output is in the test log.")
+                        return result
+                    }
+
+                let! _ =
+                    run
+                        "connect"
+                        [|
+                            "connect"
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                            "--repository-id"
+                            repositoryId
+                            "--branch-id"
+                            $"{branch.BranchId}"
+                            "--server-address"
+                            graceServerBaseAddress
+                            "--reference-id"
+                            $"{seededBranch.LatestSave.ReferenceId}"
+                        |]
+
+                /// Changes the working copy and creates one Reference with `grace branch save` or `grace branch checkpoint`.
+                /// Normal output, as in ProductionFirstBranchSaveInNewRepositorySucceedsWithoutRepositoryInit: quiet output
+                /// takes a separate save path that never copies new files into the local object cache, so its upload fails.
+                let create (kind: string) (index: int) =
+                    task {
+                        let referenceId = Guid.NewGuid()
+                        File.WriteAllText(Path.Combine(copy, $"{kind}-{index}.txt"), $"Issue 1237 CLI {kind} {index}")
+
+                        let! _ =
+                            run
+                                $"{kind} {index}"
+                                [|
+                                    "branch"
+                                    kind
+                                    "--reference-id"
+                                    $"{referenceId}"
+                                    "--message"
+                                    $"Issue 1237 CLI {kind} {index}"
+                                    "--output"
+                                    "Normal"
+                                |]
+
+                        return referenceId
+                    }
+
+                // Created strictly in sequence, each by its own CLI process, so each recorded creation time is later.
+                let! save1 = create "save" 1
+                let! save2 = create "save" 2
+                let! save3 = create "save" 3
+                let! save4 = create "save" 4
+                let! checkpoint = create "checkpoint" 5
+
+                let created =
+                    [|
+                        save1
+                        save2
+                        save3
+                        save4
+                        checkpoint
+                    |]
+
+                let! visible = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId created
+
+                /// Lists the branch's References with one bounded CLI command and returns their IDs in output order.
+                let list (subcommand: string) (maxCount: int) =
+                    task {
+                        let label = $"{subcommand} --max-count {maxCount}"
+
+                        let! result =
+                            run
+                                label
+                                [|
+                                    "branch"
+                                    subcommand
+                                    "--max-count"
+                                    $"{maxCount}"
+                                    "--output"
+                                    "Json"
+                                |]
+
+                        let listedBranchId, referenceIds = ReferenceCliTestHelpers.parseReferenceList result.StandardOutput
+                        Assert.That(listedBranchId, Is.EqualTo(branch.BranchId), $"[{label}] listed another branch")
+                        return referenceIds
+                    }
+
+                let! references1 = list "get-references" 1
+                let! references2 = list "get-references" 2
+                let! references3 = list "get-references" 3
+                let! saves1 = list "get-saves" 1
+                let! saves2 = list "get-saves" 2
+                let! saves3 = list "get-saves" 3
+
+                let cases =
+                    [
+                        "get-references --max-count 1", [| checkpoint |], references1
+                        "get-references --max-count 2", [| save4; checkpoint |], references2
+                        "get-references --max-count 3", [| save3; save4; checkpoint |], references3
+                        "get-saves --max-count 1", [| save4 |], saves1
+                        "get-saves --max-count 2", [| save3; save4 |], saves2
+                        "get-saves --max-count 3", [| save2; save3; save4 |], saves3
+                    ]
+
+                for name, expected, actual in cases do
+                    let verdict = if actual = expected then "PASS" else "FAIL"
+                    let expectedIds = String.Join(", ", expected)
+                    let actualIds = String.Join(", ", actual)
+                    TestContext.Out.WriteLine($"[case] {verdict} {name}: expected [{expectedIds}] actual [{actualIds}]")
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        // Every CLI-created Reference is visible on the branch, in creation order.
+                        Assert.That(
+                            visible
+                            |> Array.filter (fun referenceId -> Array.contains referenceId created),
+                            Is.EqualTo(created)
+                        )
+
+                        // The limit applies after choosing the newest; each command still returns its References oldest first.
+                        for name, expected, actual in cases do
+                            Assert.That(actual, Is.EqualTo(expected), name))
+                )
+            finally
+                try
+                    Directory.Delete(copy, true)
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> ()
         }

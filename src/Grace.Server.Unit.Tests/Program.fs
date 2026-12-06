@@ -11,4 +11,5 @@ module Program =
     let main argv =
         match argv with
         | [| command; kind; scenario |] when command = PhysicalDeletionActorChild.Command -> PhysicalDeletionActorChild.run kind scenario
+        | [| command; route |] when command = BranchReferenceListHandlerChild.Command -> BranchReferenceListHandlerChild.run route
         | _ -> 0

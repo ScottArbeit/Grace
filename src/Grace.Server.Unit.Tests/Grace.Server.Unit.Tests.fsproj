@@ -73,6 +73,7 @@
     <Compile Include="SaveBoundary.Actor.Tests.fs" />
     <Compile Include="Services.VersionHashPrefixResolution.Tests.fs" />
     <Compile Include="Services.ReferenceOrdering.Tests.fs" />
+    <Compile Include="Branch.ReferenceListHandler.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
     <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
