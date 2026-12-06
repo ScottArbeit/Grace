@@ -1666,6 +1666,134 @@ type IGatedBranchActor =
     inherit Grace.Actors.Interfaces.IBranchActor
     inherit Orleans.IGrainBase
 
+/// One page of Cosmos query results.
+type CosmosQueryPage<'T>(items: 'T array) =
+    inherit Microsoft.Azure.Cosmos.FeedResponse<'T>()
+    override _.ContinuationToken = null
+    override _.Count = items.Length
+    override _.IndexMetrics = String.Empty
+    override _.GetEnumerator() = (items :> seq<'T>).GetEnumerator()
+    override _.Headers = Microsoft.Azure.Cosmos.Headers()
+    override _.Resource = items :> seq<'T>
+    override _.StatusCode = Net.HttpStatusCode.OK
+    override _.Diagnostics = null
+
+/// A Cosmos query that returns its results in one page.
+type CosmosQueryPages<'T>(items: 'T array) =
+    inherit Microsoft.Azure.Cosmos.FeedIterator<'T>()
+    let mutable served = false
+    override _.HasMoreResults = not served
+
+    override _.ReadNextAsync(_cancellationToken) =
+        served <- true
+        Task.FromResult(CosmosQueryPage<'T>(items) :> Microsoft.Azure.Cosmos.FeedResponse<'T>)
+
+/// The results a query-only Cosmos container returns, and the query text it received.
+type CosmosQueryResults() =
+    /// The items every query returns.
+    static member val Items: obj array = Array.empty with get, set
+
+    /// The text of each query received, in order.
+    static member val Queries = List<string>()
+
+    /// Answers one query with the stored items.
+    static member Query<'T>(query: Microsoft.Azure.Cosmos.QueryDefinition) : Microsoft.Azure.Cosmos.FeedIterator<'T> =
+        CosmosQueryResults.Queries.Add query.QueryText
+        new CosmosQueryPages<'T>(CosmosQueryResults.Items |> Array.map unbox<'T>) :> Microsoft.Azure.Cosmos.FeedIterator<'T>
+
+/// Builds a Cosmos container that answers item queries by QueryDefinition from CosmosQueryResults, so a server route that
+/// queries stored grain state directly can run in process. Every other Container member throws NotSupportedException.
+/// Container has dozens of abstract members, so the subclass is generated rather than written out.
+module CosmosQueryContainer =
+    open System.Reflection.Emit
+
+    /// Replaces a method's own generic parameters in a type with the override's.
+    let rec private substitute (overrideParameters: Type array) (parameterType: Type) : Type =
+        if parameterType.IsGenericMethodParameter then
+            overrideParameters[parameterType.GenericParameterPosition]
+        elif parameterType.IsArray then
+            (substitute overrideParameters (parameterType.GetElementType()))
+                .MakeArrayType()
+        elif parameterType.IsGenericType then
+            parameterType
+                .GetGenericTypeDefinition()
+                .MakeGenericType(
+                    parameterType.GetGenericArguments()
+                    |> Array.map (substitute overrideParameters)
+                )
+        else
+            parameterType
+
+    let private containerType =
+        lazy
+            (let container = typeof<Microsoft.Azure.Cosmos.Container>
+             let name = AssemblyName("Grace.Server.Unit.Tests.CosmosQueryContainer")
+             let assembly = AssemblyBuilder.DefineDynamicAssembly(name, AssemblyBuilderAccess.Run)
+
+             let typeBuilder =
+                 assembly
+                     .DefineDynamicModule(name.Name)
+                     .DefineType("QueryOnlyContainer", TypeAttributes.Public ||| TypeAttributes.Sealed, container)
+
+             let baseConstructor = container.GetConstructor(BindingFlags.Instance ||| BindingFlags.NonPublic, null, Type.EmptyTypes, null)
+             let constructor = typeBuilder.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, Type.EmptyTypes)
+             let constructorIl = constructor.GetILGenerator()
+             constructorIl.Emit(OpCodes.Ldarg_0)
+             constructorIl.Emit(OpCodes.Call, baseConstructor)
+             constructorIl.Emit(OpCodes.Ret)
+
+             let notSupported = typeof<NotSupportedException>.GetConstructor ([| typeof<string> |])
+             let query = typeof<CosmosQueryResults>.GetMethod ("Query")
+
+             for abstractMethod in
+                 container.GetMethods(BindingFlags.Instance ||| BindingFlags.Public)
+                 |> Array.filter (fun methodInfo -> methodInfo.IsAbstract) do
+                 let methodBuilder =
+                     typeBuilder.DefineMethod(
+                         abstractMethod.Name,
+                         MethodAttributes.Public
+                         ||| MethodAttributes.Virtual
+                         ||| MethodAttributes.HideBySig,
+                         abstractMethod.CallingConvention
+                     )
+
+                 let overrideParameters =
+                     if abstractMethod.IsGenericMethodDefinition then
+                         methodBuilder.DefineGenericParameters(
+                             abstractMethod.GetGenericArguments()
+                             |> Array.map (fun parameter -> parameter.Name)
+                         )
+                         |> Array.map (fun parameter -> parameter :> Type)
+                     else
+                         Array.empty
+
+                 let parameters = abstractMethod.GetParameters()
+                 methodBuilder.SetReturnType(substitute overrideParameters abstractMethod.ReturnType)
+
+                 methodBuilder.SetParameters(
+                     parameters
+                     |> Array.map (fun parameter -> substitute overrideParameters parameter.ParameterType)
+                 )
+
+                 let il = methodBuilder.GetILGenerator()
+
+                 if abstractMethod.Name = "GetItemQueryIterator"
+                    && parameters[0].ParameterType = typeof<Microsoft.Azure.Cosmos.QueryDefinition> then
+                     il.Emit(OpCodes.Ldarg_1)
+                     il.Emit(OpCodes.Call, query.MakeGenericMethod(overrideParameters))
+                     il.Emit(OpCodes.Ret)
+                 else
+                     il.Emit(OpCodes.Ldstr, $"The query-only Cosmos container doesn't support {abstractMethod.Name}.")
+                     il.Emit(OpCodes.Newobj, notSupported)
+                     il.Emit(OpCodes.Throw)
+
+                 typeBuilder.DefineMethodOverride(methodBuilder, abstractMethod)
+
+             typeBuilder.CreateType())
+
+    /// Creates a container whose item queries return CosmosQueryResults.Items.
+    let create () = Activator.CreateInstance(containerType.Value) :?> Microsoft.Azure.Cosmos.Container
+
 /// #1114 proof of the Library anchor's read and restart behavior. The anchor names only committed Library state, comes
 /// back unchanged from durable state after either actor restarts, and adds no new way for Reference creation to fail.
 [<NonParallelizable>]
@@ -2614,5 +2742,155 @@ type ReferenceLibraryAnchorProofTests() =
                     )
 
                     Assert.That(durableControl memory, Is.EqualTo(controlBefore)))
+            )
+        }
+
+    /// The hosted anchor test reads saved References through /branch/getReferences. This runs that route's real handler
+    /// and query in process, over stored Reference state whose Created event carries a LibraryAnchor, and decodes the
+    /// body the way the hosted test does: as Grace's ReferenceDto list. The body carries no anchor. The route queries
+    /// stored grain state directly, so a query-only Cosmos container stands in for storage. The route reaches the Branch
+    /// grain through the process-wide grain factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReferenceListRouteBodyDecodesAsReferencesWithNoLibraryAnchor() =
+        task {
+            let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 6L; CatalogVersion = catalog.Version }
+
+            let created: ReferenceEvent =
+                {
+                    Event =
+                        ReferenceEventType.Created(
+                            referenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            branchId,
+                            directoryVersionId,
+                            sha256Hash,
+                            blake3Hash,
+                            ReferenceType.Save,
+                            ReferenceText "anchored save",
+                            [],
+                            anchoredWith anchor
+                        )
+                    Metadata = EventMetadata.New "anchor-reference-list" "user:test"
+                }
+
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult { BranchDto.Default with RepositoryId = repositoryId; BranchId = branchId })
+                    | name -> failwith $"Unexpected Branch call {name}.")
+
+            let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> branchTurns branchGrainId branch)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-reference-list"
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            let parameters = GetReferencesParameters()
+            parameters.BranchId <- string branchId
+            parameters.CorrelationId <- "anchor-reference-list"
+            let route = Grace.Server.Branch.GetReferences
+
+            let decode body =
+                (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceDto array>> body)
+                    .ReturnValue
+
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            CosmosQueryResults.Queries.Clear()
+
+            CosmosQueryResults.Items <-
+                [|
+                    box (Grace.Actors.Services.ReferenceEventValue(State = [| created |]))
+                |]
+
+            use activity = (new Activity("anchor-reference-list")).Start()
+
+            try
+                // Storage settings are process-wide, so they change only while this test holds the actor context.
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+                            try
+                                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                                Grace.Actors.Context.setCosmosContainer (CosmosQueryContainer.create ())
+                                let! _ = route (fun context -> Task.FromResult(Some context)) context
+                                ()
+                            finally
+                                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                                Grace.Actors.Context.setCosmosContainer previousContainer
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+                CosmosQueryResults.Items <- Array.empty
+
+            let body = Encoding.UTF8.GetString(response.ToArray())
+
+            let references, decodeError =
+                try
+                    decode body, String.Empty
+                with
+                | ex -> Array.empty, $"{ex.GetType().FullName}: {ex.Message}"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(200), body)
+                    Assert.That(CosmosQueryResults.Queries.Count, Is.EqualTo(1), "The route queried stored Reference state once.")
+                    Assert.That(decodeError, Is.Empty, $"The route body decodes as GraceReturnValue<ReferenceDto array>. Body: {body}")
+
+                    Assert.That(
+                        references
+                        |> Array.map (fun reference ->
+                            reference.ReferenceId, reference.BranchId, reference.DirectoryId, reference.ReferenceType, string reference.ReferenceText),
+                        Is.EqualTo(
+                            [|
+                                referenceId, branchId, directoryVersionId, ReferenceType.Save, "anchored save"
+                            |]
+                        ),
+                        "The decoded list holds the stored Reference."
+                    )
+
+                    Assert.That(body, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                    Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
             )
         }

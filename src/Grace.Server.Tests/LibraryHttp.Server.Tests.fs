@@ -797,7 +797,8 @@ module ReferenceLibraryAnchorServerTests =
             return anchors[0]
         }
 
-    /// Saves the root of the branch's first promotion as a new Reference through /branch/save, then reads that Reference back.
+    /// Saves the root of the branch's first promotion as a new Reference through /branch/save, then reads that Reference
+    /// back from the branch's Reference list. Returns the Reference, the list's response body, and the stored anchor.
     let private saveAndReadAsync repository (branch: BranchDto) =
         task {
             let referenceId = Guid.NewGuid()
@@ -811,14 +812,19 @@ module ReferenceLibraryAnchorServerTests =
             save.CorrelationId <- generateCorrelationId ()
             let! _ = LibraryHttp.post<string> "/branch/save" save
 
-            let get = Parameters.Branch.GetReferenceParameters()
-            LibraryHttp.scope repository get
-            get.BranchId <- string branch.BranchId
-            get.ReferenceId <- string referenceId
-            get.CorrelationId <- generateCorrelationId ()
-            let! reference, body = LibraryHttp.post<ReferenceDto> "/branch/getReference" get
+            let list = Parameters.Branch.GetReferencesParameters()
+            LibraryHttp.scope repository list
+            list.BranchId <- string branch.BranchId
+            list.CorrelationId <- generateCorrelationId ()
+            let! references, body = LibraryHttp.post<ReferenceDto array> "/branch/getReferences" list
+
+            let reference =
+                references
+                |> Array.tryFind (fun reference -> reference.ReferenceId = referenceId)
+
+            Assert.That(reference, Is.Not.EqualTo(None), $"The branch's Reference list should include Reference {referenceId}. {body}")
             let! anchor = storedAnchorAsync repository referenceId
-            return reference, body, anchor
+            return reference.Value, body, anchor
         }
 
     /// Creates one directory at the Library root through the public change route: one committed Library change.
