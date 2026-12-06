@@ -3725,9 +3725,13 @@ type BranchServer() =
                         // #1246 timing only: these lines record where the hosted root-hash lookup spends its time. They emit fixed-format
                         // step names, durations, counts and a fixed outcome word, never ids, hashes, paths or configuration.
                         let emitTiming (step: string) (elapsedMilliseconds: int64) (count: int) (detail: string) =
-                            TestContext.Progress.WriteLine(
-                                $"Grace.Server.Tests progress: #1246 timing step={step} ms={elapsedMilliseconds} count={count}{detail}"
-                            )
+                            // NUnit progress alone does not reach default `dotnet test` console output, so the same fixed line also goes
+                            // to standard error, as #1157's hosted receipts do.
+                            let timingLine = $"Grace.Server.Tests progress: #1246 timing step={step} ms={elapsedMilliseconds} count={count}{detail}"
+                            TestContext.Progress.WriteLine(timingLine)
+                            TestContext.Progress.Flush()
+                            Console.Error.WriteLine(timingLine)
+                            Console.Error.Flush()
 
                         let lookupOutcome (result: GraceResult<_>) =
                             match result with
@@ -4224,6 +4228,13 @@ type BranchServer() =
                             Grace.CLI.Command.Watch.resetWatchIgnoreSnapshotForWatchTests ()
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
+
+            // #1246 receipt: written only after every assertion above has passed, to NUnit progress and standard error.
+            let receipt = "Grace.Server.Tests progress: #1246 case ProductionDoctorRepairRestoresExactStateThenSaveAndReplaySucceed passed"
+            TestContext.Progress.WriteLine(receipt)
+            TestContext.Progress.Flush()
+            Console.Error.WriteLine(receipt)
+            Console.Error.Flush()
         }
 
     /// Verifies authenticated SDK replay preserves branch scope, event order, cursor closure, and generic cursor failures through the hosted route.
