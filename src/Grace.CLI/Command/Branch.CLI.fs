@@ -1476,13 +1476,19 @@ module Branch =
         task {
             let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId correlationId
 
-            let savedDirectoryVersions =
+            let! savedDirectoryVersions, uploadedFileVersions =
                 match savedDirectoryVersionsResult with
-                | Ok returnValue -> returnValue
+                | Ok returnValue -> Task.FromResult(returnValue, uploadedFileVersions)
                 | Error error ->
                     match missingDirectoryVersionIds error with
                     | [||] -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
-                    | _ -> Array.empty<DirectoryVersion>
+                    | _ ->
+                        // The previous tree is gone, so unchanged files are resent to recover their references.
+                        task {
+                            match! reconstructFileVersionsWithoutSavedTree recoveryOperations newDirectoryVersions uploadedFileVersions with
+                            | Ok fileVersions -> return (Array.empty<DirectoryVersion>, fileVersions)
+                            | Error reconstructError -> return raise (InvalidOperationException($"Error uploading files: {reconstructError.Error}"))
+                        }
 
             let directoryVersionsToSave =
                 applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions

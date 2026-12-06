@@ -150,7 +150,10 @@ module DirectoryVersion =
         (directoryVersionDto: DirectoryVersionDto)
         : Result<DirectoryVersionDto, GraceError>
         =
-        Ok directoryVersionDto
+        if directoryVersionDto.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty then
+            Error(directoryVersionQueryValidationError correlationId (Some DirectoryVersionError.DirectoryDoesNotExist) queriedDirectoryVersionIds)
+        else
+            Ok directoryVersionDto
 
     /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
     /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions.
@@ -161,6 +164,7 @@ module DirectoryVersion =
         maxCount
         (query: QueryResult<IDirectoryVersionActor, 'U>)
         (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
+        (checkQueryResult: CorrelationId -> DirectoryVersionId seq -> 'U -> Result<'U, GraceError>)
         =
         task {
             use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
@@ -177,15 +181,20 @@ module DirectoryVersion =
 
                     let! queryResult = query context maxCount actorProxy
 
-                    let graceReturnValue = GraceReturnValue.Create queryResult correlationId
+                    match checkQueryResult correlationId (queriedDirectoryVersionIds parameters) queryResult with
+                    | Error graceError ->
+                        graceError.Properties[ "Path" ] <- context.Request.Path.Value
+                        return! context |> result400BadRequest graceError
+                    | Ok queryResult ->
+                        let graceReturnValue = GraceReturnValue.Create queryResult correlationId
 
-                    let graceIds = getGraceIds context
-                    graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
-                    graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
-                    graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
-                    graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
+                        let graceIds = getGraceIds context
+                        graceReturnValue.Properties[ nameof OwnerId ] <- graceIds.OwnerId
+                        graceReturnValue.Properties[ nameof OrganizationId ] <- graceIds.OrganizationId
+                        graceReturnValue.Properties[ nameof RepositoryId ] <- graceIds.RepositoryId
+                        graceReturnValue.Properties[ nameof BranchId ] <- graceIds.BranchId
 
-                    return! context |> result200Ok graceReturnValue
+                        return! context |> result200Ok graceReturnValue
                 else
                     let! error = validationResults |> getFirstError
 
@@ -208,7 +217,7 @@ module DirectoryVersion =
         maxCount
         (query: QueryResult<IDirectoryVersionActor, 'U>)
         =
-        processQueryNamingDirectoryVersions context parameters validations maxCount query (fun _ -> Seq.empty)
+        processQueryNamingDirectoryVersions context parameters validations maxCount query (fun _ -> Seq.empty) (fun _ _ result -> Ok result)
 
     /// Names the DirectoryVersion a single-id query reads, so a client that reads a reclaimed DirectoryVersion learns
     /// it is missing.
@@ -290,7 +299,7 @@ module DirectoryVersion =
                     }
 
                 let! parameters = context |> parse<GetParameters>
-                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId directoryVersionGetResult
             }
 
     /// Get a directory version and all of its children.
@@ -328,7 +337,7 @@ module DirectoryVersion =
 
 
                 let! parameters = context |> parse<GetParameters>
-                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionId (fun _ _ result -> Ok result)
             }
 
     /// Get a list of directory versions by directory ids.
