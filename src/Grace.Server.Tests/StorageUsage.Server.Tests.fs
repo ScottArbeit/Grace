@@ -15,6 +15,7 @@ open System.Collections.Generic
 open System.Net
 open System.Net.Http
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 
 /// Proves `GET /usage/storage` end to end on the Aspire host: a real save moves the storage meter, the same content on
@@ -68,11 +69,11 @@ type StorageUsageAspireTests() =
     /// apart.
     let physicalDeletionDeadline = TimeSpan.FromMinutes 8.0
 
-    /// Reads the public route until it shows `expected` or `within` passes, the way a user who re-runs
+    /// Reads the public route until it shows `expected` or the deadline passes, the way a user who re-runs
     /// `grace repository usage` would see the reading catch up.
-    let waitForManifestBytesWithin (within: TimeSpan) (repositoryId: string) (expected: int64) (message: string) =
+    let waitForManifestBytes (repositoryId: string) (expected: int64) (message: string) =
         task {
-            let deadline = DateTime.UtcNow + within
+            let deadline = DateTime.UtcNow + convergenceDeadline
             let! first = readManifestBytes repositoryId
             let mutable latest = first
 
@@ -84,9 +85,6 @@ type StorageUsageAspireTests() =
             Assert.That(latest, Is.EqualTo expected, message)
         }
 
-    /// Reads the public route until it shows `expected` or the usual deadline passes.
-    let waitForManifestBytes (repositoryId: string) (expected: int64) (message: string) =
-        waitForManifestBytesWithin convergenceDeadline repositoryId expected message
 
     /// Waits until an exact relationship is gone from the relationship store, or fails when physical deletion has not
     /// removed it within its deadline.
@@ -99,15 +97,24 @@ type StorageUsageAspireTests() =
 
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-            let deadline = DateTime.UtcNow + physicalDeletionDeadline
+
+            // The deadline also cancels a read or a pause in flight, so the wait never runs past it.
+            use deadline = new CancellationTokenSource(physicalDeletionDeadline)
             let mutable present = true
 
-            while present && DateTime.UtcNow < deadline do
+            while present && not deadline.IsCancellationRequested do
                 try
-                    let! _ = container.ReadItemAsync<JsonElement>(key.ItemId, Microsoft.Azure.Cosmos.PartitionKey key.PartitionKey)
-                    do! Task.Delay(TimeSpan.FromSeconds 2.0)
+                    let! _ =
+                        container.ReadItemAsync<JsonElement>(
+                            key.ItemId,
+                            Microsoft.Azure.Cosmos.PartitionKey key.PartitionKey,
+                            cancellationToken = deadline.Token
+                        )
+
+                    do! Task.Delay(TimeSpan.FromSeconds 2.0, deadline.Token)
                 with
                 | :? Microsoft.Azure.Cosmos.CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> present <- false
+                | :? OperationCanceledException -> ()
 
             Assert.That(present, Is.False, $"{message} The relationship {key.PartitionKey}/{key.ItemId} is still present.")
         }
@@ -127,11 +134,11 @@ type StorageUsageAspireTests() =
             Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
         }
 
-    /// Reads the public route until it shows `expected` or the deadline passes, re-running a read that answers 503 the
-    /// way a user re-runs `grace repository usage` after "retry the read".
-    let waitForManifestBytesThroughRetries (repositoryId: string) (expected: int64) (message: string) =
+    /// Reads the public route until it shows `expected` or `within` passes, re-running a read that answers 503 the way
+    /// a user re-runs `grace repository usage` after "retry the read".
+    let waitForManifestBytesThroughRetriesWithin (within: TimeSpan) (repositoryId: string) (expected: int64) (message: string) =
         task {
-            let deadline = DateTime.UtcNow + convergenceDeadline
+            let deadline = DateTime.UtcNow + within
             let! first = tryReadManifestBytes repositoryId
             let mutable latest = first
 
@@ -144,6 +151,10 @@ type StorageUsageAspireTests() =
             // NUnit prints only the type name of an F# Result, so compare the printed values.
             Assert.That($"%A{latest}", Is.EqualTo($"%A{(Ok expected: Result<int64, string>)}"), message)
         }
+
+    /// Reads the public route until it shows `expected` or the usual deadline passes, re-running a read that answers 503.
+    let waitForManifestBytesThroughRetries (repositoryId: string) (expected: int64) (message: string) =
+        waitForManifestBytesThroughRetriesWithin convergenceDeadline repositoryId expected message
 
     /// Uploads a confirmed manifest whose content starts with `firstByte` and returns it with a FileVersion that refers
     /// to it.
@@ -251,6 +262,18 @@ type StorageUsageAspireTests() =
             let! doomedDirectory = saveManifestFile state repositoryId doomedBranch "doomed" fileVersion manifest false
             do! waitForManifestBytes repositoryId manifest.Size "A save's bytes reach the public reading."
 
+            let doomedManifestEdge =
+                ExactRelationship.DirectoryVersionManifest
+                    {
+                        RepositoryId = Guid.Parse repositoryId
+                        StoragePoolId = manifest.StoragePoolId
+                        ManifestAddress = manifest.ManifestAddress
+                        DirectoryVersionId = doomedDirectory.DirectoryVersionId
+                    }
+
+            // Its absence later means something only once it has been seen present.
+            do! AspireTestHost.waitForExactRelationshipAsync state doomedManifestEdge
+
             // A reading that stays the same proves nothing until accounting has finished, so this save waits for it.
             let! _ = saveManifestFile state repositoryId keptBranch "kept" fileVersion manifest true
             let! afterSecondBranch = readManifestBytes repositoryId
@@ -260,24 +283,19 @@ type StorageUsageAspireTests() =
             // reclaim removes it only after the counter applied the release.
             do! deleteBranch repositoryId doomedBranch
 
-            do!
-                waitForExactRelationshipAbsent
-                    state
-                    (ExactRelationship.DirectoryVersionManifest
-                        {
-                            RepositoryId = Guid.Parse repositoryId
-                            StoragePoolId = manifest.StoragePoolId
-                            ManifestAddress = manifest.ManifestAddress
-                            DirectoryVersionId = doomedDirectory.DirectoryVersionId
-                        })
-                    "Physical deletion of the deleted branch reclaims the DirectoryVersion only it held."
+            do! waitForExactRelationshipAbsent state doomedManifestEdge "Physical deletion of the deleted branch reclaims the DirectoryVersion only it held."
 
             let! afterFirstDeletion = readManifestBytes repositoryId
             Assert.That(afterFirstDeletion, Is.EqualTo manifest.Size, "Content another branch still holds stays counted.")
 
             do! deleteBranch repositoryId keptBranch
 
-            do! waitForManifestBytesWithin physicalDeletionDeadline repositoryId 0L "Deleting the last branch that holds the file reads zero, not missing."
+            do!
+                waitForManifestBytesThroughRetriesWithin
+                    physicalDeletionDeadline
+                    repositoryId
+                    0L
+                    "Deleting the last branch that holds the file reads zero, not missing."
         }
 
     /// #1181: storage commits the storage meter's write that applies the second save, and the write's acknowledgement is

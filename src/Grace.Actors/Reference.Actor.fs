@@ -557,6 +557,23 @@ module Reference =
                     this.correlationId <- reminder.CorrelationId
 
                     match reminder.ReminderType, reminder.State with
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        referenceDto.DeletedAt.IsSome
+                        && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
+                        ->
+                        // A Save or Checkpoint expiry that fires after the Reference was logically deleted does nothing.
+                        // The deletion scheduled its own reminder, due when the logical-delete period ends, and that one
+                        // deletes the Reference and hands its root to reclaim.
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Skipped automatic expiry for a logically deleted reference; its deletion reminder deletes it; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            physicalDeletionReminderState.CorrelationId,
+                            referenceDto.RepositoryId,
+                            referenceDto.ReferenceId
+                        )
+
+                        return Ok()
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState ->
 
                         this.correlationId <- physicalDeletionReminderState.CorrelationId

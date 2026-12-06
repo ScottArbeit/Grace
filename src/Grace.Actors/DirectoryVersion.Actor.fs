@@ -954,13 +954,18 @@ module DirectoryVersion =
                 EnumerateIncoming =
                     fun repositoryId directoryVersionId cancellationToken ->
                         task {
-                            let! page =
-                                exactRelationships.EnumerateAsync(
-                                    ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, directoryVersionId),
-                                    oneIncomingRelationshipBound,
-                                    None,
-                                    cancellationToken
-                                )
+                            // An empty page with a continuation token isn't the end: Cosmos can return one while the
+                            // partition still holds relationships, so read on until a relationship or the end.
+                            let partition = ExactRelationshipPartition.IncomingDirectoryVersion(repositoryId, directoryVersionId)
+                            let! first = exactRelationships.EnumerateAsync(partition, oneIncomingRelationshipBound, None, cancellationToken)
+                            let mutable page = first
+
+                            while page.Relationships.Length = 0
+                                  && page.ContinuationToken.IsSome do
+                                let! next =
+                                    exactRelationships.EnumerateAsync(partition, oneIncomingRelationshipBound, page.ContinuationToken, cancellationToken)
+
+                                page <- next
 
                             return page.Relationships
                         }
@@ -983,14 +988,20 @@ module DirectoryVersion =
 
             let condemn () =
                 task {
-                    match!
-                        this.ApplyEvent
-                            (
-                                { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }: DirectoryVersionEvent
-                            )
-                        with
+                    let condemned: DirectoryVersionEvent =
+                        { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
+
+                    match! this.ApplyEvent condemned with
                     | Ok _ -> ()
-                    | Error graceError -> invalidOp graceError.Error
+                    | Error graceError ->
+                        // The write may have committed with its reply lost, and a later activation would then read
+                        // this DirectoryVersion as condemned. So this activation treats it as condemned from here and
+                        // refuses pins and saves, which keeps the incoming check it just made true either way.
+                        directoryVersionDto <-
+                            directoryVersionDto
+                            |> DirectoryVersionDto.UpdateDto condemned
+
+                        invalidOp graceError.Error
                 }
                 :> Task
 

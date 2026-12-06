@@ -1617,10 +1617,12 @@ type ManifestContributionAccountingServerTests() =
     /// "does not exist". The cases put the reclaim just after the create's look at its root, before it, and before it
     /// with the reclaim interrupted after its condemn. The first is the race a plain `Get` of the root loses: the root
     /// looks fine, the reclaim deletes it, and the Reference persists pointing at nothing. In the interrupted case a
-    /// save that names the condemned root as a child is refused too.
+    /// save that names the condemned root as a child is refused too. In the last case the condemn's write commits but
+    /// its reply is lost, and the create reaches the same activation before any reload.
     [<TestCase("reclaim-after-the-root-check")>]
     [<TestCase("reclaim-before-the-root-check")>]
     [<TestCase("reclaim-condemned-before-the-root-check")>]
+    [<TestCase("condemn-reply-lost-before-the-root-check")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferenceCreatedWhileItsRootIsReclaimedKeepsTheTreeOrFails(case: string) =
         task {
@@ -1661,6 +1663,7 @@ type ManifestContributionAccountingServerTests() =
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
             let failNextRelease = ref (case = "reclaim-condemned-before-the-root-check")
             let reclaimAfterRootCheck = ref (case = "reclaim-after-the-root-check")
+            let heldRoot = ref None
             let activateCounter () = ActorTestHarness.activateCounter counterDocument emptyRecentResults counterKey factory.Value
 
             let counter =
@@ -1701,7 +1704,10 @@ type ManifestContributionAccountingServerTests() =
             // the root returns, whether that call is a pin or a plain read.
             let directoryVersion (directoryVersionId: DirectoryVersionId) =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
-                    let target = activateDirectoryVersion directoryVersionId
+                    let target =
+                        match heldRoot.Value with
+                        | Some (held: IDirectoryVersionActor) when directoryVersionId = currentDirectoryVersionId -> held
+                        | _ -> activateDirectoryVersion directoryVersionId
 
                     match methodInfo.Name with
                     | "PinAsReferenceRoot" when reclaimAfterRootCheck.Value ->
@@ -1795,6 +1801,32 @@ type ManifestContributionAccountingServerTests() =
                             let reclaim = reclaimRoot ()
                             let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> reclaim :> Task))
                             ()
+                        | "condemn-reply-lost-before-the-root-check" ->
+                            // The condemn's write commits and its reply is lost. The root's activation stays the one
+                            // the create reaches.
+                            let rootDocument = directoryDocuments[currentDirectoryVersionId]
+                            let loseReply = ref true
+
+                            rootDocument.AfterCommit <-
+                                fun _ ->
+                                    if loseReply.Value then
+                                        loseReply.Value <- false
+                                        raise (TimeoutException "The condemn's reply was lost.")
+
+                            let held = activateDirectoryVersion currentDirectoryVersionId
+                            heldRoot.Value <- Some held
+
+                            let! completed =
+                                task {
+                                    try
+                                        let! answered = held.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
+                                        return Result.isOk answered
+                                    with
+                                    | _ -> return false
+                                }
+
+                            Assert.That(completed, Is.False, "A reclaim whose condemn reply was lost doesn't complete.")
+                            Assert.That(storedDirectoryVersionEvents rootDocument, Has.Length.EqualTo 2, "Storage holds the condemn.")
                         | _ -> ()
 
                         let! created = createReference ()
@@ -1841,6 +1873,11 @@ type ManifestContributionAccountingServerTests() =
                                 // The interrupted reclaim's retry completes it.
                                 let! reclaimed = reclaimRoot ()
                                 Assert.That(Result.isOk reclaimed, Is.True, $"The retried reclaim answered {reclaimed}.")
+                            elif case = "condemn-reply-lost-before-the-root-check" then
+                                // A later activation reads the committed condemn, and the reclaim's retry completes it.
+                                heldRoot.Value <- None
+                                let! reclaimed = reclaimRoot ()
+                                Assert.That(Result.isOk reclaimed, Is.True, $"The retried reclaim answered {reclaimed}.")
 
                             Assert.That(storedDirectoryVersionEvents directoryDocuments[currentDirectoryVersionId], Is.Empty, "The root was reclaimed.")
                             Assert.That(present, Is.Empty, "Every edge is gone.")
@@ -1851,9 +1888,12 @@ type ManifestContributionAccountingServerTests() =
 
     /// #1158: Reference physical deletion hands its root to reclaim only for a logically deleted Reference, the branch
     /// cascade. Save and Checkpoint expiry, with no `DeletedAt`, deletes only the Reference and leaves its tree. The
-    /// hand-off comes after the root edge is gone and before the Reference's state is cleared, under a stable id.
+    /// hand-off comes after the root edge is gone and before the Reference's state is cleared, under a stable id. A
+    /// Save's expiry that fires after its branch was deleted does nothing: the deletion's own reminder, due when the
+    /// repository's logical-delete period ends, deletes the Reference and hands off its root.
     [<TestCase("save-expiry")>]
     [<TestCase("branch-cascade")>]
+    [<TestCase("save-expiry-after-branch-delete")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferencePhysicalDeletionHandsItsRootToReclaimOnlyWhenLogicallyDeleted(case: string) =
         task {
@@ -1887,12 +1927,12 @@ type ManifestContributionAccountingServerTests() =
 
             let events =
                 match case with
-                | "branch-cascade" ->
+                | "save-expiry" -> [ created ]
+                | _ ->
                     [
                         created
                         { Event = ReferenceEventType.LogicalDeleted(true, "Branch is being deleted."); Metadata = metadata }
                     ]
-                | _ -> [ created ]
 
             let storedReference = referenceDocument events
             let effects = ResizeArray<string>()
@@ -1944,9 +1984,15 @@ type ManifestContributionAccountingServerTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
+            // Expiry fires the Save's stable automatic reminder; the branch delete schedules a reminder of its own.
+            let reminderId =
+                match case with
+                | "branch-cascade" -> Guid.NewGuid()
+                | _ -> Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId referenceId
+
             let reminder =
                 ReminderDto.CreateWithId
-                    (Guid.NewGuid())
+                    reminderId
                     Grace.Actors.Constants.ActorName.Reference
                     $"reference/{referenceId:N}"
                     ownerId
@@ -1986,14 +2032,21 @@ type ManifestContributionAccountingServerTests() =
                         Assert.That(Result.isOk result, Is.True, $"The reminder answered {result}.")
                     })
 
-            Assert.That(present, Is.Empty, "The Reference's root edge is removed in both cases.")
-            Assert.That(storedReference.Document.IsNone, Is.True, "The Reference's state is cleared in both cases.")
-
             match case with
+            | "save-expiry-after-branch-delete" ->
+                Assert.That(present.Contains rootEdge, Is.True, "The Reference keeps its root until its logical-delete period ends.")
+                Assert.That(storedReference.Document.IsSome, Is.True, "The Reference stays stored until its own deletion reminder.")
+                Assert.That(scheduled, Is.Empty, "Nothing is handed to reclaim early.")
+                Assert.That(effects, Is.Empty)
             | "save-expiry" ->
+                Assert.That(present, Is.Empty, "Expiry removes the Reference's root edge.")
+                Assert.That(storedReference.Document.IsNone, Is.True, "Expiry clears the Reference's state.")
                 Assert.That(scheduled, Is.Empty, "Expiry leaves the tree: nothing is handed to reclaim.")
                 Assert.That(effects, Is.EqualTo<string array>([| "mark-branch" |]))
             | _ ->
+                Assert.That(present, Is.Empty, "The cascade removes the Reference's root edge.")
+                Assert.That(storedReference.Document.IsNone, Is.True, "The cascade clears the Reference's state.")
+
                 Assert.That(
                     effects,
                     Is.EqualTo<string array>(
@@ -2015,6 +2068,70 @@ type ManifestContributionAccountingServerTests() =
                 match handOff.State with
                 | ReminderState.DirectoryVersionPhysicalDeletion _ -> ()
                 | other -> Assert.Fail($"The hand-off carries {other}.")
+        }
+
+    /// #1158: the reclaim's incoming check follows a page's continuation token. Cosmos can answer a partition query
+    /// with an empty page that still has more to read, and that page doesn't mean nothing reaches the DirectoryVersion.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReclaimReadsPastAnEmptyIncomingPage() =
+        task {
+            let correlationId = "reclaim-empty-incoming-page"
+            let metadata = EventMetadata.New correlationId "unit-test"
+            let manifestEdge = ExactRelationship.DirectoryVersionManifest currentManifestRelationship
+
+            let rootEdge =
+                ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = referenceId }
+
+            let present = HashSet<ExactRelationship>([ manifestEdge; rootEdge ])
+            let inner = inMemoryExactStore present
+            let afterEmptyPage = "after-an-empty-page"
+            let emptyPages = ref 0
+
+            let exactRelationships =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(relationship, cancellationToken) = inner.EnsurePresentAsync(relationship, cancellationToken)
+                    member _.EnsureAbsentAsync(relationship, cancellationToken) = inner.EnsureAbsentAsync(relationship, cancellationToken)
+                    member _.VerifyAsync(relationship, cancellationToken) = inner.VerifyAsync(relationship, cancellationToken)
+
+                    member _.EnumerateAsync(partition, bound, continuationToken, cancellationToken) =
+                        match continuationToken with
+                        | None ->
+                            emptyPages.Value <- emptyPages.Value + 1
+                            Task.FromResult { Relationships = Array.empty; ContinuationToken = Some afterEmptyPage }
+                        | Some token when token = afterEmptyPage -> inner.EnumerateAsync(partition, bound, None, cancellationToken)
+                        | Some token -> Task.FromException<ExactRelationshipPage>(ArgumentException $"Unknown continuation token {token}.")
+                }
+
+            let document =
+                directoryVersionDocument [ { Event = DirectoryVersionEventType.Created (currentDirectoryVersionDto ()).DirectoryVersion; Metadata = metadata } ]
+
+            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let grain = DirectoryVersionActor.DirectoryVersionActor(document.Activate(), exactRelationships)
+
+                        ActorTestHarness.attachGrain
+                            grain
+                            (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(currentDirectoryVersionId)))
+                            factory
+                            ignore
+
+                        do! grain.OnActivateAsync CancellationToken.None
+
+                        let! result =
+                            (grain :> IDirectoryVersionActor)
+                                .ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
+
+                        Assert.That(Result.isOk result, Is.True, $"The reclaim answered {result}.")
+                    })
+
+            Assert.That(emptyPages.Value, Is.EqualTo 1, "The store answered the first read with an empty page.")
+            Assert.That(storedDirectoryVersionEvents document, Has.Length.EqualTo 1, "A DirectoryVersion a Reference still reaches is never condemned.")
+            Assert.That(present.Contains manifestEdge, Is.True, "Its manifest edge stays.")
+            Assert.That(present.Contains rootEdge, Is.True, "Its root edge stays.")
         }
 
     /// #1157: a release retried after any step, with a save reaching the same manifest in between and no Redis result,
