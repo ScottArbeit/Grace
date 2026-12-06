@@ -829,6 +829,10 @@ module DirectoryVersion =
         let mutable directoryVersionDto = DirectoryVersionDto.Default
         let mutable currentCommand = String.Empty
 
+        /// True from the start of a state write until it is known to have committed. A failed write leaves it set:
+        /// storage may or may not hold the write, so this activation's state isn't known until it reads storage again.
+        let mutable stateWriteUnresolved = false
+
         /// Gets the name of the blob file that holds the cached recursive directory version list.
         let getRecursiveDirectoryVersionsCacheFileName (directoryVersionId: DirectoryVersionId) = $"{directoryVersionId}.msgpack"
 
@@ -991,17 +995,11 @@ module DirectoryVersion =
                     let condemned: DirectoryVersionEvent =
                         { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
 
+                    // A failed write leaves this activation's state unresolved, so its next turn reads storage before
+                    // it releases anything, accepts a pin, or answers a save's look at this DirectoryVersion.
                     match! this.ApplyEvent condemned with
                     | Ok _ -> ()
-                    | Error graceError ->
-                        // The write may have committed with its reply lost, and a later activation would then read
-                        // this DirectoryVersion as condemned. So this activation treats it as condemned from here and
-                        // refuses pins and saves, which keeps the incoming check it just made true either way.
-                        directoryVersionDto <-
-                            directoryVersionDto
-                            |> DirectoryVersionDto.UpdateDto condemned
-
-                        invalidOp graceError.Error
+                    | Error graceError -> invalidOp graceError.Error
                 }
                 :> Task
 
@@ -1070,6 +1068,7 @@ module DirectoryVersion =
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     this.correlationId <- reminder.CorrelationId
+                    do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.DeleteCachedState, ReminderState.DirectoryVersionDeleteCachedState reminderState ->
@@ -1216,13 +1215,35 @@ module DirectoryVersion =
                             )
                 }
 
+        /// Reads storage again after a state write whose outcome is unknown, and rebuilds this activation from it. Until
+        /// that read succeeds this throws, so the activation never acts on, or admits a new reference to, state that
+        /// storage may not hold. A condemn that committed reads back as condemned; one that didn't reads back as live,
+        /// and the reclaim checks for incoming relationships again.
+        member private this.EnsureStateResolvedAsync() : Task =
+            task {
+                if stateWriteUnresolved then
+                    do! state.ReadStateAsync()
+
+                    directoryVersionDto <-
+                        state.State
+                        |> Seq.fold
+                            (fun directoryVersionDto directoryVersionEvent ->
+                                directoryVersionDto
+                                |> DirectoryVersionDto.UpdateDto directoryVersionEvent)
+                            DirectoryVersionDto.Default
+
+                    stateWriteUnresolved <- false
+            }
+
         /// Applies one persisted DirectoryVersion event to this activation's in-memory state.
         member private this.ApplyEvent directoryVersionEvent =
             task {
                 try
                     // Add the event to the list of events, and save it to actor state.
                     state.State.Add(directoryVersionEvent)
+                    stateWriteUnresolved <- true
                     do! state.WriteStateAsync()
+                    stateWriteUnresolved <- false
 
                     // Update the Dto with the event.
                     directoryVersionDto <-
@@ -1272,9 +1293,13 @@ module DirectoryVersion =
             member this.Exists correlationId =
                 this.correlationId <- correlationId
 
-                (directoryVersionDto.DirectoryVersion.DirectoryVersionId
-                 <> DirectoryVersion.Default.DirectoryVersionId)
-                |> returnTask
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    return
+                        directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                        <> DirectoryVersion.Default.DirectoryVersionId
+                }
 
             /// Removes or invalidates delete data from the DirectoryVersion actor state.
             member this.Delete correlationId =
@@ -1291,6 +1316,7 @@ module DirectoryVersion =
                 this.correlationId <- correlationId
 
                 task {
+                    do! this.EnsureStateResolvedAsync()
                     let directoryVersion = directoryVersionDto.DirectoryVersion
 
                     if directoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt
@@ -1318,7 +1344,11 @@ module DirectoryVersion =
             /// Returns the current DirectoryVersion actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                directoryVersionDto |> returnTask
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    return directoryVersionDto
+                }
 
             /// Returns the creation timestamp recorded for this directory version.
             member this.GetCreatedAt correlationId =
@@ -1925,6 +1955,7 @@ module DirectoryVersion =
                     try
                         this.correlationId <- metadata.CorrelationId
                         currentCommand <- getDiscriminatedUnionCaseName command
+                        do! this.EnsureStateResolvedAsync()
 
                         let normalizedCommand =
                             match command with

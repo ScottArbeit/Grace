@@ -513,6 +513,10 @@ module Reference =
 
         let mutable referenceDto = ReferenceDto.Default
 
+        /// True from the start of a state write until it is known to have committed. A failed write leaves it set:
+        /// storage may or may not hold the write, so this activation's state isn't known until it reads storage again.
+        let mutable stateWriteUnresolved = false
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
@@ -555,6 +559,7 @@ module Reference =
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     this.correlationId <- reminder.CorrelationId
+                    do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
@@ -657,6 +662,21 @@ module Reference =
                             )
                 }
 
+        /// Reads storage again after a state write whose outcome is unknown, and rebuilds this activation from it. Until
+        /// that read succeeds this throws. A logical delete whose reply was lost reads back as deleted, so an earlier
+        /// expiry can't delete the Reference before its logical-delete period ends or skip its root's reclaim.
+        member private this.EnsureStateResolvedAsync() : Task =
+            task {
+                if stateWriteUnresolved then
+                    do! state.ReadStateAsync()
+
+                    referenceDto <-
+                        state.State
+                        |> Seq.fold (fun referenceDto event -> ReferenceDto.UpdateDto event referenceDto) ReferenceDto.Default
+
+                    stateWriteUnresolved <- false
+            }
+
         /// Applies one persisted Reference event to this activation's in-memory state.
         member private this.ApplyEvent(referenceEvent: ReferenceEvent) =
             task {
@@ -667,7 +687,9 @@ module Reference =
                     let persistEvent () =
                         task {
                             state.State.Add(referenceEvent)
+                            stateWriteUnresolved <- true
                             do! state.WriteStateAsync()
+                            stateWriteUnresolved <- false
 
                             referenceDto <-
                                 referenceDto
@@ -731,14 +753,22 @@ module Reference =
             member this.Exists correlationId =
                 this.correlationId <- correlationId
 
-                not
-                <| referenceDto.ReferenceId.Equals(ReferenceDto.Default.ReferenceId)
-                |> returnTask
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    return
+                        not
+                        <| referenceDto.ReferenceId.Equals(ReferenceDto.Default.ReferenceId)
+                }
 
             /// Returns the current Reference actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                referenceDto |> returnTask
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    return referenceDto
+                }
 
             /// Returns reference type data from the Reference actor state or related storage.
             member this.GetReferenceType correlationId =
@@ -846,7 +876,11 @@ module Reference =
             /// Reports whether this Reference actor state is marked logically deleted.
             member this.IsDeleted correlationId =
                 this.correlationId <- correlationId
-                referenceDto.DeletedAt.IsSome |> returnTask
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    return referenceDto.DeletedAt.IsSome
+                }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
@@ -1096,6 +1130,7 @@ module Reference =
                     }
 
                 task {
+                    do! this.EnsureStateResolvedAsync()
                     currentCommand <- $"{getDiscriminatedUnionCaseName command} {getDiscriminatedUnionCaseName referenceDto.ReferenceType}"
                     this.correlationId <- metadata.CorrelationId
 

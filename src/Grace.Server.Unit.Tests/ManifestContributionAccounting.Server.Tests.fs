@@ -1618,11 +1618,14 @@ type ManifestContributionAccountingServerTests() =
     /// with the reclaim interrupted after its condemn. The first is the race a plain `Get` of the root loses: the root
     /// looks fine, the reclaim deletes it, and the Reference persists pointing at nothing. In the interrupted case a
     /// save that names the condemned root as a child is refused too. In the last case the condemn's write commits but
-    /// its reply is lost, and the create reaches the same activation before any reload.
+    /// its reply is lost, and the create reaches the same activation before any reload. In the case after it the
+    /// condemn's write never commits, the reclaim's retry on that activation is interrupted after releasing the
+    /// manifest, and the root then reloads: the create must not pin a tree whose content is already released.
     [<TestCase("reclaim-after-the-root-check")>]
     [<TestCase("reclaim-before-the-root-check")>]
     [<TestCase("reclaim-condemned-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-before-the-root-check")>]
+    [<TestCase("condemn-write-failed-then-release-interrupted")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferenceCreatedWhileItsRootIsReclaimedKeepsTheTreeOrFails(case: string) =
         task {
@@ -1662,6 +1665,7 @@ type ManifestContributionAccountingServerTests() =
             let storedReference = referenceDocument []
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
             let failNextRelease = ref (case = "reclaim-condemned-before-the-root-check")
+            let failNextConfirm = ref false
             let reclaimAfterRootCheck = ref (case = "reclaim-after-the-root-check")
             let heldRoot = ref None
             let activateCounter () = ActorTestHarness.activateCounter counterDocument emptyRecentResults counterKey factory.Value
@@ -1672,6 +1676,11 @@ type ManifestContributionAccountingServerTests() =
                        && failNextRelease.Value then
                         failNextRelease.Value <- false
                         raise (TimeoutException "The release was interrupted after the condemn.")
+
+                    if methodInfo.Name = "CompleteRelationshipChange"
+                       && failNextConfirm.Value then
+                        failNextConfirm.Value <- false
+                        raise (TimeoutException "The release's confirmation was interrupted.")
 
                     invokeOn (activateCounter ()) methodInfo arguments)
 
@@ -1827,6 +1836,40 @@ type ManifestContributionAccountingServerTests() =
 
                             Assert.That(completed, Is.False, "A reclaim whose condemn reply was lost doesn't complete.")
                             Assert.That(storedDirectoryVersionEvents rootDocument, Has.Length.EqualTo 2, "Storage holds the condemn.")
+                        | "condemn-write-failed-then-release-interrupted" ->
+                            // The condemn's write never reaches storage.
+                            let rootDocument = directoryDocuments[currentDirectoryVersionId]
+                            let failWrite = ref true
+
+                            rootDocument.BeforeCommit <-
+                                fun _ ->
+                                    if failWrite.Value then
+                                        failWrite.Value <- false
+                                        raise (TimeoutException "The condemn's write never reached storage.")
+
+                            let held = activateDirectoryVersion currentDirectoryVersionId
+                            heldRoot.Value <- Some held
+
+                            let attempt () =
+                                task {
+                                    try
+                                        let! answered = held.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
+                                        return Result.isOk answered
+                                    with
+                                    | _ -> return false
+                                }
+
+                            let! first = attempt ()
+                            Assert.That(first, Is.False, "A reclaim whose condemn failed doesn't complete.")
+                            Assert.That(storedDirectoryVersionEvents rootDocument, Has.Length.EqualTo 1, "Storage never got the condemn.")
+
+                            // The retry on the same activation is interrupted after the manifest's release.
+                            failNextConfirm.Value <- true
+                            let! second = attempt ()
+                            Assert.That(second, Is.False, "The interrupted retry doesn't complete.")
+
+                            // The root's activation reloads before the create reaches it.
+                            heldRoot.Value <- None
                         | _ -> ()
 
                         let! created = createReference ()
@@ -1873,8 +1916,9 @@ type ManifestContributionAccountingServerTests() =
                                 // The interrupted reclaim's retry completes it.
                                 let! reclaimed = reclaimRoot ()
                                 Assert.That(Result.isOk reclaimed, Is.True, $"The retried reclaim answered {reclaimed}.")
-                            elif case = "condemn-reply-lost-before-the-root-check" then
-                                // A later activation reads the committed condemn, and the reclaim's retry completes it.
+                            elif case = "condemn-reply-lost-before-the-root-check"
+                                 || case = "condemn-write-failed-then-release-interrupted" then
+                                // A later activation reads what storage holds, and the reclaim's retry completes it.
                                 heldRoot.Value <- None
                                 let! reclaimed = reclaimRoot ()
                                 Assert.That(Result.isOk reclaimed, Is.True, $"The retried reclaim answered {reclaimed}.")
@@ -1890,10 +1934,12 @@ type ManifestContributionAccountingServerTests() =
     /// cascade. Save and Checkpoint expiry, with no `DeletedAt`, deletes only the Reference and leaves its tree. The
     /// hand-off comes after the root edge is gone and before the Reference's state is cleared, under a stable id. A
     /// Save's expiry that fires after its branch was deleted does nothing: the deletion's own reminder, due when the
-    /// repository's logical-delete period ends, deletes the Reference and hands off its root.
+    /// repository's logical-delete period ends, deletes the Reference and hands off its root. That holds when the
+    /// delete's write committed but its reply was lost, and the expiry reaches the same activation before any reload.
     [<TestCase("save-expiry")>]
     [<TestCase("branch-cascade")>]
     [<TestCase("save-expiry-after-branch-delete")>]
+    [<TestCase("save-expiry-after-a-lost-delete-reply")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferencePhysicalDeletionHandsItsRootToReclaimOnlyWhenLogicallyDeleted(case: string) =
         task {
@@ -1927,7 +1973,8 @@ type ManifestContributionAccountingServerTests() =
 
             let events =
                 match case with
-                | "save-expiry" -> [ created ]
+                | "save-expiry"
+                | "save-expiry-after-a-lost-delete-reply" -> [ created ]
                 | _ ->
                     [
                         created
@@ -1950,6 +1997,9 @@ type ManifestContributionAccountingServerTests() =
 
                         scheduled.Add reminder
                         box (Task.FromResult reminder)
+                    | "Create" ->
+                        // The logical delete schedules its own deletion reminder.
+                        box Task.CompletedTask
                     | name -> failwith $"Unexpected reminder call {name}.")
 
             let branch =
@@ -2025,6 +2075,24 @@ type ManifestContributionAccountingServerTests() =
 
                         do! grain.OnActivateAsync CancellationToken.None
 
+                        if case = "save-expiry-after-a-lost-delete-reply" then
+                            // The branch delete's write commits, and its reply is lost.
+                            let loseReply = ref true
+
+                            storedReference.AfterCommit <-
+                                fun _ ->
+                                    if loseReply.Value then
+                                        loseReply.Value <- false
+                                        raise (TimeoutException "The delete's reply was lost.")
+
+                            let deleteMetadata = EventMetadata.New $"{correlationId}-delete" "unit-test"
+                            deleteMetadata.Properties[ "RepositoryLogicalDeleteDays" ] <- "30.00"
+
+                            let! deleted = (grain :> IReferenceActor).Handle (ReferenceCommand.DeleteLogical(true, "Branch is being deleted.")) deleteMetadata
+
+                            Assert.That(Result.isOk deleted, Is.False, "The delete's caller saw a failure.")
+                            Assert.That(storedReference.Document.IsSome, Is.True)
+
                         let! result =
                             (grain :> IReferenceActor)
                                 .ReceiveReminderAsync reminder
@@ -2033,7 +2101,8 @@ type ManifestContributionAccountingServerTests() =
                     })
 
             match case with
-            | "save-expiry-after-branch-delete" ->
+            | "save-expiry-after-branch-delete"
+            | "save-expiry-after-a-lost-delete-reply" ->
                 Assert.That(present.Contains rootEdge, Is.True, "The Reference keeps its root until its logical-delete period ends.")
                 Assert.That(storedReference.Document.IsSome, Is.True, "The Reference stays stored until its own deletion reminder.")
                 Assert.That(scheduled, Is.Empty, "Nothing is handed to reclaim early.")
