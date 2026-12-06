@@ -365,9 +365,11 @@ module BranchReferenceListHandlerChild =
         let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
 
-    /// Fixed pages: the TOP page holds what an ordinal ORDER BY on the stored text would return for TOP 2 (N, then W),
-    /// and the boundary page holds every row in W's second. Nothing here evaluates TOP, ORDER BY, or STARTSWITH.
-    let answer (queryDefinition: QueryDefinition) : obj array list =
+    /// Fixed pages: the TOP page holds what an ordinal ORDER BY on the stored text would return for TOP maxCount, and the
+    /// boundary page holds every row in W's second. At MaxCount 2 the TOP page is N, then W; at MaxCount 1 there is no N,
+    /// so the newest second is the boundary second itself and the TOP page is W alone. Nothing here evaluates TOP, ORDER BY,
+    /// or STARTSWITH.
+    let answer (maxCount: int) (queryDefinition: QueryDefinition) : obj array list =
         let row referenceId (timestamp: Instant) = box (storedRow referenceId timestamp)
 
         if queryDefinition.QueryText.Contains("STARTSWITH", StringComparison.Ordinal) then
@@ -378,6 +380,8 @@ module BranchReferenceListHandlerChild =
                     row whole boundarySecond
                 |]
             ]
+        elif maxCount = 1 then
+            [ [| row whole boundarySecond |] ]
         else
             [
                 [|
@@ -387,7 +391,7 @@ module BranchReferenceListHandlerChild =
             ]
 
     /// Calls one real handler through a DefaultHttpContext with a synthetic, ordinary caller and returns what it wrote.
-    let invokeAsync (route: string) =
+    let invokeAsync (route: string) (maxCount: int) =
         task {
             use activity = new Diagnostics.Activity("branch-reference-list-handler")
             activity.Start() |> ignore
@@ -404,7 +408,7 @@ module BranchReferenceListHandlerChild =
             parameters.OrganizationId <- $"{organizationId}"
             parameters.RepositoryId <- $"{repositoryId}"
             parameters.BranchId <- $"{branchId}"
-            parameters.MaxCount <- 2
+            parameters.MaxCount <- maxCount
             parameters.CorrelationId <- correlationId
 
             let context = DefaultHttpContext()
@@ -454,14 +458,14 @@ module BranchReferenceListHandlerChild =
             return context.Response.StatusCode, body
         }
 
-    /// Runs one route and prints its outcome as one base64 JSON line. Returns the process exit code.
-    let run (route: string) =
+    /// Runs one route at one MaxCount and prints its outcome as one base64 JSON line. Returns the process exit code.
+    let run (route: string) (maxCount: int) =
         try
             // Services reads the logger factory when it first loads, so this comes before anything touches it.
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
             ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
 
-            let container = RecordingReferenceContainer(answer)
+            let container = RecordingReferenceContainer(answer maxCount)
 
             let branchDto =
                 { Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
@@ -474,7 +478,10 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setCosmosContainer container
             Grace.Actors.Context.setOrleansClient factory
 
-            let status, body = (invokeAsync route).GetAwaiter().GetResult()
+            let status, body =
+                (invokeAsync route maxCount)
+                    .GetAwaiter()
+                    .GetResult()
 
             let queries =
                 container.Received
@@ -517,8 +524,8 @@ module BranchReferenceListHandlerChild =
 [<NonParallelizable>]
 type BranchReferenceListHandlerTests() =
 
-    /// Runs one route in a child process and returns the parsed outcome.
-    let runChild (route: string) =
+    /// Runs one route at one MaxCount in a child process and returns the parsed outcome.
+    let runChild (route: string) (maxCount: int) =
         let startInfo = Diagnostics.ProcessStartInfo("dotnet")
         startInfo.UseShellExecute <- false
         startInfo.CreateNoWindow <- true
@@ -533,6 +540,7 @@ type BranchReferenceListHandlerTests() =
 
         startInfo.ArgumentList.Add(BranchReferenceListHandlerChild.Command)
         startInfo.ArgumentList.Add(route)
+        startInfo.ArgumentList.Add($"{maxCount}")
 
         // Explicit local settings, as in PhysicalDeletionFailedWriteTests: Grace.Actors' context builds a Blob client from
         // them and never connects. UseDevelopmentStorage=true is Azurite's public value. Inherited credential settings are
@@ -580,9 +588,10 @@ type BranchReferenceListHandlerTests() =
         |> Seq.map (fun parameter -> parameter.GetProperty("Name").GetString(), parameter.GetProperty("Value").GetString())
         |> dict
 
-    /// Checks the forwarded queries and the response for one route; typeFilter is the reader's ReferenceType filter, if any.
-    let assertRoute (route: string) (typeFilter: string option) =
-        use outcome = runChild route
+    /// Checks the forwarded queries and the response for one route at one MaxCount; typeFilter is the reader's ReferenceType
+    /// filter, if any, and expectedIds are the References the route must return, oldest first.
+    let assertRoute (route: string) (typeFilter: string option) (maxCount: int) (expectedIds: Guid array) =
+        use outcome = runChild route maxCount
         let root = outcome.RootElement
 
         let queries =
@@ -617,7 +626,7 @@ type BranchReferenceListHandlerTests() =
 
         let sortedPairs (pairs: (string * string) seq) = pairs |> Seq.sortBy fst |> Seq.toArray
 
-        let expectedTopParameters = sortedPairs (("@maxCount", "2") :: scopeParameters)
+        let expectedTopParameters = sortedPairs (("@maxCount", $"{maxCount}") :: scopeParameters)
 
         let expectedBoundaryParameters =
             sortedPairs (
@@ -625,12 +634,7 @@ type BranchReferenceListHandlerTests() =
                 :: scopeParameters
             )
 
-        let expectedIds =
-            [|
-                BranchReferenceListHandlerChild.half
-                BranchReferenceListHandlerChild.newer
-            |]
-            |> Array.map string
+        let expectedIds = expectedIds |> Array.map string
 
         Assert.Multiple(
             Action (fun () ->
@@ -709,16 +713,54 @@ type BranchReferenceListHandlerTests() =
                     |> Seq.map (fun reference -> reference.GetProperty("ReferenceId").GetString())
                     |> Seq.toArray
 
-                // The newest two by recorded time are G (…05.5) and N (…06.3), oldest first. G is only in the boundary page;
-                // the TOP page alone would give W and N.
-                Assert.That(returnedIds, Is.EqualTo(expectedIds), $"{route} MaxCount 2"))
+                // G (…05.5) is only in the boundary page; the TOP page alone would give W instead of G.
+                Assert.That(returnedIds, Is.EqualTo(expectedIds), $"{route} MaxCount {maxCount}"))
         )
 
     /// The real getReferences handler sends a TOP query and a boundary-second query for the branch, and returns the newest
     /// two References by recorded time from the rows both reads return.
     [<Test>]
-    member _.GetReferencesHandlerSelectsTheNewestReferencesFromTheTopAndBoundaryReads() = assertRoute "/branch/getReferences" None
+    member _.GetReferencesHandlerSelectsTheNewestReferencesFromTheTopAndBoundaryReads() =
+        assertRoute
+            "/branch/getReferences"
+            None
+            2
+            [|
+                BranchReferenceListHandlerChild.half
+                BranchReferenceListHandlerChild.newer
+            |]
 
     /// The real getSaves handler does the same with its Save filter on both queries.
     [<Test>]
-    member _.GetSavesHandlerSelectsTheNewestSavesFromTheTopAndBoundaryReads() = assertRoute "/branch/getSaves" (Some "Save")
+    member _.GetSavesHandlerSelectsTheNewestSavesFromTheTopAndBoundaryReads() =
+        assertRoute
+            "/branch/getSaves"
+            (Some "Save")
+            2
+            [|
+                BranchReferenceListHandlerChild.half
+                BranchReferenceListHandlerChild.newer
+            |]
+
+    /// At MaxCount 1 with the cutoff inside the newest second, the real getReferences handler still reads that whole second
+    /// and returns its newest Reference, not the one whose stored text sorts first.
+    [<Test>]
+    member _.GetReferencesHandlerSelectsTheNewestReferenceWhenMaxCountOneCutsInsideOneSecond() =
+        assertRoute
+            "/branch/getReferences"
+            None
+            1
+            [|
+                BranchReferenceListHandlerChild.half
+            |]
+
+    /// The real getSaves handler does the same at MaxCount 1 with its Save filter on both queries.
+    [<Test>]
+    member _.GetSavesHandlerSelectsTheNewestSaveWhenMaxCountOneCutsInsideOneSecond() =
+        assertRoute
+            "/branch/getSaves"
+            (Some "Save")
+            1
+            [|
+                BranchReferenceListHandlerChild.half
+            |]

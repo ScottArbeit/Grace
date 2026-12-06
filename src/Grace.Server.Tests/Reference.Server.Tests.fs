@@ -236,10 +236,11 @@ type ReferenceServer() =
 
     /// Verifies bounded lists pick the newest References within one second, where stored timestamp text is out of order.
     ///
-    /// Real-clock creation rarely lands on these values, so this test seeds Reference grain documents with controlled
-    /// Metadata.Timestamp values straight into the hosted Cosmos container, serialized with Grace's JsonSerializerOptions
-    /// (the same seam the size-diagnosis tests use). It checks Cosmos's ordinal string ordering and STARTSWITH(…, false)
-    /// through the real /branch/getReferences and /branch/getSaves routes. It does not measure request units or latency.
+    /// Two References in one second, with chosen fractions, can't be produced reliably through the routes, so this test
+    /// seeds Reference grain documents with chosen Created event timestamps straight into the hosted Cosmos container,
+    /// serialized with Grace's JsonSerializerOptions (the same seam the size-diagnosis tests use). The seconds come from
+    /// the Branch's own data, not the clock. It checks Cosmos's ordinal string ordering and STARTSWITH(…, false) through
+    /// the real /branch/getReferences and /branch/getSaves routes. It does not measure request units or latency.
     [<Test>]
     member _.BoundedReferenceListsPickTheNewestReferencesWithinOneSecond() =
         task {
@@ -247,15 +248,28 @@ type ReferenceServer() =
             let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
             let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
 
-            // The branch's first Get (inside createBranchAsync) has already rebuilt its latest-Reference projection, and
-            // nothing below changes the branch, so the routes under test read only the seeded documents' query results.
+            // Creating a Branch from a based-on Reference also creates the Branch's Rebase Reference. The Branch's first Get
+            // (inside createBranchAsync) rebuilt its latest-Reference projection, so LatestReference is that Rebase Reference
+            // when there is one. Nothing below changes the Branch, so the routes read only it and the seeded documents.
+            let existing =
+                if branch.LatestReference.ReferenceId = ReferenceId.Empty then
+                    Array.empty
+                else
+                    [| branch.LatestReference |]
+
+            // Seeded seconds start ten seconds after the Branch's newest recorded time, read once, so every seed is newer
+            // than every Reference the Branch already has, whatever the clock says.
+            let anchor =
+                existing
+                |> Array.map (fun reference -> reference.CreatedAt)
+                |> Array.fold max branch.CreatedAt
+
+            let boundarySecond = Instant.FromUnixTimeSeconds(anchor.ToUnixTimeSeconds() + 10L)
+            let newestSecond = boundarySecond.Plus(Duration.FromSeconds(1L))
+            let at (nanoseconds: int64) = boundarySecond.PlusNanoseconds(nanoseconds)
+
             use cosmos = AspireTestHost.createCosmosClient HostState.Value
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
-
-            // Seeded seconds are an hour ahead, so they are newer than any Reference the branch already has.
-            let now = SystemClock.Instance.GetCurrentInstant()
-            let boundarySecond = Instant.FromUnixTimeSeconds(now.ToUnixTimeSeconds() + 3600L)
-            let at (nanoseconds: int64) = boundarySecond.PlusNanoseconds(nanoseconds)
             let partitionKey = $"{Guid.Parse repositoryId}"
 
             /// Writes one Reference grain document holding a Created event recorded at the given time.
@@ -296,10 +310,13 @@ type ReferenceServer() =
                     return referenceId
                 }
 
-            // Stored text, newest first by time: 06.3Z, 05.9Z, 05.1234561Z, 05.123456Z, 05.12Z, 05.1Z, 05Z, 04.5Z.
-            // Ordinal text order instead puts the whole second and the shorter fractions first: 06.3Z, 05Z, 05.9Z,
-            // 05.1Z, 05.12Z, 05.123456Z, 05.1234561Z, 04.5Z.
-            let! newerSecond = seed ReferenceType.Save (boundarySecond.Plus(Duration.FromMilliseconds(1300L)))
+            // Stored text, newest first by time, with B the boundary second and B+1 the newest second:
+            // B+1.3Z, B+1Z, B.9Z, B.1234561Z, B.123456Z, B.12Z, B.1Z, BZ, B-1.5Z.
+            // Ordinal text order instead puts each whole second and the shorter fractions first: B+1Z, B+1.3Z, BZ, B.9Z,
+            // B.1Z, B.12Z, B.123456Z, B.1234561Z, B-1.5Z. So every limit below cuts inside a second whose text is out of
+            // order: MaxCount 1 inside the newest second, and MaxCount 3 and 4 inside the boundary second.
+            let! newestLater = seed ReferenceType.Save (newestSecond.Plus(Duration.FromMilliseconds(300L)))
+            let! newestWhole = seed ReferenceType.Save newestSecond
             let! wholeSecond = seed ReferenceType.Save boundarySecond
             let! oneDigit = seed ReferenceType.Save (at 100_000_000L)
             let! twoDigits = seed ReferenceType.Save (at 120_000_000L)
@@ -308,68 +325,99 @@ type ReferenceServer() =
             let! checkpoint = seed ReferenceType.Checkpoint (at 900_000_000L)
             let! olderSecond = seed ReferenceType.Save (boundarySecond.Minus(Duration.FromMilliseconds(500L)))
 
-            let seeded =
-                [|
-                    newerSecond
-                    wholeSecond
-                    oneDigit
-                    twoDigits
-                    sixDigits
-                    sevenDigits
-                    checkpoint
-                    olderSecond
-                |]
+            // Every Reference on the Branch, oldest first by recorded time: the Branch's own Reference first, then the seeds.
+            let allOldestFirst =
+                Array.append
+                    (existing
+                     |> Array.map (fun reference -> reference.ReferenceId))
+                    [|
+                        olderSecond
+                        wholeSecond
+                        oneDigit
+                        twoDigits
+                        sixDigits
+                        sevenDigits
+                        checkpoint
+                        newestWhole
+                        newestLater
+                    |]
 
-            let! visible = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId seeded
-
-            // The bounded reads below prove ordering only if every seeded Reference is visible to the routes.
-            let missing =
-                seeded
-                |> Array.filter (fun referenceId -> not (Array.contains referenceId visible))
-
-            if missing.Length > 0 then
-                Assert.Fail($"""Seeded References not visible before the bounded reads: {String.Join(", ", missing)}""")
+            // The test's Cosmos client and the server's are separate sessions, and the emulator's default consistency is
+            // Session, so the server is not guaranteed to read these writes at once. Wait until it lists them all.
+            let! _ = ReferenceServerTestHelpers.waitForReferencesAsync repositoryId branch.BranchId allOldestFirst
 
             let list route maxCount = ReferenceServerTestHelpers.listReferenceIdsAsync route repositoryId branch.BranchId maxCount
 
+            let! all = list "/branch/getReferences" 100
             let! references1 = list "/branch/getReferences" 1
             let! references2 = list "/branch/getReferences" 2
             let! references3 = list "/branch/getReferences" 3
+            let! references4 = list "/branch/getReferences" 4
             let! saves1 = list "/branch/getSaves" 1
             let! saves2 = list "/branch/getSaves" 2
             let! saves3 = list "/branch/getSaves" 3
+            let! saves4 = list "/branch/getSaves" 4
 
             Assert.Multiple(
                 Action (fun () ->
+                    // The whole Branch, with the Branch's own Reference in its place, so no limit below can depend on timing.
+                    Assert.That(all, Is.EqualTo(allOldestFirst), "getReferences MaxCount 100")
+
                     // Each route returns the newest References by recorded time, oldest first.
-                    Assert.That(references1, Is.EqualTo([| newerSecond |]), "getReferences MaxCount 1")
-                    Assert.That(references2, Is.EqualTo([| checkpoint; newerSecond |]), "getReferences MaxCount 2")
+                    Assert.That(references1, Is.EqualTo([| newestLater |]), "getReferences MaxCount 1")
+                    Assert.That(references2, Is.EqualTo([| newestWhole; newestLater |]), "getReferences MaxCount 2")
 
                     Assert.That(
                         references3,
                         Is.EqualTo(
                             [|
-                                sevenDigits
                                 checkpoint
-                                newerSecond
+                                newestWhole
+                                newestLater
                             |]
                         ),
                         "getReferences MaxCount 3"
                     )
 
-                    Assert.That(saves1, Is.EqualTo([| newerSecond |]), "getSaves MaxCount 1")
-                    Assert.That(saves2, Is.EqualTo([| sevenDigits; newerSecond |]), "getSaves MaxCount 2")
+                    Assert.That(
+                        references4,
+                        Is.EqualTo(
+                            [|
+                                sevenDigits
+                                checkpoint
+                                newestWhole
+                                newestLater
+                            |]
+                        ),
+                        "getReferences MaxCount 4"
+                    )
+
+                    Assert.That(saves1, Is.EqualTo([| newestLater |]), "getSaves MaxCount 1")
+                    Assert.That(saves2, Is.EqualTo([| newestWhole; newestLater |]), "getSaves MaxCount 2")
 
                     Assert.That(
                         saves3,
                         Is.EqualTo(
                             [|
-                                sixDigits
                                 sevenDigits
-                                newerSecond
+                                newestWhole
+                                newestLater
                             |]
                         ),
                         "getSaves MaxCount 3"
+                    )
+
+                    Assert.That(
+                        saves4,
+                        Is.EqualTo(
+                            [|
+                                sixDigits
+                                sevenDigits
+                                newestWhole
+                                newestLater
+                            |]
+                        ),
+                        "getSaves MaxCount 4"
                     ))
             )
         }
