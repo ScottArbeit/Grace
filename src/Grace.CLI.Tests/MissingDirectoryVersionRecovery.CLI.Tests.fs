@@ -122,8 +122,10 @@ module MissingDirectoryVersionRecoveryTests =
         member val ReferenceRequests = List<DirectoryVersionId>()
         /// Every GetSavedDirectoryVersions request.
         member val SavedReads = List<DirectoryVersionId>()
-        /// When true, SaveDirectoryVersions always answers that a DirectoryVersion is missing.
-        member val AlwaysMissing = false with get, set
+
+        /// When set, SaveDirectoryVersions always answers that this DirectoryVersion is missing, as a server that keeps
+        /// losing it would.
+        member val AlwaysMissing: DirectoryVersionId option = None with get, set
 
         member this.IsPresent(id: DirectoryVersionId) =
             this.Store.ContainsKey id
@@ -142,10 +144,11 @@ module MissingDirectoryVersionRecoveryTests =
             let missing = List<DirectoryVersionId>()
             let errors = List<string>()
 
-            if this.AlwaysMissing then
-                missing.Add(Guid.Parse("00000000-0000-4000-8000-0000000000ff"))
+            match this.AlwaysMissing with
+            | Some alwaysMissingId ->
+                missing.Add alwaysMissingId
                 errors.Add("references missing child")
-            else
+            | None ->
                 for directoryVersion in
                     request
                     |> List.sortByDescending (fun dv -> depth dv.RelativePath) do
@@ -592,7 +595,7 @@ module MissingDirectoryVersionRecoveryTests =
         fixture.Server.Store.Remove fixture.GrandchildId
         |> ignore
 
-        fixture.Server.AlwaysMissing <- true
+        fixture.Server.AlwaysMissing <- Some fixture.GrandchildId
 
         match save fixture fixture.Differences with
         | Ok _ -> Assert.Fail("Expected the save to fail after its one retry.")

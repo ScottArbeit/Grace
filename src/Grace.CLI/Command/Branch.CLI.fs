@@ -1479,7 +1479,7 @@ module Branch =
                 match savedDirectoryVersionsResult with
                 | Ok returnValue -> returnValue, Array.empty<DirectoryVersionId>
                 | Error error ->
-                    match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
+                    match missingDirectoryVersionIds error with
                     | [||] -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
                     | missingDirectoryVersionIds -> Array.empty<DirectoryVersion>, missingDirectoryVersionIds
 

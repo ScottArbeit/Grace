@@ -325,7 +325,9 @@ module DirectoryVersion =
 
     /// Reads each child a new DirectoryVersion names, through `tryGetChild`, for save-boundary validation.
     ///
-    /// `tryGetChild` returns None when the child's actor holds no state.
+    /// `tryGetChild` returns None when the child's actor holds no state. An absent child and a condemned child (DeletedAt
+    /// set) are both missing: the answer lists every one in `MissingDirectoryVersionIds`, so the CLI can rebuild them all
+    /// before its single retry.
     let collectChildDirectoryVersionsForValidation
         (tryGetChild: DirectoryVersionId -> Task<DirectoryVersionDto option>)
         correlationId
@@ -333,16 +335,12 @@ module DirectoryVersion =
         =
         task {
             let childDirectoryVersions = ResizeArray<DirectoryVersion>()
-            let mutable error: GraceError option = None
-            let mutable childIndex = 0
+            let missingChildDirectoryIds = ResizeArray<DirectoryVersionId>()
 
-            while childIndex < directoryVersion.Directories.Count
-                  && error.IsNone do
-                let childDirectoryId = directoryVersion.Directories[childIndex]
-
+            for childDirectoryId in directoryVersion.Directories do
                 match! tryGetChild childDirectoryId with
-                | None ->
-                    error <- Some(directoryVersionHashError correlationId directoryVersion $"references missing child DirectoryVersionId '{childDirectoryId}'.")
+                | None -> missingChildDirectoryIds.Add childDirectoryId
+                | Some childDirectoryDto when MissingDirectoryVersions.isMissingOrCondemned childDirectoryDto -> missingChildDirectoryIds.Add childDirectoryId
                 | Some childDirectoryDto ->
                     let childDirectoryVersion = normalizeDirectoryVersionForSaveBoundary childDirectoryDto.DirectoryVersion
 
@@ -356,11 +354,20 @@ module DirectoryVersion =
 
                     childDirectoryVersions.Add childDirectoryVersion
 
-                childIndex <- childIndex + 1
+            if missingChildDirectoryIds.Count = 0 then
+                return Ok(childDirectoryVersions.ToArray())
+            else
+                let missingIdsText =
+                    String.Join(
+                        ", ",
+                        missingChildDirectoryIds
+                        |> Seq.map (fun id -> $"'{id}'")
+                    )
 
-            match error with
-            | Some error -> return Error error
-            | None -> return Ok(childDirectoryVersions.ToArray())
+                return
+                    directoryVersionHashError correlationId directoryVersion $"references missing child DirectoryVersionIds {missingIdsText}."
+                    |> MissingDirectoryVersions.addTo missingChildDirectoryIds
+                    |> Error
         }
 
     /// Returns child directory versions for validation data from the DirectoryVersion actor state or related storage.

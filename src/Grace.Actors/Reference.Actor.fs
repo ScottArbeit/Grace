@@ -349,6 +349,9 @@ module Reference =
             Ok()
 
     /// Validates the root DirectoryVersion state a new Reference names before the operation continues.
+    ///
+    /// An absent root and a condemned root (DeletedAt set) both get the typed missing answer naming the root, so a Reference
+    /// never pins a condemned root and a save can rebuild its tree with fresh ids.
     let validateReferenceRootDirectoryVersion
         correlationId
         repositoryId
@@ -357,7 +360,16 @@ module Reference =
         blake3Hash
         (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
         =
-        validateReferenceRootDirectoryVersionHashes correlationId repositoryId directoryId sha256Hash blake3Hash directoryVersionDto.DirectoryVersion
+        if Grace.Types.DirectoryVersion.MissingDirectoryVersions.isMissingOrCondemned directoryVersionDto then
+            let missingIds = if directoryId = DirectoryVersionId.Empty then [] else [ directoryId ]
+
+            (GraceError.Create "Reference root DirectoryVersion does not exist." correlationId)
+                .enhance(nameof RepositoryId, repositoryId)
+                .enhance (nameof DirectoryVersionId, directoryId)
+            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
+            |> Error
+        else
+            validateReferenceRootDirectoryVersionHashes correlationId repositoryId directoryId sha256Hash blake3Hash directoryVersionDto.DirectoryVersion
 
     /// Reports whether a Create command is an exact retry of the durable Reference under the same identity. The Library
     /// anchor is left out: a retry re-reads the Library catalog and may carry a later anchor, and the Reference keeps

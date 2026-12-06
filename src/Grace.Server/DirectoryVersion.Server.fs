@@ -133,7 +133,13 @@ module DirectoryVersion =
         (error: DirectoryVersionError option)
         (queriedDirectoryVersionIds: DirectoryVersionId seq)
         =
-        GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+        let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+
+        match error with
+        | Some DirectoryVersionError.DirectoryDoesNotExist ->
+            graceError
+            |> MissingDirectoryVersions.addTo queriedDirectoryVersionIds
+        | _ -> graceError
 
     /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
     /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions.
@@ -542,6 +548,9 @@ module DirectoryVersion =
             }
 
     /// Combines the per-entry create results of one SaveDirectoryVersions request into the route's answer.
+    ///
+    /// The answer lists every missing DirectoryVersion the entries reported, except ids in the request itself: an entry
+    /// that failed for its own reason is not missing on the server, and resending it would not help.
     let combineSaveDirectoryVersionsResults
         (correlationId: CorrelationId)
         (requestDirectoryVersionIds: DirectoryVersionId seq)
@@ -560,15 +569,23 @@ module DirectoryVersion =
         if not hasError then
             Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
         else
+            let requestIds = HashSet<DirectoryVersionId>(requestDirectoryVersionIds)
+            let missingIds = List<DirectoryVersionId>()
             let sb = stringBuilderPool.Get()
 
             try
                 for result in results do
                     match result with
                     | Ok _ -> ()
-                    | Error error -> sb.Append($"{error.Error}; ") |> ignore
+                    | Error error ->
+                        sb.Append($"{error.Error}; ") |> ignore
 
-                Error(GraceError.Create (sb.ToString()) correlationId)
+                        for missingId in MissingDirectoryVersions.get error do
+                            if not (requestIds.Contains missingId) then missingIds.Add missingId
+
+                GraceError.Create (sb.ToString()) correlationId
+                |> MissingDirectoryVersions.addTo missingIds
+                |> Error
             finally
                 stringBuilderPool.Return(sb)
 
