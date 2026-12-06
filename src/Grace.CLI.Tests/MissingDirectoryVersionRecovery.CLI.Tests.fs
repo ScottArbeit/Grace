@@ -1,0 +1,851 @@
+namespace Grace.CLI.Tests
+
+open FsUnit
+open Grace.CLI.Services
+open Grace.Shared
+open Grace.Types.Branch
+open Grace.Types.Common
+open Grace.Types.DirectoryVersion
+open Grace.Types.Reference
+open NUnit.Framework
+open System
+open System.Collections.Generic
+open System.Security.Cryptography
+open System.Text
+open System.Threading.Tasks
+
+/// Proves a save recovers from DirectoryVersions the server no longer has (#1161), through the real CLI capture path
+/// (`resolveCliCurrentStateTargetReference`) against a counting fake of Grace Server.
+///
+/// The fake applies the server's save rules: SaveDirectoryVersions creates entries deepest first, rejects an entry whose
+/// child is absent or condemned, and answers with the typed `MissingDirectoryVersionIds` list (leaving out ids in the same
+/// request); Reference create rejects an absent or condemned root the same way. Tests make DirectoryVersions missing by
+/// removing them from the fake's store, since nothing on `main` reclaims one yet.
+[<NonParallelizable>]
+module MissingDirectoryVersionRecoveryTests =
+    let private correlationId = "missing-directory-version-recovery-tests"
+
+    /// One file in the synthetic working copy, with its bytes.
+    type private TestFile = { Path: RelativePath; Bytes: byte array; Version: LocalFileVersion }
+
+    /// Builds a local file version whose hashes are computed from its bytes.
+    let private file (path: string) (text: string) =
+        let bytes = Encoding.UTF8.GetBytes(text)
+
+        let sha256 =
+            SHA256.HashData(bytes)
+            |> Convert.ToHexString
+            |> fun value -> Sha256Hash(value.ToLowerInvariant())
+
+        let blake3 = Blake3Hash(ContentAddress.computeBlake3Hex bytes)
+
+        {
+            Path = RelativePath path
+            Bytes = bytes
+            Version =
+                LocalFileVersion.CreateWithHashes
+                    (RelativePath path)
+                    sha256
+                    blake3
+                    false
+                    (int64 bytes.Length)
+                    (Grace.Shared.Utilities.getCurrentInstant ())
+                    true
+                    DateTime.UtcNow
+        }
+
+    /// Builds a local DirectoryVersion with placeholder hashes; `withRealHashes` computes them.
+    let private directory (id: DirectoryVersionId) (path: string) (children: DirectoryVersionId list) (files: TestFile list) =
+        LocalDirectoryVersion.CreateWithHashes
+            id
+            OwnerId.Empty
+            OrganizationId.Empty
+            RepositoryId.Empty
+            (RelativePath path)
+            (Sha256Hash "placeholder")
+            (Blake3Hash "placeholder")
+            (List<DirectoryVersionId>(children))
+            (List<LocalFileVersion>(
+                files
+                |> List.map (fun testFile -> testFile.Version)
+            ))
+            (files
+             |> List.sumBy (fun testFile -> int64 testFile.Bytes.Length))
+            DateTime.UtcNow
+
+    /// Computes real directory hashes for a complete local tree with the CLI's own hash code, and returns server copies.
+    let private withRealHashes (directories: LocalDirectoryVersion list) =
+        applyUploadedFileVersionsToDirectoryVersions Array.empty<FileVersion> directories
+        |> Seq.toList
+
+    /// Builds a GraceStatus over a set of local DirectoryVersions.
+    let private statusOf (root: LocalDirectoryVersion) (directories: LocalDirectoryVersion list) =
+        let index = GraceIndex()
+
+        for directoryVersion in directories do
+            index[directoryVersion.DirectoryVersionId] <- directoryVersion
+
+        { GraceStatus.Default with
+            Index = index
+            RootDirectoryId = root.DirectoryVersionId
+            RootDirectorySha256Hash = root.Sha256Hash
+            RootDirectoryBlake3Hash = root.Blake3Hash
+        }
+
+    /// Counts how many path segments a relative path has, so the fake creates the deepest DirectoryVersions first.
+    let private depth (path: RelativePath) =
+        let text = (string path).Trim().TrimEnd('/')
+
+        if text = "." || String.IsNullOrEmpty text then
+            0
+        else
+            text
+                .Split(
+                    '/',
+                    StringSplitOptions.RemoveEmptyEntries
+                )
+                .Length
+
+    /// A counting fake of the Grace Server routes a save uses.
+    type private FakeServer() =
+        /// DirectoryVersions the server holds.
+        member val Store = Dictionary<DirectoryVersionId, DirectoryVersion>()
+        /// DirectoryVersions the server holds but has condemned (DeletedAt set).
+        member val Condemned = HashSet<DirectoryVersionId>()
+        /// File content the server holds, by BLAKE3 hash.
+        member val Content = Dictionary<Blake3Hash, byte array>()
+        /// Every SaveDirectoryVersions request.
+        member val SaveRequests = List<DirectoryVersion list>()
+        /// Every UploadFileVersions request, with the files the server lacked and so received bytes for.
+        member val UploadRequests = List<LocalFileVersion list * LocalFileVersion list>()
+        /// Every Reference create request's root DirectoryVersionId.
+        member val ReferenceRequests = List<DirectoryVersionId>()
+        /// Every GetSavedDirectoryVersions request.
+        member val SavedReads = List<DirectoryVersionId>()
+        /// When true, SaveDirectoryVersions always answers that a DirectoryVersion is missing.
+        member val AlwaysMissing = false with get, set
+
+        member this.IsPresent(id: DirectoryVersionId) =
+            this.Store.ContainsKey id
+            && not (this.Condemned.Contains id)
+
+        /// Applies the server's SaveDirectoryVersions rules.
+        member this.SaveDirectoryVersions(directoryVersions: List<DirectoryVersion>) =
+            let request = directoryVersions |> Seq.toList
+            this.SaveRequests.Add request
+
+            let requestIds =
+                request
+                |> List.map (fun dv -> dv.DirectoryVersionId)
+                |> HashSet
+
+            let missing = List<DirectoryVersionId>()
+            let errors = List<string>()
+
+            if this.AlwaysMissing then
+                missing.Add(Guid.Parse("00000000-0000-4000-8000-0000000000ff"))
+                errors.Add("references missing child")
+            else
+                for directoryVersion in
+                    request
+                    |> List.sortByDescending (fun dv -> depth dv.RelativePath) do
+                    if not (this.Store.ContainsKey directoryVersion.DirectoryVersionId) then
+                        let missingChildren =
+                            directoryVersion.Directories
+                            |> Seq.filter (fun childId -> not (this.IsPresent childId))
+                            |> Seq.toList
+
+                        let missingContent =
+                            directoryVersion.Files
+                            |> Seq.filter (fun fileVersion -> not (this.Content.ContainsKey fileVersion.Blake3Hash))
+                            |> Seq.toList
+
+                        if not missingChildren.IsEmpty then
+                            errors.Add($"DirectoryVersion '{directoryVersion.RelativePath}' references missing child")
+
+                            for childId in missingChildren do
+                                if not (requestIds.Contains childId) then missing.Add childId
+                        elif not missingContent.IsEmpty then
+                            errors.Add($"DirectoryVersion '{directoryVersion.RelativePath}' has file content missing in storage")
+                        else
+                            this.Store[ directoryVersion.DirectoryVersionId ] <- directoryVersion
+
+            if errors.Count = 0 then
+                Task.FromResult(Ok())
+            else
+                let error =
+                    GraceError.Create (String.Join("; ", errors)) correlationId
+                    |> MissingDirectoryVersions.addTo missing
+
+                Task.FromResult(Error error)
+
+        /// Receives file content the server lacks, from the working copy's bytes.
+        member this.UploadFileVersions (localBytes: Dictionary<RelativePath, byte array>) (fileVersions: seq<LocalFileVersion>) =
+            let files = fileVersions |> Seq.toList
+
+            let transferred =
+                files
+                |> List.filter (fun fileVersion -> not (this.Content.ContainsKey fileVersion.Blake3Hash))
+
+            for fileVersion in transferred do
+                this.Content[ fileVersion.Blake3Hash ] <- localBytes[fileVersion.RelativePath]
+
+            this.UploadRequests.Add((files, transferred))
+
+            Task.FromResult(
+                Ok(
+                    files
+                    |> List.map (fun fileVersion -> fileVersion.ToFileVersion)
+                    |> List.toArray
+                )
+            )
+
+        /// Applies the Reference actor's root rule.
+        member this.CreateReference(root: LocalDirectoryVersion) =
+            this.ReferenceRequests.Add root.DirectoryVersionId
+
+            if this.IsPresent root.DirectoryVersionId then
+                Task.FromResult(Ok(Guid.NewGuid()))
+            else
+                let error =
+                    GraceError.Create "Reference root DirectoryVersion does not exist." correlationId
+                    |> MissingDirectoryVersions.addTo [ root.DirectoryVersionId ]
+
+                Task.FromResult(Error error)
+
+        /// Returns the previous root's recursive DirectoryVersions, or the typed missing answer when the root is gone.
+        member this.GetSavedDirectoryVersions(rootId: DirectoryVersionId) =
+            this.SavedReads.Add rootId
+
+            if not (this.Store.ContainsKey rootId) then
+                let error =
+                    GraceError.Create "The directory was not found." correlationId
+                    |> MissingDirectoryVersions.addTo [ rootId ]
+
+                Task.FromResult(Error error)
+            else
+                let found = List<DirectoryVersion>()
+
+                let rec visit id =
+                    match this.Store.TryGetValue id with
+                    | true, directoryVersion ->
+                        found.Add directoryVersion
+                        directoryVersion.Directories |> Seq.iter visit
+                    | _ -> ()
+
+                visit rootId
+                Task.FromResult(Ok(found.ToArray()))
+
+        /// Walks the stored graph from a root, returning every reachable DirectoryVersion and every id it could not reach.
+        member this.Traverse(rootId: DirectoryVersionId) =
+            let reached = List<DirectoryVersion>()
+            let unreachable = List<DirectoryVersionId>()
+
+            let rec visit id =
+                if this.IsPresent id then
+                    let directoryVersion = this.Store[id]
+                    reached.Add directoryVersion
+                    directoryVersion.Directories |> Seq.iter visit
+                else
+                    unreachable.Add id
+
+            visit rootId
+            reached |> Seq.toList, unreachable |> Seq.toList
+
+    /// Counts the local-only calls a save makes.
+    type private LocalCounters() =
+        member val EnsureCalls = List<RelativePath>()
+        member val FreshIds = List<DirectoryVersionId>()
+        member val AppliedStatuses = List<GraceStatus * LocalDirectoryVersion list>()
+
+    /// The synthetic working copy: root ".", child "a", unchanged grandchild "a/b", and sibling "c".
+    type private Fixture =
+        {
+            Server: FakeServer
+            Counters: LocalCounters
+            LocalBytes: Dictionary<RelativePath, byte array>
+            UnavailableLocally: HashSet<RelativePath>
+            PreviousStatus: GraceStatus
+            UpdatedStatus: GraceStatus
+            NewDirectoryVersions: List<LocalDirectoryVersion>
+            Differences: List<FileSystemDifference>
+            ChangedFiles: LocalFileVersion list
+            GrandchildId: DirectoryVersionId
+            ChildId: DirectoryVersionId
+            NewChildId: DirectoryVersionId
+            SiblingId: DirectoryVersionId
+            PreviousRootId: DirectoryVersionId
+            NewRootId: DirectoryVersionId
+            GrandchildFile: TestFile
+            SiblingFile: TestFile
+        }
+
+    /// Builds a working copy whose previous save (root -> a -> a/b, and c) is fully on the server, and whose next save
+    /// changes a file in "a", so "a" and the root get new DirectoryVersions while "a/b" and "c" stay unchanged.
+    let private fixture () =
+        let grandchildFile = file "a/b/grand.txt" "grandchild bytes that stay the same"
+        let siblingFile = file "c/sibling.txt" "sibling bytes"
+        let childFileBefore = file "a/child.txt" "child bytes before"
+        let childFileAfter = file "a/child.txt" "child bytes after the edit"
+        let rootFile = file "root.txt" "root bytes"
+
+        let grandchildId = Guid.NewGuid()
+        let childId = Guid.NewGuid()
+        let siblingId = Guid.NewGuid()
+        let previousRootId = Guid.NewGuid()
+        let newChildId = Guid.NewGuid()
+        let newRootId = Guid.NewGuid()
+
+        let grandchild = directory grandchildId "a/b" [] [ grandchildFile ]
+        let sibling = directory siblingId "c" [] [ siblingFile ]
+        let child = directory childId "a" [ grandchildId ] [ childFileBefore ]
+        let previousRoot = directory previousRootId "." [ childId; siblingId ] [ rootFile ]
+
+        let server = FakeServer()
+
+        for stored in
+            withRealHashes [ previousRoot
+                             child
+                             grandchild
+                             sibling ] do
+            server.Store[ stored.DirectoryVersionId ] <- stored
+
+        for testFile in
+            [
+                grandchildFile
+                siblingFile
+                childFileBefore
+                rootFile
+            ] do
+            server.Content[ testFile.Version.Blake3Hash ] <- testFile.Bytes
+
+        let previousStatus =
+            statusOf
+                previousRoot
+                [
+                    previousRoot
+                    child
+                    grandchild
+                    sibling
+                ]
+
+        // The next save: "a/child.txt" changed, so "a" and the root are new; "a/b" and "c" keep their ids.
+        let newChild = directory newChildId "a" [ grandchildId ] [ childFileAfter ]
+        let newRoot = directory newRootId "." [ newChildId; siblingId ] [ rootFile ]
+
+        withRealHashes [ newRoot
+                         newChild
+                         grandchild
+                         sibling ]
+        |> ignore
+
+        let updatedStatus =
+            statusOf
+                newRoot
+                [
+                    newRoot
+                    newChild
+                    grandchild
+                    sibling
+                ]
+
+        let localBytes = Dictionary<RelativePath, byte array>()
+
+        for testFile in
+            [
+                grandchildFile
+                siblingFile
+                childFileAfter
+                rootFile
+            ] do
+            localBytes[testFile.Path] <- testFile.Bytes
+
+        {
+            Server = server
+            Counters = LocalCounters()
+            LocalBytes = localBytes
+            UnavailableLocally = HashSet<RelativePath>()
+            PreviousStatus = previousStatus
+            UpdatedStatus = updatedStatus
+            NewDirectoryVersions = List<LocalDirectoryVersion>([ newChild; newRoot ])
+            Differences =
+                List<FileSystemDifference>(
+                    [
+                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File (RelativePath "a/child.txt")
+                    ]
+                )
+            ChangedFiles = [ childFileAfter.Version ]
+            GrandchildId = grandchildId
+            ChildId = childId
+            NewChildId = newChildId
+            SiblingId = siblingId
+            PreviousRootId = previousRootId
+            NewRootId = newRootId
+            GrandchildFile = grandchildFile
+            SiblingFile = siblingFile
+        }
+
+    /// Builds the capture operations over the fake server and the fixture's local bytes.
+    let private operationsFor (fixture: Fixture) (differences: List<FileSystemDifference>) =
+        let branchDto = { BranchDto.Default with SaveEnabled = true }
+
+        {
+            GetBranch = fun () -> Task.FromResult(Ok(GraceReturnValue.Create branchDto correlationId))
+            GetGraceWatchStatus = fun () -> Task.FromResult(None)
+            ReadGraceStatus = fun () -> Task.FromResult(fixture.PreviousStatus)
+            ScanForDifferences = fun _ -> Task.FromResult(differences)
+            CopyUpdatedFilesToObjectCache = fun _ -> Task.FromResult(Seq.empty<LocalFileVersion>)
+            BuildUpdatedGraceStatus =
+                fun previous _ ->
+                    if differences.Count = 0 then
+                        Task.FromResult(previous, List<LocalDirectoryVersion>())
+                    else
+                        Task.FromResult(fixture.UpdatedStatus, fixture.NewDirectoryVersions)
+            UploadFileVersions = fixture.Server.UploadFileVersions fixture.LocalBytes
+            GetSavedDirectoryVersions = fun previous -> fixture.Server.GetSavedDirectoryVersions previous.RootDirectoryId
+            UploadDirectoryVersions = fixture.Server.SaveDirectoryVersions
+            ApplyGraceStatusIncremental =
+                fun status directories _ ->
+                    fixture.Counters.AppliedStatuses.Add((status, directories |> Seq.toList))
+                    Task.FromResult(())
+            CreateSaveReference = fun root _ -> fixture.Server.CreateReference root
+            EnsureLocalFileContent =
+                fun fileVersion ->
+                    fixture.Counters.EnsureCalls.Add fileVersion.RelativePath
+                    Task.FromResult(not (fixture.UnavailableLocally.Contains fileVersion.RelativePath))
+            NewDirectoryVersionId =
+                fun () ->
+                    let id = Guid.NewGuid()
+                    fixture.Counters.FreshIds.Add id
+                    id
+        }
+
+    /// Runs one save through the real CLI capture path.
+    let private save (fixture: Fixture) (differences: List<FileSystemDifference>) =
+        (resolveCliCurrentStateTargetReference (operationsFor fixture differences) None "save" correlationId)
+            .GetAwaiter()
+            .GetResult()
+
+    /// Returns the stored DirectoryVersion at a path among those reachable from a root.
+    let private atPath (reached: DirectoryVersion list) (path: string) =
+        reached
+        |> List.find (fun directoryVersion -> string directoryVersion.RelativePath = path)
+
+    /// Proofs 1-5: a missing, unchanged grandchild is rebuilt with a fresh id; fresh ids run up its ancestor path through
+    /// the root; file bytes and hashes are unchanged; the sibling keeps its id; and the stored Reference reaches the whole
+    /// replacement graph.
+    [<Test>]
+    let ``a save recovers a missing unchanged grandchild with fresh ancestor ids and an intact sibling`` () =
+        let fixture = fixture ()
+        // The server lost the grandchild and its bytes.
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        fixture.Server.Content.Remove fixture.GrandchildFile.Version.Blake3Hash
+        |> ignore
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
+        | Ok captured ->
+            // One failed save, then exactly one retry.
+            fixture.Server.SaveRequests.Count
+            |> should equal 2
+
+            // The Reference names a fresh root, and the stored graph reaches every DirectoryVersion under it.
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 1
+
+            let referencedRoot = fixture.Server.ReferenceRequests[0]
+
+            captured.RootDirectoryId
+            |> should equal referencedRoot
+
+            let reached, unreachable = fixture.Server.Traverse referencedRoot
+            unreachable |> should be Empty
+
+            reached
+            |> List.map (fun directoryVersion -> string directoryVersion.RelativePath)
+            |> List.sort
+            |> should equal [ "."; "a"; "a/b"; "c" ]
+
+            let root = atPath reached "."
+            let child = atPath reached "a"
+            let grandchild = atPath reached "a/b"
+            let sibling = atPath reached "c"
+
+            // Fresh ids along the grandchild's whole ancestor path through the root; none revives an old id.
+            for (rebuilt, oldIds) in
+                [
+                    grandchild, [ fixture.GrandchildId ]
+                    child, [ fixture.ChildId; fixture.NewChildId ]
+                    root,
+                    [
+                        fixture.PreviousRootId
+                        fixture.NewRootId
+                    ]
+                ] do
+                oldIds
+                |> should not' (contain rebuilt.DirectoryVersionId)
+
+                fixture.Counters.FreshIds
+                |> should contain rebuilt.DirectoryVersionId
+
+            // The retry resends no id the server reported missing.
+            fixture.Server.SaveRequests[1]
+            |> List.map (fun dv -> dv.DirectoryVersionId)
+            |> should not' (contain fixture.GrandchildId)
+
+            // The unaffected sibling keeps its id, and the server got no new copy of it.
+            sibling.DirectoryVersionId
+            |> should equal fixture.SiblingId
+
+            fixture.Server.SaveRequests
+            |> Seq.collect id
+            |> Seq.map (fun dv -> string dv.RelativePath)
+            |> should not' (contain "c")
+
+            // Same file bytes and hashes; only the bytes the server lacked were uploaded.
+            let storedFile = grandchild.Files |> Seq.exactlyOne
+
+            storedFile.Sha256Hash
+            |> should equal fixture.GrandchildFile.Version.Sha256Hash
+
+            storedFile.Blake3Hash
+            |> should equal fixture.GrandchildFile.Version.Blake3Hash
+
+            fixture.Server.Content[storedFile.Blake3Hash]
+            |> should equal fixture.GrandchildFile.Bytes
+
+            let transferred =
+                fixture.Server.UploadRequests
+                |> Seq.collect snd
+                |> Seq.map (fun fileVersion -> string fileVersion.RelativePath)
+                |> Seq.toList
+
+            transferred
+            |> should equal [ "a/child.txt"; "a/b/grand.txt" ]
+
+            // Directory hashes are unchanged by the rebuild.
+            let localRoot = getRootDirectoryVersion fixture.UpdatedStatus
+
+            root.Sha256Hash
+            |> should equal localRoot.Sha256Hash
+
+            root.Blake3Hash
+            |> should equal localRoot.Blake3Hash
+
+            // Local status now names the replacement graph.
+            let appliedStatus, appliedDirectories = fixture.Counters.AppliedStatuses |> Seq.exactlyOne
+
+            appliedStatus.RootDirectoryId
+            |> should equal root.DirectoryVersionId
+
+            appliedStatus.Index.ContainsKey fixture.GrandchildId
+            |> should equal false
+
+            appliedStatus.Index.ContainsKey grandchild.DirectoryVersionId
+            |> should equal true
+
+            appliedStatus.Index.ContainsKey fixture.SiblingId
+            |> should equal true
+
+            appliedDirectories
+            |> List.map (fun dv -> dv.DirectoryVersionId)
+            |> should contain grandchild.DirectoryVersionId
+
+    /// Proof 6: when the working copy no longer has a file the rebuild needs, the save fails, names the path, uploads
+    /// nothing, and creates no Reference.
+    [<Test>]
+    let ``a save that cannot rebuild a missing DirectoryVersion names the unavailable paths and creates no Reference`` () =
+        let fixture = fixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        fixture.UnavailableLocally.Add(fixture.GrandchildFile.Path)
+        |> ignore
+
+        match save fixture fixture.Differences with
+        | Ok _ -> Assert.Fail("Expected the save to fail when local content is gone.")
+        | Error error ->
+            error.Error |> should contain "a/b/grand.txt"
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            fixture.Server.ReferenceRequests
+            |> should be Empty
+
+            fixture.Counters.AppliedStatuses
+            |> should be Empty
+
+            fixture.Counters.FreshIds |> should be Empty
+            // Only the save's own changed-file upload ran; recovery uploaded nothing.
+            fixture.Server.UploadRequests.Count
+            |> should equal 1
+
+    /// Proof 7: recovery retries exactly once; a second missing answer ends the save without a Reference.
+    [<Test>]
+    let ``a save retries exactly once and fails when the retry is also missing DirectoryVersions`` () =
+        let fixture = fixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        fixture.Server.AlwaysMissing <- true
+
+        match save fixture fixture.Differences with
+        | Ok _ -> Assert.Fail("Expected the save to fail after its one retry.")
+        | Error _ ->
+            fixture.Server.SaveRequests.Count
+            |> should equal 2
+
+            fixture.Server.ReferenceRequests
+            |> should be Empty
+
+            fixture.Counters.AppliedStatuses
+            |> should be Empty
+
+    /// Proof 8: a healthy save makes exactly the calls it made before recovery existed, and no recovery work.
+    [<Test>]
+    let ``a healthy save makes no extra server calls and no recovery work`` () =
+        let fixture = fixture ()
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected a healthy save to succeed, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.SavedReads.Count |> should equal 1
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            fixture.Server.UploadRequests.Count
+            |> should equal 1
+
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 1
+
+            fixture.Counters.EnsureCalls |> should be Empty
+            fixture.Counters.FreshIds |> should be Empty
+
+            captured.RootDirectoryId
+            |> should equal fixture.NewRootId
+
+            fixture.Server.SaveRequests[0]
+            |> List.map (fun dv -> dv.DirectoryVersionId)
+            |> List.sort
+            |> should
+                equal
+                (List.sort [ fixture.NewChildId
+                             fixture.NewRootId ])
+
+    /// A save whose previous root the server reclaimed (the expired-Save case) rebuilds the whole tree with fresh ids and
+    /// saves once, instead of failing on the read of its previous root.
+    [<Test>]
+    let ``a save whose previous root is gone rebuilds the whole tree and saves once`` () =
+        let fixture = fixture ()
+        // The previous Save was reclaimed top-down: root, "a", and "a/b" are gone; "c" is held elsewhere.
+        for id in
+            [
+                fixture.PreviousRootId
+                fixture.ChildId
+                fixture.GrandchildId
+            ] do
+            fixture.Server.Store.Remove id |> ignore
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+            reached.Length |> should equal 4
+
+            for directoryVersion in reached do
+                fixture.Counters.FreshIds
+                |> should contain directoryVersion.DirectoryVersionId
+
+    /// A save with no local changes whose root the server reclaimed rebuilds the tree, then retries the Reference once.
+    [<Test>]
+    let ``a save with no changes whose root is gone rebuilds the tree and retries the Reference once`` () =
+        let fixture = fixture ()
+
+        for id in
+            [
+                fixture.PreviousRootId
+                fixture.ChildId
+                fixture.GrandchildId
+            ] do
+            fixture.Server.Store.Remove id |> ignore
+
+        match save fixture (List<FileSystemDifference>()) with
+        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 2
+
+            fixture.Server.ReferenceRequests[0]
+            |> should equal fixture.PreviousRootId
+
+            fixture.Server.ReferenceRequests[1]
+            |> should equal captured.RootDirectoryId
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            let _, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+            let appliedStatus, _ = fixture.Counters.AppliedStatuses |> Seq.exactlyOne
+
+            appliedStatus.RootDirectoryId
+            |> should equal captured.RootDirectoryId
+
+/// Proves the typed missing-DirectoryVersion answer survives Grace.SDK's HTTP error handling.
+[<NonParallelizable>]
+module MissingDirectoryVersionSdkTests =
+    open Grace.SDK
+    open Grace.Shared.Parameters.DirectoryVersion
+    open Grace.Shared.Utilities
+    open System.IO
+    open System.Net
+    open System.Net.Http
+    open System.Net.Sockets
+    open System.Threading
+
+    let private correlationId = "missing-directory-version-sdk-tests"
+
+    /// Reads one HTTP request's headers and Content-Length body from a loopback client.
+    let private readRequest (stream: NetworkStream) =
+        task {
+            use buffer = new MemoryStream()
+            let scratch = Array.zeroCreate<byte> 8192
+            let mutable complete = false
+
+            while not complete do
+                let! read = stream.ReadAsync(scratch, 0, scratch.Length)
+
+                if read = 0 then
+                    complete <- true
+                else
+                    buffer.Write(scratch, 0, read)
+                    let text = Encoding.ASCII.GetString(buffer.ToArray())
+                    let headerEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal)
+
+                    if headerEnd >= 0 then
+                        let contentLength =
+                            text.Substring(0, headerEnd).Split("\r\n")
+                            |> Array.tryPick (fun line ->
+                                if line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) then
+                                    Some(int (line.Substring("Content-Length:".Length).Trim()))
+                                else
+                                    None)
+                            |> Option.defaultValue 0
+
+                        complete <-
+                            buffer.Length
+                            >= int64 (headerEnd + 4 + contentLength)
+        }
+
+    /// Answers every request with one status code and body, and runs the action with Grace.SDK pointed at it and no
+    /// bearer token.
+    let private withLoopbackResponse (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
+        use listener = new TcpListener(IPAddress.Loopback, 0)
+        use cancellation = new CancellationTokenSource()
+        listener.Start()
+
+        let rec serve () =
+            task {
+                if not cancellation.IsCancellationRequested then
+                    try
+                        let! client =
+                            listener
+                                .AcceptTcpClientAsync(cancellation.Token)
+                                .AsTask()
+
+                        use client = client
+                        use stream = client.GetStream()
+                        do! readRequest stream
+                        let bodyBytes = Encoding.UTF8.GetBytes(body)
+
+                        let headerBytes =
+                            Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 {statusCode} {reasonPhrase}\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n"
+                            )
+
+                        do! stream.WriteAsync(headerBytes, 0, headerBytes.Length)
+                        do! stream.WriteAsync(bodyBytes, 0, bodyBytes.Length)
+                        return! serve ()
+                    with
+                    | :? OperationCanceledException -> return ()
+                    | :? ObjectDisposedException -> return ()
+            }
+
+        let serverTask = Task.Run(Func<Task>(fun () -> serve ()))
+        let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+        let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+        Auth.setTokenProvider (fun () -> Task.FromResult(None))
+
+        try
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, $"http://127.0.0.1:{port}")
+            action ()
+        finally
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri)
+            Auth.clearTokenProvider ()
+            cancellation.Cancel()
+            listener.Stop()
+
+            serverTask.Wait(TimeSpan.FromSeconds(5.0))
+            |> ignore
+
+    /// The GraceError body Grace Server writes for a save that names missing DirectoryVersions.
+    let private missingAnswer (missingIds: DirectoryVersionId list) =
+        GraceError.Create "DirectoryVersion 'a' references missing child DirectoryVersionIds." correlationId
+        |> MissingDirectoryVersions.addTo missingIds
+        |> serialize
+
+    /// Sends one SaveDirectoryVersions request through Grace.SDK.
+    let private saveThroughSdk () =
+        let parameters = SaveDirectoryVersionsParameters(CorrelationId = correlationId)
+        parameters.DirectoryVersions <- List<Grace.Types.Common.DirectoryVersion>()
+
+        DirectoryVersion
+            .SaveDirectoryVersions(parameters)
+            .GetAwaiter()
+            .GetResult()
+
+    /// Proof 9: a 400 answer, which Grace.SDK keeps as raw body text, still yields the typed missing ids.
+    [<Test>]
+    let ``SDK reads missing DirectoryVersionIds from a 400 SaveDirectoryVersions answer`` () =
+        let missingA = Guid.NewGuid()
+        let missingB = Guid.NewGuid()
+
+        withLoopbackResponse 400 "Bad Request" (missingAnswer [ missingA; missingB ]) (fun () ->
+            match saveThroughSdk () with
+            | Ok _ -> Assert.Fail("Expected the save to fail.")
+            | Error error ->
+                DirectoryVersion.GetMissingDirectoryVersionIds error
+                |> should equal [| missingA; missingB |])
+
+    /// Proof 9: a non-400 failure, which Grace.SDK deserializes as a GraceError, keeps the typed missing ids.
+    [<Test>]
+    let ``SDK reads missing DirectoryVersionIds from a deserialized error answer`` () =
+        let missingId = Guid.NewGuid()
+
+        withLoopbackResponse 409 "Conflict" (missingAnswer [ missingId ]) (fun () ->
+            match saveThroughSdk () with
+            | Ok _ -> Assert.Fail("Expected the save to fail.")
+            | Error error ->
+                DirectoryVersion.GetMissingDirectoryVersionIds error
+                |> should equal [| missingId |])
+
+    /// An error that is not the typed answer yields no ids, so the CLI does not start recovery for it.
+    [<Test>]
+    let ``SDK reads no missing DirectoryVersionIds from an unrelated error`` () =
+        withLoopbackResponse 400 "Bad Request" (serialize (GraceError.Create "Something else failed." correlationId)) (fun () ->
+            match saveThroughSdk () with
+            | Ok _ -> Assert.Fail("Expected the save to fail.")
+            | Error error ->
+                DirectoryVersion.GetMissingDirectoryVersionIds error
+                |> should be Empty)

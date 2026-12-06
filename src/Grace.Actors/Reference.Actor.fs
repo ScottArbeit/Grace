@@ -348,6 +348,17 @@ module Reference =
         else
             Ok()
 
+    /// Validates the root DirectoryVersion state a new Reference names before the operation continues.
+    let validateReferenceRootDirectoryVersion
+        correlationId
+        repositoryId
+        directoryId
+        sha256Hash
+        blake3Hash
+        (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
+        =
+        validateReferenceRootDirectoryVersionHashes correlationId repositoryId directoryId sha256Hash blake3Hash directoryVersionDto.DirectoryVersion
+
     /// Reports whether a Create command is an exact retry of the durable Reference under the same identity. The Library
     /// anchor is left out: a retry re-reads the Library catalog and may carry a later anchor, and the Reference keeps
     /// the anchor from the write that created it.
@@ -938,13 +949,7 @@ module Reference =
                             let! directoryVersionDto = directoryVersionActorProxy.Get metadata.CorrelationId
 
                             return
-                                validateReferenceRootDirectoryVersionHashes
-                                    metadata.CorrelationId
-                                    repositoryId
-                                    directoryId
-                                    sha256Hash
-                                    blake3Hash
-                                    directoryVersionDto.DirectoryVersion
+                                validateReferenceRootDirectoryVersion metadata.CorrelationId repositoryId directoryId sha256Hash blake3Hash directoryVersionDto
                         }
 
                     task {

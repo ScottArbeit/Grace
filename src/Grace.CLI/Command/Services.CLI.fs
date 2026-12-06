@@ -2929,6 +2929,82 @@ module Services =
                 | Error error -> return Error error
         }
 
+    /// Adds the previous status's DirectoryVersions that the saved-tree read did not return, so recomputing a save's new
+    /// DirectoryVersions resolves every unchanged child from the CLI's own record. The server's recursive read leaves out
+    /// a child it no longer has; that child then reaches SaveDirectoryVersions, whose typed missing answer starts recovery.
+    let withPreviousStatusDirectoryVersions (previousGraceStatus: GraceStatus) (savedDirectoryVersions: DirectoryVersion array) =
+        let savedDirectoryVersionIds =
+            HashSet<DirectoryVersionId>(
+                savedDirectoryVersions
+                |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
+            )
+
+        let unreturnedDirectoryVersions =
+            previousGraceStatus.Index.Values
+            |> Seq.filter (fun localDirectoryVersion -> not (savedDirectoryVersionIds.Contains localDirectoryVersion.DirectoryVersionId))
+            |> Seq.map (fun localDirectoryVersion -> localDirectoryVersion.ToDirectoryVersion)
+
+        Seq.append savedDirectoryVersions unreturnedDirectoryVersions
+        |> Seq.toArray
+
+    /// The server calls and local steps a save uses to recover from DirectoryVersions the server no longer has.
+    /// Injected so tests can count every call a save makes.
+    type MissingDirectoryVersionRecoveryOperations =
+        {
+            /// Sends DirectoryVersions to SaveDirectoryVersions.
+            SaveDirectoryVersions: List<DirectoryVersion> -> Task<Result<unit, GraceError>>
+            /// Makes one file's bytes available in the local object cache, returning false when the working copy no
+            /// longer has bytes with the file's SHA-256 and BLAKE3 hashes.
+            EnsureLocalFileContent: LocalFileVersion -> Task<bool>
+            /// Uploads file contents the server lacks and returns the FileVersions to reference.
+            UploadFileVersions: seq<LocalFileVersion> -> Task<Result<FileVersion array, GraceError>>
+            /// Creates a fresh DirectoryVersionId for a rebuilt DirectoryVersion.
+            NewDirectoryVersionId: unit -> DirectoryVersionId
+        }
+
+    /// The local status and DirectoryVersions a save holds after its DirectoryVersion upload.
+    type DirectoryVersionUploadOutcome =
+        {
+            /// The status whose root the save's Reference names.
+            GraceStatus: GraceStatus
+            /// The DirectoryVersions to write into local status after the Reference is created.
+            NewDirectoryVersions: List<LocalDirectoryVersion>
+            /// True when this save already spent its one recovery.
+            Recovered: bool
+        }
+
+    /// Uploads a save's DirectoryVersions. When the server answers that DirectoryVersions are missing, rebuilds them
+    /// from the working copy with fresh ids and retries once.
+    ///
+    /// `knownMissingDirectoryVersionIds` is non-empty when an earlier read already learned the previous root is gone.
+    let uploadDirectoryVersionsWithRecovery
+        (operations: MissingDirectoryVersionRecoveryOperations)
+        (graceStatus: GraceStatus)
+        (newDirectoryVersions: List<LocalDirectoryVersion>)
+        (directoryVersionsToSave: List<DirectoryVersion>)
+        (knownMissingDirectoryVersionIds: DirectoryVersionId array)
+        : Task<Result<DirectoryVersionUploadOutcome, GraceError>>
+        =
+        task {
+            match! operations.SaveDirectoryVersions directoryVersionsToSave with
+            | Ok () -> return Ok { GraceStatus = graceStatus; NewDirectoryVersions = newDirectoryVersions; Recovered = false }
+            | Error error -> return Error error
+        }
+
+    /// Creates a save's Reference. When the server answers that the root DirectoryVersion is missing, and the save has
+    /// not already recovered, rebuilds the tree from the working copy with fresh ids and retries once.
+    let createReferenceWithRecovery
+        (operations: MissingDirectoryVersionRecoveryOperations)
+        (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
+        (outcome: DirectoryVersionUploadOutcome)
+        : Task<Result<'T * DirectoryVersionUploadOutcome, GraceError>>
+        =
+        task {
+            match! createReference (getRootDirectoryVersion outcome.GraceStatus) with
+            | Ok created -> return Ok(created, outcome)
+            | Error error -> return Error error
+        }
+
     /// Computes a stable path segment from repository identity text without leaking local paths into temp directory names.
     let private localRepositoryScopeSegment (value: string) =
         let normalizedValue = if String.IsNullOrWhiteSpace(value) then "empty" else value.Trim()
@@ -3746,6 +3822,17 @@ module Services =
             UploadDirectoryVersions: List<DirectoryVersion> -> Task<Result<unit, GraceError>>
             ApplyGraceStatusIncremental: GraceStatus -> IEnumerable<LocalDirectoryVersion> -> IEnumerable<FileSystemDifference> -> Task<unit>
             CreateSaveReference: LocalDirectoryVersion -> string -> Task<Result<ReferenceId, GraceError>>
+            EnsureLocalFileContent: LocalFileVersion -> Task<bool>
+            NewDirectoryVersionId: unit -> DirectoryVersionId
+        }
+
+    /// Projects the capture operations a save's missing-DirectoryVersion recovery uses.
+    let private captureRecoveryOperations (operations: CliCurrentStateCaptureOperations) =
+        {
+            SaveDirectoryVersions = operations.UploadDirectoryVersions
+            EnsureLocalFileContent = operations.EnsureLocalFileContent
+            UploadFileVersions = operations.UploadFileVersions
+            NewDirectoryVersionId = operations.NewDirectoryVersionId
         }
 
     /// Checks whether reference has root on branch is true for the parsed command input.
@@ -3934,6 +4021,36 @@ module Services =
                     | None ->
                         let! previousGraceStatus = operations.ReadGraceStatus()
                         let! differences = operations.ScanForDifferences previousGraceStatus
+                        let recoveryOperations = captureRecoveryOperations operations
+
+                        /// Creates the Save Reference, recovering once if the server no longer has its root, and then
+                        /// writes the local status the Reference names.
+                        let createSaveAndApplyStatus (outcome: DirectoryVersionUploadOutcome) =
+                            task {
+                                if not branchDto.SaveEnabled then
+                                    return Error(saveDisabledError correlationId)
+                                else
+                                    let createReference rootDirectoryVersion = operations.CreateSaveReference rootDirectoryVersion saveMessage
+
+                                    match! createReferenceWithRecovery recoveryOperations createReference outcome with
+                                    | Error error -> return Error error
+                                    | Ok (referenceId, finalOutcome) ->
+                                        if differences.Count > 0 || finalOutcome.Recovered then
+                                            do! operations.ApplyGraceStatusIncremental finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
+
+                                        let rootDirectoryVersion = getRootDirectoryVersion finalOutcome.GraceStatus
+
+                                        return
+                                            Ok(
+                                                createCaptureResult
+                                                    CreatedSave
+                                                    (Some saveMessage)
+                                                    rootDirectoryVersion.DirectoryVersionId
+                                                    rootDirectoryVersion.Sha256Hash
+                                                    rootDirectoryVersion.Blake3Hash
+                                                    referenceId
+                                            )
+                            }
 
                         if differences.Count = 0 then
                             match
@@ -3955,7 +4072,9 @@ module Services =
                                             referenceDto.ReferenceId
                                     )
                             | None ->
-                                return! createSaveForCurrentRoot operations branchDto saveMessage correlationId (getRootDirectoryVersion previousGraceStatus)
+                                return!
+                                    createSaveAndApplyStatus
+                                        { GraceStatus = previousGraceStatus; NewDirectoryVersions = List<LocalDirectoryVersion>(); Recovered = false }
                         elif not branchDto.SaveEnabled then
                             return Error(saveDisabledError correlationId)
                         else
@@ -3966,34 +4085,49 @@ module Services =
                             match! operations.UploadFileVersions fileVersionsToUpload with
                             | Error error -> return Error error
                             | Ok uploadedFileVersions ->
-                                match! operations.GetSavedDirectoryVersions previousGraceStatus with
+                                let! savedDirectoryVersionsResult = operations.GetSavedDirectoryVersions previousGraceStatus
+
+                                // A previous root the server no longer has is the typed missing answer, not a failure.
+                                let savedDirectoryVersionsResult =
+                                    match savedDirectoryVersionsResult with
+                                    | Ok savedDirectoryVersions -> Ok(savedDirectoryVersions, Array.empty<DirectoryVersionId>)
+                                    | Error error ->
+                                        match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
+                                        | [||] -> Error error
+                                        | missingDirectoryVersionIds -> Ok(Array.empty<DirectoryVersion>, missingDirectoryVersionIds)
+
+                                match savedDirectoryVersionsResult with
                                 | Error error -> return Error error
-                                | Ok savedDirectoryVersions ->
+                                | Ok (savedDirectoryVersions, knownMissingDirectoryVersionIds) ->
                                     let uploadedDirectoryVersions =
                                         applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
                                             uploadedFileVersions
-                                            savedDirectoryVersions
+                                            (withPreviousStatusDirectoryVersions previousGraceStatus savedDirectoryVersions)
                                             newDirectoryVersions
 
-                                    match! operations.UploadDirectoryVersions uploadedDirectoryVersions with
-                                    | Error error -> return Error error
-                                    | Ok () ->
-                                        let updatedGraceStatus, newDirectoryVersions =
-                                            syncGraceStatusWithUploadedDirectoryVersions updatedGraceStatus newDirectoryVersions uploadedDirectoryVersions
+                                    let updatedGraceStatus, newDirectoryVersions =
+                                        syncGraceStatusWithUploadedDirectoryVersions updatedGraceStatus newDirectoryVersions uploadedDirectoryVersions
 
-                                        let updatedGraceStatus =
-                                            { updatedGraceStatus with
-                                                LastSuccessfulFileUpload = getCurrentInstant ()
-                                                LastSuccessfulDirectoryVersionUpload = getCurrentInstant ()
+                                    match!
+                                        uploadDirectoryVersionsWithRecovery
+                                            recoveryOperations
+                                            updatedGraceStatus
+                                            newDirectoryVersions
+                                            uploadedDirectoryVersions
+                                            knownMissingDirectoryVersionIds
+                                        with
+                                    | Error error -> return Error error
+                                    | Ok outcome ->
+                                        let outcome =
+                                            { outcome with
+                                                GraceStatus =
+                                                    { outcome.GraceStatus with
+                                                        LastSuccessfulFileUpload = getCurrentInstant ()
+                                                        LastSuccessfulDirectoryVersionUpload = getCurrentInstant ()
+                                                    }
                                             }
 
-                                        let rootDirectoryVersion = getRootDirectoryVersion updatedGraceStatus
-
-                                        match! createSaveForCurrentRoot operations branchDto saveMessage correlationId rootDirectoryVersion with
-                                        | Error error -> return Error error
-                                        | Ok captured ->
-                                            do! operations.ApplyGraceStatusIncremental updatedGraceStatus newDirectoryVersions differences
-                                            return Ok captured
+                                        return! createSaveAndApplyStatus outcome
         }
 
     /// Parses command input into typed values.
@@ -4158,6 +4292,27 @@ module Services =
             return newFileVersions
         }
 
+    /// Makes one file's recorded bytes available in the local object cache for a DirectoryVersion rebuild. Uses the
+    /// cached object when present; otherwise copies the working-tree file in, and only accepts it when its SHA-256 and
+    /// BLAKE3 hashes match the recorded file, so a rebuild never changes file bytes or hashes.
+    let ensureLocalFileContentInObjectCache (fileVersion: LocalFileVersion) =
+        task {
+            if File.Exists(getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion) then
+                return true
+            else
+                let workingFilePath = Path.Combine(Current().RootDirectory, string fileVersion.RelativePath)
+
+                if not (File.Exists(workingFilePath)) then
+                    return false
+                else
+                    match! copyToObjectDirectory workingFilePath with
+                    | Some copiedFileVersion ->
+                        return
+                            copiedFileVersion.Sha256Hash = fileVersion.Sha256Hash
+                            && copiedFileVersion.Blake3Hash = fileVersion.Blake3Hash
+                    | None -> return false
+        }
+
     /// Copies new and updated files found in a list of FileSystemDifferences to the object directory.
     let copyUpdatedFilesToObjectCache (t: ProgressTask) (differences: List<FileSystemDifference>) = copyUpdatedFilesToObjectCacheCore (Some t) differences
 
@@ -4243,6 +4398,8 @@ module Services =
             UploadDirectoryVersions = uploadDirectoryVersionsForCapture
             ApplyGraceStatusIncremental = applyGraceStatusIncremental
             CreateSaveReference = createSaveReferenceForCapture
+            EnsureLocalFileContent = ensureLocalFileContentInObjectCache
+            NewDirectoryVersionId = fun () -> DirectoryVersionId.NewGuid()
         }
 
     let branchAnnotateImplicitSaveMessage = "Created during `grace branch annotate` operation."

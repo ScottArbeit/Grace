@@ -1008,6 +1008,8 @@ module CurrentStateCaptureCliTests =
             UploadDirectoryVersions = fun _ -> Task.FromResult(Ok())
             ApplyGraceStatusIncremental = fun _ _ _ -> Task.FromResult(())
             CreateSaveReference = fun _ _ -> Task.FromResult(Ok(Guid.NewGuid()))
+            EnsureLocalFileContent = fun _ -> Task.FromResult(true)
+            NewDirectoryVersionId = fun () -> Guid.NewGuid()
         }
 
     /// Verifies that explicit reference bypasses local state capture.

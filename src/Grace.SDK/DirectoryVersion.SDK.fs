@@ -55,6 +55,10 @@ type DirectoryVersion() =
             $"directory/{nameof (DirectoryVersion.SaveDirectoryVersions)}"
         )
 
+    /// Returns the DirectoryVersionIds a failed SaveDirectoryVersions, GetDirectoryVersionsRecursive, or Reference create
+    /// reported as missing, or an empty array when the error is not that typed answer.
+    static member public GetMissingDirectoryVersionIds(error: Grace.Types.Common.GraceError) : Guid array = MissingDirectoryVersions.get error
+
     /// Retrieves the recursive set of DirectoryVersions from a specific DirectoryVersion.
     static member public GetDirectoryVersionsRecursive(parameters: GetParameters) =
         postServer<GetParameters, IEnumerable<DirectoryVersionDto>> (

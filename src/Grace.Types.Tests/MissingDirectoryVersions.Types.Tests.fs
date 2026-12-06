@@ -1,0 +1,151 @@
+namespace Grace.Types.Tests
+
+open Grace.Shared.Utilities
+open Grace.Types.Common
+open Grace.Types.DirectoryVersion
+open NUnit.Framework
+open System
+open System.IO
+open System.Text.Json
+open YamlDotNet.RepresentationModel
+
+/// Proves the typed missing-DirectoryVersion answer round-trips through Grace's JSON, and that both OpenAPI exports
+/// describe it on every operation a save uses.
+[<Parallelizable(ParallelScope.All)>]
+type MissingDirectoryVersionsTests() =
+
+    let openApiPath fileName = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI", fileName))
+
+    let correlationId = "missing-directory-versions-types-tests"
+
+    /// The operations whose 400 answer can carry MissingDirectoryVersionIds.
+    let operationsCarryingMissingIds =
+        [
+            "/directory/saveDirectoryVersions"
+            "/directory/getDirectoryVersionsRecursive"
+            "/branch/save"
+            "/branch/checkpoint"
+            "/branch/commit"
+            "/branch/tag"
+            "/branch/createExternal"
+        ]
+
+    /// Serializes a typed missing answer exactly as Grace Server writes a GraceError.
+    let serializedMissingAnswer (missingIds: DirectoryVersionId list) =
+        GraceError.Create "DirectoryVersion 'a' references missing child DirectoryVersionIds." correlationId
+        |> MissingDirectoryVersions.addTo missingIds
+        |> serialize
+
+    /// Follows a node through mapping keys.
+    let descend (path: string list) (node: YamlNode) =
+        (Some node, path)
+        ||> List.fold (fun current key ->
+            current
+            |> Option.bind (OpenApiStructureWalker.tryChild key))
+
+    /// The typed answer deserializes back to the same ids, in order and without duplicates.
+    [<Test>]
+    member _.``missing DirectoryVersionIds survive a JSON round trip``() =
+        let first = Guid.NewGuid()
+        let second = Guid.NewGuid()
+
+        let roundTripped =
+            deserialize<GraceError> (
+                serializedMissingAnswer [ first
+                                          second
+                                          first
+                                          Guid.Empty ]
+            )
+
+        Assert.That(MissingDirectoryVersions.get roundTripped, Is.EqualTo([| first; second |]))
+
+    /// An error that is not the typed answer carries no ids and no property.
+    [<Test>]
+    member _.``an error without missing DirectoryVersions carries no property``() =
+        let error =
+            GraceError.Create "Something else failed." correlationId
+            |> MissingDirectoryVersions.addTo []
+
+        Assert.That(error.Properties.ContainsKey MissingDirectoryVersions.PropertyName, Is.False)
+        Assert.That(MissingDirectoryVersions.get (deserialize<GraceError> (serialize error)), Is.Empty)
+
+    /// Proof 9: the serialized typed answer follows the MissingDirectoryVersionsError schema in both exports.
+    [<TestCase("Grace.OpenAPI.yaml")>]
+    [<TestCase("Grace.OpenAPI.3.1.2.yaml")>]
+    member _.``serialized missing answer follows the MissingDirectoryVersionsError schema``(exportFileName: string) =
+        let root = OpenApiStructureWalker.loadDocument (openApiPath exportFileName)
+
+        use document =
+            JsonDocument.Parse(
+                serializedMissingAnswer [ Guid.NewGuid()
+                                          Guid.NewGuid() ]
+            )
+
+        let result = OpenApiStructureWalker.walk root "MissingDirectoryVersionsError" document.RootElement
+
+        Assert.That(result.Structural, Is.Empty, String.Join(Environment.NewLine, result.Structural))
+        Assert.That(result.Values, Is.Empty, String.Join(Environment.NewLine, result.Values))
+
+        let idItems =
+            root
+            |> descend [ "components"
+                         "schemas"
+                         "MissingDirectoryVersionsError"
+                         "properties"
+                         "Properties"
+                         "properties"
+                         MissingDirectoryVersions.PropertyName
+                         "items" ]
+
+        Assert.That(
+            idItems
+            |> Option.bind (descend [ "format" ])
+            |> Option.bind OpenApiStructureWalker.scalarText,
+            Is.EqualTo(Some "uuid")
+        )
+
+    /// Proof 9: every operation a save uses documents the typed answer on its 400 response.
+    [<TestCase("Grace.OpenAPI.yaml")>]
+    [<TestCase("Grace.OpenAPI.3.1.2.yaml")>]
+    member _.``save operations document the missing answer on their 400 response``(exportFileName: string) =
+        let root = OpenApiStructureWalker.loadDocument (openApiPath exportFileName)
+
+        let problems =
+            operationsCarryingMissingIds
+            |> List.choose (fun path ->
+                let response =
+                    root
+                    |> descend [ "paths"
+                                 path
+                                 "post"
+                                 "responses"
+                                 "400" ]
+
+                // A response $ref names a reusable entry in components.responses.
+                let response =
+                    match response
+                          |> Option.bind (OpenApiStructureWalker.tryChild "$ref")
+                          |> Option.bind OpenApiStructureWalker.scalarText
+                        with
+                    | Some reference when reference.StartsWith("#/components/responses/", StringComparison.Ordinal) ->
+                        root
+                        |> descend [ "components"
+                                     "responses"
+                                     reference.Substring("#/components/responses/".Length) ]
+                    | _ -> response
+
+                let schemaReference =
+                    response
+                    |> Option.bind (
+                        descend [ "content"
+                                  "application/json"
+                                  "schema"
+                                  "$ref" ]
+                    )
+                    |> Option.bind OpenApiStructureWalker.scalarText
+
+                match schemaReference with
+                | Some "#/components/schemas/MissingDirectoryVersionsError" -> None
+                | other -> Some $"{path}: 400 schema is {other}")
+
+        Assert.That(problems, Is.Empty, String.Join(Environment.NewLine, problems))

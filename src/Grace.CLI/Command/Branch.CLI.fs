@@ -1415,6 +1415,108 @@ module Branch =
         }
 
     /// Routes the create reference command from parsed options through validation, the SDK call, and result rendering.
+    /// Builds the operations a save uses to recover from DirectoryVersions the server no longer has, scoped to the
+    /// command's Grace ids.
+    let private saveRecoveryOperations (graceIds: GraceIds) correlationId : MissingDirectoryVersionRecoveryOperations =
+        {
+            SaveDirectoryVersions =
+                fun directoryVersions ->
+                    task {
+                        let saveParameters = SaveDirectoryVersionsParameters()
+                        saveParameters.OwnerId <- graceIds.OwnerIdString
+                        saveParameters.OwnerName <- graceIds.OwnerName
+                        saveParameters.OrganizationId <- graceIds.OrganizationIdString
+                        saveParameters.OrganizationName <- graceIds.OrganizationName
+                        saveParameters.RepositoryId <- graceIds.RepositoryIdString
+                        saveParameters.RepositoryName <- graceIds.RepositoryName
+                        saveParameters.CorrelationId <- correlationId
+                        saveParameters.DirectoryVersions <- directoryVersions
+
+                        match! DirectoryVersion.SaveDirectoryVersions saveParameters with
+                        | Ok _ -> return Ok()
+                        | Error error -> return Error error
+                    }
+            EnsureLocalFileContent = ensureLocalFileContentInObjectCache
+            UploadFileVersions =
+                fun fileVersions ->
+                    task {
+                        let parameters =
+                            Storage.GetUploadMetadataForFilesParameters(
+                                OwnerId = graceIds.OwnerIdString,
+                                OwnerName = graceIds.OwnerName,
+                                OrganizationId = graceIds.OrganizationIdString,
+                                OrganizationName = graceIds.OrganizationName,
+                                RepositoryId = graceIds.RepositoryIdString,
+                                RepositoryName = graceIds.RepositoryName,
+                                CorrelationId = correlationId,
+                                FileVersions =
+                                    (fileVersions
+                                     |> Seq.map (fun localFileVersion -> localFileVersion.ToFileVersion)
+                                     |> Seq.toArray)
+                            )
+
+                        match! uploadFilesToObjectStorage parameters with
+                        | Ok returnValue -> return Ok returnValue.ReturnValue
+                        | Error error -> return Error error
+                    }
+            NewDirectoryVersionId = fun () -> DirectoryVersionId.NewGuid()
+        }
+
+    /// Uploads a save's new DirectoryVersions. A previous root the server no longer has is read as the typed missing
+    /// answer, so the upload rebuilds the tree instead of failing.
+    let private uploadSaveDirectoryVersions
+        (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
+        (previousGraceStatus: GraceStatus)
+        (newGraceStatus: GraceStatus)
+        (newDirectoryVersions: List<LocalDirectoryVersion>)
+        (uploadedFileVersions: FileVersion array)
+        correlationId
+        =
+        task {
+            let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId correlationId
+
+            let savedDirectoryVersions, knownMissingDirectoryVersionIds =
+                match savedDirectoryVersionsResult with
+                | Ok returnValue -> returnValue, Array.empty<DirectoryVersionId>
+                | Error error ->
+                    match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
+                    | [||] -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
+                    | missingDirectoryVersionIds -> Array.empty<DirectoryVersion>, missingDirectoryVersionIds
+
+            let directoryVersionsToSave =
+                applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
+                    uploadedFileVersions
+                    (withPreviousStatusDirectoryVersions previousGraceStatus savedDirectoryVersions)
+                    newDirectoryVersions
+
+            match!
+                uploadDirectoryVersionsWithRecovery
+                    recoveryOperations
+                    (syncGraceStatusRootDirectoryHash newGraceStatus)
+                    newDirectoryVersions
+                    directoryVersionsToSave
+                    knownMissingDirectoryVersionIds
+                with
+            | Ok outcome -> return { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
+            | Error error -> return raise (InvalidOperationException($"Error uploading directory versions: {error.Error}"))
+        }
+
+    /// Creates a save's Reference, recovering once if the server no longer has its root, and then writes the local
+    /// status the Reference names.
+    let private createReferenceAndApplyStatus
+        (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
+        (createReference: LocalDirectoryVersion -> Task<GraceResult<'T>>)
+        (outcome: DirectoryVersionUploadOutcome)
+        (differences: List<FileSystemDifference>)
+        =
+        task {
+            match! createReferenceWithRecovery recoveryOperations createReference outcome with
+            | Ok (returnValue, finalOutcome) ->
+                do! applyGraceStatusIncremental finalOutcome.GraceStatus finalOutcome.NewDirectoryVersions differences
+                return Ok returnValue
+            | Error error -> return Error error
+        }
+
     let private createReferenceHandler (parseResult: ParseResult) (message: string) (command: CreateReferenceCommand) (commandType: string) =
         task {
             try
@@ -1466,7 +1568,9 @@ module Branch =
                                         //let mutable rootDirectoryId = DirectoryId.Empty
                                         //let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
                                         let rootDirectoryVersion = ref (DirectoryVersionId.Empty, Sha256Hash String.Empty, Blake3Hash String.Empty)
-                                        let mutable applyLocalStatusAfterReferenceSave = fun () -> Task.FromResult(())
+                                        let recoveryOperations = saveRecoveryOperations graceIds (getCorrelationId parseResult)
+                                        let mutable localUploadOutcome: DirectoryVersionUploadOutcome option = None
+                                        let mutable localDifferences = List<FileSystemDifference>()
 
                                         match! getGraceWatchStatus () with
                                         | Some graceWatchStatus ->
@@ -1488,6 +1592,7 @@ module Branch =
 
                                             t1.StartTask() // Scan for differences.
                                             let! differences = scanForDifferences previousGraceStatus
+                                            localDifferences <- differences
                                             //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
                                             let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
                                             //logToAnsiConsole Colors.Verbose $"newFileVersions: {serialize newFileVersions}"
@@ -1543,85 +1648,69 @@ module Branch =
 
                                             let mutable lastDirectoryVersionUpload = newGraceStatus.LastSuccessfulDirectoryVersionUpload
 
+                                            let mutable outcome =
+                                                { GraceStatus = newGraceStatus; NewDirectoryVersions = newDirectoryVersions; Recovered = false }
+
                                             if newDirectoryVersions.Count > 0 then
-                                                let saveParameters = SaveDirectoryVersionsParameters()
-                                                saveParameters.OwnerId <- graceIds.OwnerIdString
-                                                saveParameters.OwnerName <- graceIds.OwnerName
-                                                saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                saveParameters.OrganizationName <- graceIds.OrganizationName
-                                                saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                saveParameters.RepositoryName <- graceIds.RepositoryName
-                                                saveParameters.DirectoryVersionId <- $"{newGraceStatus.RootDirectoryId}"
-
-                                                let! savedDirectoryVersionsResult =
-                                                    getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId (getCorrelationId parseResult)
-
-                                                let savedDirectoryVersions =
-                                                    match savedDirectoryVersionsResult with
-                                                    | Ok returnValue -> returnValue
-                                                    | Error error ->
-                                                        raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
-
-                                                saveParameters.DirectoryVersions <-
-                                                    applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
-                                                        uploadedFileVersions
-                                                        savedDirectoryVersions
+                                                let! uploadOutcome =
+                                                    uploadSaveDirectoryVersions
+                                                        recoveryOperations
+                                                        previousGraceStatus
+                                                        newGraceStatus
                                                         newDirectoryVersions
+                                                        uploadedFileVersions
+                                                        (getCorrelationId parseResult)
 
-                                                saveParameters.CorrelationId <- getCorrelationId parseResult
-
-                                                match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                | Ok _ -> ()
-                                                | Error error -> raise (InvalidOperationException($"Error uploading directory versions: {error.Error}"))
-
-                                                newGraceStatus <- syncGraceStatusRootDirectoryHash newGraceStatus
-
-                                                rootDirectoryVersion.Value <-
-                                                    (newGraceStatus.RootDirectoryId,
-                                                     newGraceStatus.RootDirectorySha256Hash,
-                                                     newGraceStatus.Index[newGraceStatus.RootDirectoryId]
-                                                         .Blake3Hash)
-
+                                                outcome <- uploadOutcome
                                                 lastDirectoryVersionUpload <- getCurrentInstant ()
 
                                             t4.Value <- 100.0
 
-                                            newGraceStatus <-
-                                                { newGraceStatus with
-                                                    LastSuccessfulFileUpload = lastFileUploadInstant
-                                                    LastSuccessfulDirectoryVersionUpload = lastDirectoryVersionUpload
-                                                }
-
-                                            applyLocalStatusAfterReferenceSave <-
-                                                fun () -> applyGraceStatusIncremental newGraceStatus newDirectoryVersions differences
+                                            localUploadOutcome <-
+                                                Some
+                                                    { outcome with
+                                                        GraceStatus =
+                                                            { outcome.GraceStatus with
+                                                                LastSuccessfulFileUpload = lastFileUploadInstant
+                                                                LastSuccessfulDirectoryVersionUpload = lastDirectoryVersionUpload
+                                                            }
+                                                    }
 
                                         t5.StartTask() // Create new reference.
 
-                                        let (rootDirectoryId, rootDirectorySha256Hash, rootDirectoryBlake3Hash) = rootDirectoryVersion.Value
+                                        /// Creates the Reference for one root DirectoryVersion.
+                                        let createReference (rootDirectoryId, rootDirectorySha256Hash, rootDirectoryBlake3Hash) =
+                                            let sdkParameters =
+                                                Parameters.Branch.CreateReferenceParameters(
+                                                    BranchId = graceIds.BranchIdString,
+                                                    BranchName = graceIds.BranchName,
+                                                    OwnerId = graceIds.OwnerIdString,
+                                                    OwnerName = graceIds.OwnerName,
+                                                    OrganizationId = graceIds.OrganizationIdString,
+                                                    OrganizationName = graceIds.OrganizationName,
+                                                    RepositoryId = graceIds.RepositoryIdString,
+                                                    RepositoryName = graceIds.RepositoryName,
+                                                    ReferenceId = referenceId,
+                                                    DirectoryVersionId = rootDirectoryId,
+                                                    Sha256Hash = rootDirectorySha256Hash,
+                                                    Blake3Hash = rootDirectoryBlake3Hash,
+                                                    Message = referenceMessage,
+                                                    CorrelationId = graceIds.CorrelationId
+                                                )
 
-                                        let sdkParameters =
-                                            Parameters.Branch.CreateReferenceParameters(
-                                                BranchId = graceIds.BranchIdString,
-                                                BranchName = graceIds.BranchName,
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OwnerName = graceIds.OwnerName,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                OrganizationName = graceIds.OrganizationName,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                RepositoryName = graceIds.RepositoryName,
-                                                ReferenceId = referenceId,
-                                                DirectoryVersionId = rootDirectoryId,
-                                                Sha256Hash = rootDirectorySha256Hash,
-                                                Blake3Hash = rootDirectoryBlake3Hash,
-                                                Message = referenceMessage,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
+                                            command sdkParameters
 
-                                        let! result = command sdkParameters
+                                        let differencesForStatus = localDifferences
 
-                                        match result with
-                                        | Ok _ -> do! applyLocalStatusAfterReferenceSave ()
-                                        | Error _ -> ()
+                                        let! result =
+                                            match localUploadOutcome with
+                                            | None -> createReference rootDirectoryVersion.Value
+                                            | Some outcome ->
+                                                createReferenceAndApplyStatus
+                                                    recoveryOperations
+                                                    (fun root -> createReference (root.DirectoryVersionId, root.Sha256Hash, root.Blake3Hash))
+                                                    outcome
+                                                    differencesForStatus
 
                                         t5.Value <- 100.0
 
@@ -1657,56 +1746,42 @@ module Branch =
                             | Ok returnValue -> returnValue.ReturnValue
                             | Error error -> raise (InvalidOperationException($"Error uploading files to object storage: {error.Error}"))
 
-                        let saveParameters = SaveDirectoryVersionsParameters()
-                        saveParameters.OwnerId <- graceIds.OwnerIdString
-                        saveParameters.OwnerName <- graceIds.OwnerName
-                        saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                        saveParameters.OrganizationName <- graceIds.OrganizationName
-                        saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                        saveParameters.RepositoryName <- graceIds.RepositoryName
-                        saveParameters.CorrelationId <- getCorrelationId parseResult
+                        let recoveryOperations = saveRecoveryOperations graceIds (getCorrelationId parseResult)
 
-                        let! savedDirectoryVersionsResult =
-                            getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId (getCorrelationId parseResult)
-
-                        let savedDirectoryVersions =
-                            match savedDirectoryVersionsResult with
-                            | Ok returnValue -> returnValue
-                            | Error error -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
-
-                        saveParameters.DirectoryVersions <-
-                            applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
-                                uploadedFileVersions
-                                savedDirectoryVersions
+                        let! outcome =
+                            uploadSaveDirectoryVersions
+                                recoveryOperations
+                                previousGraceStatus
+                                newGraceIndex
                                 newDirectoryVersions
+                                uploadedFileVersions
+                                (getCorrelationId parseResult)
 
-                        match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                        | Ok _ -> ()
-                        | Error error -> raise (InvalidOperationException($"Error uploading directory versions: {error.Error}"))
+                        /// Creates the Reference for one root DirectoryVersion.
+                        let createReference (rootDirectoryVersion: LocalDirectoryVersion) =
+                            let sdkParameters =
+                                Parameters.Branch.CreateReferenceParameters(
+                                    BranchId = graceIds.BranchIdString,
+                                    BranchName = graceIds.BranchName,
+                                    OwnerId = graceIds.OwnerIdString,
+                                    OwnerName = graceIds.OwnerName,
+                                    OrganizationId = graceIds.OrganizationIdString,
+                                    OrganizationName = graceIds.OrganizationName,
+                                    RepositoryId = graceIds.RepositoryIdString,
+                                    RepositoryName = graceIds.RepositoryName,
+                                    ReferenceId = referenceId,
+                                    DirectoryVersionId = rootDirectoryVersion.DirectoryVersionId,
+                                    Sha256Hash = rootDirectoryVersion.Sha256Hash,
+                                    Blake3Hash = rootDirectoryVersion.Blake3Hash,
+                                    Message = referenceMessage,
+                                    CorrelationId = graceIds.CorrelationId
+                                )
 
-                        let newGraceIndex = syncGraceStatusRootDirectoryHash newGraceIndex
-                        let rootDirectoryVersion = getRootDirectoryVersion newGraceIndex
+                            command sdkParameters
 
-                        let sdkParameters =
-                            Parameters.Branch.CreateReferenceParameters(
-                                BranchId = graceIds.BranchIdString,
-                                BranchName = graceIds.BranchName,
-                                OwnerId = graceIds.OwnerIdString,
-                                OwnerName = graceIds.OwnerName,
-                                OrganizationId = graceIds.OrganizationIdString,
-                                OrganizationName = graceIds.OrganizationName,
-                                RepositoryId = graceIds.RepositoryIdString,
-                                RepositoryName = graceIds.RepositoryName,
-                                ReferenceId = referenceId,
-                                DirectoryVersionId = rootDirectoryVersion.DirectoryVersionId,
-                                Sha256Hash = rootDirectoryVersion.Sha256Hash,
-                                Blake3Hash = rootDirectoryVersion.Blake3Hash,
-                                Message = referenceMessage,
-                                CorrelationId = graceIds.CorrelationId
-                            )
-
-                        let! result = command sdkParameters
-                        return result
+                        match! createReferenceWithRecovery recoveryOperations createReference outcome with
+                        | Ok (returnValue, _) -> return Ok returnValue
+                        | Error error -> return Error error
                 | Error error, _ -> return Error error
                 | _, Error error -> return Error error
             with

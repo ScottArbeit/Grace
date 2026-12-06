@@ -126,13 +126,24 @@ module DirectoryVersion =
             (fun () error -> DirectoryVersionError.getErrorMessage error)
             command
 
-    /// Coordinates process query processing for Grace Server.
-    let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
+    /// Builds the GraceError for a failed DirectoryVersion query validation. When the query names one DirectoryVersion
+    /// and that DirectoryVersion does not exist, the error carries it as a typed missing DirectoryVersion.
+    let directoryVersionQueryValidationError
+        (correlationId: CorrelationId)
+        (error: DirectoryVersionError option)
+        (queriedDirectoryVersionIds: DirectoryVersionId seq)
+        =
+        GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+
+    /// Coordinates query processing for Grace Server, naming the DirectoryVersions the query asked for so a
+    /// DirectoryDoesNotExist answer can carry them as typed missing DirectoryVersions.
+    let private processQueryNamingDirectoryVersions<'T, 'U when 'T :> DirectoryVersionParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
         maxCount
         (query: QueryResult<IDirectoryVersionActor, 'U>)
+        (queriedDirectoryVersionIds: 'T -> DirectoryVersionId seq)
         =
         task {
             use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
@@ -161,7 +172,7 @@ module DirectoryVersion =
                 else
                     let! error = validationResults |> getFirstError
 
-                    let graceError = GraceError.Create (DirectoryVersionError.getErrorMessage error) correlationId
+                    let graceError = directoryVersionQueryValidationError correlationId error (queriedDirectoryVersionIds parameters)
 
                     graceError.Properties.Add("Path", context.Request.Path.Value)
                     return! context |> result400BadRequest graceError
@@ -171,6 +182,16 @@ module DirectoryVersion =
                     context
                     |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
+
+    /// Coordinates process query processing for Grace Server.
+    let processQuery<'T, 'U when 'T :> DirectoryVersionParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        maxCount
+        (query: QueryResult<IDirectoryVersionActor, 'U>)
+        =
+        processQueryNamingDirectoryVersions context parameters validations maxCount query (fun _ -> Seq.empty)
 
     /// Create a new directory version.
     let Create: HttpHandler =
@@ -281,8 +302,14 @@ module DirectoryVersion =
                         return directoryVersionDtos :> IEnumerable<DirectoryVersionDto>
                     }
 
+                /// Names the DirectoryVersion this query reads, so a save that reads a reclaimed root learns it is missing.
+                let queriedDirectoryVersionIds (parameters: GetParameters) =
+                    match Guid.TryParse(parameters.DirectoryVersionId) with
+                    | true, directoryVersionId -> Seq.singleton directoryVersionId
+                    | false, _ -> Seq.empty
+
                 let! parameters = context |> parse<GetParameters>
-                return! processQuery context parameters validations 1 query
+                return! processQueryNamingDirectoryVersions context parameters validations 1 query queriedDirectoryVersionIds
             }
 
     /// Get a list of directory versions by directory ids.
@@ -514,6 +541,37 @@ module DirectoryVersion =
                 return! processQuery context parameters validations 1 query
             }
 
+    /// Combines the per-entry create results of one SaveDirectoryVersions request into the route's answer.
+    let combineSaveDirectoryVersionsResults
+        (correlationId: CorrelationId)
+        (requestDirectoryVersionIds: DirectoryVersionId seq)
+        (results: GraceResult<string> seq)
+        : GraceResult<string>
+        =
+        let results = results |> Seq.toArray
+
+        let hasError =
+            results
+            |> Array.exists (fun result ->
+                match result with
+                | Ok _ -> false
+                | Error _ -> true)
+
+        if not hasError then
+            Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
+        else
+            let sb = stringBuilderPool.Get()
+
+            try
+                for result in results do
+                    match result with
+                    | Ok _ -> ()
+                    | Error error -> sb.Append($"{error.Error}; ") |> ignore
+
+                Error(GraceError.Create (sb.ToString()) correlationId)
+            finally
+                stringBuilderPool.Return(sb)
+
     /// Save a list of directory versions.
     let SaveDirectoryVersions: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -632,27 +690,12 @@ module DirectoryVersion =
 
                                     logToConsole $"{exceptionResponse}"
 
-                        let firstError =
-                            results
-                            |> Seq.tryFind (fun result ->
-                                match result with
-                                | Ok _ -> false
-                                | Error _ -> true)
-
-                        match firstError with
-                        | None -> return Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
-                        | Some error ->
-                            let sb = stringBuilderPool.Get()
-
-                            try
-                                for result in results do
-                                    match result with
-                                    | Ok _ -> ()
-                                    | Error error -> sb.Append($"{error.Error}; ") |> ignore
-
-                                return Error(GraceError.Create (sb.ToString()) correlationId)
-                            finally
-                                stringBuilderPool.Return(sb)
+                        return
+                            combineSaveDirectoryVersionsResults
+                                correlationId
+                                (parameters.DirectoryVersions
+                                 |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId))
+                                results
                     }
 
                 return! processCommandWithValidationOrigins context validations describeFailure command
