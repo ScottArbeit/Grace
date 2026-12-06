@@ -1661,6 +1661,11 @@ type private FailingLibraryStorage(inner: IGrainStorage) =
 
         member _.ClearStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) = inner.ClearStateAsync(grainType, grainId, state)
 
+/// A Branch grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedBranchActor =
+    inherit Grace.Actors.Interfaces.IBranchActor
+    inherit Orleans.IGrainBase
+
 /// #1114 proof of the Library anchor's read and restart behavior. The anchor names only committed Library state, comes
 /// back unchanged from durable state after either actor restarts, and adds no new way for Reference creation to fail.
 [<NonParallelizable>]
@@ -2455,5 +2460,159 @@ type ReferenceLibraryAnchorProofTests() =
                     )
 
                     Assert.That(unbox<string> unanchoredDocument.Document.Value, Does.Not.Contain("LibraryAnchor").IgnoreCase))
+            )
+        }
+
+    /// (iv) end to end: the Save handler itself, from its validations through the Branch command it sends, reads the
+    /// Library once. A Save request goes through the real Branch.Save handler with the real Library grain over durable
+    /// storage. Across the whole request, the Library receives exactly one call, GetAnchoredCatalog, and its storage
+    /// sees exactly one control-record read and no write. The Branch command the handler sends carries the anchor from
+    /// that one read. Activation reads are outside this claim: the logs are cleared after the Library grain activates.
+    /// The handler reaches grains through the process-wide grain factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SaveHandlerReadsTheLibraryOnceAndSendsThatAnchor() =
+        task {
+            let storage, memory = seededStorage ()
+            let! realLibrary = activate storage
+            let controlBefore = durableControl memory
+            let libraryCalls = List<string>()
+
+            /// The real Library grain, with each call it receives logged by name.
+            let library =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryLibraryActor> (fun methodInfo arguments ->
+                    libraryCalls.Add methodInfo.Name
+
+                    try
+                        methodInfo.Invoke(realLibrary, arguments)
+                    with
+                    | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException)
+
+            let root =
+                DirectoryVersion.CreateWithHashes
+                    directoryVersionId
+                    ownerId
+                    organizationId
+                    repositoryId
+                    RootDirectoryPath
+                    sha256Hash
+                    blake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<FileVersion>())
+                    0L
+
+            let directoryVersion =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
+                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let sentCommands = List<BranchCommand>()
+
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo arguments ->
+                    match methodInfo.Name with
+                    | "Exists" -> box (Task.FromResult true)
+                    | "Get" -> box (Task.FromResult { BranchDto.Default with RepositoryId = repositoryId; BranchId = branchId; SaveEnabled = true })
+                    | "Handle" ->
+                        sentCommands.Add(arguments[0] :?> BranchCommand)
+                        box (Task.FromResult(Ok(GraceReturnValue.Create "saved" "anchor-save-handler"): GraceResult<string>))
+                    | name -> failwith $"Unexpected Branch call {name}.")
+
+            let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)
+            let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
+            let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryLibraryActor> then
+                        box library
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns directoryGrainId directoryVersion)
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> branchTurns branchGrainId branch)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            use activity = (new Activity("anchor-save-handler")).Start()
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let parameters = CreateReferenceParameters()
+            parameters.BranchId <- string branchId
+            parameters.ReferenceId <- referenceId
+            parameters.DirectoryVersionId <- directoryVersionId
+            parameters.Message <- "anchored save"
+            parameters.CorrelationId <- "anchor-save-handler"
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-save-handler"
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            storage.Calls.Clear()
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let! _ = Grace.Server.Branch.Save (fun context -> Task.FromResult(Some context)) context
+                            ()
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+
+            let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 0L; CatalogVersion = catalog.Version }
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(200), Encoding.UTF8.GetString(response.ToArray()))
+                    Assert.That(String.Join(" | ", libraryCalls), Is.EqualTo("GetAnchoredCatalog"), "The Save handler makes exactly one Library call.")
+
+                    Assert.That(
+                        String.Join(" | ", storage.Calls),
+                        Is.EqualTo($"read {controlType}"),
+                        "Across the Save handler, the Library reads its control record once and writes nothing."
+                    )
+
+                    Assert.That(
+                        sentCommands.ToArray(),
+                        Is.EqualTo(
+                            [|
+                                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, ReferenceText "anchored save", Some anchor)
+                            |]
+                        ),
+                        "The Branch command carries the anchor from that one read."
+                    )
+
+                    Assert.That(durableControl memory, Is.EqualTo(controlBefore)))
             )
         }
