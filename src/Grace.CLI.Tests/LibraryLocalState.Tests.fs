@@ -2155,6 +2155,36 @@ module LibraryLocalStateTests =
                 Assert.That(copy, Is.EqualTo(Grace.Shared.Validation.Library.conflictName deepRelative name operationId 0)))
         )
 
+    /// #1126 review: a save kept beside a file whose ordinary conflict name drops a long extension, near the path limit,
+    /// gets that same whole-name form shortened to fit, so capture can send it.
+    [<Test>]
+    let ``a save kept beside a file whose conflict name drops its extension near the limit gets a copy that fits`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let deep, deepRelative = libraryFolderOfBytes folder 773
+        let name = "Console." + String.replicate 232 "a"
+        let target = Path.Combine(deep, name)
+        Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + name), Is.EqualTo(1014))
+        File.WriteAllText(target, "materialized")
+        let operationId = Guid.NewGuid()
+
+        withSaveBeforeDisplace "saved by an editor" (fun () ->
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
+
+        let copy =
+            namesIn deep
+            |> Array.except [| name |]
+            |> Array.exactlyOne
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(File.ReadAllText(Path.Combine(deep, copy)), Is.EqualTo("saved by an editor"))
+                Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + copy), Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes))
+                Assert.That(copy, Does.StartWith("Console.aaa")))
+        )
+
     /// #1126: capture treats a file whose path is over the 1,024-byte Library limit as it always has. Here neither has a
     /// synced folder to go in, so capture records nothing for it, keeps it, and doesn't stop. A conflict copy kept where
     /// its folder leaves no room is one of these; once its folder is synced, the server refuses it as too long and status

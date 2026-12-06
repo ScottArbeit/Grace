@@ -864,6 +864,109 @@ type LibraryActorTests() =
                 Assert.That(Library.normalizeRepositoryRelativePath (parent + "/" + copy), Is.EqualTo(Ok(parent + "/" + copy): Result<string, string>)))
         )
 
+    /// #1126 review: when the ordinary conflict name already dropped a long extension, because keeping it would cut
+    /// the stem to a device name, the path limit shortens that same whole-name stem. Here the original path fits at
+    /// 1,014 bytes, and the copy's path fits at 1,024 instead of passing the limit at 1,029.
+    [<Test>]
+    member _.ConflictCopyThatDroppedItsExtensionShortensItsWholeNameToFitThePath() =
+        let parent = folderOfBytes 773
+        let name = "Console." + String.replicate 232 "a"
+        let copy = Library.conflictName parent name operationId 0
+        let copyPath = parent + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1014))
+                Assert.That(Library.conflictName "Library" name operationId 0, Does.Not.EndWith(".aaa"))
+
+                Assert.That(
+                    copy,
+                    Is.EqualTo(
+                        "Console."
+                        + String.replicate 223 "a"
+                        + ".conflict-6aa16ee48"
+                    )
+                )
+
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
+        )
+
+    /// #1126 review: Windows ignores spaces before the extension when it matches device names, so "Con .txt" opens the
+    /// console just as "Con.txt" does. Grace rejects every such spelling of every reserved name.
+    [<TestCase("CON")>]
+    [<TestCase("Con")>]
+    [<TestCase("PRN")>]
+    [<TestCase("AUX")>]
+    [<TestCase("NUL")>]
+    [<TestCase("COM1")>]
+    [<TestCase("COM9")>]
+    [<TestCase("COM¹")>]
+    [<TestCase("LPT1")>]
+    [<TestCase("LPT9")>]
+    [<TestCase("LPT³")>]
+    member _.DeviceNamesWithSpacesBeforeTheExtensionAreRejected(device: string) =
+        Assert.Multiple(
+            Action (fun () ->
+                for spelling in
+                    [
+                        device + " .txt"
+                        device + "   .txt"
+                        device + " . .txt"
+                        device + " "
+                    ] do
+                    Assert.That(Library.normalizeName spelling |> Result.isError, Is.True, spelling)
+
+                for portable in
+                    [
+                        device + "a .txt"
+                        device + " a.txt"
+                        "a" + device + " .txt"
+                    ] do
+                    Assert.That(Library.normalizeName portable, Is.EqualTo(Ok portable: Result<string, string>), portable))
+        )
+
+    /// #1126 review: when the path limit cuts a stem to a device name followed by a space, as "Con a.txt" cut to "Con ",
+    /// the stem keeps losing characters until no spelling of a device name is left, for every reserved name.
+    [<TestCase("CON")>]
+    [<TestCase("Con")>]
+    [<TestCase("PRN")>]
+    [<TestCase("AUX")>]
+    [<TestCase("NUL")>]
+    [<TestCase("COM1")>]
+    [<TestCase("COM9")>]
+    [<TestCase("COM¹")>]
+    [<TestCase("LPT1")>]
+    [<TestCase("LPT9")>]
+    [<TestCase("LPT³")>]
+    member _.ConflictCopyNearThePathLimitNeverCutsTheStemToADeviceNameAndASpace(device: string) =
+        let name = device + " a.txt"
+        // Leaves room for exactly the device name and its space in the stem.
+        let parent = folderOfBytes (999 - Encoding.UTF8.GetByteCount device)
+        let copy = Library.conflictName parent name operationId 0
+        let copyPath = parent + "/" + copy
+
+        let expectedStem =
+            Globalization
+                .StringInfo(device)
+                .SubstringByTextElements(
+                    0,
+                    Globalization
+                        .StringInfo(
+                            device
+                        )
+                        .LengthInTextElements
+                    - 1
+                )
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(copy, Is.EqualTo(expectedStem + ".conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
+        )
+
     /// Directory moves reject a descendant path that exceeds the repository-relative UTF-8 limit.
     [<Test>]
     member _.MovedDescendantsMustStayWithinOwnedPortablePaths() =
@@ -2225,6 +2328,51 @@ type LibraryActorTests() =
 
             let! result = actor.Submit create "user:test" authorization "corr-conflict-no-room"
             Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
+        }
+
+    /// Submits a folder create at a name a file already holds, in a Library of the given path, and returns the receipt.
+    member private _.ConflictCopyIn (root: string) (name: string) operation =
+        task {
+            let parent = { Kind = "root"; LibraryPath = Some root; ItemId = None }
+            let catalog = { longRootCatalog with Libraries = [| root |] }
+            let file = liveItem (Guid.NewGuid()) ItemKind.File parent name (Guid.NewGuid())
+            let actor, _, provider = memoryActor (controlWith catalog 1L 1 1) (fun storage -> seedOccupant storage file)
+            use _provider = provider
+            let create = LibraryChangeCommand.CreateDirectory(operation, $"create-conflict-{operation:N}", parent, name)
+            let! result = actor.Submit create "user:test" authorization "corr-conflict-in"
+            return receiptOf result
+        }
+
+    /// #1126 review: the server places a conflict copy whose ordinary name dropped a long extension, by shortening that
+    /// whole-name stem, where it once refused the copy's 1,029-byte path.
+    [<Test>]
+    member this.ConflictCopyThatDroppedItsExtensionIsPlacedNearThePathLimit() =
+        task {
+            let root = folderOfBytes 773
+            let name = "Console." + String.replicate 232 "a"
+            let operation = Guid.NewGuid()
+            let! receipt = this.ConflictCopyIn root name operation
+            Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    let placed = receipt.Change.Value.Item.Namespace.Value.Name
+                    Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName root name operation 0))
+                    Assert.That(Encoding.UTF8.GetByteCount(root + "/" + placed), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
+            )
+        }
+
+    /// #1126 review: the server never places a conflict copy whose stem the path limit cut to a device name and a space,
+    /// which Windows would open as the device.
+    [<Test>]
+    member this.ConflictCopyNearThePathLimitIsNeverPlacedAtADeviceNameAndASpace() =
+        task {
+            let root = folderOfBytes 996
+            let operation = Guid.NewGuid()
+            let! receipt = this.ConflictCopyIn root "Con a.txt" operation
+            let suffix = ($".conflict-{operation:N}")[0..18]
+            Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo("Co" + suffix + ".txt"))
         }
 
     /// A create that meets a name whose conflict copy would cut the stem to a device name still keeps both. Before
