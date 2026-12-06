@@ -1643,19 +1643,16 @@ type ReferenceEventReplayTests() =
 type private FailingLibraryStorage(inner: IGrainStorage) =
     member val FailWritesOf: string option = None with get, set
 
-    /// Storage reads since the count was last reset.
-    member val Reads = 0 with get, set
-
-    /// Storage writes, including failed ones, since the count was last reset.
-    member val Writes = 0 with get, set
+    /// Every storage read and write since the log was last cleared, as "read <record type>" or "write <record type>".
+    member val Calls = List<string>()
 
     interface IGrainStorage with
         member this.ReadStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) =
-            this.Reads <- this.Reads + 1
+            this.Calls.Add $"read {grainType}"
             inner.ReadStateAsync(grainType, grainId, state)
 
         member this.WriteStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) =
-            this.Writes <- this.Writes + 1
+            this.Calls.Add $"write {grainType}"
 
             if this.FailWritesOf = Some grainType then
                 Task.FromException(InvalidOperationException($"Simulated {grainType} write failure."))
@@ -2246,9 +2243,11 @@ type ReferenceLibraryAnchorProofTests() =
         }
 
     /// (iv) The anchored read is the catalog read a save already made, not an extra one. Through the server's Library
-    /// read, it replaces the one GetCatalog call with one GetAnchoredCatalog call and makes no other Library call; on the
-    /// real Library actor, it reads and writes Library storage exactly as GetCatalog does, which is never a write. The
-    /// server's Library read goes through the process-wide grain factory, so this runs in the grain test process.
+    /// read, it replaces the one GetCatalog call with one GetAnchoredCatalog call and makes no other Library call. On an
+    /// active Library grain with no pending decision, it costs exactly one control-record read and no write, the same
+    /// as GetCatalog. Activation reads are outside this claim: the log is cleared after activation. So is the repair a
+    /// saved pending decision triggers, which (a) proves. The server's Library read goes through the process-wide grain
+    /// factory, so this runs in the grain test process.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AnchoredReadReplacesTheOneCatalogReadWithNoOtherLibraryCallOrWrite() =
         task {
@@ -2299,26 +2298,162 @@ type ReferenceLibraryAnchorProofTests() =
             let! actor = activate storage
             let controlBefore = durableControl memory
 
-            storage.Reads <- 0
-            storage.Writes <- 0
+            storage.Calls.Clear()
             let! _ = actor.GetCatalog "count-catalog-io"
-            let catalogIo = storage.Reads, storage.Writes
+            let catalogIo = List.ofSeq storage.Calls
 
-            storage.Reads <- 0
-            storage.Writes <- 0
+            storage.Calls.Clear()
             let! anchored = actor.GetAnchoredCatalog "count-anchored-io"
-            let anchoredIo = storage.Reads, storage.Writes
+            let anchoredIo = List.ofSeq storage.Calls
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(mainCalls, Is.EqualTo([ "GetCatalog" ]))
-                    Assert.That(anchoredCalls, Is.EqualTo([ "GetAnchoredCatalog" ]))
+                    Assert.That(List.toArray mainCalls, Is.EqualTo([| "GetCatalog" |]))
+                    Assert.That(List.toArray anchoredCalls, Is.EqualTo([| "GetAnchoredCatalog" |]))
                     Assert.That(anchoredPath, Is.EqualTo(mainPath))
                     Assert.That(anchoredPath, Is.EqualTo(Some "Library/notes.txt"))
                     Assert.That(anchoredAnchor, Is.EqualTo(anchoredCatalog.Anchor))
-                    Assert.That(anchoredIo, Is.EqualTo(catalogIo), "Reads and writes match GetCatalog's.")
-                    Assert.That(snd anchoredIo, Is.EqualTo(0), "The anchored read writes nothing.")
+                    Assert.That(List.toArray anchoredIo, Is.EqualTo([| $"read {controlType}" |]), "Exactly one control-record read and no write.")
+                    Assert.That(List.toArray catalogIo, Is.EqualTo([| $"read {controlType}" |]), "GetCatalog costs the same.")
                     Assert.That(durableControl memory, Is.EqualTo(controlBefore))
                     Assert.That(anchored.Anchor, Is.EqualTo({ CommittedCursor = 0L; CatalogVersion = catalog.Version }: Grace.Types.Library.LibraryAnchor)))
+            )
+        }
+
+    /// (c) through the real caller, the Reference actor's handler. A Save's Create command stores a Created event that
+    /// carries the command's anchor, in the grain document grain storage writes. Its reply is then treated as lost: a
+    /// fresh activation over that stored document receives the retry, which read a later anchor, and stores nothing,
+    /// so the Reference keeps its first anchor. A Create from a path that never read the catalog stores no anchor field.
+    /// Reference creation resolves its root through the process-wide grain factory, so this runs in the grain test
+    /// process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReferenceActorStoresTheCreateAnchorAndARestartedRetryKeepsIt() =
+        task {
+            let first: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 3L; CatalogVersion = catalog.Version }
+            let later: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 5L; CatalogVersion = Guid.Parse("4b586293-d6e7-4f03-8415-8091a2b3c4d5") }
+
+            let root =
+                DirectoryVersion.CreateWithHashes
+                    directoryVersionId
+                    ownerId
+                    organizationId
+                    repositoryId
+                    RootDirectoryPath
+                    sha256Hash
+                    blake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<FileVersion>())
+                    0L
+
+            let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
+
+            let directoryVersion =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns directoryGrainId directoryVersion)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let exactRelationships =
+                ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                    failwith $"Unexpected exact relationship call {methodInfo.Name}.")
+
+            let referenceDocument () =
+                StoredGrainDocument<List<ReferenceEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<ReferenceEvent>> (unbox<string> document)),
+                    (fun () -> List<ReferenceEvent>())
+                )
+
+            /// Starts one activation of the real Reference grain over a stored document, as Orleans does after a restart.
+            let activateReference (document: StoredGrainDocument<List<ReferenceEvent>>) =
+                let grain = Grace.Actors.Reference.ReferenceActor(document.Activate(), exactRelationships)
+
+                ActorTestHarness.attachGrain
+                    grain
+                    (GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceId)))
+                    factory
+                    ignore
+
+                (grain.OnActivateAsync CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                grain :> Grace.Actors.Interfaces.IReferenceActor
+
+            let create libraryAnchor =
+                ReferenceCommand.Create(
+                    referenceId,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    branchId,
+                    directoryVersionId,
+                    sha256Hash,
+                    blake3Hash,
+                    ReferenceType.Save,
+                    ReferenceText "anchored save",
+                    [],
+                    libraryAnchor
+                )
+
+            /// The stored document's events, read back as Cosmos grain storage loads them.
+            let storedAnchors (document: StoredGrainDocument<List<ReferenceEvent>>) =
+                ActorTestHarness.fromCosmosGrainDocument<List<ReferenceEvent>> (unbox<string> document.Document.Value)
+                |> Seq.map (fun referenceEvent ->
+                    match referenceEvent.Event with
+                    | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+                    | other -> box other)
+                |> Seq.toList
+
+            let anchoredDocument = referenceDocument ()
+            let unanchoredDocument = referenceDocument ()
+            let observed = ref None
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let! created = (activateReference anchoredDocument).Handle (create (Some first)) (EventMetadata.New "anchor-create" "user:test")
+                        let afterCreate = storedAnchors anchoredDocument
+
+                        let! retried = (activateReference anchoredDocument).Handle (create (Some later)) (EventMetadata.New "anchor-create-retry" "user:test")
+
+                        let afterRetry = storedAnchors anchoredDocument
+                        let! unanchored = (activateReference unanchoredDocument).Handle (create None) (EventMetadata.New "anchor-create-unanchored" "user:test")
+                        observed.Value <- Some(created, afterCreate, retried, afterRetry, unanchored)
+                    }
+                    :> Task)
+
+            let created, afterCreate, retried, afterRetry, unanchored = observed.Value.Value
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(created |> Result.isOk, Is.True, $"{created}")
+                    Assert.That(List.toArray afterCreate, Is.EqualTo([| box (anchoredWith first) |]), "The stored Created event carries the command's anchor.")
+                    Assert.That(retried |> Result.isOk, Is.True, $"{retried}")
+                    Assert.That(List.toArray afterRetry, Is.EqualTo([| box (anchoredWith first) |]), "The retry stored nothing; the first anchor stays.")
+                    Assert.That(anchoredDocument.Writes, Is.EqualTo(1))
+                    Assert.That(unanchored |> Result.isOk, Is.True, $"{unanchored}")
+
+                    Assert.That(
+                        storedAnchors unanchoredDocument,
+                        Is.EqualTo(
+                            [
+                                box
+                                    System.Text.Json.Serialization.Skippable<Grace.Types.Library.LibraryAnchor>
+                                        .Skip
+                            ]
+                        )
+                    )
+
+                    Assert.That(unbox<string> unanchoredDocument.Document.Value, Does.Not.Contain("LibraryAnchor").IgnoreCase))
             )
         }

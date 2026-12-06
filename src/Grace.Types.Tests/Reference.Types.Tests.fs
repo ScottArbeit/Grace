@@ -526,35 +526,6 @@ type ReferencePreChangeJsonTests() =
         | Grace.Types.Events.GraceEvent.ReferenceEvent referenceEvent -> Assert.Multiple(System.Action(fun () -> assertPreChangeCreated referenceEvent))
         | other -> Assert.Fail($"Expected a Reference event, got {other}.")
 
-    /// (ii) A Created event that read the Library catalog keeps its anchor through the JSON round trip that grain
-    /// storage and the Service Bus take, and replay still builds the same Reference as before.
-    [<Test>]
-    member _.AnchoredCreatedEventKeepsItsAnchorThroughStorage() =
-        let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 42L; CatalogVersion = Guid.Parse("88888888-8888-4888-8888-888888888888") }
-        let stored = deserialize<List<ReferenceEvent>> (serialize (List<ReferenceEvent>([ anchoredCreated anchor ])))
-
-        let message = deserialize<Grace.Types.Events.GraceEvent> (serialize (Grace.Types.Events.GraceEvent.ReferenceEvent(anchoredCreated anchor)))
-
-        let anchorOf referenceEvent =
-            match referenceEvent.Event with
-            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
-            | other -> failwith $"Expected a Created event, got {other}."
-
-        let replayed =
-            stored
-            |> Seq.fold (fun referenceDto referenceEvent -> ReferenceDto.UpdateDto referenceEvent referenceDto) ReferenceDto.Default
-
-        Assert.Multiple(
-            System.Action (fun () ->
-                Assert.That(anchorOf stored[0], Is.EqualTo(anchoredWith anchor))
-
-                match message with
-                | Grace.Types.Events.GraceEvent.ReferenceEvent referenceEvent -> Assert.That(anchorOf referenceEvent, Is.EqualTo(anchoredWith anchor))
-                | other -> Assert.Fail($"Expected a Reference event, got {other}.")
-
-                assertPreChangeReference replayed)
-        )
-
     /// (iii) The public Reference shape is unchanged: a ReferenceDto, the `/branch/getReference` return value, and the
     /// ReferenceDto a Branch event embeds all have exactly the fields bf365043 wrote, even for a Reference whose Created
     /// event carries an anchor.
