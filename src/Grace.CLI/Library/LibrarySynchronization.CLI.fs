@@ -428,11 +428,10 @@ module internal LibrarySynchronization =
                 pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
         }
 
-    /// Rereads the server catalog while the shared root lease protects local decision state.
-    let private checkCatalog configuration correlationId (expected: RepositoryState) =
+    /// Rereads the server catalog through getCatalog while the shared root lease protects local decision state.
+    let private checkCatalogWith (getCatalog: unit -> System.Threading.Tasks.Task<LibraryCatalogDto>) configuration (expected: RepositoryState) =
         task {
-            let! result = Libraries.GetCatalog(scoped configuration correlationId (GetLibraryCatalogParameters()))
-            let catalog = value result
+            let! catalog = getCatalog ()
 
             if catalog <> expected.Catalog then
                 if catalogOnlyAdds expected.Catalog catalog then
@@ -450,6 +449,10 @@ module internal LibrarySynchronization =
             if state configuration <> expected then
                 invalidOp "Library catalog or applied predecessor changed; synchronization has stopped before local effects."
         }
+
+    /// Rereads the server catalog while the shared root lease protects local decision state.
+    let private checkCatalog configuration correlationId (expected: RepositoryState) =
+        checkCatalogWith (fun () -> catalog configuration correlationId) configuration expected
 
     /// Requires every existing directory from the working root down to a Library folder to be an ordinary directory,
     /// so creating or using that folder can't follow a junction or land beside a file.
@@ -698,13 +701,14 @@ module internal LibrarySynchronization =
             afterIntent ()
             operation
 
-    /// Reports whether a terminal rejected rename left this copy blocked: the copy is blocked, and its latest failure is
-    /// a sync failure naming a rename operation that retired with a rejection. Only then does a rename attempt run the
-    /// normal sync before its first-run checks. It reads the failure record and operations only for a blocked copy, so
-    /// a healthy attempt reads nothing more.
-    let internal rejectedRenameLeftBlocked (current: RepositoryState) (health: unit -> SyncHealth) (operations: unit -> PendingOperation array) =
+    /// Reports whether a terminal rejected rename left this copy blocked: the copy is blocked, and the failure its last
+    /// failed sync run recorded names a rename operation that retired with a rejection. Only a failed sync run sets the
+    /// copy blocked, so a later failure of another source, such as Watch's catalog read, doesn't change the answer. Only
+    /// then does a rename attempt run the normal sync before its first-run checks. It reads the failure record and
+    /// operations only for a blocked copy, so a healthy attempt reads nothing more.
+    let internal rejectedRenameLeftBlocked (current: RepositoryState) (syncFailure: unit -> SyncFailure option) (operations: unit -> PendingOperation array) =
         current.State = "blocked"
-        && match (health ()).LastFailure with
+        && match syncFailure () with
            | Some { Source = SyncFailureSource.Sync; OperationId = Some operationId } ->
                operations ()
                |> Array.exists (fun operation ->
@@ -1998,9 +2002,15 @@ module internal LibrarySynchronization =
 
             setState configuration.GraceStatusFile (state configuration) "blocked"
 
-    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
-    /// whether the run stopped because it used up its page budget.
-    let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
+    /// Takes the shared root lease and runs work only if proceed still holds for the copy's state under that lease, so a
+    /// decision made under an earlier lease can't act on a copy that changed since. Returns None, having changed nothing
+    /// and made no network call, when proceed no longer holds.
+    let internal underLeaseWhen
+        proceed
+        (work: RepositoryState -> System.Threading.Tasks.Task<'T>)
+        (configuration: GraceConfiguration)
+        (cancellationToken: CancellationToken)
+        =
         task {
             if not (OperatingSystem.IsWindows()) then
                 invalidOp "Library synchronization requires Windows 11."
@@ -2014,6 +2024,17 @@ module internal LibrarySynchronization =
             let original = state configuration
             requireActive original
 
+            if proceed original then
+                let! result = work original
+                return Some result
+            else
+                return None
+        }
+
+    /// Runs finite pending submissions and ordered pulls while the caller holds the shared root lease. Returns the status
+    /// and whether the run stopped because it used up its page budget.
+    let private runCountedHeld (configuration: GraceConfiguration) correlationId cancellationToken (original: RepositoryState) =
+        task {
             if original.Baseline.IsNone then
                 setState configuration.GraceStatusFile original "catchingUp"
 
@@ -2126,6 +2147,18 @@ module internal LibrarySynchronization =
                 return raise ex
         }
 
+    /// Runs the normal sync under the shared root lease only if proceed still holds under that lease.
+    let private runCountedWhen proceed (configuration: GraceConfiguration) correlationId cancellationToken =
+        underLeaseWhen proceed (runCountedHeld configuration correlationId cancellationToken) configuration cancellationToken
+
+    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
+    /// whether the run stopped because it used up its page budget.
+    let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
+        task {
+            let! result = runCountedWhen (fun _ -> true) configuration correlationId cancellationToken
+            return result.Value
+        }
+
     /// Runs finite pending submissions and ordered pulls under the existing shared root lease.
     let run configuration correlationId cancellationToken =
         task {
@@ -2191,11 +2224,25 @@ module internal LibrarySynchronization =
     /// operation row. Acceptance applies through ordered pull; a definitive rejected unprepared rename retires and
     /// returns before pulling. When that rejection left the copy blocked, the next attempt runs the normal sync before
     /// selecting. Preserve saved-content rejection, exact prepared Watch classification and the four human/JSON outcomes
-    /// (RenameOutcome).
-    let rename (configuration: GraceConfiguration) correlationId sourcePath newName cancellationToken =
+    /// (RenameOutcome). getCatalog reads the server catalog. sync runs the normal sync only if its proceed check still
+    /// holds under the sync's own root lease, returning whether it used up its page budget, or None when it didn't run.
+    let internal renameWith
+        (getCatalog: unit -> System.Threading.Tasks.Task<LibraryCatalogDto>)
+        (sync: (RepositoryState -> bool) -> System.Threading.Tasks.Task<bool option>)
+        (configuration: GraceConfiguration)
+        sourcePath
+        newName
+        cancellationToken
+        =
         task {
             if not (OperatingSystem.IsWindows()) then
                 invalidOp "Library rename requires Windows 11."
+
+            let leftBlockedByRejection current =
+                rejectedRenameLeftBlocked
+                    current
+                    (fun () -> readSyncFailure configuration.GraceStatusFile configuration.RepositoryId)
+                    (fun () -> readOperations configuration.GraceStatusFile configuration.RepositoryId)
 
             // Selects under the root lease. When syncFirst allows it and a terminal rejected rename left this copy
             // blocked, it selects nothing, so the caller can run the normal sync outside the lease.
@@ -2210,16 +2257,12 @@ module internal LibrarySynchronization =
                     let current = state configuration
                     requireActive current
 
-                    if syncFirst
-                       && rejectedRenameLeftBlocked
-                           current
-                           (fun () -> readHealth configuration.GraceStatusFile configuration.RepositoryId)
-                           (fun () -> readOperations configuration.GraceStatusFile configuration.RepositoryId) then
+                    if syncFirst && leftBlockedByRejection current then
                         return None
                     else
                         // Pick up any added Library first, so a rename right after an addition isn't refused.
-                        do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
-                        do! checkCatalog configuration correlationId (state configuration)
+                        do! adoptCatalogWith ignore getCatalog configuration
+                        do! checkCatalogWith getCatalog configuration (state configuration)
                         return Some(selectRenameWith ignore configuration sourcePath newName)
                 }
 
@@ -2231,8 +2274,10 @@ module internal LibrarySynchronization =
                     | Some selected -> return selected
                     | None ->
                         // The normal sync clears the block and catches up, then the rename is selected with first-run
-                        // checks, so a source that moved or went away is refused before anything is submitted.
-                        let! _ = runCounted configuration correlationId cancellationToken
+                        // checks, so a source that moved or went away is refused before anything is submitted. The sync
+                        // checks again under its own lease; if something else changed the copy since, it doesn't run
+                        // and selection proceeds as it would without this retry.
+                        let! _ = sync leftBlockedByRejection
                         let! retried = select false
                         return retried.Value
                 }
@@ -2243,8 +2288,8 @@ module internal LibrarySynchronization =
                 let! reason, outOfPages =
                     task {
                         try
-                            let! _, outOfPages = runCounted configuration correlationId cancellationToken
-                            return None, outOfPages
+                            let! ran = sync (fun _ -> true)
+                            return None, ran.Value
                         with
                         | ex -> return Some ex.Message, false
                     }
@@ -2267,3 +2312,17 @@ module internal LibrarySynchronization =
 
                 return renameResult persisted reason
         }
+
+    /// `grace library rename <path> <new-name>` through the server catalog and the normal sync. See renameWith.
+    let rename (configuration: GraceConfiguration) correlationId sourcePath newName cancellationToken =
+        renameWith
+            (fun () -> catalog configuration correlationId)
+            (fun proceed ->
+                task {
+                    let! ran = runCountedWhen proceed configuration correlationId cancellationToken
+                    return ran |> Option.map snd
+                })
+            configuration
+            sourcePath
+            newName
+            cancellationToken

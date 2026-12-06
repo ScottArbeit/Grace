@@ -1286,7 +1286,7 @@ module LibrarySynchronizationWindowsServerTests =
             if scenario = "lost" || scenario = "lost-rejection" then
                 proxy.DropNextAcceptedSubmitResponse()
 
-            // The source moved or went away on the server, so a rerun after syncing finds nothing to rename.
+            // The source moved or went away on the server, so the rerun's sync brings that in and it finds nothing to rename.
             let moved =
                 scenario = "competing-rename"
                 || scenario = "deleted"
@@ -1471,11 +1471,6 @@ module LibrarySynchronizationWindowsServerTests =
 
             let submissionsBeforeRerun = proxy.SubmitRequestCount
 
-            if moved then
-                // This copy learns that the source moved or went away before the person runs the rename again.
-                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
-                ()
-
             let! resumed = runGraceAsync copyA proxy.BaseAddress command
 
             if scenario = "occupied" then
@@ -1495,11 +1490,14 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(resumed.StandardOutput, Does.Contain(retry.OperationId.ToString()))
                 Assert.That(resumed.StandardOutput, Does.Not.Contain(selected.OperationId.ToString()))
             elif moved then
-                // The rerun checks again like a first run, and reports why it can't rename instead of the old rejection.
+                // The rejection left this copy blocked, so the rerun syncs first, bringing in the move or deletion. It then
+                // checks again like a first run, reports why it can't rename instead of the old rejection, and submits nothing.
                 let output = resumed.StandardOutput + resumed.StandardError
                 Assert.That(resumed.ExitCode, Is.Not.Zero, output)
                 Assert.That(output, Does.Contain("Library rename requires a materialized file."))
                 Assert.That(output, Does.Not.Contain(selected.OperationId.ToString()))
+                Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submissionsBeforeRerun))
+                Assert.That(File.Exists(pathA), Is.False)
                 Assert.That(renames().Length, Is.EqualTo(1))
                 Assert.That(renameOperation selected.OperationId, Is.EqualTo(retiredRecord.Value))
                 File.WriteAllText(Path.Combine(copyB, "Library", "unrelated.txt"), "later unrelated content")

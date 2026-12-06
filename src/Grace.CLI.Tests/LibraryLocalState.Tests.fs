@@ -764,7 +764,7 @@ module LibraryLocalStateTests =
             let db = configuration.GraceStatusFile
             retireRejection configuration before.RepositoryId request
             failRejectedRun configuration request
-            let health () = readHealth db before.RepositoryId
+            let syncFailure () = readSyncFailure db before.RepositoryId
             let operations () = readOperations db before.RepositoryId
             let blocked = (readRepository db before.RepositoryId).Value
             Assert.That(blocked.State, Is.EqualTo("blocked"))
@@ -775,7 +775,7 @@ module LibraryLocalStateTests =
                 Is.True
             )
 
-            Assert.That(LibrarySynchronization.rejectedRenameLeftBlocked blocked health operations, Is.True)
+            Assert.That(LibrarySynchronization.rejectedRenameLeftBlocked blocked syncFailure operations, Is.True)
 
             let refused =
                 Assert.Throws<InvalidOperationException> (fun () ->
@@ -791,14 +791,15 @@ module LibraryLocalStateTests =
             recordSyncSuccess db before.RepositoryId 1L
             setState db blocked "current"
             let synced = (readRepository db before.RepositoryId).Value
-            Assert.That(LibrarySynchronization.rejectedRenameLeftBlocked synced health operations, Is.False)
+            Assert.That(LibrarySynchronization.rejectedRenameLeftBlocked synced syncFailure operations, Is.False)
             let retry = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
             Assert.That(retry.OperationId, Is.Not.EqualTo(request.OperationId))
         }
 
-    /// A blocked copy pays for a sync before a rename only when a retired rejection blocked it. An unresolved rename
-    /// resumes its own operation, and a failure that names no retired rejection keeps today's refusal.
-    [<TestCase("unresolved"); TestCase("unrelated")>]
+    /// A blocked copy pays for a sync before a rename only when a retired rejection blocked it. An unresolved rename,
+    /// or a rejection whose receipt was kept but whose retirement failed, resumes its own operation; a failure that names
+    /// no retired rejection keeps today's refusal.
+    [<TestCase("unresolved"); TestCase("rejected-unretired"); TestCase("unrelated")>]
     let ``a blocked copy syncs before a rename only when a retired rejection blocked it`` blockedBy =
         task {
             if not (OperatingSystem.IsWindows()) then
@@ -815,6 +816,36 @@ module LibraryLocalStateTests =
                     (Some request)
                     Threading.CancellationToken.None
                     (Net.Http.HttpRequestException("response lost"))
+            | "rejected-unretired" ->
+                // submitLocal kept the rejection receipt, then retirement failed, so the run failed naming the rename.
+                let receipt =
+                    {
+                        OperationId = request.OperationId
+                        RequestHash = "exact hash"
+                        Outcome = "rejected"
+                        Change = None
+                        ReasonCode = Some "NamespaceVersionMismatch"
+                        CurrentLibraryCatalog = None
+                    }
+
+                let rejected = LibraryOperation.receive receipt request
+                updateOperation db before.RepositoryId request rejected
+
+                LibrarySynchronization.finishFailedRun
+                    configuration
+                    (Some rejected)
+                    Threading.CancellationToken.None
+                    (InvalidOperationException("Library rejected rename changed before retirement."))
+
+                let kept =
+                    readOperations db before.RepositoryId
+                    |> Array.find (fun operation -> operation.OperationId = request.OperationId)
+
+                Assert.That(
+                    (LibraryOperation.rejection kept).IsSome
+                    && not kept.Terminal,
+                    Is.True
+                )
             | "unrelated" ->
                 retireRejection configuration before.RepositoryId request
 
@@ -827,7 +858,7 @@ module LibraryLocalStateTests =
             Assert.That(
                 LibrarySynchronization.rejectedRenameLeftBlocked
                     blocked
-                    (fun () -> readHealth db before.RepositoryId)
+                    (fun () -> readSyncFailure db before.RepositoryId)
                     (fun () -> readOperations db before.RepositoryId),
                 Is.False
             )
@@ -847,6 +878,195 @@ module LibraryLocalStateTests =
                     (fun () -> failwith "A healthy rename attempt read the operations."),
                 Is.False
             )
+        }
+
+    /// Answers the rename command's catalog reads with the copy's own catalog, so no server is needed.
+    let private copyCatalog (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) () =
+        task {
+            return
+                (readRepository configuration.GraceStatusFile configuration.RepositoryId)
+                    .Value
+                    .Catalog
+        }
+
+    /// Stands in for the normal sync on the rename command path. It runs under the real shared root lease and its
+    /// proceed recheck, records how many explicit renames existed when it ran, and records success as a completed run
+    /// does. beforeLease runs once, before the first sync takes the lease, to stand in for another command between leases.
+    let private standInSync
+        (configuration: Grace.Shared.Client.Configuration.GraceConfiguration)
+        (events: Collections.Generic.List<string>)
+        (beforeLease: unit -> unit)
+        =
+        let pending = ref (Some beforeLease)
+        let db, repositoryId = configuration.GraceStatusFile, configuration.RepositoryId
+
+        fun (proceed: RepositoryState -> bool) ->
+            task {
+                pending.Value
+                |> Option.iter (fun action -> action ())
+
+                pending.Value <- None
+
+                return!
+                    LibrarySynchronization.underLeaseWhen
+                        proceed
+                        (fun original ->
+                            task {
+                                let renames =
+                                    readOperations db repositoryId
+                                    |> Array.filter (fun operation -> operation.Rename)
+
+                                events.Add($"sync with {renames.Length} explicit rename(s)")
+                                recordSyncSuccess db repositoryId 1L
+                                setState db original "current"
+                                return false
+                            })
+                        configuration
+                        Threading.CancellationToken.None
+            }
+
+    /// Runs the rename command path offline and keeps any failure as its message, so tests assert order before outcome.
+    let private renameOffline configuration sync =
+        task {
+            try
+                let! result =
+                    LibrarySynchronization.renameWith
+                        (copyCatalog configuration)
+                        sync
+                        configuration
+                        "Library/item.bin"
+                        "new.bin"
+                        Threading.CancellationToken.None
+
+                return Ok result
+            with
+            | ex -> return Error ex.Message
+        }
+
+    /// On the real command path, a rejection that left the copy blocked makes the rename sync before it selects again:
+    /// the sync runs while the retired rename is the only explicit rename, then a fresh one is selected and synced. A
+    /// later Watch catalog failure doesn't hide the sync failure that blocked the copy.
+    [<TestCase(false); TestCase(true)>]
+    let ``rename syncs before selecting again when a rejection left the copy blocked`` laterCatalogFailure =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, request = frozenRename ()
+            let db = configuration.GraceStatusFile
+            retireRejection configuration before.RepositoryId request
+            failRejectedRun configuration request
+
+            if laterCatalogFailure then
+                let blockedBy = (readSyncFailure db before.RepositoryId).Value
+
+                recordFailure
+                    db
+                    before.RepositoryId
+                    {
+                        Source = SyncFailureSource.Catalog
+                        Message = "Watch couldn't read the Library catalog."
+                        Path = None
+                        OperationId = None
+                        NextStep = "Check the connection."
+                        AtUnixTicks = blockedBy.AtUnixTicks + 1L
+                    }
+
+                Assert.That(
+                    (readHealth db before.RepositoryId)
+                        .LastFailure
+                        .Value
+                        .Source,
+                    Is.EqualTo(SyncFailureSource.Catalog)
+                )
+
+            Assert.That(
+                (readRepository db before.RepositoryId)
+                    .Value
+                    .State,
+                Is.EqualTo("blocked")
+            )
+
+            let events = Collections.Generic.List<string>()
+            let! outcome = renameOffline configuration (standInSync configuration events ignore)
+
+            Assert.That(
+                events.ToArray(),
+                Is.EqualTo<string array>(
+                    [|
+                        "sync with 1 explicit rename(s)"
+                        "sync with 2 explicit rename(s)"
+                    |]
+                )
+            )
+
+            match outcome with
+            | Ok result -> Assert.That(result.OperationId, Is.Not.EqualTo(request.OperationId))
+            | Error message -> Assert.Fail(message)
+        }
+
+    /// The decision to sync is checked again under the sync's own lease. When another command left the copy blocked
+    /// for an unrelated reason between the leases, the sync doesn't run, changes nothing, and the rename is refused
+    /// just as it would be without this retry.
+    [<Test>]
+    let ``rename doesn't sync when the copy was blocked again for another reason between leases`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, request = frozenRename ()
+            let db = configuration.GraceStatusFile
+            retireRejection configuration before.RepositoryId request
+            failRejectedRun configuration request
+            let events = Collections.Generic.List<string>()
+
+            let unrelated () =
+                LibrarySynchronization.finishFailedRun configuration None Threading.CancellationToken.None (InvalidOperationException("unrelated failure"))
+
+            let! outcome = renameOffline configuration (standInSync configuration events unrelated)
+            Assert.That(events, Is.Empty)
+
+            Assert.That(
+                outcome,
+                Is.EqualTo(
+                    Error "Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first.": Result<LibrarySynchronization.RenameResult, string>
+                )
+            )
+
+            Assert.That(
+                (readRepository db before.RepositoryId)
+                    .Value
+                    .State,
+                Is.EqualTo("blocked")
+            )
+
+            Assert.That(
+                (readSyncFailure db before.RepositoryId)
+                    .Value
+                    .Message,
+                Is.EqualTo("unrelated failure")
+            )
+
+            Assert.That(
+                readOperations db before.RepositoryId
+                |> Array.filter (fun operation -> operation.Rename)
+                |> Array.map (fun operation -> operation.OperationId),
+                Is.EqualTo<Guid>([| request.OperationId |])
+            )
+        }
+
+    /// On the real command path, a healthy first attempt selects without a sync first, then syncs once.
+    [<Test>]
+    let ``a healthy rename selects before its only sync`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let events = Collections.Generic.List<string>()
+            let! outcome = renameOffline configuration (standInSync configuration events ignore)
+            Assert.That(events.ToArray(), Is.EqualTo<string array>([| "sync with 1 explicit rename(s)" |]))
+            Assert.That(outcome |> Result.isOk, Is.True, sprintf "%A" outcome)
         }
 
     /// Rolls back completion if repository or operation records change between the item write and progress commit.
