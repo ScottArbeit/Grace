@@ -711,6 +711,71 @@ module LibraryLocalStateTests =
                 Assert.That(serialize again, Is.EqualTo(serialize retry))
         }
 
+    /// Reproduces the #1234 hosted failure without a server: the run that receives a rename rejection fails, and the
+    /// failed run leaves the copy blocked. The rerun's fresh selection then refuses with the onboarding guard, so the
+    /// rerun never reaches the server. This characterizes PR #1234's head as it is; it is not the desired behavior.
+    [<Test>]
+    let ``rename rejection leaves the copy blocked and the fresh rerun refuses`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db = configuration.GraceStatusFile
+            let selected = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            let request = LibraryOperation.freezeRequest "frozen namespace request" selected
+            updateOperation db before.RepositoryId selected request
+
+            let receipt =
+                {
+                    OperationId = selected.OperationId
+                    RequestHash = "exact hash"
+                    Outcome = "rejected"
+                    Change = None
+                    ReasonCode = Some "NamespaceVersionMismatch"
+                    CurrentLibraryCatalog = None
+                }
+
+            // The same steps submitLocal takes for a definitive rename rejection, then runCounted's failure handler.
+            let rejected = LibraryOperation.receive receipt request
+            updateOperation db before.RepositoryId request rejected
+            retireRejectedRename db before.RepositoryId rejected
+
+            LibrarySynchronization.finishFailedRun
+                configuration
+                (Some request)
+                Threading.CancellationToken.None
+                (LibrarySynchronization.LibrarySyncFailureException(
+                    "Library rename was rejected; its receipt is retained and no local change was applied.",
+                    Some request.SourcePath,
+                    Some request.OperationId,
+                    "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
+                ))
+
+            Assert.That(
+                (readRepository db before.RepositoryId)
+                    .Value
+                    .State,
+                Is.EqualTo("blocked")
+            )
+
+            Assert.That(
+                readOperations db before.RepositoryId
+                |> Array.forall (fun operation -> operation.Terminal),
+                Is.True
+            )
+
+            let refused =
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                    |> ignore)
+
+            Assert.That(
+                refused.Message,
+                Is.EqualTo("Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first.")
+            )
+        }
+
     /// Rolls back completion if repository or operation records change between the item write and progress commit.
     [<TestCase("repository"); TestCase("operation")>]
     let ``completion exact record changes roll back item operation and cursor`` changed =
