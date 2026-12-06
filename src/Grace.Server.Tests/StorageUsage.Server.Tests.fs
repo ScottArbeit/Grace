@@ -18,7 +18,7 @@ open System.Text.Json
 open System.Threading.Tasks
 
 /// Proves `GET /usage/storage` end to end on the Aspire host: a real save moves the storage meter, the same content on
-/// another branch does not, and releasing the last reference returns the reading to zero.
+/// another branch does not, and deleting the last branch that holds it returns the reading to zero.
 [<NonParallelizable>]
 type StorageUsageAspireTests() =
 
@@ -63,11 +63,16 @@ type StorageUsageAspireTests() =
     /// test allows more so a slow CI host does not flake.
     let convergenceDeadline = TimeSpan.FromSeconds 30.0
 
-    /// Reads the public route until it shows `expected` or the deadline passes, the way a user who re-runs
+    /// How long physical deletion may take after a branch is deleted. With a zero-day logical-delete period, the
+    /// Reference's deletion, its root's reclaim, and each child's reclaim each wait for a reminder pass, about a minute
+    /// apart.
+    let physicalDeletionDeadline = TimeSpan.FromMinutes 8.0
+
+    /// Reads the public route until it shows `expected` or `within` passes, the way a user who re-runs
     /// `grace repository usage` would see the reading catch up.
-    let waitForManifestBytes (repositoryId: string) (expected: int64) (message: string) =
+    let waitForManifestBytesWithin (within: TimeSpan) (repositoryId: string) (expected: int64) (message: string) =
         task {
-            let deadline = DateTime.UtcNow + convergenceDeadline
+            let deadline = DateTime.UtcNow + within
             let! first = readManifestBytes repositoryId
             let mutable latest = first
 
@@ -77,6 +82,49 @@ type StorageUsageAspireTests() =
                 latest <- next
 
             Assert.That(latest, Is.EqualTo expected, message)
+        }
+
+    /// Reads the public route until it shows `expected` or the usual deadline passes.
+    let waitForManifestBytes (repositoryId: string) (expected: int64) (message: string) =
+        waitForManifestBytesWithin convergenceDeadline repositoryId expected message
+
+    /// Waits until an exact relationship is gone from the relationship store, or fails when physical deletion has not
+    /// removed it within its deadline.
+    let waitForExactRelationshipAbsent (state: TestHostState) (relationship: ExactRelationship) (message: string) =
+        task {
+            let key =
+                match ExactRelationshipKey.create relationship with
+                | Ok key -> key
+                | Error error -> failwith error
+
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+            let deadline = DateTime.UtcNow + physicalDeletionDeadline
+            let mutable present = true
+
+            while present && DateTime.UtcNow < deadline do
+                try
+                    let! _ = container.ReadItemAsync<JsonElement>(key.ItemId, Microsoft.Azure.Cosmos.PartitionKey key.PartitionKey)
+                    do! Task.Delay(TimeSpan.FromSeconds 2.0)
+                with
+                | :? Microsoft.Azure.Cosmos.CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> present <- false
+
+            Assert.That(present, Is.False, $"{message} The relationship {key.PartitionKey}/{key.ItemId} is still present.")
+        }
+
+    /// Deletes a branch through the public route, as `grace branch delete` does.
+    let deleteBranch (repositoryId: string) (branch: Branch.BranchDto) =
+        task {
+            let parameters = Parameters.Branch.DeleteBranchParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- string branch.BranchId
+            parameters.DeleteReason <- "Storage usage test."
+            parameters.CorrelationId <- generateCorrelationId ()
+            use! response = Client.PostAsync("/branch/delete", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
         }
 
     /// Reads the public route until it shows `expected` or the deadline passes, re-running a read that answers 503 the
@@ -178,63 +226,58 @@ type StorageUsageAspireTests() =
             )
             |> send)
 
-    /// Done-when checks: a save shows the file's bytes, another branch with the same content leaves them unchanged, and
-    /// releasing the last reference reads zero as a number.
+    /// Done-when checks for the usage route and #1158: a save shows the file's bytes, and the same content on a second
+    /// branch leaves them unchanged. Deleting the first branch lets physical deletion reclaim its DirectoryVersions,
+    /// and the reading stays the same while the second branch still holds the file. Deleting the second branch returns
+    /// the reading to zero, as a number. Every step goes through public routes and the real deletion path.
     [<Test>]
-    member _.``usage follows a manifest-backed save, ignores a second branch, and returns to zero``() =
+    member _.``usage follows a manifest-backed save, ignores a second branch, and falls when the last branch holding it is deleted``() =
         task {
             let! state = AspireTestHost.startAsync testUserId
             let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "storage-usage"
             let! initialBytes = readManifestBytes repositoryId
             Assert.That(initialBytes, Is.EqualTo 0L, "A new repository keeps nothing yet, and reads zero.")
 
+            // A zero-day logical-delete period lets physical deletion run on the next reminder pass.
+            do! WorkItemIntegrationHelpers.setLogicalDeleteDaysAsync Client repositoryId 0.0f
+
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
             let mainBranch = branches |> Seq.head
-
+            let! doomedBranch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"doomed-{Guid.NewGuid():N}"
+            let! keptBranch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"kept-{Guid.NewGuid():N}"
             let! manifest, fileVersion = createManifestFile repositoryId
 
             // The save returns before Grace counts its content; the public reading catches up within the deadline.
-            let! mainDirectory = saveManifestFile state repositoryId mainBranch "kept" fileVersion manifest false
+            let! doomedDirectory = saveManifestFile state repositoryId doomedBranch "doomed" fileVersion manifest false
             do! waitForManifestBytes repositoryId manifest.Size "A save's bytes reach the public reading."
 
             // A reading that stays the same proves nothing until accounting has finished, so this save waits for it.
-            let! otherBranch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"usage-{Guid.NewGuid():N}"
-            let! otherDirectory = saveManifestFile state repositoryId otherBranch "copy" fileVersion manifest true
+            let! _ = saveManifestFile state repositoryId keptBranch "kept" fileVersion manifest true
             let! afterSecondBranch = readManifestBytes repositoryId
             Assert.That(afterSecondBranch, Is.EqualTo manifest.Size, "The same content on another branch is kept once.")
 
-            // Nothing on main reclaims a DirectoryVersion yet; these are the RemoveReference commands its physical
-            // deletion sends to the counter when it releases each manifest relationship.
-            let metadata = EventMetadata.New (generateCorrelationId ()) "storage-usage-test"
+            // The first branch's physical deletion has finished when its DirectoryVersion's manifest edge is gone: the
+            // reclaim removes it only after the counter applied the release.
+            do! deleteBranch repositoryId doomedBranch
 
             do!
-                withCounter state repositoryId manifest (fun counter ->
-                    task {
-                        /// Releases one DirectoryVersion's manifest relationship, as its physical deletion does.
-                        let release (directory: DirectoryVersion) =
-                            task {
-                                let operationId =
-                                    RepositoryContentCounterOperationId
-                                        $"directory-version:{directory.DirectoryVersionId:N}:{manifest.StoragePoolId}:{manifest.ManifestAddress}:remove"
+                waitForExactRelationshipAbsent
+                    state
+                    (ExactRelationship.DirectoryVersionManifest
+                        {
+                            RepositoryId = Guid.Parse repositoryId
+                            StoragePoolId = manifest.StoragePoolId
+                            ManifestAddress = manifest.ManifestAddress
+                            DirectoryVersionId = doomedDirectory.DirectoryVersionId
+                        })
+                    "Physical deletion of the deleted branch reclaims the DirectoryVersion only it held."
 
-                                let command =
-                                    RepositoryContentCounterCommand.RemoveReference(
-                                        operationId,
-                                        Guid.Parse repositoryId,
-                                        manifest.StoragePoolId,
-                                        manifest.ManifestAddress
-                                    )
+            let! afterFirstDeletion = readManifestBytes repositoryId
+            Assert.That(afterFirstDeletion, Is.EqualTo manifest.Size, "Content another branch still holds stays counted.")
 
-                                match! counter.Handle command metadata with
-                                | Ok _ -> ()
-                                | Error error -> Assert.Fail error.Error
-                            }
+            do! deleteBranch repositoryId keptBranch
 
-                        do! release mainDirectory
-                        do! release otherDirectory
-                    })
-
-            do! waitForManifestBytes repositoryId 0L "Releasing the last reference reads zero, not missing."
+            do! waitForManifestBytesWithin physicalDeletionDeadline repositoryId 0L "Deleting the last branch that holds the file reads zero, not missing."
         }
 
     /// #1181: storage commits the storage meter's write that applies the second save, and the write's acknowledgement is
