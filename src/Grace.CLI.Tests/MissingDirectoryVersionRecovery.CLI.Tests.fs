@@ -9,7 +9,9 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.Reference
 open NUnit.Framework
 open System
+open Grace.Shared.Client.Configuration
 open System.Collections.Generic
+open System.IO
 open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
@@ -429,6 +431,74 @@ module MissingDirectoryVersionRecoveryTests =
             .GetAwaiter()
             .GetResult()
 
+    /// A running `grace watch` reporting a clean working tree at the given root.
+    let private watchStatusAt (root: DirectoryVersionId) (status: GraceStatus) : GraceWatchStatus =
+        {
+            UpdatedAt = Grace.Shared.Utilities.getCurrentInstant ()
+            IsStartupClaim = false
+            RepositoryId = RepositoryId.Empty
+            RepositoryName = RepositoryName "repository"
+            BranchId = BranchId.Empty
+            BranchName = BranchName "main"
+            RootDirectory = "."
+            HasPendingWatchWork = false
+            IsWorkingTreeClean = true
+            RootDirectoryId = root
+            RootDirectorySha256Hash = status.RootDirectorySha256Hash
+            RootDirectoryBlake3Hash = status.RootDirectoryBlake3Hash
+            LastFileUploadInstant = NodaTime.Instant.MinValue
+            LastDirectoryVersionInstant = NodaTime.Instant.MinValue
+            DirectoryIds = HashSet<DirectoryVersionId>(status.Index.Keys)
+        }
+
+    /// Runs an action with a temporary repository configuration, because the watch path reads repository ids from it.
+    let private withTemporaryConfiguration (action: unit -> 'T) =
+        let root = Path.Combine(Path.GetTempPath(), $"grace-missing-directory-versions-{Guid.NewGuid():N}")
+        let previousDirectory = Environment.CurrentDirectory
+        let previousConfiguration = if configurationFileExists () then Some(Current()) else None
+
+        try
+            Directory.CreateDirectory(root) |> ignore
+            Environment.CurrentDirectory <- root
+            let configuration = GraceConfiguration()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.RootDirectory <- root
+            configuration.StandardizedRootDirectory <- Grace.Shared.Utilities.normalizeFilePath root
+            configuration.GraceDirectory <- Path.Combine(root, Constants.GraceConfigDirectory)
+            configuration.ObjectDirectory <- Path.Combine(configuration.GraceDirectory, Constants.GraceObjectsDirectory)
+            configuration.GraceStatusFile <- Path.Combine(configuration.GraceDirectory, Constants.GraceLocalStateDbFileName)
+            configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
+            configuration.ConfigurationDirectory <- configuration.GraceDirectory
+
+            Directory.CreateDirectory(configuration.ConfigurationDirectory)
+            |> ignore
+
+            saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+            resetConfiguration ()
+            action ()
+        finally
+            Environment.CurrentDirectory <- previousDirectory
+
+            match previousConfiguration with
+            | Some configuration -> updateConfiguration configuration
+            | None -> resetConfiguration ()
+
+            if Directory.Exists(root) then Directory.Delete(root, true)
+
+    /// Runs one save through the real CLI capture path while `grace watch` reports the given root.
+    let private saveWithWatch (fixture: Fixture) (watchRoot: DirectoryVersionId) =
+        let operations =
+            { operationsFor fixture (List<FileSystemDifference>()) with
+                GetGraceWatchStatus = fun () -> Task.FromResult(Some(watchStatusAt watchRoot fixture.PreviousStatus))
+            }
+
+        withTemporaryConfiguration (fun () ->
+            (resolveCliCurrentStateTargetReference operations None "save" correlationId)
+                .GetAwaiter()
+                .GetResult())
+
     /// Returns the stored DirectoryVersion at a path among those reachable from a root.
     let private atPath (reached: DirectoryVersion list) (path: string) =
         reached
@@ -573,6 +643,18 @@ module MissingDirectoryVersionRecoveryTests =
         | Error error ->
             error.Error |> should contain "a/b/grand.txt"
 
+            // The message states what is true: no Reference and no local status change. The save's own changed-file
+            // upload already reached the server and stays there unreferenced, so the message must not claim nothing was
+            // saved.
+            error.Error
+            |> should contain "stopped before creating a Reference"
+
+            error.Error
+            |> should not' (contain "Nothing was saved")
+
+            fixture.Server.Content.ContainsKey(fixture.ChangedFiles.Head.Blake3Hash)
+            |> should equal true
+
             fixture.Server.SaveRequests.Count
             |> should equal 1
 
@@ -704,6 +786,62 @@ module MissingDirectoryVersionRecoveryTests =
 
             appliedStatus.RootDirectoryId
             |> should equal captured.RootDirectoryId
+
+    /// A clean save while `grace watch` runs takes its root from the watch. When the server no longer has that root, the
+    /// save rebuilds the tree from local status with fresh ids, saves once, and retries the Reference once.
+    [<Test>]
+    let ``a watch save whose root is gone rebuilds the tree from local status and retries the Reference once`` () =
+        let fixture = fixture ()
+
+        for id in
+            [
+                fixture.PreviousRootId
+                fixture.ChildId
+                fixture.GrandchildId
+            ] do
+            fixture.Server.Store.Remove id |> ignore
+
+        match saveWithWatch fixture fixture.PreviousRootId with
+        | Error error -> Assert.Fail($"Expected the watch save to recover, got: {error.Error}")
+        | Ok captured ->
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 2
+
+            fixture.Server.ReferenceRequests[1]
+            |> should equal captured.RootDirectoryId
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 1
+
+            let _, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            let appliedStatus, _ = fixture.Counters.AppliedStatuses |> Seq.exactlyOne
+
+            appliedStatus.RootDirectoryId
+            |> should equal captured.RootDirectoryId
+
+    /// When the watch's root is not the root local status records, the save cannot rebuild the watch's tree, so it returns
+    /// the server's answer without saving or retrying.
+    [<Test>]
+    let ``a watch save whose root differs from local status returns the missing answer without recovery`` () =
+        let fixture = fixture ()
+        let watchOnlyRoot = Guid.NewGuid()
+
+        match saveWithWatch fixture watchOnlyRoot with
+        | Ok _ -> Assert.Fail("Expected the watch save to fail.")
+        | Error error ->
+            missingDirectoryVersionIds error
+            |> should equal [| watchOnlyRoot |]
+
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 1
+
+            fixture.Server.SaveRequests |> should be Empty
+            fixture.Counters.FreshIds |> should be Empty
+
+            fixture.Counters.AppliedStatuses
+            |> should be Empty
 
 /// Proves the typed missing-DirectoryVersion answer survives Grace.SDK's HTTP error handling.
 [<NonParallelizable>]
