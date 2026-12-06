@@ -213,7 +213,7 @@ module ApprovalRequest =
                         | Ok result ->
                             return!
                                 context
-                                |> Services.result200Ok result.ReturnValue.Request
+                                |> Services.result200Ok (GraceReturnValue.Create result.ReturnValue.Request correlationId)
                         | Error failure -> return! context |> Services.result400BadRequest failure
             }
 
@@ -224,8 +224,12 @@ module ApprovalRequest =
                 let! parameters = Services.parse<ListApprovalRequestsParameters> context
                 let scope = scopeFromRequestParameters parameters
 
-                let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal (Services.getCorrelationId context)
-                return! context |> Services.result200Ok requests
+                let correlationId = Services.getCorrelationId context
+                let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal correlationId
+
+                return!
+                    context
+                    |> Services.result200Ok (GraceReturnValue.Create requests correlationId)
             }
 
     /// Handles the Grace Server seed generated request.
@@ -269,8 +273,13 @@ module ApprovalRequest =
                                 CreatedAt = getCurrentInstant ()
                             }
 
-                        match! ApprovalStore.seedGeneratedRequestAsync request (Services.getCorrelationId context) with
-                        | Ok stored -> return! context |> Services.result200Ok stored
+                        let correlationId = Services.getCorrelationId context
+
+                        match! ApprovalStore.seedGeneratedRequestAsync request correlationId with
+                        | Ok stored ->
+                            return!
+                                context
+                                |> Services.result200Ok (GraceReturnValue.Create stored correlationId)
                         | Error failure -> return! context |> Services.result400BadRequest failure
                 with
                 | ex ->
@@ -291,8 +300,13 @@ module ApprovalRequest =
                 | Some requestId ->
                     let scope = scopeFromRequestParameters parameters
 
-                    match! ApprovalStore.tryGetRequestAsync requestId scope (Services.getCorrelationId context) with
-                    | Some request -> return! context |> Services.result200Ok request
+                    let correlationId = Services.getCorrelationId context
+
+                    match! ApprovalStore.tryGetRequestAsync requestId scope correlationId with
+                    | Some request ->
+                        return!
+                            context
+                            |> Services.result200Ok (GraceReturnValue.Create request correlationId)
                     | None -> return! Services.result404NotFound context
                 | None -> return! Services.result404NotFound context
             }
@@ -324,8 +338,12 @@ module ApprovalRequest =
                 match tryParseGuid parameters.ApprovalRequestId with
                 | Some requestId ->
                     let scope = scopeFromRequestParameters parameters
-                    let! history = ApprovalStore.requestHistoryAsync requestId scope (Services.getCorrelationId context)
-                    return! context |> Services.result200Ok history
+                    let correlationId = Services.getCorrelationId context
+                    let! history = ApprovalStore.requestHistoryAsync requestId scope correlationId
+
+                    return!
+                        context
+                        |> Services.result200Ok (GraceReturnValue.Create history correlationId)
                 | None ->
                     return!
                         context

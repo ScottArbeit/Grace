@@ -6,10 +6,13 @@ open NUnit.Framework
 module Program =
 
     /// Runs nothing for the test host. A child process started by PhysicalDeletionFailedWriteTests runs one #1162
-    /// actor case here, in a process of its own.
+    /// actor case here, one started by LibraryActorTests runs one #1144 story, and one started by
+    /// BranchReferenceListHandlerTests runs one #1237 Reference list route, each in a process of its own.
     [<EntryPoint>]
     let main argv =
         match argv with
         | [| command; kind; scenario |] when command = PhysicalDeletionActorChild.Command -> PhysicalDeletionActorChild.run kind scenario
         | [| command; route |] when command = BranchReferenceListHandlerChild.Command -> BranchReferenceListHandlerChild.run route
+        | [| command; scenario |] when command = Grace.Server.Tests.LibraryActorTests.FolderRestoreCommand ->
+            Grace.Server.Tests.LibraryActorTests.RunFolderRestoreChild scenario
         | _ -> 0
