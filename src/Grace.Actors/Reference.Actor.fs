@@ -87,7 +87,7 @@ module Reference =
     let internal createReferenceCreatedServiceBusMessage (referenceEvent: ReferenceEvent) =
         let referenceId =
             match referenceEvent.Event with
-            | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _) -> referenceId
+            | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) -> referenceId
             | eventType -> invalidArg (nameof referenceEvent) $"Reference Created publication does not accept {getDiscriminatedUnionCaseName eventType} events."
 
         let graceEvent = GraceEvent.ReferenceEvent referenceEvent
@@ -348,10 +348,12 @@ module Reference =
         else
             Ok()
 
-    /// Builds command matches reference data needed by the Reference actor.
+    /// Reports whether a Create command is an exact retry of the durable Reference under the same identity. The Library
+    /// anchor is left out: a retry re-reads the Library catalog and may carry a later anchor, and the Reference keeps
+    /// the anchor from the write that created it.
     let internal createCommandMatchesReference (referenceDto: ReferenceDto) command =
         match command with
-        | Create (referenceId, ownerId, organizationId, repositoryId, branchId, directoryId, sha256Hash, blake3Hash, referenceType, referenceText, links) ->
+        | Create (referenceId, ownerId, organizationId, repositoryId, branchId, directoryId, sha256Hash, blake3Hash, referenceType, referenceText, links, _) ->
             referenceDto.UpdatedAt.IsSome
             && referenceDto.ReferenceId = referenceId
             && referenceDto.OwnerId = ownerId
@@ -822,17 +824,7 @@ module Reference =
                                 return Error(GraceError.Create (getErrorMessage ReferenceError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
-                            | Create (referenceId,
-                                      ownerId,
-                                      organizationId,
-                                      repositoryId,
-                                      branchId,
-                                      directoryId,
-                                      sha256Hash,
-                                      blake3Hash,
-                                      referenceType,
-                                      referenceText,
-                                      links) ->
+                            | Create _ ->
                                 match referenceDto.UpdatedAt with
                                 | Some _ when createCommandMatchesReference referenceDto command -> return Ok command
                                 | Some _ -> return Error(GraceError.Create (getErrorMessage ReferenceError.ReferenceAlreadyExists) metadata.CorrelationId)
@@ -869,7 +861,8 @@ module Reference =
                                 referenceDto.Blake3Hash,
                                 referenceDto.ReferenceType,
                                 referenceDto.ReferenceText,
-                                referenceDto.Links
+                                referenceDto.Links,
+                                referenceDto.LibraryAnchor
                             )
                         )
 
@@ -939,7 +932,8 @@ module Reference =
                                               blake3Hash,
                                               referenceType,
                                               referenceText,
-                                              links) ->
+                                              links,
+                                              libraryAnchor) ->
                                         match! validateRootDirectoryVersionHashes repositoryId directoryId sha256Hash blake3Hash with
                                         | Ok () ->
                                             return
@@ -955,7 +949,8 @@ module Reference =
                                                         blake3Hash,
                                                         referenceType,
                                                         referenceText,
-                                                        links
+                                                        links,
+                                                        libraryAnchor
                                                     )
                                                 )
                                         | Error graceError -> return Error graceError

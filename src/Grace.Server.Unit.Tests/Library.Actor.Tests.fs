@@ -734,6 +734,67 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1114: after a Library change, the anchored catalog read names that change's cursor and the catalog in force,
+    /// from the same single control read that answers the catalog.
+    [<Test>]
+    member _.AnchoredCatalogAfterItemChangeNamesThatChangeAndCurrentCatalog() =
+        task {
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 0L 0 0) ignore
+            use _provider = provider
+
+            let! submitted = actor.Submit (createDirectory (Guid.NewGuid()) "photos") "user:test" authorization "corr-anchor-item"
+            let change = (receiptOf submitted).Change.Value
+            let readsBefore = storage.ReadCount "Grace.Library.Control.v2"
+
+            let! anchored = actor.GetAnchoredCatalog "anchor-read"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(LibraryTokens.tryCursor tokenKey repositoryId change.Item.LastChangeCursor, Is.EqualTo(Some 1L))
+                    Assert.That(anchored.Anchor.CommittedCursor, Is.EqualTo(1L))
+                    Assert.That(anchored.Anchor.CatalogVersion, Is.EqualTo(longRootCatalog.Version))
+                    Assert.That(anchored.Catalog, Is.EqualTo(longRootCatalog))
+
+                    Assert.That(
+                        storage.ReadCount "Grace.Library.Control.v2"
+                        - readsBefore,
+                        Is.EqualTo(1),
+                        "The anchor costs no read beyond the catalog."
+                    ))
+            )
+        }
+
+    /// #1114: a catalog change doesn't advance the cursor, so the anchored read after one names the new catalog version
+    /// with the cursor unchanged.
+    [<Test>]
+    member _.AnchoredCatalogAfterCatalogChangeNamesNewVersionWithSameCursor() =
+        task {
+            let actor, _, provider = memoryActor (controlWith longRootCatalog 0L 0 0) ignore
+            use _provider = provider
+
+            let! _ = actor.Submit (createDirectory (Guid.NewGuid()) "photos") "user:test" authorization "corr-anchor-before"
+            let! before = actor.GetAnchoredCatalog "anchor-before"
+
+            let! changed = actor.ChangeCatalog true longRootCatalog.Version "Shared" operationId "add-shared" "user:test" authorization true "corr-anchor-add"
+
+            let added =
+                match changed with
+                | Ok added -> added
+                | Error reason -> failwith $"Adding a Library failed: {reason}"
+
+            let! after = actor.GetAnchoredCatalog "anchor-after"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(added.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(before.Anchor.CommittedCursor, Is.EqualTo(1L))
+                    Assert.That(after.Anchor.CommittedCursor, Is.EqualTo(before.Anchor.CommittedCursor))
+                    Assert.That(after.Anchor.CatalogVersion, Is.EqualTo(added.LibraryCatalog.Version))
+                    Assert.That(after.Anchor.CatalogVersion, Is.Not.EqualTo(before.Anchor.CatalogVersion))
+                    Assert.That(after.Catalog, Is.EqualTo(added.LibraryCatalog)))
+            )
+        }
+
     /// A cursor ahead of the committed cursor, or one this repository didn't issue, is an error rather than "current".
     [<Test>]
     member _.ChangesRefuseCursorsTheServerDidNotIssueOrHasNotReached() =

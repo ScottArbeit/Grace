@@ -1104,7 +1104,7 @@ module Branch =
     /// Implements reference command from root for the server request pipeline.
     let private referenceCommandFromRoot
         (context: HttpContext)
-        (createCommand: ReferenceId * DirectoryVersionId * Sha256Hash * Blake3Hash * ReferenceText -> BranchCommand)
+        (createCommand: ReferenceId * DirectoryVersionId * Sha256Hash * Blake3Hash * ReferenceText * Grace.Types.Library.LibraryAnchor option -> BranchCommand)
         repositoryId
         referenceId
         directoryVersionId
@@ -1139,16 +1139,25 @@ module Branch =
                                 })
                     }
 
-                let! libraryPath = Services.tryFindLibraryPath repositoryId correlationId candidatePaths
+                let! libraryPath, libraryAnchor = Services.tryFindLibraryPathAndAnchor repositoryId correlationId candidatePaths
 
                 libraryPath
                 |> Option.iter (fun path -> setLibraryPolicyError context path correlationId)
 
-                return createCommand (referenceId, directoryVersion.DirectoryVersionId, directoryVersion.Sha256Hash, directoryVersion.Blake3Hash, referenceText)
-            | Services.NoMatches -> return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
+                return
+                    createCommand (
+                        referenceId,
+                        directoryVersion.DirectoryVersionId,
+                        directoryVersion.Sha256Hash,
+                        directoryVersion.Blake3Hash,
+                        referenceText,
+                        Some libraryAnchor
+                    )
+            // These paths never read the Library catalog, so the Reference is left unanchored rather than inferred.
+            | Services.NoMatches -> return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
             | Services.AmbiguousMatches _ ->
                 setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
-                return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
+                return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
         }
 
     /// Validates validate reference root locator inputs before server processing continues.

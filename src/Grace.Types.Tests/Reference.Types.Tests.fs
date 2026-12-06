@@ -49,7 +49,8 @@ type ReferenceDtoTests() =
                     rootBlake3Hash,
                     ReferenceType.Commit,
                     ReferenceText "commit reference",
-                    Seq.empty
+                    Seq.empty,
+                    None
                 )
             Metadata = createMetadata principal timestamp
         }
@@ -93,6 +94,30 @@ type ReferenceDtoTests() =
 
         let roundTripWithoutCreator = deserialize<ReferenceDto> withoutCreatorJson
         Assert.That(roundTripWithoutCreator.CreatedBy, Is.EqualTo(Option.None))
+
+    /// #1114: a Created event that carries a Library anchor puts it on the Reference, and the anchor survives the JSON
+    /// round trip that persisted Reference state takes. A Created event without one leaves the Reference unanchored.
+    [<Test>]
+    member _.CreatedEventRecordsLibraryAnchorThroughJsonRoundTrip() =
+        let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 42L; CatalogVersion = Guid.Parse("88888888-8888-4888-8888-888888888888") }
+
+        let anchoredEvent =
+            match (createdEvent "alice@example.test").Event with
+            | ReferenceEventType.Created (a, b, c, d, e, f, g, h, i, j, k, _) ->
+                { createdEvent "alice@example.test" with Event = ReferenceEventType.Created(a, b, c, d, e, f, g, h, i, j, k, Some anchor) }
+            | other -> failwith $"Unexpected fixture event {other}."
+
+        let anchored = ReferenceDto.UpdateDto anchoredEvent ReferenceDto.Default
+        let unanchored = ReferenceDto.UpdateDto (createdEvent "alice@example.test") ReferenceDto.Default
+        let roundTrip = deserialize<ReferenceDto> (serialize anchored)
+
+        Assert.Multiple(
+            System.Action (fun () ->
+                Assert.That(anchored.LibraryAnchor, Is.EqualTo(Some anchor))
+                Assert.That(roundTrip.LibraryAnchor, Is.EqualTo(Some anchor))
+                Assert.That(unanchored.LibraryAnchor, Is.EqualTo(Option<Grace.Types.Library.LibraryAnchor>.None))
+                Assert.That(ReferenceDto.Default.LibraryAnchor, Is.EqualTo(Option<Grace.Types.Library.LibraryAnchor>.None)))
+        )
 
     /// Verifies that current-branch notification JSON carries lookup fields without transport details.
     [<Test>]

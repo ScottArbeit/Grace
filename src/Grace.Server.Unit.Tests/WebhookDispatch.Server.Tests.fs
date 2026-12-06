@@ -409,7 +409,8 @@ type WebhookDispatchUnitTests() =
                             "promotion",
                             [
                                 ReferenceLinkType.PromotionSetTerminal promotionSetId
-                            ]
+                            ],
+                            Option<_>.None
                         )
                     Metadata = WebhookDispatchTestHelpers.metadata ownerId organizationId repositoryId otherBranchId promotionSetId "corr-reference"
                 }

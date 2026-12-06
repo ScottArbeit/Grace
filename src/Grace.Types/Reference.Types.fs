@@ -38,7 +38,8 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            LibraryAnchor: Library.LibraryAnchor option
         | AddLink of link: ReferenceLinkType
         | RemoveLink of link: ReferenceLinkType
         | DeleteLogical of force: bool * DeleteReason: DeleteReason
@@ -62,7 +63,8 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            LibraryAnchor: Library.LibraryAnchor option
         | LinkAdded of link: ReferenceLinkType
         | LinkRemoved of link: ReferenceLinkType
         | LogicalDeleted of force: bool * DeleteReason: DeleteReason
@@ -96,6 +98,8 @@ module Reference =
             ReferenceType: ReferenceType
             ReferenceText: ReferenceText
             Links: ReferenceLinkType seq
+            /// The Library state this Reference was created against, when its creation path read the Library catalog.
+            LibraryAnchor: Library.LibraryAnchor option
             CreatedBy: string option
             CreatedAt: Instant
             UpdatedAt: Instant option
@@ -118,6 +122,7 @@ module Reference =
                 ReferenceType = Save
                 ReferenceText = ReferenceText String.Empty
                 Links = Seq.empty
+                LibraryAnchor = None
                 CreatedBy = None
                 CreatedAt = Constants.DefaultTimestamp
                 UpdatedAt = None
@@ -139,7 +144,8 @@ module Reference =
                            blake3Hash,
                            referenceType,
                            referenceText,
-                           links) ->
+                           links,
+                           libraryAnchor) ->
                     if String.IsNullOrWhiteSpace(string sha256Hash) then
                         invalidArg (nameof Sha256Hash) "Reference Created events must include the root DirectoryVersion Sha256Hash."
 
@@ -158,6 +164,7 @@ module Reference =
                         ReferenceType = referenceType
                         ReferenceText = referenceText
                         Links = links
+                        LibraryAnchor = libraryAnchor
                         CreatedBy =
                             if String.IsNullOrWhiteSpace referenceEvent.Metadata.Principal then
                                 None

@@ -47,7 +47,7 @@ module DerivedComputation =
     /// Builds the replay-safe quick-scan result from the persisted Reference Created event.
     let internal buildQuickScanValidationResult (referenceEvent: ReferenceEvent) =
         match referenceEvent.Event with
-        | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, _, _, _, _, referenceType, _, _) ->
+        | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, _, _, _, _, referenceType, _, _, _) ->
             { ValidationResultDto.Default with
                 ValidationResultId = buildQuickScanValidationResultId repositoryId referenceId
                 OwnerId = ownerId
@@ -80,7 +80,8 @@ module DerivedComputation =
                                           blake3Hash,
                                           referenceType,
                                           referenceText,
-                                          links) ->
+                                          links,
+                                          _) ->
                 match referenceType with
                 | _ when shouldRecordQuickScan referenceType ->
                     let correlationId = referenceEvent.Metadata.CorrelationId

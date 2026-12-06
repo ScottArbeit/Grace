@@ -187,7 +187,8 @@ type ReferenceActorHashValidationTests() =
                 blake3Hash,
                 ReferenceType.Commit,
                 referenceText,
-                links
+                links,
+                None
             )
 
         let mismatchedCommand =
@@ -202,7 +203,8 @@ type ReferenceActorHashValidationTests() =
                 Blake3Hash "different-blake3",
                 ReferenceType.Commit,
                 referenceText,
-                links
+                links,
+                None
             )
 
         Assert.That(createCommandMatchesReference referenceDto matchingCommand, Is.True)
@@ -226,7 +228,8 @@ type ReferenceActorHashValidationTests() =
                         Blake3Hash String.Empty,
                         ReferenceType.Commit,
                         ReferenceText "invalid commit",
-                        Seq.empty
+                        Seq.empty,
+                        None
                     )
                 Metadata =
                     {
@@ -365,7 +368,8 @@ type ReferenceActorHashValidationTests() =
                             blake3Hash,
                             referenceType,
                             referenceText,
-                            []
+                            [],
+                            None
                         )
                     Metadata = metadata
                 }

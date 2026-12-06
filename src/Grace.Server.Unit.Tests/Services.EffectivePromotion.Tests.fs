@@ -91,7 +91,8 @@ type ServicesEffectivePromotionTests() =
                     Blake3Hash String.Empty,
                     ReferenceType.Commit,
                     ReferenceText "legacy projection commit",
-                    Seq.empty
+                    Seq.empty,
+                    None
                 )
             Metadata =
                 {

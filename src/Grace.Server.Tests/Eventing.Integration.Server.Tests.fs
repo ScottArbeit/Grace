@@ -155,7 +155,8 @@ module private EventingIntegrationHelpers =
                         Blake3Hash String.Empty,
                         referenceType,
                         $"{referenceType}-reference",
-                        Seq.empty
+                        Seq.empty,
+                        Option<_>.None
                     )
                 Metadata = eventMetadata
             }

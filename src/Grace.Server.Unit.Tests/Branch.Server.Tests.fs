@@ -318,7 +318,8 @@ type BranchActorReferenceRetryTests() =
             blake3Hash,
             ReferenceType.Commit,
             ReferenceText text,
-            List.empty
+            List.empty,
+            None
         )
 
     /// A Branch that owns the References the slot tests build.
@@ -373,6 +374,32 @@ type BranchActorReferenceRetryTests() =
         Assert.That(recovered.LatestReference, Is.EqualTo(durableCommit))
         Assert.That(recovered.ShouldRecomputeLatestReferences, Is.True)
         Assert.That(shouldPublishBranchEvent (Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)), Is.False)
+
+    /// #1114: a retry after an unknown outcome reads the Library catalog again, so it can carry a later anchor than the
+    /// Reference that the first attempt already wrote. It is still an exact retry, so nothing is written again, and the
+    /// Branch projection recovers the Reference with the anchor from the write that created it.
+    [<Test>]
+    member _.RetryCarryingLaterLibraryAnchorIsExactRetryAndKeepsFirstAnchor() =
+        let firstAnchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 7L; CatalogVersion = Guid.Parse("a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1") }
+
+        let laterAnchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 9L; CatalogVersion = Guid.Parse("b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2") }
+
+        let durableCommit = { persistedCommit () with LibraryAnchor = Some firstAnchor }
+
+        let retry =
+            match referenceCommand (string referenceText) with
+            | ReferenceCommand.Create (a, b, c, d, e, f, g, h, i, j, k, _) -> ReferenceCommand.Create(a, b, c, d, e, f, g, h, i, j, k, Some laterAnchor)
+            | other -> failwith $"Unexpected fixture command {other}."
+
+        let disposition = classifyReferenceOperation retry (Some durableCommit)
+        let recovered, _ = reconcileReferenceProjection (branchProjection ReferenceDto.Default ReferenceDto.Default) durableCommit
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(disposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
+                Assert.That(shouldApplyReferenceEvent disposition, Is.False)
+                Assert.That(recovered.LatestCommit.LibraryAnchor, Is.EqualTo(Some firstAnchor)))
+        )
 
     /// Verifies eligible Watch transitions persist in Branch order without duplicating Reference-owned publication.
     [<Test>]
@@ -576,7 +603,8 @@ type BranchActorReferenceRetryTests() =
                     blake3Hash,
                     referenceType,
                     referenceText,
-                    List.empty
+                    List.empty,
+                    None
                 )
 
             Assert.That(
@@ -655,7 +683,8 @@ type BranchActorReferenceRetryTests() =
                 rebaseReference.Blake3Hash,
                 ReferenceType.Rebase,
                 rebaseReference.ReferenceText,
-                rebaseReference.Links
+                rebaseReference.Links,
+                None
             )
 
         let retryDisposition = classifyReferenceOperation retryCommand (Some rebaseReference)

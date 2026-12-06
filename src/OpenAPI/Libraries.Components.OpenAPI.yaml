@@ -10,6 +10,23 @@
     LibraryNamespaceVersion:
       type: string
       format: uuid
+    LibraryAnchor:
+      description: >-
+        The Library state a Reference was created against. CommittedCursor is the position of the last committed Library
+        change in the repository's journal (not an opaque LibraryCursor), and CatalogVersion is the catalog in force. A
+        catalog change doesn't advance the cursor, so both are recorded.
+      type: object
+      additionalProperties: false
+      properties:
+        CommittedCursor:
+          type: integer
+          format: int64
+          minimum: 0
+        CatalogVersion: { $ref: '#/LibraryCatalogVersion' }
+      required: [CommittedCursor, CatalogVersion]
+      example:
+        CommittedCursor: 12
+        CatalogVersion: 5b0f3c43-7f3c-4f39-9d1e-0d7f7d1b7d2a
     LibraryContentVersionId:
       type: string
       format: uuid

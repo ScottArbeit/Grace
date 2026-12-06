@@ -258,7 +258,7 @@ type ManifestContributionAccountingAspireTests() =
                     match graceEvent with
                     | GraceEvent.ReferenceEvent referenceEvent ->
                         match referenceEvent.Event with
-                        | ReferenceEventType.Created (createdReferenceId, _, _, _, _, _, _, _, _, _, _) -> createdReferenceId = referenceId
+                        | ReferenceEventType.Created (createdReferenceId, _, _, _, _, _, _, _, _, _, _, _) -> createdReferenceId = referenceId
                         | _ -> false
                     | _ -> false)
 
@@ -271,7 +271,7 @@ type ManifestContributionAccountingAspireTests() =
                     Assert.That(envelope.CorrelationId, Is.EqualTo(referenceEvent.Metadata.CorrelationId))
 
                     match referenceEvent.Event with
-                    | ReferenceEventType.Created (_, _, _, _, _, _, _, _, referenceType, _, _) ->
+                    | ReferenceEventType.Created (_, _, _, _, _, _, _, _, referenceType, _, _, _) ->
                         Assert.That(referenceType, Is.EqualTo(ReferenceType.Commit))
                         referenceEvent.Metadata.Timestamp
                     | _ ->

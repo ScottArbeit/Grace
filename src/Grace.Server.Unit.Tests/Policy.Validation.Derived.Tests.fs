@@ -19,11 +19,13 @@ open System.Collections.Generic
 type PolicyValidationDerivedTests() =
     /// Constructs metadata fixtures used by the server unit policy Validation Derived assertions.
     let metadata correlationId timestamp =
-        { Timestamp = timestamp
-          CorrelationId = correlationId
-          Principal = "tester"
-          ClientType = Microsoft.FSharp.Core.Option.None
-          Properties = Dictionary<string, string>() }
+        {
+            Timestamp = timestamp
+            CorrelationId = correlationId
+            Principal = "tester"
+            ClientType = Microsoft.FSharp.Core.Option.None
+            Properties = Dictionary<string, string>()
+        }
 
     let ownerId = Guid.Parse("11111111-7291-4000-8000-111111111111")
     let organizationId = Guid.Parse("22222222-7291-4000-8000-222222222222")
@@ -35,21 +37,24 @@ type PolicyValidationDerivedTests() =
 
     /// Builds the persisted Commit Created event consumed by quick-scan derivation.
     let commitCreatedEvent () : ReferenceEvent =
-        { Event =
-            ReferenceEventType.Created(
-                referenceId,
-                ownerId,
-                organizationId,
-                repositoryId,
-                branchId,
-                directoryVersionId,
-                Sha256Hash "commit-sha256",
-                Blake3Hash "commit-blake3",
-                ReferenceType.Commit,
-                ReferenceText "quick-scan replay",
-                []
-            )
-          Metadata = metadata "quick-scan-correlation" createdAt }
+        {
+            Event =
+                ReferenceEventType.Created(
+                    referenceId,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    branchId,
+                    directoryVersionId,
+                    Sha256Hash "commit-sha256",
+                    Blake3Hash "commit-blake3",
+                    ReferenceType.Commit,
+                    ReferenceText "quick-scan replay",
+                    [],
+                    None
+                )
+            Metadata = metadata "quick-scan-correlation" createdAt
+        }
 
     /// Verifies that validation Result Rejects Duplicate Correlation Ids.
     [<Test>]
@@ -142,8 +147,10 @@ type PolicyValidationDerivedTests() =
 
         let stored =
             ValidationResultDto.UpdateDto
-                { Event = ValidationResultEventType.Recorded incoming
-                  Metadata = { metadata "first-record" createdAt with Principal = Grace.Shared.Constants.GraceSystemUser } }
+                {
+                    Event = ValidationResultEventType.Recorded incoming
+                    Metadata = { metadata "first-record" createdAt with Principal = Grace.Shared.Constants.GraceSystemUser }
+                }
                 ValidationResultDto.Default
 
         let retryDisposition = classifyRecord stored incoming
@@ -161,8 +168,10 @@ type PolicyValidationDerivedTests() =
 
         let stored =
             ValidationResultDto.UpdateDto
-                { Event = ValidationResultEventType.Recorded incoming
-                  Metadata = { metadata "race-winner" createdAt with Principal = Grace.Shared.Constants.GraceSystemUser } }
+                {
+                    Event = ValidationResultEventType.Recorded incoming
+                    Metadata = { metadata "race-winner" createdAt with Principal = Grace.Shared.Constants.GraceSystemUser }
+                }
                 ValidationResultDto.Default
 
         let serializedLoserDisposition = classifyRecord stored incoming
@@ -177,8 +186,10 @@ type PolicyValidationDerivedTests() =
         let incoming = { DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ()) with OnBehalfOf = [] }
 
         let recordedEvent =
-            { Event = ValidationResultEventType.Recorded incoming
-              Metadata = { metadata "record-with-principal" createdAt with Principal = "projection-principal" } }
+            {
+                Event = ValidationResultEventType.Recorded incoming
+                Metadata = { metadata "record-with-principal" createdAt with Principal = "projection-principal" }
+            }
 
         let projected = ValidationResultDto.UpdateDto recordedEvent ValidationResultDto.Default
         let stored = durableRecordForComparison [ recordedEvent ] projected
@@ -204,7 +215,11 @@ type PolicyValidationDerivedTests() =
 
         let validations = Policy.validateAcknowledgeParameters parameters
 
-        let error = validations |> getFirstError |> Async.AwaitTask |> Async.RunSynchronously
+        let error =
+            validations
+            |> getFirstError
+            |> Async.AwaitTask
+            |> Async.RunSynchronously
 
         Assert.That(error, Is.EqualTo(Some PolicyError.InvalidPolicySnapshotId))
 
@@ -215,6 +230,10 @@ type PolicyValidationDerivedTests() =
 
         let validations = Policy.validateAcknowledgeParameters parameters
 
-        let error = validations |> getFirstError |> Async.AwaitTask |> Async.RunSynchronously
+        let error =
+            validations
+            |> getFirstError
+            |> Async.AwaitTask
+            |> Async.RunSynchronously
 
         Assert.That(error, Is.EqualTo(Some PolicyError.InvalidTargetBranchId))

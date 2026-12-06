@@ -276,7 +276,8 @@ module Repository =
                                                 emptyDirectoryId,
                                                 emptySha256Hash,
                                                 emptyBlake3Hash,
-                                                (getLocalizedString StringResourceName.InitialPromotionMessage)
+                                                (getLocalizedString StringResourceName.InitialPromotionMessage),
+                                                None
                                             ))
                                             repositoryEvent.Metadata
 

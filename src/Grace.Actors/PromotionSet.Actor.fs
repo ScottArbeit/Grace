@@ -1867,7 +1867,8 @@ module PromotionSet =
                             directoryVersionDto.DirectoryVersion.Blake3Hash,
                             ReferenceType.Promotion,
                             referenceText,
-                            links
+                            links,
+                            Option<_>.None
                         )
 
                     match! referenceActorProxy.Handle referenceCommand referenceMetadata with
