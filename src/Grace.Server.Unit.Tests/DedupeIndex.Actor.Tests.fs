@@ -26,8 +26,9 @@ type DedupeRecordKind =
     | Posting
 
 /// An in-process cluster for Finalize and discovery: real UploadSession, ContentBlockMetadata, and dedupe index grains, a
-/// reminder double, a count of every dedupe index call, and every dedupe record's stored Cosmos grain document. One-way
-/// hints wait in a queue until the test drains it, so a test sees exactly what Finalize did before it returned.
+/// reminder double, a count of every dedupe index call, and every dedupe record's stored Cosmos grain document. A call to
+/// a method marked `[<OneWay>]` waits in a queue until the test drains it, drops it, or holds it back, so a test sees
+/// exactly what a caller waited for and can lose or delay what it did not, as a stopping silo would.
 type DedupeIndexCluster(storagePoolId: StoragePoolId) =
     let counts = Dictionary<string, int>()
     let hints = Queue<unit -> Task>()
@@ -101,8 +102,42 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
     /// The block-window keys whose grain asked for a retry.
     member _.Retries = retries
 
-    /// How many one-way hints are waiting.
+    /// How many one-way calls are waiting.
     member _.PendingHints = hints.Count
+
+    /// Loses every one-way call still waiting, as a silo that stops before delivering them would.
+    member _.DropHints() = hints.Clear()
+
+    /// Takes every one-way call still waiting, to deliver later with `RunHints`.
+    member _.TakeHints() =
+        let taken = hints.ToArray()
+        hints.Clear()
+        taken
+
+    /// Delivers one-way calls taken earlier, in the order they were sent.
+    member _.RunHints(taken: (unit -> Task) array) =
+        task {
+            for hint in taken do
+                do! hint ()
+        }
+
+    /// A block's stored block-window record document.
+    member this.BlockWindowsDocument(contentBlockAddress: ContentBlockAddress) : StoredGrainDocument<DedupeIndex.DedupeBlockWindowsState> =
+        let key = DedupeIndex.blockWindowsKey storagePoolId contentBlockAddress
+
+        this.Resolve typeof<IDedupeBlockWindowsActor> key
+        |> ignore
+
+        unbox<StoredGrainDocument<DedupeIndex.DedupeBlockWindowsState>> documents[(BlockWindows, key)]
+
+    /// Replaces a block's block-window grain with a fresh activation over its stored record, as a silo restart would.
+    member this.RestartBlockWindows(contentBlockAddress: ContentBlockAddress) =
+        let key = DedupeIndex.blockWindowsKey storagePoolId contentBlockAddress
+        let document = this.BlockWindowsDocument contentBlockAddress
+        let grain = DedupeIndexActor.DedupeBlockWindowsActor(document.Activate())
+        grain.ScheduleRetry <- Some(fun _ -> retries.Add key)
+        activate grain "dedupeblockwindows" key
+        blockGrains[key] <- grain
 
     /// How many times `name`, as `Interface.Method`, was called.
     member _.Calls(name: string) =
@@ -166,8 +201,8 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
             return ran
         }
 
-    /// Wraps a real grain in a counted reference. One-way methods queue as hints and return at once.
-    member private this.CountedProxy<'T> (interfaceName: string) (oneWay: Set<string>) (target: unit -> obj) =
+    /// Wraps a real grain in a counted reference. A method marked `[<OneWay>]` queues and returns at once.
+    member private this.CountedProxy<'T> (interfaceName: string) (target: unit -> obj) =
         ActorTestHarness.dispatchProxy<'T> (fun methodInfo arguments ->
             let name = $"{interfaceName}.{methodInfo.Name}"
             count name
@@ -179,7 +214,7 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                 with
                 | ex when methodInfo.ReturnType = typeof<Task> -> box (Task.FromException ex)
 
-            if oneWay.Contains methodInfo.Name then
+            if methodInfo.IsDefined(typeof<Orleans.Concurrency.OneWayAttribute>, true) then
                 hints.Enqueue(fun () -> call () :?> Task)
                 box Task.CompletedTask
             else
@@ -202,13 +237,13 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                     let grain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(events.Activate())
                     activate grain "contentblockmetadata" key
                     metadataGrains[key] <- grain :> IContentBlockMetadataActor
-                    box (this.CountedProxy<IContentBlockMetadataActor> "Metadata" Set.empty (fun () -> box metadataGrains[key]))
+                    box (this.CountedProxy<IContentBlockMetadataActor> "Metadata" (fun () -> box metadataGrains[key]))
                 elif grainInterface = typeof<IDedupeManifestActor> then
                     let document = storedDocument Manifest key (fun () -> Unchecked.defaultof<DedupeIndex.DedupeManifestRecord>)
                     let grain = DedupeIndexActor.DedupeManifestActor(document.Activate())
                     activate grain "dedupemanifest" key
                     manifestGrains[key] <- grain :> IDedupeManifestActor
-                    box (this.CountedProxy<IDedupeManifestActor> "Manifest" Set.empty (fun () -> box manifestGrains[key]))
+                    box (this.CountedProxy<IDedupeManifestActor> "Manifest" (fun () -> box manifestGrains[key]))
                 elif grainInterface = typeof<IDedupeBlockWindowsActor> then
                     let document = storedDocument BlockWindows key (fun () -> DedupeIndex.DedupeBlockWindowsState.Empty)
                     let grain = DedupeIndexActor.DedupeBlockWindowsActor(document.Activate())
@@ -216,13 +251,13 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                     activate grain "dedupeblockwindows" key
                     blockGrains[key] <- grain
 
-                    box (this.CountedProxy<IDedupeBlockWindowsActor> "BlockWindows" (set [ "IndexBlock"; "MetadataChanged" ]) (fun () -> box blockGrains[key]))
+                    box (this.CountedProxy<IDedupeBlockWindowsActor> "BlockWindows" (fun () -> box blockGrains[key]))
                 elif grainInterface = typeof<IDedupeTokenPostingActor> then
                     let document = storedDocument Posting key (fun () -> DedupeIndex.DedupeTokenPostingState.Empty)
                     let grain = DedupeIndexActor.DedupeTokenPostingActor(document.Activate())
                     activate grain "dedupetokenposting" key
                     postingGrains[key] <- grain :> IDedupeTokenPostingActor
-                    box (this.CountedProxy<IDedupeTokenPostingActor> "Posting" (set [ "RemoveReferences" ]) (fun () -> box postingGrains[key]))
+                    box (this.CountedProxy<IDedupeTokenPostingActor> "Posting" (fun () -> box postingGrains[key]))
                 elif grainInterface = typeof<IReminderActor> then
                     box reminder
                 else
@@ -407,10 +442,23 @@ type DedupeIndexActorTests() =
 
     let upload cluster file = uploadAs cluster repositoryId authorizedScope file
 
-    /// Adjusts each block of `file` by `delta` saved manifests, as post-Save accounting does. A block counted into a
-    /// saved manifest has active ranges, so it has discovery windows.
-    let adjustSavedManifests (cluster: DedupeIndexCluster) (file: DedupeIndexFile) (delta: int) =
+    /// Runs one command through the real Handle and returns the error or exception it failed with, if any.
+    let tryHandle (actor: IUploadSessionActor) command correlationId =
         task {
+            try
+                match! actor.Handle command (metadata correlationId) with
+                | Ok _ -> return None
+                | Error error -> return Some error.Error
+            with
+            | ex -> return Some ex.Message
+        }
+
+    /// The commands that count each block of `file` into `delta` more saved manifests, from each block's current
+    /// metadata version, as post-Save accounting builds them.
+    let adjustCommands (cluster: DedupeIndexCluster) (file: DedupeIndexFile) (delta: int) =
+        task {
+            let commands = ResizeArray<AdjustContentBlockActiveManifestCount>()
+
             for block in
                 file.Blocks
                 |> Array.distinctBy (fun block -> block.Address) do
@@ -418,7 +466,7 @@ type DedupeIndexActorTests() =
                     (cluster.MetadataGrain block.Address)
                         .Get "saved-read"
 
-                let adjust =
+                commands.Add
                     {
                         OperationId = $"saved-{file.SessionId:N}-{block.Address}-{delta}-{current.Value.MetadataVersion}"
                         ExpectedMetadataVersion = current.Value.MetadataVersion
@@ -427,12 +475,37 @@ type DedupeIndexActorTests() =
                         Delta = delta
                     }
 
+            return commands.ToArray()
+        }
+
+    /// Sends one active-count adjustment through the block's ContentBlockMetadata grain reference, as the contribution
+    /// workflow does, and returns the error or exception it failed with, if any. The workflow retries a failure with the
+    /// same command.
+    let tryAdjust (adjust: AdjustContentBlockActiveManifestCount) =
+        task {
+            try
                 let metadataActor =
-                    Grace.Actors.Context.orleansClient.GetGrain<IContentBlockMetadataActor>(ContentBlockMetadataActorKey.Create storagePoolId block.Address)
+                    Grace.Actors.Context.orleansClient.GetGrain<IContentBlockMetadataActor>(
+                        ContentBlockMetadataActorKey.Create adjust.StoragePoolId adjust.ContentBlockAddress
+                    )
 
                 match! metadataActor.AdjustActiveManifestCount adjust (metadata "saved") with
-                | Ok _ -> ()
-                | Error error -> failwith error.Error
+                | Ok _ -> return None
+                | Error error -> return Some error.Error
+            with
+            | ex -> return Some ex.Message
+        }
+
+    /// Adjusts each block of `file` by `delta` saved manifests, as post-Save accounting does. A block counted into a
+    /// saved manifest has active ranges, so it has discovery windows.
+    let adjustSavedManifests (cluster: DedupeIndexCluster) (file: DedupeIndexFile) (delta: int) =
+        task {
+            let! commands = adjustCommands cluster file delta
+
+            for adjust in commands do
+                match! tryAdjust adjust with
+                | None -> ()
+                | Some error -> failwith error
         }
 
     /// Uploads, finalizes, and saves `file`, then lets its upkeep run.
@@ -764,6 +837,119 @@ type DedupeIndexActorTests() =
                 Assert.That(cluster.Writes BlockWindows, Is.EqualTo blockWrites, "A further retry writes no block-window record")
                 Assert.That(cluster.Writes Posting, Is.EqualTo postingWrites, "A further retry writes no posting")
                 Assert.That(cluster.Retries, Has.Count.EqualTo 1)
+            })
+
+    /// A prune that discovery decided before a restart cannot erase a posting the restarted record still names. Upkeep
+    /// writes the posting, then the silo stops before it stores the window as posted. After the restart, discovery reads
+    /// that posting and the stored record, the workflow replays the committed metadata command, and only then does any
+    /// prune discovery sent arrive. The posting and the candidate survive.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ADelayedPruneCannotEraseAConfirmedPosting() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let file = distinctFile "delayed prune" 1
+                let block = file.Blocks[0]
+                let! actor = upload cluster file
+                let! _ = handle actor (finalizeCommand file) "finalize"
+                let! _ = cluster.DrainHints()
+                let! save = adjustCommands cluster file 1
+                let document = cluster.BlockWindowsDocument block.Address
+                let mutable silent = false
+
+                // The silo stops before the record that marks the window posted is stored.
+                document.BeforeCommit <-
+                    fun state ->
+                        if not silent
+                           && state.Windows
+                              |> Array.exists (fun window -> window.Posted) then
+                            raise (InvalidOperationException "the silo stopped")
+
+                let! _ = tryAdjust save[0]
+                let! _ = cluster.DrainHints()
+                cluster.DropHints()
+                silent <- true
+                document.BeforeCommit <- ignore
+                cluster.RestartBlockWindows block.Address
+
+                let token = DedupeIndex.protectedChunkToken storagePoolId block.Chunks[0].Address
+                Assert.That(cluster.PostingReferences token, Has.Length.EqualTo 1, "Upkeep wrote the posting before the silo stopped")
+
+                // Discovery after the restart; whatever prune it decides is delivered late.
+                let! _ = discover file
+                let delayed = cluster.TakeHints()
+
+                // The workflow had not recorded the step, so it replays the committed command.
+                let! replayed = tryAdjust save[0]
+                Assert.That(replayed, Is.EqualTo(None))
+                let! _ = cluster.DrainHints()
+
+                do! cluster.RunHints delayed
+                let! after = discover file
+
+                Assert.That(cluster.PostingReferences token, Has.Length.EqualTo 1, "The posting survives the late prune")
+                Assert.That(after.CandidateContentBlocks, Has.Length.EqualTo 1, "The saved block stays discoverable")
+            })
+
+    /// Save and materialization check every block of a manifest against its manifest record, and read that record once
+    /// per manifest, not once per block.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ScopedChecksReadEachManifestRecordOnce() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let file = distinctFile "one manifest read" 6
+                let! actor = upload cluster file
+                let! _ = handle actor (finalizeCommand file) "finalize"
+
+                let blocks =
+                    file.Blocks
+                    |> Array.map (fun block -> block.Address)
+
+                let manifestReads, metadataReads = cluster.Calls "Manifest.Get", cluster.Calls "Metadata.Get"
+
+                let! saveCheck =
+                    Grace.Actors.DirectoryVersion.validateManifestReferencesForSaveBoundaryWithResolver
+                        (DedupeIndexActor.scopedRangePresenceResolver "save")
+                        repositoryId
+                        "save"
+                        [
+                            ({ Manifest = file.Manifest; AuthorizedScope = authorizedScope }: Grace.Actors.DirectoryVersion.ManifestReferenceForSaveBoundary)
+                        ]
+
+                Assert.That(Result.isOk saveCheck, Is.True, $"%A{saveCheck}")
+                Assert.That(cluster.Calls "Manifest.Get" - manifestReads, Is.EqualTo 1, "Save reads the manifest record once")
+                Assert.That(cluster.Calls "Metadata.Get" - metadataReads, Is.EqualTo blocks.Length)
+
+                let manifestReads, metadataReads = cluster.Calls "Manifest.Get", cluster.Calls "Metadata.Get"
+
+                let! materialized =
+                    DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadatas
+                        "materialize"
+                        storagePoolId
+                        repositoryId
+                        authorizedScope
+                        file.Manifest.ManifestAddress
+                        blocks
+
+                Assert.That(materialized |> Array.forall Option.isSome, Is.True)
+                Assert.That(cluster.Calls "Manifest.Get" - manifestReads, Is.EqualTo 1, "Materialization reads the manifest record once")
+                Assert.That(cluster.Calls "Metadata.Get" - metadataReads, Is.EqualTo blocks.Length)
+
+                let! refused =
+                    DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadatas
+                        "materialize"
+                        storagePoolId
+                        otherRepositoryId
+                        authorizedScope
+                        file.Manifest.ManifestAddress
+                        blocks
+
+                Assert.That(refused |> Array.forall Option.isNone, Is.True, "Another repository is still refused")
             })
 
     /// Measures what one Finalize and one discovery at 256 key chunks cost in index calls, writes, and stored bytes.

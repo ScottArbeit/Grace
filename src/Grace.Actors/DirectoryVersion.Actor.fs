@@ -526,25 +526,13 @@ module DirectoryVersion =
                 | None -> Ok()
         }
 
-    /// Validates manifest references for save boundary before the operation continues.
+    /// Validates manifest references for save boundary before the operation continues. Each manifest record is read once.
     let private validateManifestReferencesForSaveBoundary repositoryId correlationId manifestReferences =
-        /// Returns scoped range presence data from the DirectoryVersion actor state or related storage.
-        let getScopedRangePresence storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress query =
-            task {
-                match!
-                    DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
-                        correlationId
-                        storagePoolId
-                        repositoryId
-                        authorizedScope
-                        manifestAddress
-                        contentBlockAddress
-                    with
-                | Some metadata -> return Grace.Types.ContentBlockMetadata.rangePresence metadata query
-                | None -> return ContentBlockRangePresence.Absent
-            }
-
-        validateManifestReferencesForSaveBoundaryWithResolver getScopedRangePresence repositoryId correlationId manifestReferences
+        validateManifestReferencesForSaveBoundaryWithResolver
+            (DedupeIndexActor.scopedRangePresenceResolver correlationId)
+            repositoryId
+            correlationId
+            manifestReferences
 
     /// Reports whether physical deletion must wait or may clear the DirectoryVersion actor state.
     type PhysicalDeletionDisposition =

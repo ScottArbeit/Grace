@@ -105,6 +105,56 @@ module DedupeIndexActor =
                         correlationId
         }
 
+    /// Returns each block's authoritative metadata when the repository finalized the manifest under exactly this scope and
+    /// the manifest contains the block, in the order asked. It reads the manifest record once, then each authorized
+    /// block's ContentBlockMetadata, in parallel. A block the record does not authorize reads as None without a read.
+    let tryGetFinalizedScopedContentBlockMetadatas
+        correlationId
+        (storagePoolId: StoragePoolId)
+        (repositoryId: RepositoryId)
+        (authorizedScope: RelativePath)
+        (manifestAddress: ManifestAddress)
+        (contentBlockAddresses: ContentBlockAddress array)
+        =
+        task {
+            let contentBlockAddresses = if isNull contentBlockAddresses then Array.empty else contentBlockAddresses
+
+            if contentBlockAddresses.Length = 0
+               || String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
+               || String.IsNullOrWhiteSpace storagePoolId
+               || String.IsNullOrWhiteSpace manifestAddress then
+                return Array.create contentBlockAddresses.Length None
+            else
+                let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId authorizedScope manifestAddress
+
+                let! record =
+                    (manifestActor correlationId key)
+                        .Get correlationId
+
+                match record with
+                | Some found when DedupeIndex.manifestRecordAuthorizesScope storagePoolId repositoryId authorizedScope manifestAddress found ->
+                    let manifestBlocks = Collections.Generic.HashSet<ContentBlockAddress>(found.ContentBlockAddresses)
+
+                    return!
+                        contentBlockAddresses
+                        |> Array.map (fun contentBlockAddress ->
+                            task {
+                                if
+                                    String.IsNullOrWhiteSpace contentBlockAddress
+                                    || not (manifestBlocks.Contains contentBlockAddress)
+                                then
+                                    return None
+                                else
+                                    let! metadata =
+                                        (metadataActor correlationId storagePoolId contentBlockAddress)
+                                            .Get correlationId
+
+                                    return DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress metadata
+                            })
+                        |> Task.WhenAll
+                | _ -> return Array.create contentBlockAddresses.Length None
+        }
+
     /// Returns a block's authoritative metadata when the repository finalized the manifest under exactly this scope and
     /// the manifest contains the block: a point read of the manifest record, then of the block's ContentBlockMetadata.
     let tryGetFinalizedScopedContentBlockMetadata
@@ -116,35 +166,53 @@ module DedupeIndexActor =
         (contentBlockAddress: ContentBlockAddress)
         =
         task {
-            if String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
-               || String.IsNullOrWhiteSpace storagePoolId
-               || String.IsNullOrWhiteSpace manifestAddress
-               || String.IsNullOrWhiteSpace contentBlockAddress then
-                return None
-            else
-                let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId authorizedScope manifestAddress
+            let! found =
+                tryGetFinalizedScopedContentBlockMetadatas correlationId storagePoolId repositoryId authorizedScope manifestAddress [| contentBlockAddress |]
 
-                let! record =
-                    (manifestActor correlationId key)
-                        .Get correlationId
-
-                match record with
-                | Some found when DedupeIndex.manifestRecordAuthorizesBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress found ->
-                    let! metadata =
-                        (metadataActor correlationId storagePoolId contentBlockAddress)
-                            .Get correlationId
-
-                    return
-                        DedupeIndex.tryFindFinalizedScopedContentBlockMetadata
-                            storagePoolId
-                            repositoryId
-                            authorizedScope
-                            manifestAddress
-                            contentBlockAddress
-                            record
-                            metadata
-                | _ -> return None
+            return found[0]
         }
+
+    /// Returns a scoped range-presence check for one operation that reads each manifest record once, however many of its
+    /// blocks the operation checks, then reads only each block's ContentBlockMetadata.
+    let scopedRangePresenceResolver correlationId =
+        let manifestRecords = Collections.Generic.Dictionary<string, DedupeIndex.DedupeManifestRecord option>()
+
+        fun (storagePoolId: StoragePoolId) (repositoryId: RepositoryId) (authorizedScope: RelativePath) (manifestAddress: ManifestAddress) (contentBlockAddress: ContentBlockAddress) (query: ContentBlockRangeQuery) ->
+            task {
+                if String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
+                   || String.IsNullOrWhiteSpace storagePoolId
+                   || String.IsNullOrWhiteSpace manifestAddress
+                   || String.IsNullOrWhiteSpace contentBlockAddress then
+                    return ContentBlockRangePresence.Absent
+                else
+                    let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId authorizedScope manifestAddress
+
+                    let! record =
+                        match manifestRecords.TryGetValue key with
+                        | true, record -> Task.FromResult record
+                        | false, _ ->
+                            task {
+                                let! record =
+                                    (manifestActor correlationId key)
+                                        .Get correlationId
+
+                                manifestRecords[key] <- record
+                                return record
+                            }
+
+                    match record with
+                    | Some found when
+                        DedupeIndex.manifestRecordAuthorizesBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress found
+                        ->
+                        let! metadata =
+                            (metadataActor correlationId storagePoolId contentBlockAddress)
+                                .Get correlationId
+
+                        match DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress metadata with
+                        | Some metadata -> return Grace.Types.ContentBlockMetadata.rangePresence metadata query
+                        | None -> return ContentBlockRangePresence.Absent
+                    | _ -> return ContentBlockRangePresence.Absent
+            }
 
     /// Answers discovery with point reads only: one posting per accepted key chunk, in parallel, then each block-window
     /// record they name, once, in parallel. References whose window is gone are dropped from their postings, one-way. A
@@ -272,9 +340,10 @@ module DedupeIndexActor =
                     None
                 |> returnTask
 
-    /// Implements the Orleans grain for one block's block-window record. Hints update it in memory first, then upkeep
-    /// writes the token postings new windows need and stores the record. Every step repeats safely, so a failed step is
-    /// retried by a grain timer, by the next hint, or by the next activation.
+    /// Implements the Orleans grain for one block's block-window record. Hints update it in memory first. Upkeep stores the
+    /// record before it writes any posting that names one of its windows, and discovery reads only the stored record, so
+    /// discovery never judges a posting against a record older than the posting. Every step repeats safely, so a failed
+    /// step is retried by a grain timer, by the next hint, or by the next activation.
     type DedupeBlockWindowsActor
         (
             [<PersistentState(StateName.DedupeBlockWindows, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeBlockWindowsState>
@@ -338,8 +407,8 @@ module DedupeIndexActor =
                 do! this.CompleteUpkeep()
             }
 
-        /// Finishes upkeep for the current state: reads metadata the record has not seen, writes the postings unposted
-        /// windows need, then stores the record if it changed. Any failure schedules a retry.
+        /// Finishes upkeep for the current state: reads metadata the record has not seen, stores the record, writes the
+        /// postings unposted windows need, then stores the windows as posted. Any failure schedules a retry.
         member this.CompleteUpkeep() : Task =
             task {
                 let storagePoolId, contentBlockAddress = this.Identity
@@ -360,7 +429,18 @@ module DedupeIndexActor =
                         failed <- true
                         this.LogUpkeepFailure "read ContentBlockMetadata" ex
 
-                let pending = DedupeIndex.pendingPostings current
+                // The stored record holds every window before any posting names it.
+                if not failed && current <> stored then
+                    try
+                        state.State <- current
+                        do! state.WriteStateAsync()
+                        stored <- current
+                    with
+                    | ex ->
+                        failed <- true
+                        this.LogUpkeepFailure "store the block-window record" ex
+
+                let pending = if failed then Array.empty else DedupeIndex.pendingPostings current
 
                 if pending.Length > 0 then
                     try
@@ -437,10 +517,10 @@ module DedupeIndexActor =
                 }
                 :> Task
 
-            /// Returns the block's current windows.
+            /// Returns the stored record. Every posting names a window the stored record held when the posting was written.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                current |> returnTask
+                stored |> returnTask
 
     /// Implements the Orleans grain for one protected token's posting.
     type DedupeTokenPostingActor

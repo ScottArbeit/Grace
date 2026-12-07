@@ -562,40 +562,25 @@ type DedupeIndexServerTests() =
 
         let metadata = metadataFor 1 7L block
 
-        let found scope =
-            DedupeIndex.tryFindFinalizedScopedContentBlockMetadata
-                storagePoolId
-                repositoryId
-                scope
-                manifest.ManifestAddress
-                block.Address
-                (Some record)
-                (Some metadata)
-
-        Assert.That(found "/download/recorded.bin", Is.EqualTo(Some metadata))
-        Assert.That(found "/download/other.bin", Is.EqualTo(None))
+        Assert.That(DedupeIndex.manifestRecordAuthorizesScope storagePoolId repositoryId "/download/recorded.bin" manifest.ManifestAddress record, Is.True)
+        Assert.That(DedupeIndex.manifestRecordAuthorizesScope storagePoolId repositoryId "/download/other.bin" manifest.ManifestAddress record, Is.False)
 
         Assert.That(
-            DedupeIndex.tryFindFinalizedScopedContentBlockMetadata
-                storagePoolId
-                repositoryId
-                "/download/recorded.bin"
-                manifest.ManifestAddress
-                block.Address
-                None
-                (Some metadata),
-            Is.EqualTo(None)
+            DedupeIndex.manifestRecordAuthorizesScope storagePoolId otherRepositoryId "/download/recorded.bin" manifest.ManifestAddress record,
+            Is.False
         )
 
         Assert.That(
-            DedupeIndex.tryFindFinalizedScopedContentBlockMetadata
-                storagePoolId
-                repositoryId
-                "/download/recorded.bin"
-                manifest.ManifestAddress
-                block.Address
-                (Some record)
-                (Some { metadata with StoragePoolId = StoragePoolId "pool-other" }),
+            DedupeIndex.manifestRecordAuthorizesScope storagePoolId repositoryId "/download/recorded.bin" manifest.ManifestAddress Unchecked.defaultof<_>,
+            Is.False
+        )
+
+        Assert.That(DedupeIndex.authoritativeMetadataForBlock storagePoolId block.Address (Some metadata), Is.EqualTo(Some metadata))
+        Assert.That(DedupeIndex.authoritativeMetadataForBlock storagePoolId block.Address None, Is.EqualTo(None))
+        Assert.That(DedupeIndex.authoritativeMetadataForBlock storagePoolId otherBlock.Address (Some metadata), Is.EqualTo(None))
+
+        Assert.That(
+            DedupeIndex.authoritativeMetadataForBlock storagePoolId block.Address (Some { metadata with StoragePoolId = StoragePoolId "pool-other" }),
             Is.EqualTo(None)
         )
 
@@ -809,3 +794,16 @@ type DedupeIndexServerTests() =
                     "Snapshot"
                 ] do
                 Assert.That(text, Does.Not.Contain(queryMarker), $"{relativePath} must not use {queryMarker}.")
+
+    /// Save and normal-file materialization check a whole manifest through the lookups that read its record once.
+    [<Test>]
+    member _.WholeManifestChecksUseTheReadOnceLookups() =
+        let source relativePath = IO.File.ReadAllText(IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, "..", relativePath)))
+
+        let directoryVersion = source (IO.Path.Combine("Grace.Actors", "DirectoryVersion.Actor.fs"))
+        let materialization = source (IO.Path.Combine("Grace.Server", "NormalFileMaterialization.Server.fs"))
+
+        Assert.That(directoryVersion, Does.Contain("DedupeIndexActor.scopedRangePresenceResolver correlationId"))
+        Assert.That(directoryVersion, Does.Not.Contain("DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata"))
+        Assert.That(materialization, Does.Contain("DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadatas"))
+        Assert.That(materialization, Does.Not.Match(@"tryGetFinalizedScopedContentBlockMetadata\b"))

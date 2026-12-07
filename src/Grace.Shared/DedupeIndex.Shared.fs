@@ -214,14 +214,12 @@ module DedupeIndex =
                         |> Seq.toArray
                 }
 
-    /// Checks that a manifest record proves the repository finalized the manifest under exactly the requested scope, and
-    /// that the manifest contains the block.
-    let manifestRecordAuthorizesBlock
+    /// Checks that a manifest record proves the repository finalized the manifest under exactly the requested scope.
+    let manifestRecordAuthorizesScope
         (storagePoolId: StoragePoolId)
         (repositoryId: RepositoryId)
         (authorizedScope: RelativePath)
         (manifestAddress: ManifestAddress)
-        (contentBlockAddress: ContentBlockAddress)
         (record: DedupeManifestRecord)
         =
         let requestedScope = normalizeScopePath authorizedScope
@@ -233,27 +231,28 @@ module DedupeIndex =
         && record.ManifestAddress = manifestAddress
         && String.Equals(normalizeScopePath record.AuthorizedScope, requestedScope, StringComparison.Ordinal)
         && not (isNull record.ContentBlockAddresses)
+
+    /// Checks that a manifest record proves the repository finalized the manifest under exactly the requested scope, and
+    /// that the manifest contains the block.
+    let manifestRecordAuthorizesBlock
+        (storagePoolId: StoragePoolId)
+        (repositoryId: RepositoryId)
+        (authorizedScope: RelativePath)
+        (manifestAddress: ManifestAddress)
+        (contentBlockAddress: ContentBlockAddress)
+        (record: DedupeManifestRecord)
+        =
+        manifestRecordAuthorizesScope storagePoolId repositoryId authorizedScope manifestAddress record
         && record.ContentBlockAddresses
            |> Array.contains contentBlockAddress
 
-    /// Returns the block's authoritative metadata when the manifest record authorizes the scoped lookup.
-    let tryFindFinalizedScopedContentBlockMetadata
-        storagePoolId
-        repositoryId
-        authorizedScope
-        manifestAddress
-        contentBlockAddress
-        (record: DedupeManifestRecord option)
-        (metadata: ContentBlockMetadata option)
-        =
-        match record, metadata with
-        | Some record, Some metadata when
-            manifestRecordAuthorizesBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress record
+    /// Returns metadata read for an authorized block only when it is that block's metadata in that pool.
+    let authoritativeMetadataForBlock (storagePoolId: StoragePoolId) (contentBlockAddress: ContentBlockAddress) (metadata: ContentBlockMetadata option) =
+        metadata
+        |> Option.filter (fun metadata ->
+            not (isNull (box metadata))
             && metadata.StoragePoolId = storagePoolId
-            && metadata.ContentBlockAddress = contentBlockAddress
-            ->
-            Some metadata
-        | _ -> None
+            && metadata.ContentBlockAddress = contentBlockAddress)
 
     /// Computes an ordinal range end with saturation to avoid integer overflow.
     let private rangeEnd (range: ContentBlockMetadataRange) =

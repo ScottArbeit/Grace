@@ -90,14 +90,10 @@ type StorageContentBlockSdkContract() =
                 item.StoragePoolId = storagePoolId
                 && item.ContentBlockAddress = contentBlockAddress)
 
-        DedupeIndex.tryFindFinalizedScopedContentBlockMetadata
-            storagePoolId
-            repositoryId
-            authorizedScope
-            manifestAddress
-            contentBlockAddress
-            record
-            blockMetadata
+        match record with
+        | Some record when DedupeIndex.manifestRecordAuthorizesBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress record ->
+            DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress blockMetadata
+        | _ -> None
 
     /// Asserts the content Block Parameter Shape condition so failures identify the violated server unit storage invariant.
     let assertContentBlockParameterShape typeName =
