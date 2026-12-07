@@ -399,29 +399,38 @@ module LibraryConflictCopyMoveTests =
                 effects.Add effect
                 true
 
-        let recordMove (operation: Operation) =
-            match sourcePathRewrite parentPath operations operation with
-            | Ok rows ->
-                if durable (Recorded(operation.OperationId, rows.Length)) then
-                    operations <- record operations rows
-            | Error reason -> Assert.Fail reason
+        // Every step comes from the pure planner, from the disk and operations as they are after the last step.
+        let plan () =
+            let probed =
+                conflictCopyProbes parentPath operations
+                |> List.map (fun path -> path, observe disk path)
+                |> Map.ofList
 
-        let mutable step = nextStep parentPath (observe disk) operations
+            planConflictCopyStep parentPath operations probed
 
-        while not crashed && step.IsSome do
+        let mutable step = plan ()
+
+        let finished () =
+            match step with
+            | ConflictCopyStep.Done -> true
+            | _ -> false
+
+        while not crashed && not (finished ()) do
             guard <- guard + 1
             Assert.That(guard, Is.LessThan 10, "The move steps finish.")
 
-            match step.Value with
-            | MoveStep.Move (operation, source, destination) ->
+            match step with
+            | ConflictCopyStep.Move (_, source, destination) ->
                 Assert.That(observe disk destination, Is.EqualTo None, "A move never goes over an entry.")
 
                 if durable (Moved(source, destination)) then
                     disk <- moveTree source destination disk
-                    recordMove operation
-            | MoveStep.Record (operation, _) -> recordMove operation
+            | ConflictCopyStep.Record (operation, rows) ->
+                if durable (Recorded(operation.OperationId, rows.Length)) then
+                    operations <- record operations rows
+            | ConflictCopyStep.Done -> ()
 
-            step <- if crashed then None else nextStep parentPath (observe disk) operations
+            if not crashed then step <- plan ()
 
         (disk, operations), List.ofSeq effects
 
@@ -1088,6 +1097,81 @@ module LibraryConflictCopyMoveTests =
     let private moveUnder (root: string) kind source destination =
         use held = LibraryFilesystem.holdConflictCopyRoot root
         LibraryFilesystem.moveToConflictCopy held kind source destination
+
+    /// Takes one step's effect on the in-memory disk and operations, as sync's pass will on disk and in SQLite.
+    let private take (disk: Disk, operations: Operation array) step =
+        match step with
+        | ConflictCopyStep.Move (_, source, destination) -> moveTree source destination disk, operations
+        | ConflictCopyStep.Record (_, rows) -> disk, record operations rows
+        | ConflictCopyStep.Done -> disk, operations
+
+    /// Plans one step from the in-memory disk, probing only the paths the planner names.
+    let private planOn (disk: Disk, operations: Operation array) =
+        conflictCopyProbes rootPath operations
+        |> List.map (fun path -> path, observe disk path)
+        |> Map.ofList
+        |> planConflictCopyStep rootPath operations
+
+    /// The planner's step kinds, for comparing sequences.
+    let private kindOf step =
+        match step with
+        | ConflictCopyStep.Move _ -> "Move"
+        | ConflictCopyStep.Record _ -> "Record"
+        | ConflictCopyStep.Done -> "Done"
+
+    /// Success: a pass over each witness scenario plans the move, then its record from what's on disk after the move,
+    /// then Done, and the record's rows are the move record's 1 + k rows. A pass that owes nothing probes nothing.
+    [<Test>]
+    let ``a pass plans the move then its record then done`` ([<Values("S1", "S2", "S3", "S4")>] name: string) =
+        let start = scenario name
+        let first = planOn (start.Disk, start.Operations)
+        let afterMove = take (start.Disk, start.Operations) first
+        let second = planOn afterMove
+        let afterRecord = take afterMove second
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(first, Is.EqualTo(ConflictCopyStep.Move(start.Operations[0], start.Original, start.ConflictCopy)))
+
+                match second with
+                | ConflictCopyStep.Record (operation, rows) ->
+                    Assert.That(operation.OperationId, Is.EqualTo start.Chain.Head)
+
+                    Assert.That(
+                        rows
+                        |> Array.map (fun (row, _) -> row.OperationId),
+                        Is.EqualTo(List.toArray start.Chain)
+                    )
+
+                    Assert.That(
+                        rows
+                        |> Array.forall (fun (_, updated) -> updated.SourcePath = start.ConflictCopy),
+                        Is.True
+                    )
+                | other -> Assert.Fail $"Expected a record, got {kindOf other}."
+
+                Assert.That(kindOf (planOn afterRecord), Is.EqualTo "Done")
+                Assert.That(conflictCopyProbes rootPath (snd afterRecord), Is.Empty, "Nothing owed, nothing probed.")
+                assertMovedEnding start afterRecord)
+        )
+
+    /// Crash recovery: a pass interrupted after the rename and before the record resumes on the next pass, which plans
+    /// only the record from what's on disk, then Done, and ends exactly where an uninterrupted pass ends.
+    [<Test>]
+    let ``a pass interrupted after the rename resumes with only the record`` ([<Values("S1", "S2", "S3", "S4")>] name: string) =
+        let start = scenario name
+        let uninterrupted, _ = finishMoves None (start.Disk, start.Operations)
+        let interrupted = take (start.Disk, start.Operations) (planOn (start.Disk, start.Operations))
+        let resumedStep = planOn interrupted
+        let resumed = take interrupted resumedStep
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(snd interrupted, Is.EqualTo start.Operations, "Nothing recorded before the interruption.")
+                Assert.That(kindOf resumedStep, Is.EqualTo "Record", "The next pass doesn't move again.")
+                Assert.That(kindOf (planOn resumed), Is.EqualTo "Done")
+                Assert.That(resumed, Is.EqualTo uninterrupted))
+        )
 
     /// An owned temporary Library folder on the Windows filesystem, removed by the caller.
     let private windowsFolder () =

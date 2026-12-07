@@ -311,6 +311,59 @@ module internal LibraryConflictCopyMove =
             |> Array.map (fun operation -> operation, withSourcePath destination operation)
             |> Ok
 
+    /// #1148: the step a pass of conflict-copy moves takes next. Sync's pass (finishConflictCopyMoves) asks for it again
+    /// after every step, from the operations and disk as they are then, so a pass interrupted anywhere resumes from what's
+    /// on disk.
+    [<RequireQualifiedAccess>]
+    type ConflictCopyStep =
+        /// Rename the entry at `source` to `destination` beside it, never over anything. Nothing is recorded with it:
+        /// the next plan, from what's on disk then, gives the record.
+        | Move of operation: Operation * source: string * destination: string
+        /// The entry is at its conflict-copy name: write these rows, each as read and as it will be written, in one
+        /// transaction (sourcePathRewrite).
+        | Record of operation: Operation * rows: (Operation * Operation) array
+        /// No move or record is left that this pass can take.
+        | Done
+
+    /// Whether a pass still owes this operation a move or its record: a local save or folder, not terminal, not yet
+    /// recorded, whose conflict copy this copy can place (stepFor decides the same set).
+    let private owesMove (parentPath: LibraryParentDto -> string option) (operation: Operation) =
+        operation.Direction = "local"
+        && not operation.Terminal
+        && not (moveRecorded operation)
+        && (conflictCopyPlacement parentPath operation)
+            .IsSome
+
+    /// The repository-relative paths the next plan needs probed, in capture order without repeats: each owed
+    /// operation's conflict-copy path and the path its entry is at now. Empty when nothing is owed, so a pass that owes
+    /// nothing opens nothing on disk.
+    let conflictCopyProbes (parentPath: LibraryParentDto -> string option) (operations: Operation array) =
+        operations
+        |> Array.filter (owesMove parentPath)
+        |> Array.collect (fun operation ->
+            match conflictCopyPlacement parentPath operation with
+            | Some (source, destination) -> [| destination; source |]
+            | None -> [||])
+        |> Array.distinct
+        |> Array.toList
+
+    /// The next step of a pass, from the operations as read and `probed`: the kind of entry at each path
+    /// conflictCopyProbes named, or None when nothing is there. It reads nothing itself, so sync's pass is only the
+    /// probes, this plan, and the rename or record it names. Raises when a path it needs wasn't probed.
+    let planConflictCopyStep (parentPath: LibraryParentDto -> string option) (operations: Operation array) (probed: Map<string, Common.ItemKind option>) =
+        let observe path =
+            match probed.TryFind path with
+            | Some kind -> kind
+            | None -> invalidArg (nameof probed) $"'{path}' wasn't probed."
+
+        match nextStep parentPath observe operations with
+        | None -> ConflictCopyStep.Done
+        | Some (MoveStep.Move (operation, source, destination)) -> ConflictCopyStep.Move(operation, source, destination)
+        | Some (MoveStep.Record (operation, _)) ->
+            match sourcePathRewrite parentPath operations operation with
+            | Ok rows -> ConflictCopyStep.Record(operation, rows)
+            | Error reason -> invalidOp reason
+
     /// Whether capture may match a file at `relative` to this pending operation by its item. After a recorded move, a
     /// moved chain is matched by item only at its own SourcePath, so a file at the original path is never taken for it
     /// or chained onto it.
