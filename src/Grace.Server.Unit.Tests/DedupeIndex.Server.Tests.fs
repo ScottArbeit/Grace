@@ -922,11 +922,13 @@ type DedupeIndexServerTests() =
                 ] do
                 Assert.That(text, Does.Not.Contain(queryMarker), $"{relativePath} must not use {queryMarker}.")
 
-    /// Every production file that uses the dedupe index runs no Cosmos query, and each index record is a grain with one
-    /// string key, which grain storage maps to its own partition (see OrleansFiltersServerTests), so every index read
-    /// and write is a single-partition point operation.
+    /// A source scan: no production file that names the dedupe index mentions a Cosmos query API, and each index record
+    /// is a grain with one string key, which grain storage maps to its own partition (see OrleansFiltersServerTests), so
+    /// every index read and write is a single-partition point operation. Its limits: it reads source text, not a runtime
+    /// trace. It finds a path only by the `DedupeIndex` or `DedupeIndexActor` name and query APIs only by name, so code
+    /// that reaches the index or a query through another name is outside it.
     [<Test>]
-    member _.EveryPathThatUsesTheIndexRunsNoQuery() =
+    member _.SourceScanFindsNoQueryOnAnyPathThatNamesTheIndex() =
         let sourceRoot = IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, ".."))
         let usesIndex = Text.RegularExpressions.Regex(@"\bDedupeIndex(Actor)?\.|\bmodule DedupeIndex(Actor)? =")
 
@@ -961,6 +963,7 @@ type DedupeIndexServerTests() =
                 "Grace.Actors/DedupeIndex.Actor.fs"
                 "Grace.Actors/DirectoryVersion.Actor.fs"
                 "Grace.Actors/UploadSession.Actor.fs"
+                "Grace.Server/AnnotationMaterialization.Server.fs"
                 "Grace.Server/NormalFileMaterialization.Server.fs"
                 "Grace.Server/Storage.Server.fs"
                 "Grace.Shared/DedupeIndex.Shared.fs"
