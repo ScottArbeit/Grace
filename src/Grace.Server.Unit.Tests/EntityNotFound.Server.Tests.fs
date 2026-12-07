@@ -15,7 +15,7 @@ open System.IO
 open System.Security.Claims
 open System.Threading.Tasks
 
-/// The answer one handler wrote: status, headers, and body.
+/// The answer one handler wrote: status, every header including Content-Length, and the body exactly as written.
 type internal WrittenAnswer = { Status: int; Headers: (string * string) list; Body: string }
 
 /// Writes route answers on a bare HttpContext for the #1117 tests: no host, no request pipeline, no credentials.
@@ -28,12 +28,21 @@ module internal EntityNotFoundAnswers =
     let correlationId = "entity-not-found-1117"
     let principal = { PrincipalType = PrincipalType.User; PrincipalId = "entity-not-found-test" }
 
+    /// The time every answer here is written at, with a sub-second part the shared writer must drop.
+    let pinnedTime = NodaTime.Instant.FromUnixTimeTicks(17_651_313_001_234_567L)
+
+    /// A clock that always reads `instant`.
+    let clockAt (instant: NodaTime.Instant) =
+        { new NodaTime.IClock with
+            member _.GetCurrentInstant() = instant
+        }
+
     /// A role assignment for the test principal.
     let assignment scope roleId =
         { Principal = principal; Scope = scope; RoleId = roleId; Source = "test"; SourceDetail = None; CreatedAt = getCurrentInstant () }
 
     /// A signed-in request whose services hold the real evaluator over `assignments`.
-    let createContext (assignments: RoleAssignment list) =
+    let createContextAt (instant: NodaTime.Instant) (assignments: RoleAssignment list) =
         let context = DefaultHttpContext()
         context.Response.Body <- new MemoryStream()
         context.Items[ Constants.CorrelationId ] <- correlationId
@@ -61,29 +70,13 @@ module internal EntityNotFoundAnswers =
                 .AddGiraffe()
                 .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                 .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                .AddSingleton<NodaTime.IClock>(clockAt instant)
                 .BuildServiceProvider()
 
         context
 
-    /// Drops the one field that differs between two otherwise identical answers: when the error was created.
-    let withoutEventTime (body: string) =
-        if String.IsNullOrWhiteSpace body then
-            body
-        else
-            try
-                let node =
-                    System
-                        .Text
-                        .Json
-                        .Nodes
-                        .JsonNode
-                        .Parse(body)
-                        .AsObject()
-
-                node.Remove("EventTime") |> ignore
-                node.ToJsonString()
-            with
-            | :? System.Text.Json.JsonException -> body
+    /// A signed-in request at the pinned time.
+    let createContext (assignments: RoleAssignment list) = createContextAt pinnedTime assignments
 
     /// The error message a body carries: a Grace error's `Error`, or the plain-text body itself.
     let messageOf (body: string) =
@@ -97,8 +90,8 @@ module internal EntityNotFoundAnswers =
         with
         | _ -> body
 
-    /// Runs one handler and returns what it wrote. The creation time is removed from the body, and Content-Length, which
-    /// follows the body's length and so the creation time's, is checked against the body instead of compared.
+    /// Runs one handler and returns what it wrote, byte for byte. Every request here is written at the pinned time, so two
+    /// answers can be compared whole, Content-Length included.
     let run (handler: HttpHandler) (context: HttpContext) =
         task {
             // ASP.NET Core sets the current activity in a hosted request; the shared result helpers expect one.
@@ -113,12 +106,11 @@ module internal EntityNotFoundAnswers =
 
             let headers =
                 context.Response.Headers
-                |> Seq.filter (fun header -> header.Key <> "Content-Length")
                 |> Seq.map (fun header -> header.Key, string header.Value)
                 |> Seq.sortBy fst
                 |> Seq.toList
 
-            return { Status = context.Response.StatusCode; Headers = headers; Body = withoutEventTime body }
+            return { Status = context.Response.StatusCode; Headers = headers; Body = body }
         }
 
     /// What ValidateIds writes when an Organization, Repository or Branch named in the request doesn't resolve.
@@ -276,6 +268,43 @@ type EntityNotFoundAnswerTests() =
 
             Assert.That(owner.Status, Is.EqualTo 400, owner.Body)
             Assert.That(EntityNotFoundAnswers.messageOf owner.Body, Is.EqualTo(ValidateIdsDecisions.ownerNotFoundErrorMessage id))
+        }
+
+    /// The shared answer's length doesn't follow the sub-second part of when it was written: answers written at the same
+    /// second, whatever their fractional digits, have the same bytes, and so the same Content-Length.
+    [<Test>]
+    member _.``the shared answer's bytes don't depend on the sub-second time``() =
+        task {
+            let second = NodaTime.Instant.FromUnixTimeSeconds(EntityNotFoundAnswers.pinnedTime.ToUnixTimeSeconds())
+
+            let! answers =
+                [
+                    0L
+                    1L
+                    10L
+                    1_000L
+                    1_234_567L
+                    9_999_999L
+                ]
+                |> List.map (fun ticks ->
+                    EntityNotFoundAnswers.run
+                        (fun _ context -> EntityNotFound.respond context)
+                        (EntityNotFoundAnswers.createContextAt (second.PlusTicks ticks) []))
+                |> Task.WhenAll
+
+            for answer in answers do
+                Assert.That(answer, Is.EqualTo answers[0])
+
+            // Written at the request's clock, to the whole second.
+            use document = System.Text.Json.JsonDocument.Parse answers[0].Body
+
+            Assert.That(
+                document
+                    .RootElement
+                    .GetProperty("EventTime")
+                    .GetString(),
+                Is.EqualTo(NodaTime.Text.InstantPattern.ExtendedIso.Format second)
+            )
         }
 
     /// Owner names are public: a caller with no role on an owner still gets 403 there.

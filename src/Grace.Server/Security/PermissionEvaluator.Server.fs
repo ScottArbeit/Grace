@@ -69,11 +69,30 @@ module EntityNotFound =
     [<Literal>]
     let Message = "The organization, repository, or branch in this request doesn't exist, or you don't have access to it."
 
-    /// The error body both cases carry.
-    let error (correlationId: CorrelationId) = GraceError.Create Message correlationId
+    /// The error body both cases carry, created at `eventTime` truncated to the whole second. Grace serializes an
+    /// Instant with only the fractional digits it needs, so a sub-second time would change the body's length, and its
+    /// Content-Length, from one answer to the next. A whole-second time keeps every answer with the same correlation ID
+    /// the same length.
+    let errorAt (eventTime: NodaTime.Instant) (correlationId: CorrelationId) =
+        { GraceError.Create Message correlationId with EventTime = NodaTime.Instant.FromUnixTimeSeconds(eventTime.ToUnixTimeSeconds()) }
 
-    /// Writes the answer: 404 with the error body.
-    let respond (context: HttpContext) = Services.returnResult StatusCodes.Status404NotFound (error (Services.getCorrelationId context)) context
+    /// The error body both cases carry, created now.
+    let error (correlationId: CorrelationId) = errorAt (getCurrentInstant ()) correlationId
+
+    /// The request's clock: the `IClock` the request's services register, or the system clock.
+    let private clockFor (context: HttpContext) =
+        match (if isNull context.RequestServices then
+                   null
+               else
+                   context.RequestServices.GetService(typeof<NodaTime.IClock>))
+            with
+        | :? NodaTime.IClock as clock -> clock
+        | _ -> NodaTime.SystemClock.Instance :> NodaTime.IClock
+
+    /// Writes the answer: 404 with the error body, created at the request's clock time.
+    let respond (context: HttpContext) =
+        let answer = errorAt ((clockFor context).GetCurrentInstant()) (Services.getCorrelationId context)
+        Services.returnResult StatusCodes.Status404NotFound answer context
 
 /// How a route answers a permission check that denied the caller.
 [<RequireQualifiedAccess>]
