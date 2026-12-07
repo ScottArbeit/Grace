@@ -760,9 +760,12 @@ type CacheServerIntegrationTests() =
                     )
 
                 // Progress shows the table live, Out keeps it in the test output (and in a TRX file when a run enables TRX logging),
-                // and the job summary keeps it on the CI run.
+                // and the job summary keeps it on the CI run. Like the #395 and #1162 receipts, standard error puts it in the CI job
+                // log too, which default dotnet test console output shows for a passing test and the API can read.
                 TestContext.Progress.WriteLine(baseline)
                 TestContext.Out.WriteLine(baseline)
+                Console.Error.WriteLine(baseline)
+                Console.Error.Flush()
                 CacheConnectTracerSummary.appendToStepSummary Environment.GetEnvironmentVariable baseline
 
                 Assert.Multiple(
