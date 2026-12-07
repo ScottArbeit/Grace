@@ -3291,8 +3291,8 @@ type LibraryActorTests() =
         }
 
     /// #1134: the tree was deleted under U+017F, and the catalog holds only S, which the name identity rule calls a
-    /// different name, though a case-insensitive comparison calls them equal. The edit finds no root, so it's refused as
-    /// itemTombstoned, and nothing comes back.
+    /// different name, though comparing ToUpperInvariant results calls them equal. The edit finds no root, so it's
+    /// refused as itemTombstoned, and nothing comes back.
     member private this.NoRestoreUnderADistinctRoot() =
         task {
             let storage, folderIds, fileId, _ = this.DeletedTree(2, "none", configuredRoot = "S", deletedRoot = "ſ")
