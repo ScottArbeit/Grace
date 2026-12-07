@@ -44,7 +44,8 @@ type ManifestContributionTelemetryServerTests() =
                         Blake3Hash String.Empty,
                         ReferenceType.Commit,
                         "reference-created",
-                        []
+                        [],
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata = EventMetadata.New "reference-created-correlation" "unit-test"
             }

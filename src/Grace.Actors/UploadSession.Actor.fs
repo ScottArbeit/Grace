@@ -123,14 +123,25 @@ module UploadSession =
     /// Coordinates grace error logic for the UploadSession actor.
     let private graceError correlationId message = GraceError.Create message correlationId
 
-    /// Coordinates cleanup events logic for the UploadSession actor.
-    let private cleanupEvents (session: UploadSessionDto) operationId (metadata: EventMetadata) =
+    /// Records a cleanup reminder for `operationId`, due at `reminderTime`.
+    let private cleanupEventsDueAt operationId reminderTime (metadata: EventMetadata) =
         let cleanupOperationId = createCleanupOperationId operationId
-        let reminderTime = metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration)
 
         [
             { Event = UploadSessionEventType.CleanupReminderScheduled(cleanupOperationId, reminderTime); Metadata = metadata }
         ]
+
+    /// Coordinates cleanup events logic for the UploadSession actor.
+    let private cleanupEvents (session: UploadSessionDto) operationId (metadata: EventMetadata) =
+        cleanupEventsDueAt operationId (metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration)) metadata
+
+    /// When a finalized upload session's cleanup is due: a fixed retention after its first durable completion, so a
+    /// retry or a restart never moves it, and no request's clock stands in for it (#1145). The Finalized event sets
+    /// CompletedAt, so every finalized session has one.
+    let private finalizeCleanupDueAt (session: UploadSessionDto) =
+        match session.CompletedAt with
+        | Some completedAt -> completedAt.Plus(DefaultPhysicalDeletionReminderDuration)
+        | None -> invalidOp "A finalized upload session has no CompletedAt."
 
     /// Coordinates should schedule finalize cleanup reminder logic for the UploadSession actor.
     let internal shouldScheduleFinalizeCleanupReminder (session: UploadSessionDto) (finalize: FinalizeManifest) =
@@ -1470,6 +1481,87 @@ module UploadSession =
                         Error(graceError metadata.CorrelationId "UploadSession must be started before FinalizeManifest.")
                     | _ -> Error(graceError metadata.CorrelationId $"UploadSession cannot FinalizeManifest from {session.LifecycleState}.")
 
+    /// Stamps a first FinalizeManifest decision at the instant this grain verified its evidence. The Finalized event,
+    /// and so UploadSessionDto.CompletedAt and the cleanup schedule, mark when the upload finished, not when its
+    /// finalize request arrived: hydrating and checking a large manifest can take many minutes, and the request's
+    /// instant comes from another server's clock, which may run ahead of this one (#1145). Only the instants change,
+    /// so the manifest and its bytes are validated once, by the decision itself. A replay decides no new events, so
+    /// the first stamp stays.
+    let stampFinalizeAtVerification (session: UploadSessionDto) (decision: UploadSessionDecision) (verifiedAt: Instant) =
+        let stamp (uploadSessionEvent: UploadSessionEvent) =
+            let metadata = { uploadSessionEvent.Metadata with Timestamp = verifiedAt }
+
+            match uploadSessionEvent.Event with
+            | UploadSessionEventType.CleanupReminderScheduled (cleanupOperationId, _) ->
+                {
+                    Event =
+                        UploadSessionEventType.CleanupReminderScheduled(cleanupOperationId, metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration))
+                    Metadata = metadata
+                }
+            | _ -> { uploadSessionEvent with Metadata = metadata }
+
+        let events = decision.Events |> List.map stamp
+        { decision with Events = events; Session = applyEvents events session }
+
+    /// How long an open upload session may go without genuine progress before it may expire (#1276).
+    let internal inactivityWindow = Duration.FromHours 1.0
+
+    /// When an upload session's inactivity window closes: one hour after the latest genuine progress its recorded
+    /// events show. Genuine progress is the Start, the first confirmation of each ContentBlock address, a claim that
+    /// adds a reuse range not claimed before, and the first Finalized. Confirming an already-confirmed address again,
+    /// under any operation ID, is not progress. None when no Start is recorded. It reads no clock and does no I/O.
+    let internal inactivityDeadline (events: seq<UploadSessionEvent>) =
+        let confirmedAddresses = HashSet<ContentBlockAddress>(StringComparer.Ordinal)
+        let claimedRangeKeys = HashSet<string>(StringComparer.Ordinal)
+        let mutable started = false
+        let mutable finalized = false
+        let mutable latestProgress: Instant option = None
+
+        for uploadSessionEvent in events do
+            let isProgress =
+                match uploadSessionEvent.Event with
+                | UploadSessionEventType.Started _ when not started ->
+                    started <- true
+                    true
+                | UploadSessionEventType.BlockUploadConfirmed (_, confirmedBlock) -> confirmedAddresses.Add(confirmedBlock.ContentBlockAddress)
+                | UploadSessionEventType.ReuseRangesClaimed (_, claimedRanges) ->
+                    claimedRanges
+                    |> Array.fold
+                        (fun addedRange claimedRange ->
+                            claimedRangeKeys.Add(claimedRangeKey claimedRange)
+                            || addedRange)
+                        false
+                | UploadSessionEventType.Finalized _ when not finalized ->
+                    finalized <- true
+                    true
+                | _ -> false
+
+            if isProgress then
+                let progressAt = uploadSessionEvent.Metadata.Timestamp
+
+                match latestProgress with
+                | Some latest when latest >= progressAt -> ()
+                | _ -> latestProgress <- Some progressAt
+
+        if started then
+            latestProgress
+            |> Option.map (fun latest -> latest.Plus(inactivityWindow))
+        else
+            None
+
+    /// Whether an upload session may expire for inactivity at `now`: only a started session that is still open, at or
+    /// after `effectiveDeadline`. A session that never started, or that already finalized, expired, was abandoned, or
+    /// had its state deleted, is never due, so a check after Expire is recorded changes nothing. The caller reads its
+    /// clock once and passes `now`; this reads no clock and does no I/O.
+    let internal isDueForInactivityExpiry (session: UploadSessionDto) (effectiveDeadline: Instant option) (now: Instant) =
+        match session.LifecycleState, effectiveDeadline with
+        | (UploadSessionLifecycleState.Started
+          | UploadSessionLifecycleState.Discovering
+          | UploadSessionLifecycleState.UploadingBlocks
+          | UploadSessionLifecycleState.ClaimingRanges),
+          Some deadline -> now >= deadline
+        | _ -> false
+
     /// Implements the Orleans grain for session actor.
     type UploadSessionActor([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
         inherit Grain()
@@ -1812,10 +1904,9 @@ module UploadSession =
                     createCleanupReminderState decision.Session.UploadSessionId decision.Session.RepositoryId finalize.OperationId metadata.CorrelationId
 
                 do!
-                    (this :> IGraceReminderWithGuidKey)
-                        .ScheduleReminderAsync
+                    this.CreateReminderAt
                         ReminderTypes.PhysicalDeletion
-                        DefaultPhysicalDeletionReminderDuration
+                        (finalizeCleanupDueAt decision.Session)
                         (ReminderState.UploadSessionPhysicalDeletion reminderState)
                         metadata.CorrelationId
             }
@@ -1827,30 +1918,33 @@ module UploadSession =
                     do! this.ScheduleFinalizeCleanupReminder decision finalize metadata
 
                     if decision.Session.CleanupReminderOperationId.IsNone then
-                        let retentionEvents = cleanupEvents decision.Session finalize.OperationId metadata
+                        let retentionEvents = cleanupEventsDueAt finalize.OperationId (finalizeCleanupDueAt decision.Session) metadata
 
                         if not retentionEvents.IsEmpty then do! this.ApplyEvents retentionEvents
+            }
+
+        /// Creates a reminder for this upload session, due at `reminderTime`.
+        member private this.CreateReminderAt reminderType reminderTime reminderState correlationId =
+            task {
+                let reminder =
+                    ReminderDto.Create
+                        actorName
+                        $"{this.IdentityString}"
+                        uploadSessionDto.OwnerId
+                        uploadSessionDto.OrganizationId
+                        uploadSessionDto.RepositoryId
+                        reminderType
+                        reminderTime
+                        reminderState
+                        correlationId
+
+                do! createReminder reminder
             }
 
         interface IGraceReminderWithGuidKey with
             /// Schedules schedule reminder async work for the UploadSession actor.
             member this.ScheduleReminderAsync reminderType delay reminderState correlationId =
-                task {
-                    let reminder =
-                        ReminderDto.Create
-                            actorName
-                            $"{this.IdentityString}"
-                            uploadSessionDto.OwnerId
-                            uploadSessionDto.OrganizationId
-                            uploadSessionDto.RepositoryId
-                            reminderType
-                            (getFutureInstant delay)
-                            reminderState
-                            correlationId
-
-                    do! createReminder reminder
-                }
-                :> Task
+                this.CreateReminderAt reminderType (getFutureInstant delay) reminderState correlationId :> Task
 
             /// Handles receive reminder async callbacks for the UploadSession actor.
             /// Cleanup reminders delete only temporary upload coordination state after finalization, abandon or expiration.
@@ -1952,6 +2046,8 @@ module UploadSession =
                                     match revalidationResult with
                                     | Error error -> return Error error
                                     | Ok () ->
+                                        let decision = stampFinalizeAtVerification uploadSessionDto decision (getCurrentInstant ())
+
                                         /// Coordinates finalization events logic for the UploadSession actor.
                                         let finalizationEvents, retentionEvents = splitFinalizeEvents decision.Events
 
@@ -1965,8 +2061,9 @@ module UploadSession =
 
                                         match metadataMergeResult with
                                         | Error error -> return Error error
-                                        | Ok mergedMetadata ->
-                                            do! this.RegisterFinalizedManifestInDedupe decision finalize mergedMetadata metadata
+                                        | Ok _ ->
+                                            // ContentBlockMetadata.HandleCommand already wrote each merged record to DedupeIndex.
+                                            do! this.RegisterFinalizedManifestInDedupe decision finalize Array.empty metadata
 
                                             let returnValue =
                                                 (GraceReturnValue.Create decision metadata.CorrelationId)

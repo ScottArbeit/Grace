@@ -59,6 +59,11 @@ type RepositoryLibraryActor
     let baselineShardType = "Grace.Library.BaselineShard.v2"
     let baselineManifestType = "Grace.Library.BaselineManifest.v2"
 
+    /// #1144: the upload an edit was admitted with, by its operation, while that one Submit call brings the edit's deleted
+    /// folders back and then decides the edit again. Set and cleared within that call only; a separate resubmit reads and
+    /// validates its upload again. The grain isn't reentrant, so no other call can see it.
+    let mutable admittedUpload: (Guid * LibraryContentLocationDocument) option = None
+
     /// Builds a repository-scoped provider key.
     let key (repositoryId: RepositoryId) tail = LibraryRecords.key (repositoryId.ToString("D") :: tail)
 
@@ -121,7 +126,7 @@ type RepositoryLibraryActor
                 with
             | Some (record, etag) when
                 LibraryDecision.parentsEqual record.Slot.Parent parent
-                && String.Equals(record.Slot.Name, LibraryDecision.normalizeName name, StringComparison.OrdinalIgnoreCase)
+                && LibraryDecision.sameName record.Slot.Name (LibraryDecision.normalizeName name)
                 ->
                 return Some(record, etag)
             | Some _ -> return invalidOp "A Library slot hash collision was detected."
@@ -206,13 +211,14 @@ type RepositoryLibraryActor
         }
 
     /// Rewrites a root parent to the catalog's stored spelling of that root, so items and slots placed under a root
-    /// always record the same spelling whatever case a caller used. Item parents are returned unchanged.
+    /// always record the same spelling whatever spelling of the same name a caller used. Roots match under Grace's name
+    /// identity rule, the rule slot keys use. Item parents are returned unchanged.
     let canonicalParent (catalog: LibraryCatalogDto) (parent: LibraryParentDto) =
         match parent.Kind, parent.LibraryPath with
         | "root", Some path ->
             match
                 catalog.Libraries
-                |> Array.tryFind (LibraryValidation.pathsEqual path)
+                |> Array.tryFind (LibraryValidation.sameNameIdentity path)
                 with
             | Some stored -> { parent with LibraryPath = Some stored }
             | None -> parent
@@ -225,13 +231,13 @@ type RepositoryLibraryActor
                 match current.Kind, current.LibraryPath, current.ItemId with
                 | "root", Some root, None when
                     catalog.Libraries
-                    |> Array.exists (LibraryValidation.pathsEqual root)
+                    |> Array.exists (LibraryValidation.sameNameIdentity root)
                     ->
                     // Paths use the catalog's own spelling of the root, which can differ from the caller's in case and
-                    // therefore in UTF-8 length.
+                    // therefore in UTF-8 length. Roots match under the name identity rule, as in canonicalParent.
                     return
                         catalog.Libraries
-                        |> Array.find (LibraryValidation.pathsEqual root)
+                        |> Array.find (LibraryValidation.sameNameIdentity root)
                 | "item", None, Some itemId when Set.contains itemId visited -> return invalidOp "The Library parent graph contains a cycle."
                 | "item", None, Some itemId ->
                     match! readItem repositoryId itemId with
@@ -400,7 +406,7 @@ type RepositoryLibraryActor
                 item.Namespace.IsNone
                 || not (
                     LibraryDecision.parentsEqual prior.Parent item.Namespace.Value.Parent
-                    && String.Equals(prior.Name, item.Namespace.Value.Name, StringComparison.OrdinalIgnoreCase)
+                    && LibraryDecision.sameName prior.Name item.Namespace.Value.Name
                 )
                 ->
                 do! writeSlot repositoryId record.Cursor { Parent = prior.Parent; Name = prior.Name; OccupantItemId = None }
@@ -411,7 +417,7 @@ type RepositoryLibraryActor
                 record.PriorNamespace.IsNone
                 || not (
                     LibraryDecision.parentsEqual record.PriorNamespace.Value.Parent ns.Parent
-                    && String.Equals(record.PriorNamespace.Value.Name, ns.Name, StringComparison.OrdinalIgnoreCase)
+                    && LibraryDecision.sameName record.PriorNamespace.Value.Name ns.Name
                 )
                 ->
                 do! writeSlot repositoryId record.Cursor { Parent = ns.Parent; Name = ns.Name; OccupantItemId = Some item.ItemId }
@@ -518,13 +524,21 @@ type RepositoryLibraryActor
             return! resolveOutcome repositoryId receipt.OperationId receipt.RequestHash receipt.Outcome
         }
 
-    /// Applies one catalog add or remove through the shared rules in Library.Validation. Deciding a change and finishing
-    /// a saved one both use it, so they can't disagree about the resulting catalog.
+    /// Decides one catalog add or remove of a requested path through the shared rules in Library.Validation.
     let catalogAfter add expectedVersion chosenVersion path acceptedAt principalId catalog =
         if add then
             LibraryValidation.addLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
         else
             LibraryValidation.removeLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
+
+    /// Applies a saved catalog decision. An add applies its normalized path through the same rules that decided it. A
+    /// removal saved the exact stored entry its turn checked for live items, and removes exactly that entry, so the
+    /// host that finishes it can't select a different entry for the same spelling.
+    let catalogCompleting add expectedVersion chosenVersion path acceptedAt principalId catalog =
+        if add then
+            LibraryValidation.addLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
+        else
+            LibraryValidation.removeLibraryEntry expectedVersion chosenVersion path acceptedAt principalId catalog
 
     /// Completes a saved catalog decision and records its exact public result.
     let completeCatalogPending
@@ -541,7 +555,7 @@ type RepositoryLibraryActor
         principalId
         =
         task {
-            match catalogAfter add expectedVersion chosenVersion path acceptedAt principalId control.Catalog with
+            match catalogCompleting add expectedVersion chosenVersion path acceptedAt principalId control.Catalog with
             | Error _ -> return invalidOp "The saved Library catalog decision no longer matches control."
             | Ok catalog ->
                 let result = { OperationId = operationId; Outcome = OutcomeKind.Accepted; LibraryCatalog = catalog; ReasonCode = None; RecordedAt = acceptedAt }
@@ -646,14 +660,15 @@ type RepositoryLibraryActor
         }
 
     /// Chooses the first deterministic vacant sibling for a conflict copy, and reports whether that name already has a
-    /// slot record.
-    let chooseConflictSlot repositoryId parent originalName operationId =
+    /// slot record. `parentPath` is the parent's repository-relative path, so the name fits the Library path limit
+    /// whenever any stem does (#1126).
+    let chooseConflictSlot repositoryId parent parentPath originalName operationId =
         let rec loop attempt =
             task {
                 if attempt >= 100000 then
                     return invalidOp "No bounded conflict-copy destination was available."
                 else
-                    let candidate = Grace.Shared.Validation.Library.conflictName originalName operationId attempt
+                    let candidate = Grace.Shared.Validation.Library.conflictName parentPath originalName operationId attempt
 
                     match! readOccupant repositoryId parent candidate with
                     | recorded, None -> return candidate, recorded
@@ -661,6 +676,102 @@ type RepositoryLibraryActor
             }
 
         loop 0
+
+    /// #1144: where an edit of a deleted file puts the file, when it reads its last parent. A live parent is used as it
+    /// is. A deleted folder comes back by the same rules as the file: to its name when that's free, beside a file there at
+    /// its conflict-copy name, named by the edit's operation, and into the live folder there when another copy made one,
+    /// as same-name folders merge (#1127), so that folder stays deleted. Returns the parent and its path once every folder
+    /// on the way is back, and the folders to bring back first, top down, each with where it goes and whether that slot
+    /// is recorded. Returns None when the way up doesn't reach a configured root through folders.
+    let planRestore repositoryId (catalog: LibraryCatalogDto) operationId (parent: LibraryParentDto) =
+        let rec loop (current: LibraryParentDto) =
+            task {
+                match current.Kind, current.LibraryPath, current.ItemId with
+                | "root", Some root, None ->
+                    // #1134: a root is found under the name identity rule, the way create finds it, and folders and the
+                    // file come back under the catalog's spelling of it, which is also its path.
+                    match
+                        catalog.Libraries
+                        |> Array.tryFind (LibraryValidation.sameNameIdentity root)
+                        with
+                    | Some configured -> return Some({ current with LibraryPath = Some configured }, configured, [])
+                    | None -> return None
+                | "item", None, Some folderId ->
+                    match! readItem repositoryId folderId with
+                    | Some (record, _) when
+                        record.Item.ItemKind = ItemKind.Directory
+                        && record.Item.Tombstone.IsNone
+                        && record.Item.Namespace.IsSome
+                        ->
+                        let! path = resolveParentPath repositoryId catalog current
+                        return Some(current, path, [])
+                    | Some (record, _) when
+                        record.Item.ItemKind = ItemKind.Directory
+                        && record.Item.Tombstone.IsSome
+                        ->
+                        let last = record.Item.Tombstone.Value.LastNamespace
+
+                        match! loop last.Parent with
+                        | None -> return None
+                        | Some (above, abovePath, steps) ->
+                            // A folder still to come back is empty: deleting it needed every child deleted first.
+                            let! recorded, occupantId = readOccupant repositoryId above last.Name
+
+                            let! occupant =
+                                match occupantId with
+                                | Some occupantId -> readItem repositoryId occupantId
+                                | None -> Task.FromResult None
+
+                            let restored name nameRecorded conflict =
+                                let step =
+                                    {|
+                                        Folder = record.Item
+                                        Parent = above
+                                        Path = abovePath + "/" + name
+                                        Name = name
+                                        Recorded = nameRecorded
+                                        Conflict = conflict
+                                    |}
+
+                                Some(current, step.Path, steps @ [ step ])
+
+                            match occupant with
+                            | None -> return restored last.Name recorded None
+                            | Some (occupant, _) when occupant.Item.ItemKind = ItemKind.Directory ->
+                                // #1134: the file goes into that live folder, so its path uses the folder's own name, as
+                                // copies will write it. The name identity rule can call a spelling of another length the
+                                // same name.
+                                match occupant.Item.Namespace with
+                                | Some live ->
+                                    return Some({ Kind = "item"; LibraryPath = None; ItemId = Some occupant.Item.ItemId }, abovePath + "/" + live.Name, steps)
+                                | None -> return invalidOp "The Library parent does not identify a live directory."
+                            | Some (occupant, _) ->
+                                let! conflictName, conflictRecorded = chooseConflictSlot repositoryId above abovePath last.Name operationId
+
+                                return
+                                    restored
+                                        conflictName
+                                        conflictRecorded
+                                        (Some { OriginalItemId = occupant.Item.ItemId; BaseContentVersionId = None; BaseContentRevision = None })
+                    | _ -> return None
+                | _ -> return None
+            }
+
+        loop parent
+
+    /// #1144: whether any of these operations already has a receipt.
+    let anyReceipt repositoryId (operationIds: Guid list) =
+        let rec loop remaining =
+            task {
+                match remaining with
+                | [] -> return false
+                | operationId :: rest ->
+                    match! readReceipt repositoryId operationId with
+                    | Some _ -> return true
+                    | None -> return! loop rest
+            }
+
+        loop operationIds
 
     /// Reports whether moving a directory beneath the selected parent would create a parent cycle.
     let wouldCreateCycle repositoryId itemId parent =
@@ -919,6 +1030,14 @@ type RepositoryLibraryActor
                 return control.Catalog
             }
 
+        member this.GetAnchoredCatalog _ =
+            task {
+                let repositoryId = this.GetPrimaryKey()
+                let! control, _ = currentControl repositoryId
+
+                return { Catalog = control.Catalog; Anchor = { CommittedCursor = control.CommittedCursor; CatalogVersion = control.Catalog.Version } }
+            }
+
         member this.ChangeCatalog add expectedVersion path operationId requestHash principalId authorization outgoingSystemEmpty correlationId =
             task {
                 let repositoryId = this.GetPrimaryKey()
@@ -983,6 +1102,16 @@ type RepositoryLibraryActor
                                 else
                                     // Removing a root needs no live item under it. A live item's parent is always live, so
                                     // the root's direct children decide it; tombstones don't count. Adding loads nothing.
+                                    // The check looks under the same stored entry the removal takes out of the catalog, and
+                                    // the saved decision carries that exact entry, so finishing it never selects again.
+                                    let savedPath =
+                                        if add then
+                                            normalized
+                                        else
+                                            match LibraryValidation.libraryToRemove control.Catalog normalized with
+                                            | Some removed -> removed
+                                            | None -> invalidOp "A Library removal passed validation without a configured entry to remove."
+
                                     let! occupied =
                                         if add then
                                             Task.FromResult false
@@ -994,7 +1123,7 @@ type RepositoryLibraryActor
                                                     LibraryQueries.hasLiveChildren
                                                         services
                                                         repositoryId
-                                                        (canonicalParent control.Catalog { Kind = "root"; LibraryPath = Some normalized; ItemId = None })
+                                                        { Kind = "root"; LibraryPath = Some savedPath; ItemId = None }
                                                         CancellationToken.None
                                             }
 
@@ -1008,7 +1137,7 @@ type RepositoryLibraryActor
                                                 expectedVersion,
                                                 chosenVersion,
                                                 add,
-                                                normalized,
+                                                savedPath,
                                                 acceptedAt,
                                                 principalId
                                             )
@@ -1026,7 +1155,7 @@ type RepositoryLibraryActor
                                                 expectedVersion
                                                 chosenVersion
                                                 add
-                                                normalized
+                                                savedPath
                                                 acceptedAt
                                                 principalId
 
@@ -1169,7 +1298,7 @@ type RepositoryLibraryActor
                                                         acceptedRecord cursor requestHash correlationId change existing.Namespace false false
                                                         |> submit
                                                 | Some existing ->
-                                                    let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent name operationId
+                                                    let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent parentPath name operationId
 
                                                     match LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName) with
                                                     | Some reason ->
@@ -1205,98 +1334,164 @@ type RepositoryLibraryActor
                                 // #1143: an edit of a deleted file wins over the delete. The deleted item itself comes back
                                 // with the edit's bytes, whatever its base, because the delete already discarded the version
                                 // before it. It returns to the name it was deleted from when that name is free, and to the
-                                // conflict-copy name, beside the item there, when it isn't. Its folder must still exist: an
-                                // edit under a deleted folder stays rejected until #1144 brings folders back. Every check
-                                // runs before the upload is read, so a refused restore writes no content location.
+                                // conflict-copy name, beside the item there, when it isn't. Its deleted folders come back first
+                                // by the same rules (#1144, see planRestore), each as its own committed change under an
+                                // operation derived from this edit and the delete it undoes; the edit is then decided again
+                                // from the new state. Every check, for the folders and the file together, runs before the
+                                // first write and before the upload is read, so a refused restore brings nothing back and
+                                // writes no content location.
                                 let restore (deleted: LibraryItemDto) namespacePrecondition uploadSessionId =
                                     task {
                                         let last = deleted.Tombstone.Value.LastNamespace
-
-                                        let! parentLive =
-                                            task {
-                                                match last.Parent.Kind, last.Parent.LibraryPath, last.Parent.ItemId with
-                                                | "root", Some root, None ->
-                                                    return
-                                                        control.Catalog.Libraries
-                                                        |> Array.exists (LibraryValidation.pathsEqual root)
-                                                | "item", None, Some parentId ->
-                                                    match! readItem repositoryId parentId with
-                                                    | Some (record, _) ->
-                                                        return
-                                                            record.Item.ItemKind = ItemKind.Directory
-                                                            && record.Item.Tombstone.IsNone
-                                                            && record.Item.Namespace.IsSome
-                                                    | None -> return false
-                                                | _ -> return false
-                                            }
 
                                         if Option.isSome namespacePrecondition then
                                             // The precondition names a placement the deleted item no longer has.
                                             let! receipt = reject repositoryId operationId requestHash RejectionReason.NamespaceChanged control.Catalog
                                             return Ok receipt
-                                        elif not parentLive then
-                                            let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
-                                            return Ok receipt
                                         else
-                                            let! parentPath = resolveParentPath repositoryId control.Catalog last.Parent
-                                            let! recorded, occupant = readOccupant repositoryId last.Parent last.Name
-
-                                            let! name, nameRecorded, conflict =
-                                                task {
-                                                    match occupant with
-                                                    | None -> return last.Name, recorded, None
-                                                    | Some occupantId ->
-                                                        let! conflictName, conflictRecorded = chooseConflictSlot repositoryId last.Parent last.Name operationId
-
-                                                        return
-                                                            conflictName,
-                                                            conflictRecorded,
-                                                            Some { OriginalItemId = occupantId; BaseContentVersionId = None; BaseContentRevision = None }
-                                                }
-
-                                            match LibraryDecision.placementRejection control.Catalog (parentPath + "/" + name) with
-                                            | Some reason ->
-                                                let! receipt = reject repositoryId operationId requestHash reason control.Catalog
-                                                return Ok receipt
-                                            | None when
-                                                LibraryDecision.exceedsRecordCapacity control.ItemRecordCount control.SlotRecordCount false (not nameRecorded)
-                                                ->
-                                                return Error "The Library current-slot capacity has been reached."
+                                            match! planRestore repositoryId control.Catalog operationId last.Parent with
                                             | None ->
-                                                match! resolveUpload repositoryId operationId principalId uploadSessionId correlationId with
-                                                | Error reason ->
+                                                let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
+                                                return Ok receipt
+                                            | Some (parent, parentPath, folders) ->
+                                                let! recorded, occupant = readOccupant repositoryId parent last.Name
+
+                                                let! name, nameRecorded, conflict =
+                                                    task {
+                                                        match occupant with
+                                                        | None -> return last.Name, recorded, None
+                                                        | Some occupantId ->
+                                                            let! conflictName, conflictRecorded =
+                                                                chooseConflictSlot repositoryId parent parentPath last.Name operationId
+
+                                                            return
+                                                                conflictName,
+                                                                conflictRecorded,
+                                                                Some { OriginalItemId = occupantId; BaseContentVersionId = None; BaseContentRevision = None }
+                                                    }
+
+                                                let placement =
+                                                    (folders |> List.map (fun folder -> folder.Path))
+                                                    @ [ parentPath + "/" + name ]
+                                                    |> List.tryPick (LibraryDecision.placementRejection control.Catalog)
+
+                                                // The slots the whole restore adds, counted together so it can't stop part way
+                                                // for capacity.
+                                                let addedSlots =
+                                                    (folders
+                                                     |> List.filter (fun folder -> not folder.Recorded)
+                                                     |> List.length)
+                                                    + (if nameRecorded then 0 else 1)
+
+                                                // Every folder's restore operation is checked, not only the next one's, and
+                                                // before any other refusal, so a taken one refuses the edit before anything
+                                                // is written, a rejection receipt included.
+                                                let restoreOperationIds =
+                                                    folders
+                                                    |> List.map (fun folder ->
+                                                        LibraryDecision.restoreFolderOperationId
+                                                            repositoryId
+                                                            operationId
+                                                            folder.Folder.ItemId
+                                                            folder.Folder.Tombstone.Value.DeleteCursor)
+
+                                                let! restoreTaken = anyReceipt repositoryId restoreOperationIds
+
+                                                match placement with
+                                                | _ when restoreTaken -> return Error RejectionReason.OperationIdentityMismatch
+                                                | Some reason ->
                                                     let! receipt = reject repositoryId operationId requestHash reason control.Catalog
                                                     return Ok receipt
-                                                | Ok location ->
-                                                    let item =
-                                                        { deleted with
-                                                            LastChangeCursor = publicCursor
-                                                            Namespace =
-                                                                Some
-                                                                    {
-                                                                        Parent = last.Parent
-                                                                        Name = name
-                                                                        NamespaceVersion =
-                                                                            LibraryDecision.deterministicGuid repositoryId operationId "namespace"
-                                                                    }
-                                                            Content = Some location.Content
-                                                            ContentRevision = Some publicCursor
-                                                            Tombstone = None
-                                                        }
+                                                | None when
+                                                    LibraryDecision.exceedsRecordCapacity
+                                                        control.ItemRecordCount
+                                                        (control.SlotRecordCount + max 0 (addedSlots - 1))
+                                                        false
+                                                        (addedSlots > 0)
+                                                    ->
+                                                    return Error "The Library current-slot capacity has been reached."
+                                                | None ->
+                                                    // Within the call that admitted the upload, it stays admitted: the
+                                                    // content location it wrote keeps the bytes readable, and upload
+                                                    // cleanup never removes accepted manifests or blocks.
+                                                    let! upload =
+                                                        match admittedUpload with
+                                                        | Some (admittedOperationId, location) when admittedOperationId = operationId ->
+                                                            Task.FromResult(Ok location)
+                                                        | _ -> resolveUpload repositoryId operationId principalId uploadSessionId correlationId
 
-                                                    let change =
-                                                        acceptedChange
-                                                            operationId
-                                                            ChangeKind.UpdateContent
-                                                            now
-                                                            principalId
-                                                            control.Catalog.Version
-                                                            item
-                                                            conflict
+                                                    match upload with
+                                                    | Error reason ->
+                                                        let! receipt = reject repositoryId operationId requestHash reason control.Catalog
+                                                        return Ok receipt
+                                                    | Ok location when not folders.IsEmpty ->
+                                                        let folder = folders.Head
+                                                        let restoreOperationId = restoreOperationIds.Head
 
-                                                    return!
-                                                        acceptedRecord cursor requestHash correlationId change None false (not nameRecorded)
-                                                        |> submit
+                                                        let item =
+                                                            { folder.Folder with
+                                                                LastChangeCursor = publicCursor
+                                                                Namespace =
+                                                                    Some
+                                                                        {
+                                                                            Parent = folder.Parent
+                                                                            Name = folder.Name
+                                                                            NamespaceVersion =
+                                                                                LibraryDecision.deterministicGuid repositoryId restoreOperationId "namespace"
+                                                                        }
+                                                                Tombstone = None
+                                                            }
+
+                                                        let change =
+                                                            acceptedChange
+                                                                restoreOperationId
+                                                                ChangeKind.CreateDirectory
+                                                                now
+                                                                principalId
+                                                                control.Catalog.Version
+                                                                item
+                                                                folder.Conflict
+
+                                                        let! _ =
+                                                            acceptedRecord cursor requestHash correlationId change None false (not folder.Recorded)
+                                                            |> reserveItem repositoryId etag control
+
+                                                        admittedUpload <- Some(operationId, location)
+
+                                                        try
+                                                            return! (this :> IRepositoryLibraryActor).Submit command principalId authorization correlationId
+                                                        finally
+                                                            admittedUpload <- None
+                                                    | Ok location ->
+                                                        let item =
+                                                            { deleted with
+                                                                LastChangeCursor = publicCursor
+                                                                Namespace =
+                                                                    Some
+                                                                        {
+                                                                            Parent = parent
+                                                                            Name = name
+                                                                            NamespaceVersion =
+                                                                                LibraryDecision.deterministicGuid repositoryId operationId "namespace"
+                                                                        }
+                                                                Content = Some location.Content
+                                                                ContentRevision = Some publicCursor
+                                                                Tombstone = None
+                                                            }
+
+                                                        let change =
+                                                            acceptedChange
+                                                                operationId
+                                                                ChangeKind.UpdateContent
+                                                                now
+                                                                principalId
+                                                                control.Catalog.Version
+                                                                item
+                                                                conflict
+
+                                                        return!
+                                                            acceptedRecord cursor requestHash correlationId change None false (not nameRecorded)
+                                                            |> submit
                                     }
 
                                 match command with
@@ -1348,8 +1543,8 @@ type RepositoryLibraryActor
                                                 |> submit
                                         | Ok location ->
                                             let ns = current.Item.Namespace.Value
-                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId ns.Parent ns.Name operationId
                                             let! parentPath = resolveParentPath repositoryId control.Catalog ns.Parent
+                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId ns.Parent parentPath ns.Name operationId
                                             let placement = LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName)
                                             let conflictItemId = LibraryDecision.deterministicGuid repositoryId operationId "conflict-item"
 

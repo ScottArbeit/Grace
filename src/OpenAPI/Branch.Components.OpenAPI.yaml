@@ -1096,7 +1096,7 @@
     BranchContentsDirectoryVersionDetail:
       description: >-
         The DirectoryVersion inside a /branch/listContents item, as Grace serializes it. Grace omits a field that holds
-        its default value, so Size is absent when it is 0 and HashesValidated is absent when it is false.
+        its default value, so HashesValidated is absent when it is false. Size is always written, including 0.
       type: object
       properties:
         Class:
@@ -1127,8 +1127,10 @@
         Size:
           type: integer
           format: int64
-          default: 0
-          description: Size in bytes recorded on this directory version. Absent when it is 0.
+          minimum: -1
+          description: >-
+            Total size in bytes of this directory version's own files. Always written, including 0. -1 means the size
+            was not computed.
         CreatedAt:
           type: string
           format: date-time
@@ -1136,7 +1138,7 @@
           type: boolean
           default: false
           description: Whether Grace Server validated this directory version's hashes. Absent when it is false.
-      required: [Class, DirectoryVersionId, OwnerId, OrganizationId, RepositoryId, RelativePath, Sha256Hash, Blake3Hash, Directories, Files, CreatedAt]
+      required: [Class, DirectoryVersionId, OwnerId, OrganizationId, RepositoryId, RelativePath, Sha256Hash, Blake3Hash, Directories, Files, Size, CreatedAt]
     BranchContentsFileVersion:
       description: >-
         A file inside a /branch/listContents DirectoryVersion, as Grace serializes it. Grace omits a field that holds its

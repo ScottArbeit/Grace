@@ -136,7 +136,11 @@ module Cache =
                 return Ok(repository, directoryProxy)
         }
 
-    /// Rechecks RepositoryRead against current Grace role assignments.
+    /// The repository resource a cache permit is checked against.
+    let private repositoryResource (repository: RepositoryDto) = Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId)
+
+    /// Rechecks RepositoryRead against current Grace role assignments. A check that cannot run is answered as a
+    /// retryable 503 by the caller, never as changed access.
     let private revalidateUserAccess (context: HttpContext) userId (repository: RepositoryDto) =
         task {
             let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
@@ -146,10 +150,12 @@ module Cache =
                     { PrincipalType = PrincipalType.User; PrincipalId = userId }
                 ]
 
-            let resource = Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId)
-            let! decision = evaluator.CheckAsync(principals, Set.empty, Operation.RepositoryRead, resource)
-            return decision
+            return! evaluator.CheckAsync(principals, Set.empty, Operation.RepositoryRead, repositoryResource repository)
         }
+
+    /// Answers a RepositoryRead recheck that could not run.
+    let private permissionUnavailable (context: HttpContext) (repository: RepositoryDto) ex : HttpHandler =
+        AuthorizationMiddleware.permissionUnavailable context Operation.RepositoryRead (repositoryResource repository) ex
 
     /// Returns a redacted forbidden response for invalid permits and changed access.
     let private forbidden detail : HttpHandler =
@@ -239,8 +245,9 @@ module Cache =
                                 |> result400BadRequest (GraceError.Create message (getCorrelationId context))
                         | Ok (repository, directoryProxy) ->
                             match! revalidateUserAccess context userId repository with
-                            | Denied _ -> return! forbidden "Repository access is required." next context
-                            | Allowed _ ->
+                            | CouldNotEvaluate ex -> return! permissionUnavailable context repository ex next context
+                            | Decided (Denied _) -> return! forbidden "Repository access is required." next context
+                            | Decided (Allowed _) ->
                                 let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
                                 match! readArtifact repositoryId directoryVersionId sourceUri with
@@ -333,8 +340,9 @@ module Cache =
                                 | Error _ -> return! forbidden "Permit binding failed." next context
                                 | Ok (repository, directoryProxy) ->
                                     match! revalidateUserAccess context payload.UserId repository with
-                                    | Denied _ -> return! forbidden "Repository access changed." next context
-                                    | Allowed _ ->
+                                    | CouldNotEvaluate ex -> return! permissionUnavailable context repository ex next context
+                                    | Decided (Denied _) -> return! forbidden "Repository access changed." next context
+                                    | Decided (Allowed _) ->
                                         let! sourceUri = directoryProxy.GetZipFileUri(getCorrelationId context)
 
                                         match! readArtifact repositoryId directoryVersionId sourceUri with
@@ -342,8 +350,9 @@ module Cache =
                                             do! enterPostDescriptorTestGate context
 
                                             match! revalidateUserAccess context payload.UserId repository with
-                                            | Denied _ -> return! forbidden "Repository access changed." next context
-                                            | Allowed _ ->
+                                            | CouldNotEvaluate ex -> return! permissionUnavailable context repository ex next context
+                                            | Decided (Denied _) -> return! forbidden "Repository access changed." next context
+                                            | Decided (Allowed _) ->
                                                 let source =
                                                     {
                                                         Artifact = current

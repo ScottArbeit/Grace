@@ -643,6 +643,432 @@ module LibraryLocalStateTests =
             )
         }
 
+    /// Resumes a rejection that hasn't retired yet, then treats the retired one as a record: rerunning the same rename
+    /// selects again under a new operation with first-run checks, and never reports the old rejection.
+    [<TestCase(false); TestCase(true)>]
+    let ``rerunning a retired rejected rename selects again like a first run`` sourceGone =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let db = configuration.GraceStatusFile
+            let selected = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            let request = LibraryOperation.freezeRequest "frozen namespace request" selected
+            updateOperation db before.RepositoryId selected request
+
+            let receipt =
+                {
+                    OperationId = selected.OperationId
+                    RequestHash = "exact hash"
+                    Outcome = "rejected"
+                    Change = None
+                    ReasonCode = Some "NamespaceVersionMismatch"
+                    CurrentLibraryCatalog = None
+                }
+
+            let rejected = LibraryOperation.receive receipt request
+            updateOperation db before.RepositoryId request rejected
+
+            // Until it retires, the rejection resumes on the same operation, so a rename never doubles.
+            let resumed = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            Assert.That(serialize resumed, Is.EqualTo(serialize rejected))
+
+            retireRejectedRename db before.RepositoryId rejected
+
+            let recorded = readOperations db before.RepositoryId
+
+            let retired =
+                recorded
+                |> Array.find (fun operation -> operation.OperationId = selected.OperationId)
+
+            if sourceGone then
+                File.Delete(Path.Combine(configuration.RootDirectory, "Library/item.bin"))
+
+                Assert.That(
+                    Action (fun () ->
+                        LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                        |> ignore),
+                    Throws.Exception
+                )
+
+                Assert.That(readOperations db before.RepositoryId, Is.EqualTo<PendingOperation>(recorded))
+            else
+                let retry = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                Assert.That(retry.OperationId, Is.Not.EqualTo(selected.OperationId))
+                Assert.That(retry.Terminal || retry.RequestJson.IsSome, Is.False)
+                Assert.That(retry.MaterializedBase, Is.EqualTo(selected.MaterializedBase))
+                Assert.That(retry.TargetPath, Is.EqualTo(selected.TargetPath))
+
+                Assert.That(
+                    readOperations db before.RepositoryId
+                    |> Array.find (fun operation -> operation.OperationId = selected.OperationId),
+                    Is.EqualTo(retired)
+                )
+
+                // The fresh attempt is now the intent the same command resumes.
+                let again = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                Assert.That(serialize again, Is.EqualTo(serialize retry))
+        }
+
+    /// Selects and freezes one rename in the fixture copy, so a test can drive the outcome its sync run would record.
+    let private frozenRename () =
+        task {
+            let! configuration, before, _ = renameCopy ()
+            let db = configuration.GraceStatusFile
+            let selected = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            let request = LibraryOperation.freezeRequest "frozen namespace request" selected
+            updateOperation db before.RepositoryId selected request
+            return configuration, before, request
+        }
+
+    /// Takes the steps submitLocal takes for a definitive rename rejection: retain the receipt, then retire.
+    let private retireRejection (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) repositoryId (request: PendingOperation) =
+        let receipt =
+            {
+                OperationId = request.OperationId
+                RequestHash = "exact hash"
+                Outcome = "rejected"
+                Change = None
+                ReasonCode = Some "NamespaceVersionMismatch"
+                CurrentLibraryCatalog = None
+            }
+
+        let rejected = LibraryOperation.receive receipt request
+        updateOperation configuration.GraceStatusFile repositoryId request rejected
+        retireRejectedRename configuration.GraceStatusFile repositoryId rejected
+
+    /// Fails the sync run the way runCounted does when submitLocal raises for a definitive rename rejection.
+    let private failRejectedRun (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) (request: PendingOperation) =
+        LibrarySynchronization.finishFailedRun
+            configuration
+            (Some request)
+            Threading.CancellationToken.None
+            (LibrarySynchronization.LibrarySyncFailureException(
+                "Library rename was rejected; its receipt is retained and no local change was applied.",
+                Some request.SourcePath,
+                Some request.OperationId,
+                "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
+            ))
+
+    /// The run that receives a rename rejection fails, which leaves the copy blocked. First-run checks refuse a blocked
+    /// copy, so the next rename attempt must sync first; once a normal sync succeeds, no further sync is paid for and
+    /// the rename selects again under a new operation.
+    [<Test>]
+    let ``a rejected rename that left the copy blocked makes the next rename sync first`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, request = frozenRename ()
+            let db = configuration.GraceStatusFile
+            retireRejection configuration before.RepositoryId request
+            failRejectedRun configuration request
+            let syncFailure () = readSyncFailure db before.RepositoryId
+            let operations () = readOperations db before.RepositoryId
+            let blocked = (readRepository db before.RepositoryId).Value
+            Assert.That(blocked.State, Is.EqualTo("blocked"))
+
+            Assert.That(
+                operations ()
+                |> Array.forall (fun operation -> operation.Terminal),
+                Is.True
+            )
+
+            Assert.That(LibrarySynchronization.rejectedRenameLeftBlocked blocked syncFailure operations, Is.True)
+
+            let refused =
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+                    |> ignore)
+
+            Assert.That(
+                refused.Message,
+                Is.EqualTo("Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first.")
+            )
+
+            // What a successful normal sync records at its end.
+            recordSyncSuccess db before.RepositoryId 1L
+            setState db blocked "current"
+            let synced = (readRepository db before.RepositoryId).Value
+            Assert.That(LibrarySynchronization.rejectedRenameLeftBlocked synced syncFailure operations, Is.False)
+            let retry = LibrarySynchronization.selectRenameWith ignore configuration "Library/item.bin" "new.bin"
+            Assert.That(retry.OperationId, Is.Not.EqualTo(request.OperationId))
+        }
+
+    /// A blocked copy pays for a sync before a rename only when a retired rejection blocked it. An unresolved rename,
+    /// or a rejection whose receipt was kept but whose retirement failed, resumes its own operation; a failure that names
+    /// no retired rejection keeps today's refusal.
+    [<TestCase("unresolved"); TestCase("rejected-unretired"); TestCase("unrelated")>]
+    let ``a blocked copy syncs before a rename only when a retired rejection blocked it`` blockedBy =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, request = frozenRename ()
+            let db = configuration.GraceStatusFile
+
+            match blockedBy with
+            | "unresolved" ->
+                // A lost response: the failure names the rename, but it hasn't retired.
+                LibrarySynchronization.finishFailedRun
+                    configuration
+                    (Some request)
+                    Threading.CancellationToken.None
+                    (Net.Http.HttpRequestException("response lost"))
+            | "rejected-unretired" ->
+                // submitLocal kept the rejection receipt, then retirement failed, so the run failed naming the rename.
+                let receipt =
+                    {
+                        OperationId = request.OperationId
+                        RequestHash = "exact hash"
+                        Outcome = "rejected"
+                        Change = None
+                        ReasonCode = Some "NamespaceVersionMismatch"
+                        CurrentLibraryCatalog = None
+                    }
+
+                let rejected = LibraryOperation.receive receipt request
+                updateOperation db before.RepositoryId request rejected
+
+                LibrarySynchronization.finishFailedRun
+                    configuration
+                    (Some rejected)
+                    Threading.CancellationToken.None
+                    (InvalidOperationException("Library rejected rename changed before retirement."))
+
+                let kept =
+                    readOperations db before.RepositoryId
+                    |> Array.find (fun operation -> operation.OperationId = request.OperationId)
+
+                Assert.That(
+                    (LibraryOperation.rejection kept).IsSome
+                    && not kept.Terminal,
+                    Is.True
+                )
+            | "unrelated" ->
+                retireRejection configuration before.RepositoryId request
+
+                LibrarySynchronization.finishFailedRun configuration None Threading.CancellationToken.None (InvalidOperationException("unrelated failure"))
+            | _ -> invalidOp "Unknown blocked case."
+
+            let blocked = (readRepository db before.RepositoryId).Value
+            Assert.That(blocked.State, Is.EqualTo("blocked"))
+
+            Assert.That(
+                LibrarySynchronization.rejectedRenameLeftBlocked
+                    blocked
+                    (fun () -> readSyncFailure db before.RepositoryId)
+                    (fun () -> readOperations db before.RepositoryId),
+                Is.False
+            )
+        }
+
+    /// A healthy first attempt reads no failure record or operations to decide, and never pays for a sync first.
+    [<Test>]
+    let ``a healthy first rename attempt reads nothing more and never syncs first`` () =
+        task {
+            let! _, before, _ = renameCopy ()
+            Assert.That(before.State, Is.EqualTo("current"))
+
+            Assert.That(
+                LibrarySynchronization.rejectedRenameLeftBlocked
+                    before
+                    (fun () -> failwith "A healthy rename attempt read the failure record.")
+                    (fun () -> failwith "A healthy rename attempt read the operations."),
+                Is.False
+            )
+        }
+
+    /// Answers the rename command's catalog reads with the copy's own catalog, so no server is needed.
+    let private copyCatalog (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) () =
+        task {
+            return
+                (readRepository configuration.GraceStatusFile configuration.RepositoryId)
+                    .Value
+                    .Catalog
+        }
+
+    /// Stands in for the normal sync on the rename command path. It runs under the real shared root lease and its
+    /// proceed recheck, records how many explicit renames existed when it ran, and records success as a completed run
+    /// does. beforeLease runs once, before the first sync takes the lease, to stand in for another command between leases.
+    let private standInSync
+        (configuration: Grace.Shared.Client.Configuration.GraceConfiguration)
+        (events: Collections.Generic.List<string>)
+        (beforeLease: unit -> unit)
+        =
+        let pending = ref (Some beforeLease)
+        let db, repositoryId = configuration.GraceStatusFile, configuration.RepositoryId
+
+        fun (proceed: RepositoryState -> bool) ->
+            task {
+                pending.Value
+                |> Option.iter (fun action -> action ())
+
+                pending.Value <- None
+
+                return!
+                    LibrarySynchronization.underLeaseWhen
+                        proceed
+                        (fun original ->
+                            task {
+                                let renames =
+                                    readOperations db repositoryId
+                                    |> Array.filter (fun operation -> operation.Rename)
+
+                                events.Add($"sync with {renames.Length} explicit rename(s)")
+                                recordSyncSuccess db repositoryId 1L
+                                setState db original "current"
+                                return false
+                            })
+                        configuration
+                        Threading.CancellationToken.None
+            }
+
+    /// Runs the rename command path offline and keeps any failure as its message, so tests assert order before outcome.
+    let private renameOffline configuration sync =
+        task {
+            try
+                let! result =
+                    LibrarySynchronization.renameWith
+                        (copyCatalog configuration)
+                        sync
+                        configuration
+                        "Library/item.bin"
+                        "new.bin"
+                        Threading.CancellationToken.None
+
+                return Ok result
+            with
+            | ex -> return Error ex.Message
+        }
+
+    /// On the real command path, a rejection that left the copy blocked makes the rename sync before it selects again:
+    /// the sync runs while the retired rename is the only explicit rename, then a fresh one is selected and synced. A
+    /// later Watch catalog failure doesn't hide the sync failure that blocked the copy.
+    [<TestCase(false); TestCase(true)>]
+    let ``rename syncs before selecting again when a rejection left the copy blocked`` laterCatalogFailure =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, request = frozenRename ()
+            let db = configuration.GraceStatusFile
+            retireRejection configuration before.RepositoryId request
+            failRejectedRun configuration request
+
+            if laterCatalogFailure then
+                let blockedBy = (readSyncFailure db before.RepositoryId).Value
+
+                recordFailure
+                    db
+                    before.RepositoryId
+                    {
+                        Source = SyncFailureSource.Catalog
+                        Message = "Watch couldn't read the Library catalog."
+                        Path = None
+                        OperationId = None
+                        NextStep = "Check the connection."
+                        AtUnixTicks = blockedBy.AtUnixTicks + 1L
+                    }
+
+                Assert.That(
+                    (readHealth db before.RepositoryId)
+                        .LastFailure
+                        .Value
+                        .Source,
+                    Is.EqualTo(SyncFailureSource.Catalog)
+                )
+
+            Assert.That(
+                (readRepository db before.RepositoryId)
+                    .Value
+                    .State,
+                Is.EqualTo("blocked")
+            )
+
+            let events = Collections.Generic.List<string>()
+            let! outcome = renameOffline configuration (standInSync configuration events ignore)
+
+            Assert.That(
+                events.ToArray(),
+                Is.EqualTo<string array>(
+                    [|
+                        "sync with 1 explicit rename(s)"
+                        "sync with 2 explicit rename(s)"
+                    |]
+                )
+            )
+
+            match outcome with
+            | Ok result -> Assert.That(result.OperationId, Is.Not.EqualTo(request.OperationId))
+            | Error message -> Assert.Fail(message)
+        }
+
+    /// The decision to sync is checked again under the sync's own lease. When another command left the copy blocked
+    /// for an unrelated reason between the leases, the sync doesn't run, changes nothing, and the rename is refused
+    /// just as it would be without this retry.
+    [<Test>]
+    let ``rename doesn't sync when the copy was blocked again for another reason between leases`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, request = frozenRename ()
+            let db = configuration.GraceStatusFile
+            retireRejection configuration before.RepositoryId request
+            failRejectedRun configuration request
+            let events = Collections.Generic.List<string>()
+
+            let unrelated () =
+                LibrarySynchronization.finishFailedRun configuration None Threading.CancellationToken.None (InvalidOperationException("unrelated failure"))
+
+            let! outcome = renameOffline configuration (standInSync configuration events unrelated)
+            Assert.That(events, Is.Empty)
+
+            Assert.That(
+                outcome,
+                Is.EqualTo(
+                    Error "Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first.": Result<LibrarySynchronization.RenameResult, string>
+                )
+            )
+
+            Assert.That(
+                (readRepository db before.RepositoryId)
+                    .Value
+                    .State,
+                Is.EqualTo("blocked")
+            )
+
+            Assert.That(
+                (readSyncFailure db before.RepositoryId)
+                    .Value
+                    .Message,
+                Is.EqualTo("unrelated failure")
+            )
+
+            Assert.That(
+                readOperations db before.RepositoryId
+                |> Array.filter (fun operation -> operation.Rename)
+                |> Array.map (fun operation -> operation.OperationId),
+                Is.EqualTo<Guid>([| request.OperationId |])
+            )
+        }
+
+    /// On the real command path, a healthy first attempt selects without a sync first, then syncs once.
+    [<Test>]
+    let ``a healthy rename selects before its only sync`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let events = Collections.Generic.List<string>()
+            let! outcome = renameOffline configuration (standInSync configuration events ignore)
+            Assert.That(events.ToArray(), Is.EqualTo<string array>([| "sync with 1 explicit rename(s)" |]))
+            Assert.That(outcome |> Result.isOk, Is.True, sprintf "%A" outcome)
+        }
+
     /// Rolls back completion if repository or operation records change between the item write and progress commit.
     [<TestCase("repository"); TestCase("operation")>]
     let ``completion exact record changes roll back item operation and cursor`` changed =
@@ -1325,9 +1751,24 @@ module LibraryLocalStateTests =
 
             let rejected = LibraryOperation.receive rejection uploaded
 
+            // #1146: a save chained on an earlier unapplied save stores that save and the item it was captured against.
+            let chained =
+                { captured with
+                    OperationId = Guid.NewGuid()
+                    Work =
+                        OperationWork.SavedFile(
+                            { intent with Base = SavedBase.PendingSave(accepted.OperationId, accepted.Accepted.Value.Item) },
+                            SavedFileProgress.Captured
+                        )
+                }
+
+            Assert.That(serialize chained, Does.Contain("\"pendingSave\""))
+            Assert.That(chained.MaterializedBase, Is.EqualTo(Some accepted.Accepted.Value.Item))
+
             for operation in
                 [
                     captured
+                    chained
                     uploaded
                     rejected
                     accepted
@@ -1520,13 +1961,13 @@ module LibraryLocalStateTests =
         let expected = LibraryFilesystem.fingerprint target
 
         throws<InvalidOperationException> (fun () ->
-            LibraryFilesystem.publishAtomic (fun () -> File.WriteAllBytes(target, [| 3uy |])) (Guid.NewGuid()) staged target expected [| 4uy |])
+            LibraryFilesystem.publishAtomic (fun () -> File.WriteAllBytes(target, [| 3uy |])) (Guid.NewGuid()) staged target expected [| 4uy |] root)
         |> ignore
 
         Assert.That(File.ReadAllBytes(target)[0], Is.EqualTo(3uy))
         Assert.That(File.Exists(staged), Is.False)
 
-        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) [| 0uy; 255uy |]
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) [| 0uy; 255uy |] root
 
         Assert.That(
             File
@@ -1571,7 +2012,8 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
 
         withSaveBeforeDisplace "saved by an editor" (fun () ->
-            throws<InvalidOperationException> (fun () -> LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target None "incoming"B))
+            throws<InvalidOperationException> (fun () ->
+                LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target None "incoming"B (Path.GetDirectoryName folder)))
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("saved by an editor"))
         Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
@@ -1588,10 +2030,10 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
         File.WriteAllText(target, "materialized")
         let operationId = Guid.NewGuid()
-        let copy = Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0
+        let copy = Grace.Shared.Validation.Library.conflictName "Library" "plan.txt" operationId 0
 
         withSaveBeforeDisplace "saved by an editor" (fun () ->
-            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B)
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
         Assert.That(File.ReadAllText(Path.Combine(folder, copy)), Is.EqualTo("saved by an editor"))
@@ -1609,11 +2051,11 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
         File.WriteAllText(target, "materialized")
 
-        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "first"B
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "first"B (Path.GetDirectoryName folder)
         Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
 
         let operationId = Guid.NewGuid()
-        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0)
+        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "Library" "plan.txt" operationId 0)
         let expected = LibraryFilesystem.fingerprint target
 
         // The editor opens the file after sync's last check; sync's check itself can't read a file open for writing.
@@ -1624,7 +2066,7 @@ module LibraryLocalStateTests =
             fun path -> editor.Value <- Some(new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite ||| FileShare.Delete))
 
         try
-            LibraryFilesystem.publishAtomic ignore operationId staged target expected "second"B
+            LibraryFilesystem.publishAtomic ignore operationId staged target expected "second"B (Path.GetDirectoryName folder)
         finally
             LibraryFilesystem.beforeDisplace <- previous
 
@@ -1647,14 +2089,184 @@ module LibraryLocalStateTests =
         File.WriteAllText(target, "materialized")
         let materialized = LibraryFilesystem.fingerprint target
 
-        let kept = withSaveBeforeDisplace "saved by an editor" (fun () -> LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized)
+        let kept =
+            withSaveBeforeDisplace "saved by an editor" (fun () ->
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized (Path.GetDirectoryName folder))
 
         Assert.That(kept, Is.True)
         Assert.That(File.ReadAllText(target), Is.EqualTo("saved by an editor"))
         Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
 
-        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target), Is.False)
+        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target) (Path.GetDirectoryName folder), Is.False)
         Assert.That(namesIn folder, Is.Empty)
+
+    /// Creates folders under a Library until the folder's repository-relative path is exactly this many bytes, and
+    /// returns the folder and that path.
+    let private libraryFolderOfBytes (folder: string) (bytes: int) =
+        let relative =
+            "Library/"
+            + String.init (bytes - "Library/".Length) (fun index -> if index % 201 = 200 then "/" else "p")
+
+        let full = Path.Combine(Path.GetDirectoryName(folder), relative.Replace('/', Path.DirectorySeparatorChar))
+        Directory.CreateDirectory(full) |> ignore
+        full, relative
+
+    /// #1126: a save kept during an incoming replace of a file whose path is 1,010 bytes stays under a conflict-copy
+    /// name whose path fits the 1,024-byte Library limit, so capture can send it. The stem is shortened; the suffix and
+    /// the extension stay.
+    [<Test>]
+    let ``a save kept beside a file near the path limit gets a conflict copy that fits`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let deep, deepRelative = libraryFolderOfBytes folder 900
+        let name = String.replicate 105 "n" + ".txt"
+        let target = Path.Combine(deep, name)
+        Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + name), Is.EqualTo(1010))
+        File.WriteAllText(target, "materialized")
+        let operationId = Guid.NewGuid()
+
+        withSaveBeforeDisplace "saved by an editor" (fun () ->
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
+
+        let copy =
+            namesIn deep
+            |> Array.except [| name |]
+            |> Array.exactlyOne
+
+        let copyRelative = deepRelative + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
+                Assert.That(File.ReadAllText(Path.Combine(deep, copy)), Is.EqualTo("saved by an editor"))
+                Assert.That(Text.Encoding.UTF8.GetByteCount copyRelative, Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes))
+                Assert.That(copy, Does.StartWith("nnnn"))
+
+                Assert.That(
+                    copy,
+                    Does.EndWith(
+                        $".conflict-{operationId:N}".Substring(0, 19)
+                        + ".txt"
+                    )
+                )
+
+                Assert.That(copy, Is.EqualTo(Grace.Shared.Validation.Library.conflictName deepRelative name operationId 0)))
+        )
+
+    /// #1126 review: a save kept beside a file whose ordinary conflict name drops a long extension, near the path limit,
+    /// gets that same whole-name form shortened to fit, so capture can send it.
+    [<Test>]
+    let ``a save kept beside a file whose conflict name drops its extension near the limit gets a copy that fits`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let deep, deepRelative = libraryFolderOfBytes folder 773
+        let name = "Console." + String.replicate 232 "a"
+        let target = Path.Combine(deep, name)
+        Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + name), Is.EqualTo(1014))
+        File.WriteAllText(target, "materialized")
+        let operationId = Guid.NewGuid()
+
+        withSaveBeforeDisplace "saved by an editor" (fun () ->
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
+
+        let copy =
+            namesIn deep
+            |> Array.except [| name |]
+            |> Array.exactlyOne
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(File.ReadAllText(Path.Combine(deep, copy)), Is.EqualTo("saved by an editor"))
+                Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + copy), Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes))
+                Assert.That(copy, Does.StartWith("Console.aaa")))
+        )
+
+    /// #1126: capture treats a file whose path is over the 1,024-byte Library limit as it always has. Here neither has a
+    /// synced folder to go in, so capture records nothing for it, keeps it, and doesn't stop. A conflict copy kept where
+    /// its folder leaves no room is one of these; once its folder is synced, the server refuses it as too long and status
+    /// reports that.
+    [<TestCase("conflict copy")>]
+    [<TestCase("ordinary file")>]
+    let ``a file over the Library path limit is kept and doesn't stop capture`` (kind: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let db, repository = configuration.GraceStatusFile, configuration.RepositoryId
+            let folder = Path.Combine(configuration.RootDirectory, "Library")
+            let crowded, crowdedRelative = libraryFolderOfBytes folder 1001
+
+            let name =
+                if kind = "conflict copy" then
+                    Grace.Shared.Validation.Library.conflictName crowdedRelative "a.txt" (Guid.NewGuid()) 0
+                else
+                    String.replicate 30 "o" + ".txt"
+
+            File.WriteAllText(Path.Combine(crowded, name), "kept on this copy")
+            let relative = crowdedRelative + "/" + name
+            Assert.That(Text.Encoding.UTF8.GetByteCount relative, Is.GreaterThan(Grace.Shared.Validation.Library.MaximumPathBytes))
+
+            let outcome = ref Unchecked.defaultof<LibrarySynchronization.CaptureOutcome>
+
+            Assert.DoesNotThrow (fun () ->
+                outcome.Value <- LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration)
+
+            let outcome = outcome.Value
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(outcome.LeftForNextCapture, Is.False)
+                    Assert.That(File.ReadAllText(Path.Combine(crowded, name)), Is.EqualTo("kept on this copy"))
+
+                    Assert.That(
+                        readOperations db repository
+                        |> Array.filter (fun operation -> operation.SourcePath = relative),
+                        Is.Empty
+                    ))
+            )
+        }
+
+    /// #1126 review: a name that turns decomposed after composing runs is measured as the server measures it, composed.
+    /// Here the decomposed path is 1,055 bytes and the composed one 1,005, so the save waits for the next capture to
+    /// compose it, exactly as a short one does, instead of stopping on a length the server would accept.
+    [<Test>]
+    let ``a save near the limit that turns decomposed after composing waits for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let folder = Path.Combine(configuration.RootDirectory, "Library")
+            let deep, deepRelative = libraryFolderOfBytes folder 900
+            let decomposed = String.replicate 50 "é" + ".txt"
+            let raw = deepRelative + "/" + decomposed
+            Assert.That(Text.Encoding.UTF8.GetByteCount raw, Is.EqualTo(1055))
+            Assert.That(Text.Encoding.UTF8.GetByteCount(raw.Normalize(Text.NormalizationForm.FormC)), Is.EqualTo(1005))
+
+            let composeThenSave configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllText(Path.Combine(deep, decomposed), "saved just after composing")
+
+            let deferred = ref Unchecked.defaultof<LibrarySynchronization.CaptureOutcome>
+            Assert.DoesNotThrow(fun () -> deferred.Value <- LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration)
+            let deferred = deferred.Value
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deferred.LeftForNextCapture, Is.True)
+
+                    Assert.That(
+                        readOperations configuration.GraceStatusFile before.RepositoryId
+                        |> Array.filter (fun operation -> operation.SourcePath.StartsWith(deepRelative + "/e", StringComparison.Ordinal)),
+                        Is.Empty
+                    ))
+            )
+        }
 
     /// #1122 review: while sync checks a file it displaced, another program can't rename that file and put a different
     /// one at its name for sync to delete. The file sync deletes is the file it hashed.
@@ -1667,7 +2279,7 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
         File.WriteAllText(target, "materialized")
         let operationId = Guid.NewGuid()
-        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0)
+        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "Library" "plan.txt" operationId 0)
         let renamed = Path.Combine(folder, "renamed by another program.txt")
         let previous = LibraryFilesystem.afterDiscardCheck
 
@@ -1682,7 +2294,7 @@ module LibraryLocalStateTests =
                 | :? UnauthorizedAccessException -> ()
 
         try
-            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder)
         finally
             LibraryFilesystem.afterDiscardCheck <- previous
 
@@ -1704,11 +2316,11 @@ module LibraryLocalStateTests =
         Assert.That(target.Length, Is.GreaterThan(260))
         File.WriteAllText(target, "materialized")
 
-        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "incoming"B
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder)
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
         Assert.That(namesIn deep, Is.EqualTo([| "plan.txt" |]))
-        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target), Is.False)
+        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target) (Path.GetDirectoryName folder), Is.False)
         Assert.That(namesIn deep, Is.Empty)
 
     /// #1123 review: a file swapped for a reparse point just before sync removes it is kept and put back, even when its
@@ -1727,7 +2339,7 @@ module LibraryLocalStateTests =
 
         let kept =
             try
-                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized (Path.GetDirectoryName folder)
             finally
                 LibraryFilesystem.beforeDisplace <- previous
 
@@ -1774,7 +2386,7 @@ module LibraryLocalStateTests =
 
         let kept =
             try
-                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized (Path.GetDirectoryName folder)
             finally
                 LibraryFilesystem.beforeDisplace <- previous
 
@@ -1795,7 +2407,7 @@ module LibraryLocalStateTests =
 
         try
             try
-                LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target materialized "incoming"B
+                LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target materialized "incoming"B (Path.GetDirectoryName folder)
             with
             | :? InvalidOperationException
             | :? IOException -> ()
@@ -2923,4 +3535,458 @@ module LibraryLocalStateTests =
                 )
             finally
                 removeJunction second outside
+        }
+
+    /// Reads a copy's own saves that haven't applied, oldest first.
+    let private pendingSaves (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) =
+        readOperations configuration.GraceStatusFile configuration.RepositoryId
+        |> Array.filter (fun operation ->
+            operation.Direction = "local"
+            && not operation.Terminal
+            && operation.SourceObject.IsSome)
+
+    /// #1146: a second save of a file whose first save hasn't applied is based on that save, not on the materialized
+    /// item both were made against. A crash right after the second save is recorded leaves the chain intact, and the
+    /// next capture doesn't record it again. On main, the second save is based on the materialized item.
+    [<Test>]
+    let ``a save of a file with an unapplied save is based on that save`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, item = renameCopy ()
+            let source = Path.Combine(configuration.RootDirectory, "Library/item.bin")
+            File.WriteAllBytes(source, [| 1uy |])
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            File.WriteAllBytes(source, [| 2uy |])
+
+            throws<OperationCanceledException> (fun () ->
+                LibrarySynchronization.captureSavedWith (fun _ -> raise (OperationCanceledException())) configuration
+                |> ignore)
+
+            let saves = pendingSaves configuration
+            Assert.That(saves.Length, Is.EqualTo(2))
+            Assert.That(saves[0].MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(saves[0].PredecessorId, Is.EqualTo(None))
+            Assert.That(saves[1].PredecessorId, Is.EqualTo(Some saves[0].OperationId))
+            // The item still finds the save's file wherever a folder rename or a delete leaves it.
+            Assert.That(saves[1].MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            Assert.That(pendingSaves configuration, Is.EqualTo<PendingOperation>(saves))
+        }
+
+    /// A synthetic file item at one content version, for the submit-after-acceptance tests.
+    let private fileItem (itemId: Guid) name (bytes: byte array) revision =
+        let content = LibraryFilesystem.content bytes
+
+        {
+            ItemId = itemId
+            ItemKind = ItemKind.File
+            LastChangeCursor = revision
+            Namespace = Some { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = name; NamespaceVersion = Guid.NewGuid() }
+            Content =
+                Some
+                    {
+                        ContentVersionId = Guid.NewGuid()
+                        Blake3Hash = content.Blake3Hash
+                        Sha256Hash = content.Sha256Hash
+                        Size = content.Size
+                        CreatedAt = getCurrentInstant ()
+                    }
+            ContentRevision = Some revision
+            Tombstone = None
+        }
+
+    /// A captured save of `Library/notes.txt` on the given base.
+    let private savedNotes ticks bytes sourceBase =
+        {
+            OperationId = Guid.NewGuid()
+            CreatedAtTicks = ticks
+            Work = OperationWork.SavedFile({ SourcePath = "Library/notes.txt"; Object = objectReference bytes; Base = sourceBase }, SavedFileProgress.Captured)
+        }
+
+    /// Records Grace's acceptance of a captured save the way submit does: the request is frozen, the upload completes,
+    /// and receive checks the receipt before storing it. The save isn't applied.
+    let private acceptSave (item: LibraryItemDto) conflict (operation: PendingOperation) =
+        let change: LibraryChangeDto =
+            {
+                OperationId = operation.OperationId
+                ChangeKind = ChangeKind.UpdateContent
+                AcceptedAt = getCurrentInstant ()
+                AcceptedBy = "library-test"
+                LibraryCatalogVersion = Guid.NewGuid()
+                Item = item
+                Conflict = conflict
+            }
+
+        let receipt: LibraryOperationReceiptDto =
+            {
+                OperationId = operation.OperationId
+                RequestHash = "hash"
+                Outcome = if conflict.IsSome then OutcomeKind.ConflictCopy else OutcomeKind.Accepted
+                Change = Some change
+                ReasonCode = None
+                CurrentLibraryCatalog = None
+            }
+
+        operation
+        |> LibraryOperation.freezeRequest "frozen-request"
+        |> LibraryOperation.uploaded
+        |> LibraryOperation.receive receipt
+
+    /// Checks that a request edits exactly the given item version.
+    let private assertEdits (item: LibraryItemDto) (request: Grace.Shared.Parameters.Library.SubmitLibraryChangeParameters) =
+        Assert.That(request.ChangeKind, Is.EqualTo(ChangeKind.UpdateContent))
+        Assert.That(request.ItemId.Value, Is.EqualTo(item.ItemId))
+
+        Assert.That(
+            request.ContentPrecondition,
+            Is.EqualTo(
+                Some
+                    {
+                        ItemId = item.ItemId
+                        ExpectedContentVersionId = item.Content.Value.ContentVersionId
+                        ExpectedContentRevision = item.ContentRevision.Value
+                    }
+            )
+        )
+
+    /// #1146 option A: a save chained on a save is ready once this copy holds the predecessor's acceptance receipt,
+    /// before the predecessor applies. It edits the exact item and version accepted, not the materialized item it was
+    /// captured against. Before option A, it waited until the predecessor applied.
+    [<Test>]
+    let ``a save chained on a save submits once its predecessor is accepted, as an edit of the accepted version`` () =
+        let itemId = Guid.NewGuid()
+        let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+        let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+        let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+        let acceptedVersion = fileItem itemId "notes.txt" [| 1uy |] "opaque-v1"
+        let accepted = acceptSave acceptedVersion None first
+
+        Assert.That(accepted.Terminal || accepted.Prepared, Is.False, "The predecessor is accepted but not applied.")
+
+        let prior = LibrarySynchronization.editBase [| accepted; chained |] chained
+
+        Assert.That(
+            prior,
+            Is.EqualTo((Ok(Some acceptedVersion): Result<LibraryItemDto option, Guid>)),
+            "The chained save waits for its predecessor to apply although Grace has accepted it."
+        )
+
+        let request =
+            LibrarySynchronization.changeRequest
+                (Grace.Shared.Client.Configuration.GraceConfiguration())
+                "chained-save"
+                chained
+                (Result.defaultValue None prior)
+                (Some(Guid.NewGuid()))
+
+        assertEdits acceptedVersion request
+
+        Assert.That(request.ContentPrecondition.Value.ExpectedContentVersionId, Is.Not.EqualTo(materialized.Content.Value.ContentVersionId))
+
+    /// #1146 option A: when Grace accepts the predecessor as a conflict copy, the chained save edits that conflict copy at
+    /// its accepted version, not the item both saves were captured against.
+    [<Test>]
+    let ``a save chained on a save accepted as a conflict copy edits that conflict copy`` () =
+        let itemId = Guid.NewGuid()
+        let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+        let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+        let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+        let copy = fileItem (Guid.NewGuid()) $"notes.conflict-{first.OperationId:N}.txt" [| 1uy |] "opaque-copy"
+
+        let conflict =
+            Some
+                {
+                    OriginalItemId = itemId
+                    BaseContentVersionId = Some materialized.Content.Value.ContentVersionId
+                    BaseContentRevision = materialized.ContentRevision
+                }
+
+        let accepted = acceptSave copy conflict first
+        Assert.That(accepted.Receipt.Value.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
+        Assert.That(accepted.Terminal, Is.False)
+
+        let prior = LibrarySynchronization.editBase [| accepted; chained |] chained
+
+        Assert.That(prior, Is.EqualTo((Ok(Some copy): Result<LibraryItemDto option, Guid>)), "The chained save doesn't target the accepted conflict copy.")
+
+        LibrarySynchronization.changeRequest
+            (Grace.Shared.Client.Configuration.GraceConfiguration())
+            "chained-save"
+            chained
+            (Result.defaultValue None prior)
+            (Some(Guid.NewGuid()))
+        |> assertEdits copy
+
+    /// #1146 option A: a save chained on a save never submits while the predecessor has no acceptance receipt: captured,
+    /// uploaded and waiting for its answer, rejected, or failing to submit in this pass.
+    [<Test>]
+    let ``a save chained on a save does not submit before its predecessor is accepted`` () =
+        task {
+            let itemId = Guid.NewGuid()
+            let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+            let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+            let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+            let waiting: Result<LibraryItemDto option, Guid> = Error first.OperationId
+
+            let uploaded =
+                first
+                |> LibraryOperation.freezeRequest "frozen-request"
+                |> LibraryOperation.uploaded
+
+            let rejection: LibraryOperationReceiptDto =
+                {
+                    OperationId = first.OperationId
+                    RequestHash = "hash"
+                    Outcome = OutcomeKind.Rejected
+                    Change = None
+                    ReasonCode = Some RejectionReason.ContentChanged
+                    CurrentLibraryCatalog = None
+                }
+
+            let rejected = LibraryOperation.receive rejection uploaded
+
+            for predecessor in [ first; uploaded; rejected ] do
+                Assert.That(LibrarySynchronization.editBase [| predecessor; chained |] chained, Is.EqualTo(waiting))
+
+            let calls = ResizeArray<Guid>()
+
+            let failing (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    return raise (InvalidOperationException("The server is unavailable."))
+                }
+
+            let! failure =
+                task {
+                    try
+                        let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None failing [| first; chained |]
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            Assert.That(failure.IsSome, Is.True)
+            Assert.That(calls, Is.EqualTo([ first.OperationId ]), "The chained save submitted before its predecessor was accepted.")
+        }
+
+    /// #1146 option A: one pass submits the first save, then, from the receipt that submit returned, the save chained on
+    /// it, with no other call. The fake server below is the only server access the pass has, and it sees exactly one
+    /// submit per save. Before option A, the chained save waited for a later pass, after the first save applied.
+    [<Test>]
+    let ``a save chained on a save submits in the same pass as its predecessor with no extra server call`` () =
+        task {
+            let itemId = Guid.NewGuid()
+            let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+            let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+            let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+
+            let versions =
+                dict [ first.OperationId, fileItem itemId "notes.txt" [| 1uy |] "opaque-v1"
+                       chained.OperationId, fileItem itemId "notes.txt" [| 2uy |] "opaque-v2" ]
+
+            let calls = ResizeArray<Guid>()
+
+            let server (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    return acceptSave versions[operation.OperationId] None operation
+                }
+
+            let! submitted = LibrarySynchronization.submitReady Threading.CancellationToken.None server [| first; chained |]
+
+            Assert.That(submitted, Is.True)
+
+            Assert.That(
+                calls,
+                Is.EqualTo(
+                    [
+                        first.OperationId
+                        chained.OperationId
+                    ]
+                ),
+                "The chained save didn't submit in the pass that accepted its predecessor."
+            )
+        }
+
+    /// #1146 option A: three saves of one file, each chained on the one before, submit in order, each exactly once, so
+    /// each reaches the journal once. A later pass over what the first pass stored submits nothing again.
+    [<Test>]
+    let ``three chained saves submit once each, in order`` () =
+        task {
+            let itemId = Guid.NewGuid()
+            let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+            let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+            let second = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+            let third = savedNotes 3L [| 3uy |] (SavedBase.PendingSave(second.OperationId, materialized))
+            let stored = Collections.Generic.Dictionary<Guid, PendingOperation>()
+            let calls = ResizeArray<Guid>()
+
+            let server (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    let accepted = acceptSave (fileItem itemId "notes.txt" [| byte calls.Count |] $"opaque-v{calls.Count}") None operation
+                    stored[operation.OperationId] <- accepted
+                    return accepted
+                }
+
+            let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server [| first; second; third |]
+
+            Assert.That(
+                calls,
+                Is.EqualTo(
+                    [
+                        first.OperationId
+                        second.OperationId
+                        third.OperationId
+                    ]
+                )
+            )
+
+            Assert.That(
+                LibrarySynchronization.editBase
+                    [|
+                        stored[first.OperationId]
+                        stored[second.OperationId]
+                        third
+                    |]
+                    third,
+                Is.EqualTo((Ok(Some stored[second.OperationId].Accepted.Value.Item): Result<LibraryItemDto option, Guid>))
+            )
+
+            let! again =
+                LibrarySynchronization.submitReady
+                    Threading.CancellationToken.None
+                    server
+                    [|
+                        stored[first.OperationId]
+                        stored[second.OperationId]
+                        stored[third.OperationId]
+                    |]
+
+            Assert.That(again, Is.False)
+            Assert.That(calls.Count, Is.EqualTo(3))
+        }
+
+    /// #1146 option A leaves save-after-create as it was: a save chained on a create waits until the create applies, even
+    /// once Grace has accepted the create, and then edits the item the create made.
+    [<Test>]
+    let ``a save chained on a create still waits until the create applies`` () =
+        task {
+            let placement = { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = "notes.txt" }
+            let create = savedNotes 1L [| 1uy |] (SavedBase.NewFile placement)
+            let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingCreate(create.OperationId, placement))
+            let created = fileItem (Guid.NewGuid()) "notes.txt" [| 1uy |] "opaque-created"
+            let calls = ResizeArray<Guid>()
+
+            let server (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    return acceptSave created None operation
+                }
+
+            let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server [| create; chained |]
+            Assert.That(calls, Is.EqualTo([ create.OperationId ]))
+
+            let accepted = acceptSave created None create
+            let waiting: Result<LibraryItemDto option, Guid> = Error create.OperationId
+            Assert.That(LibrarySynchronization.editBase [| accepted; chained |] chained, Is.EqualTo(waiting))
+
+            let applied =
+                accepted
+                |> LibraryOperation.prepare
+                    {
+                        ExpectedCursor = "opaque-before"
+                        ExpectedAncestry = [||]
+                        ExpectedTarget = TargetObservation.Absent
+                        SourcePath = "Library/notes.txt"
+                        TargetPath = "Library/notes.txt"
+                        Echo = EchoState.Clear
+                    }
+                |> LibraryOperation.complete
+
+            Assert.That(LibrarySynchronization.editBase [| applied; chained |] chained, Is.EqualTo((Ok(Some created): Result<LibraryItemDto option, Guid>)))
+        }
+
+    /// #1146: three saves of one file before any applies chain in order, each on the one before, for a synced file and
+    /// for a new file whose create hasn't applied. The third waits for the second, not the first. On main, the third
+    /// save of a synced file is based on the materialized item, and the third save of a new file on the create.
+    [<TestCase("Library/item.bin"); TestCase("Library/new.bin")>]
+    let ``three saves of one file chain in order`` (path: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let source = Path.Combine(configuration.RootDirectory, path)
+
+            for bytes in [ 1uy; 2uy; 3uy ] do
+                File.WriteAllBytes(source, [| bytes |])
+                Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let saves = pendingSaves configuration
+            Assert.That(saves.Length, Is.EqualTo(3))
+            Assert.That(saves[0].PredecessorId, Is.EqualTo(None))
+            Assert.That(saves[1].PredecessorId, Is.EqualTo(Some saves[0].OperationId))
+            Assert.That(saves[2].PredecessorId, Is.EqualTo(Some saves[1].OperationId))
+            Assert.That(LibrarySynchronization.editBase saves saves[2], Is.EqualTo((Error saves[1].OperationId: Result<LibraryItemDto option, Guid>)))
+        }
+
+    /// #1146: history pruning keeps a terminal save while a save chained on it is still pending, because the chained
+    /// save's request is built from it. On main, only a pending create's successors keep it.
+    [<Test>]
+    let ``pruning keeps the save a chained save waits on`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, first = prepared ()
+            enable db initial
+            insertOperation db initial.RepositoryId first
+            complete db initial first
+            let item = first.Accepted.Value.Item
+
+            let chained =
+                {
+                    OperationId = Guid.NewGuid()
+                    CreatedAtTicks = 2L
+                    Work =
+                        OperationWork.SavedFile(
+                            { SourcePath = first.SourcePath; Object = objectReference [| 2uy |]; Base = SavedBase.PendingSave(first.OperationId, item) },
+                            SavedFileProgress.Captured
+                        )
+                }
+
+            insertOperation db initial.RepositoryId chained
+
+            // A later change moves the applied tip past the predecessor, so nothing else keeps it.
+            let current = (readRepository db initial.RepositoryId).Value
+
+            let laterChange =
+                { first.Accepted.Value with
+                    OperationId = Guid.NewGuid()
+                    Item =
+                        { item with
+                            ItemId = Guid.NewGuid()
+                            LastChangeCursor = "opaque-later"
+                            Namespace = Some { item.Namespace.Value with Name = "other.bin" }
+                        }
+                }
+
+            let later = { incoming current.AppliedCursor "Library/other.bin" "Library/other.bin" None EchoState.Clear laterChange with CreatedAtTicks = 3L }
+            insertOperation db initial.RepositoryId later
+            complete db current later
+            pruneClassified db initial.RepositoryId 0
+
+            Assert.That(
+                readOperations db initial.RepositoryId
+                |> Array.map (fun operation -> operation.OperationId),
+                Is.EquivalentTo(
+                    [|
+                        first.OperationId
+                        chained.OperationId
+                        later.OperationId
+                    |]
+                )
+            )
         }

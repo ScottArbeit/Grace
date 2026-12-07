@@ -8027,7 +8027,7 @@ components:
         - GetObjectFileName
         - RelativeDirectory
     BranchContentsDirectoryVersionDetail:
-      description: The DirectoryVersion inside a /branch/listContents item, as Grace serializes it. Grace omits a field that holds its default value, so Size is absent when it is 0 and HashesValidated is absent when it is false.
+      description: The DirectoryVersion inside a /branch/listContents item, as Grace serializes it. Grace omits a field that holds its default value, so HashesValidated is absent when it is false. Size is always written, including 0.
       type: object
       properties:
         Class:
@@ -8059,8 +8059,8 @@ components:
         Size:
           type: integer
           format: int64
-          default: 0
-          description: Size in bytes recorded on this directory version. Absent when it is 0.
+          minimum: -1
+          description: Total size in bytes of this directory version's own files. Always written, including 0. -1 means the size was not computed.
         CreatedAt:
           type: string
           format: date-time
@@ -8079,6 +8079,7 @@ components:
         - Blake3Hash
         - Directories
         - Files
+        - Size
         - CreatedAt
     BranchContentsDirectoryVersion:
       description: One directory version returned by /branch/listContents, with the same five fields as DirectoryVersionApiDto. Grace writes all five fields on every item. DeletedAt is null while the directory version is active and an Instant string once it is logically deleted.

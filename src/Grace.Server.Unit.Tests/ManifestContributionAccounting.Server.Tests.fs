@@ -123,7 +123,8 @@ type ManifestContributionAccountingServerTests() =
                     Blake3Hash "b3-event",
                     referenceType,
                     ReferenceText "tracer",
-                    []
+                    [],
+                    System.Text.Json.Serialization.Skippable.Skip
                 )
             Metadata = EventMetadata.New "mca-tracer" "unit-test"
         }
