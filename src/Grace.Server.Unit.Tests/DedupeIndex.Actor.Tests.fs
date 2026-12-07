@@ -405,8 +405,8 @@ type DedupeIndexActorTests() =
             | Error error -> return failwith error.Error
         }
 
-    /// Starts an upload session for `file` under `repository` and `scope`.
-    let startAs (cluster: DedupeIndexCluster) (repository: RepositoryId) (scope: string) (file: DedupeIndexFile) =
+    /// Starts an upload session for `file` under `repository` and `scope`, and stores each of its blocks.
+    let uploadAs (cluster: DedupeIndexCluster) (repository: RepositoryId) (scope: string) (file: DedupeIndexFile) =
         task {
             let stored =
                 StoredGrainDocument<List<UploadSessionEvent>>(
@@ -435,13 +435,6 @@ type DedupeIndexActorTests() =
                     }
 
             let! _ = handle actor start "start"
-            return actor
-        }
-
-    /// Starts an upload session for `file` under `repository` and `scope`, and stores each of its blocks.
-    let uploadAs (cluster: DedupeIndexCluster) (repository: RepositoryId) (scope: string) (file: DedupeIndexFile) =
-        task {
-            let! actor = startAs cluster repository scope file
 
             for index in 0 .. file.Blocks.Length - 1 do
                 let block = file.Blocks[index]
@@ -755,130 +748,6 @@ type DedupeIndexActorTests() =
                 let! stillOtherRepository = lookups otherRepositoryId "/src/other.bin" file
                 Assert.That(stillParent |> Array.forall Option.isNone, Is.True, "A parent scope is still refused")
                 Assert.That(stillOtherRepository |> Array.forall Option.isNone, Is.True, "Another repository is still refused")
-            })
-
-    /// A lost metadata change leaves a block-window record behind its ContentBlockMetadata, so discovery serves a window
-    /// at an older version and the claim is rejected as stale. The server already read the block's current metadata for
-    /// the claim, so on the rejection it sends that to the block-window record one-way, with no read of its own; the next
-    /// discovery serves the current version and its claim succeeds.
-    [<Test>]
-    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.AStaleClaimRepairsTheWindowItWasServed() =
-        let cluster = DedupeIndexCluster(storagePoolId)
-
-        cluster.Run (fun () ->
-            task {
-                let file = distinctFile "stale claim" 1
-                let block = file.Blocks[0]
-                let! _ = finalizeAndSave cluster file
-
-                // A second save changes the block's metadata; its one-way metadata change is lost.
-                do! adjustSavedManifests cluster file 1
-                cluster.DropHints()
-
-                let! current =
-                    (cluster.MetadataGrain block.Address)
-                        .Get "current"
-
-                let current = current.Value
-                let! served = discover file
-                let staleCandidate = served.CandidateContentBlocks[0]
-                Assert.That(staleCandidate.MetadataVersion, Is.LessThan current.MetadataVersion, "Discovery serves the window it last saw")
-
-                let later = { file with SessionId = Guid.NewGuid() }
-                let! session = startAs cluster repositoryId authorizedScope later
-
-                /// Issues a discovery holding the candidate's hint and claims it as the server does: it reads the block's
-                /// metadata, sends the claim, and on a rejection repairs what the claim proves stale.
-                let issueAndClaim (candidate: Grace.Shared.Parameters.Storage.ContentBlockDiscoveryCandidate) (round: int) =
-                    task {
-                        let hint: ContentBlockReuseRangeHint =
-                            {
-                                StoragePoolId = candidate.StoragePoolId
-                                ContentBlockAddress = candidate.ContentBlockAddress
-                                OrdinalStart = candidate.OrdinalStart
-                                OrdinalCount = candidate.OrdinalCount
-                                MetadataVersion = candidate.MetadataVersion
-                            }
-
-                        let! _ =
-                            handle
-                                session
-                                (UploadSessionCommand.IssueDedupeDiscovery
-                                    {
-                                        OperationId = $"discovery-{round}"
-                                        ExpiresAt =
-                                            SystemClock
-                                                .Instance
-                                                .GetCurrentInstant()
-                                                .Plus(Duration.FromMinutes 10.0)
-                                        MinimumReuseRunLength = 1
-                                        Hints = [| hint |]
-                                    })
-                                $"discovery-{round}"
-
-                        let! metadataNow =
-                            (cluster.MetadataGrain candidate.ContentBlockAddress)
-                                .Get "claim-read"
-
-                        let reads =
-                            cluster.Calls "Metadata.Get"
-                            + cluster.Calls "BlockWindows.Get"
-
-                        let windowWrites = cluster.Writes BlockWindows
-
-                        let ranges: ClaimReuseRange array =
-                            [|
-                                { Hint = hint; Metadata = metadataNow.Value }
-                            |]
-
-                        let! error =
-                            tryHandle
-                                session
-                                (UploadSessionCommand.ClaimReuseRanges
-                                    { OperationId = $"claim-{round}"; DiscoveryOperationId = $"discovery-{round}"; Ranges = ranges })
-                                $"claim-{round}"
-
-                        Assert.That(cluster.PendingHints, Is.Zero, "The UploadSession sends nothing")
-
-                        if error.IsSome then
-                            do! DedupeIndexActor.repairStaleClaimedWindows $"claim-{round}" ranges
-
-                        Assert.That(
-                            cluster.Calls "Metadata.Get"
-                            + cluster.Calls "BlockWindows.Get",
-                            Is.EqualTo reads,
-                            "The claim reads nothing more"
-                        )
-
-                        Assert.That(cluster.Writes BlockWindows, Is.EqualTo windowWrites, "The claim awaits no index write")
-                        return error
-                    }
-
-                let! staleClaim = issueAndClaim staleCandidate 1
-                Assert.That(staleClaim.Value, Does.Contain "stale reuse range hint rejected")
-                Assert.That(cluster.PendingHints, Is.EqualTo 1, "One one-way metadata change per stale block")
-
-                let metadataReads = cluster.Calls "Metadata.Get"
-                let postingWrites = cluster.Writes Posting
-                let! ran = cluster.DrainHints()
-                Assert.That(ran, Is.EqualTo 1)
-                Assert.That(cluster.Calls "Metadata.Get", Is.EqualTo metadataReads, "The repair reads no metadata")
-                Assert.That(cluster.Writes Posting, Is.EqualTo postingWrites, "The window's postings stay valid")
-
-                let! repaired =
-                    (cluster.BlockWindowsGrain block.Address :> IDedupeBlockWindowsActor)
-                        .Get "test-read"
-
-                Assert.That(repaired.MetadataVersion, Is.EqualTo current.MetadataVersion)
-
-                let! servedAgain = discover file
-                let currentCandidate = servedAgain.CandidateContentBlocks[0]
-                Assert.That(currentCandidate.MetadataVersion, Is.EqualTo current.MetadataVersion)
-
-                let! claim = issueAndClaim currentCandidate 2
-                Assert.That(claim, Is.EqualTo None, "The repaired window is claimable")
-                Assert.That(cluster.PendingHints, Is.Zero, "A successful claim sends nothing")
             })
 
     /// A manifest record write that never reaches storage fails that Finalize: the grain drops the unconfirmed scope,

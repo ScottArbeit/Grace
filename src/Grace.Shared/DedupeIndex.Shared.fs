@@ -291,26 +291,6 @@ module DedupeIndex =
             && metadata.StoragePoolId = storagePoolId
             && metadata.ContentBlockAddress = contentBlockAddress)
 
-    /// The current metadata of each block a reuse claim proves the index served stale. Discovery issues a hint at its
-    /// block-window record's metadata version, and the server reads the block's ContentBlockMetadata for the claim, so a
-    /// hint older than that metadata means the record missed, or has not yet applied, a metadata change. One per block,
-    /// its newest.
-    let staleClaimedMetadata (ranges: ClaimReuseRange array) =
-        if isNull ranges then
-            Array.empty
-        else
-            ranges
-            |> Array.filter (fun claimRange ->
-                not (isNull (box claimRange))
-                && not (isNull (box claimRange.Hint))
-                && not (isNull (box claimRange.Metadata))
-                && claimRange.Metadata.StoragePoolId = claimRange.Hint.StoragePoolId
-                && claimRange.Metadata.ContentBlockAddress = claimRange.Hint.ContentBlockAddress
-                && claimRange.Metadata.MetadataVersion > claimRange.Hint.MetadataVersion)
-            |> Array.map (fun claimRange -> claimRange.Metadata)
-            |> Array.sortByDescending (fun metadata -> metadata.MetadataVersion)
-            |> Array.distinctBy (fun metadata -> metadata.StoragePoolId, metadata.ContentBlockAddress)
-
     /// Computes an ordinal range end with saturation to avoid integer overflow.
     let private rangeEnd (range: ContentBlockMetadataRange) =
         if range.OrdinalCount > Int32.MaxValue - range.OrdinalStart then
