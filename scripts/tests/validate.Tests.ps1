@@ -33,6 +33,7 @@ $savedEnvironment = @{}
 $script:runDirectory = $null
 $script:argumentsPath = $null
 $script:nativeExitPath = $null
+$script:inconclusiveReason = $null
 
 $shim = @'
 $received = [string[]]$args
@@ -225,6 +226,23 @@ function Test-FolderLock {
     }
 }
 
+# Makes a lock case inconclusive, not passed or failed, when the shim's lock on the results folder didn't hold. The probe
+# before the cases only shows that a lock can hold here, not that this one did.
+function Assert-ResultsFolderLocked([string]$Case, [string]$ResultsDirectory) {
+    $locked = Join-Path $ResultsDirectory 'locked'
+    $listed = $true
+    try {
+        $null = Get-ChildItem -LiteralPath $locked -Force -ErrorAction Stop
+    } catch {
+        $listed = $false
+    }
+
+    if ($listed) {
+        $script:inconclusiveReason = "the results folder's locked folder could still be listed, so this run did not have an unreadable results folder"
+        throw "${Case}: inconclusive."
+    }
+}
+
 function Assert-NativeFailure([string]$Case, $Run) {
     if ($null -eq $Run.NativeExit -or $Run.NativeExit -eq 0) { throw "${Case}: dotnet test did not fail (exit '$($Run.NativeExit)')." }
     if ($Run.Exit -ne $failureExit) { throw "${Case}: validate.ps1 exited $($Run.Exit), not the native exit $failureExit." }
@@ -291,7 +309,8 @@ try {
         'an unreadable results folder still names the test and keeps the native exit code' = {
             param($Case)
             $run = Invoke-FullValidate "FullyQualifiedName~$fixtureName.InTest" 'locked-folder'
-            $null = Assert-HangArguments $Case $run
+            $resultsDirectory = Assert-HangArguments $Case $run
+            Assert-ResultsFolderLocked $Case $resultsDirectory
             Assert-NativeFailure $Case $run
             Assert-NoRawOrDumpOutput $Case $run
             Assert-Named $Case $run "$fixtureName.InTest.WaitsPastTheHangTimeout"
@@ -319,7 +338,8 @@ try {
         'an unreadable results folder with no sequence file found reports an unknown phase' = {
             param($Case)
             $run = Invoke-FullValidate "FullyQualifiedName~$fixtureName.InSetup" 'locked-folder'
-            $null = Assert-HangArguments $Case $run
+            $resultsDirectory = Assert-HangArguments $Case $run
+            Assert-ResultsFolderLocked $Case $resultsDirectory
             Assert-NativeFailure $Case $run
             Assert-NoRawOrDumpOutput $Case $run
             foreach ($line in @(
@@ -351,6 +371,7 @@ try {
             param($Case)
             $run = Invoke-FullValidate "FullyQualifiedName~$fixtureName.Quick" 'locked-folder'
             $resultsDirectory = Assert-HangArguments $Case $run
+            Assert-ResultsFolderLocked $Case $resultsDirectory
             if ($run.Exit -ne 0) { throw "${Case}: validate.ps1 exited $($run.Exit)." }
             if (-not (Test-Path -LiteralPath (Join-Path $resultsDirectory 'locked'))) { throw "${Case}: the locked folder was removed." }
             $kept = 'Test results folder kept: it holds files or could not be fully read.'
@@ -376,11 +397,17 @@ try {
 
         $caseDirectory = Join-Path $work "case-$caseNumber"
         $problems = @()
+        $script:inconclusiveReason = $null
+        $inconclusive = $false
         try {
             Enter-TestCase $caseDirectory
             & $cases[$case] $case
         } catch {
-            $problems += $_.Exception.Message
+            if ($null -ne $script:inconclusiveReason) {
+                $inconclusive = $true
+            } else {
+                $problems += $_.Exception.Message
+            }
         }
 
         try {
@@ -389,7 +416,10 @@ try {
             $problems += "${case}: cleanup failed: $($_.Exception.Message)"
         }
 
-        if ($problems.Count -eq 0) {
+        if ($problems.Count -eq 0 -and $inconclusive) {
+            $skipped++
+            Write-Output "SKIP: ${case}: inconclusive: $($script:inconclusiveReason)."
+        } elseif ($problems.Count -eq 0) {
             $passed++
             Write-Output "PASS: $case"
         } else {
