@@ -5545,6 +5545,58 @@ module LocalStateDbTests =
                 |> should equal metaOnlyStatus.LastSuccessfulFileUpload
             })
 
+    /// A conditional incremental write commits only at the revision its caller read, so a write that raced another
+    /// writer leaves that writer's status untouched.
+    [<Test>]
+    let ``applyStatusIncrementalIfRevision writes nothing when another writer moved the revision`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let lastWrite = DateTime(2022, 2, 3, 4, 5, 6, DateTimeKind.Utc)
+
+                let statusAt (rootHash: string) =
+                    let rootId = Guid.NewGuid()
+                    let rootDir = createDirectoryVersion configuration rootId Constants.RootDirectoryPath rootHash [||] [||] 0L lastWrite
+                    let index = GraceIndex()
+                    index.TryAdd(rootId, rootDir) |> ignore
+
+                    { GraceStatus.Default with Index = index; RootDirectoryId = rootId; RootDirectorySha256Hash = rootDir.Sha256Hash }, rootDir
+
+                let readStatus, _ = statusAt "read-root"
+                do! LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile readStatus
+                let! readRevision = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
+
+                // Another writer commits after the read.
+                let watchStatus, watchRoot = statusAt "watch-root"
+                do! LocalStateDb.applyStatusIncremental configuration.GraceStatusFile watchStatus [ watchRoot ] []
+                let! watchRevision = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
+
+                let staleStatus, staleRoot = statusAt "stale-root"
+
+                let! staleResult = LocalStateDb.applyStatusIncrementalIfRevision configuration.GraceStatusFile readRevision staleStatus [ staleRoot ] []
+
+                staleResult
+                |> should equal (Error watchRevision: Result<int64, int64>)
+
+                let! afterStale = LocalStateDb.readStatusMeta configuration.GraceStatusFile
+
+                afterStale.RootDirectoryId
+                |> should equal watchStatus.RootDirectoryId
+
+                let! revisionAfterStale = LocalStateDb.readLocalStatusRevision configuration.GraceStatusFile
+                revisionAfterStale |> should equal watchRevision
+
+                // At the current revision the same write commits.
+                let! currentResult = LocalStateDb.applyStatusIncrementalIfRevision configuration.GraceStatusFile watchRevision staleStatus [ staleRoot ] []
+
+                currentResult
+                |> should equal (Ok(watchRevision + 1L): Result<int64, int64>)
+
+                let! afterCurrent = LocalStateDb.readStatusMeta configuration.GraceStatusFile
+
+                afterCurrent.RootDirectoryId
+                |> should equal staleStatus.RootDirectoryId
+            })
+
     /// Verifies that apply status incremental does not preserve root blake3 metadata for different root identity.
     [<Test>]
     let ``applyStatusIncremental does not preserve root blake3 metadata for different root identity`` () =

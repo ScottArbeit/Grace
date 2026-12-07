@@ -1754,22 +1754,13 @@ module Branch =
                                                     match!
                                                         createWatchReferenceWithRecovery
                                                             recoveryOperations
-                                                            readGraceStatusFile
+                                                            readGraceStatusWithRevision
+                                                            applyGraceStatusIncrementalIfRevision
                                                             (fun root -> createReference (root.DirectoryVersionId, root.Sha256Hash, root.Blake3Hash))
                                                             watchRoot
                                                         with
                                                     | Error error -> return Error error
-                                                    | Ok (returnValue, recovered) ->
-                                                        match recovered with
-                                                        | Some outcome ->
-                                                            do!
-                                                                applyGraceStatusIncremental
-                                                                    outcome.GraceStatus
-                                                                    outcome.NewDirectoryVersions
-                                                                    (List<FileSystemDifference>())
-                                                        | None -> ()
-
-                                                        return Ok returnValue
+                                                    | Ok (returnValue, _) -> return Ok returnValue
                                                 }
                                             | Some outcome ->
                                                 createReferenceAndApplyStatus

@@ -1554,6 +1554,38 @@ module Services =
         =
         LocalStateDb.applyStatusIncremental (getLocalStateDbPath ()) graceStatus newDirectoryVersions differences
 
+    /// Reads the Grace status snapshot with the committed revision it reflects. The revision is read before and after the
+    /// snapshot, and the read is repeated when another writer committed in between.
+    let readGraceStatusWithRevision () =
+        task {
+            let dbPath = getLocalStateDbPath ()
+            let mutable result = None
+            let mutable attempt = 0
+
+            while result.IsNone do
+                let! revisionBefore = LocalStateDb.readLocalStatusRevision dbPath
+                let! graceStatus = LocalStateDb.readStatusSnapshot dbPath
+                let! revisionAfter = LocalStateDb.readLocalStatusRevision dbPath
+
+                if revisionBefore = revisionAfter then
+                    result <- Some(graceStatus, revisionAfter)
+                elif attempt >= 2 then
+                    invalidOp "Local status kept changing while it was being read; try again."
+                else
+                    attempt <- attempt + 1
+
+            return result.Value
+        }
+
+    /// Applies incremental Grace status updates only if local status is still at `expectedRevision`.
+    let applyGraceStatusIncrementalIfRevision
+        (expectedRevision: int64)
+        (graceStatus: GraceStatus)
+        (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>)
+        (differences: IEnumerable<FileSystemDifference>)
+        =
+        LocalStateDb.applyStatusIncrementalIfRevision (getLocalStateDbPath ()) expectedRevision graceStatus newDirectoryVersions differences
+
     /// Upserts new directory versions into the object cache tables.
     let upsertObjectCache (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>) =
         LocalStateDb.upsertObjectCache (getLocalStateDbPath ()) newDirectoryVersions
@@ -3582,11 +3614,19 @@ module Services =
 
     /// Creates the Reference for the root a running `grace watch` reports. When the server no longer has DirectoryVersions
     /// in that tree and local status records the same root, rebuilds them from local status with fresh ids, saves once,
-    /// and retries the Reference once; the outcome is then the status to write locally. Local status is read only after
-    /// that failure, so a healthy watch save costs nothing extra.
+    /// retries the Reference once, and writes the rebuilt ids to local status. Local status is read only after that
+    /// failure, so a healthy watch save costs nothing extra.
+    ///
+    /// Watch keeps writing local status while this runs, so the write only commits if local status is still at the
+    /// revision the recovery read; otherwise it fails rather than mix the rebuilt tree into a newer one.
     let createWatchReferenceWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
-        (readGraceStatus: unit -> Task<GraceStatus>)
+        (readGraceStatusWithRevision: unit -> Task<GraceStatus * int64>)
+        (applyGraceStatusIfRevision: int64
+                                         -> GraceStatus
+                                         -> IEnumerable<LocalDirectoryVersion>
+                                         -> IEnumerable<FileSystemDifference>
+                                         -> Task<Result<int64, int64>>)
         (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
         (watchRoot: LocalDirectoryVersion)
         : Task<Result<'T * DirectoryVersionUploadOutcome option, GraceError>>
@@ -3598,7 +3638,7 @@ module Services =
                 match missingDirectoryVersionIds error with
                 | [||] -> return Error error
                 | missingIds ->
-                    let! graceStatus = readGraceStatus ()
+                    let! (graceStatus, revision) = readGraceStatusWithRevision ()
 
                     if graceStatus.RootDirectoryId
                        <> watchRoot.DirectoryVersionId
@@ -3608,8 +3648,19 @@ module Services =
                         return Error error
                     else
                         match! recoverMissingReferenceTree operations createReference graceStatus (List<LocalDirectoryVersion>()) Array.empty missingIds with
-                        | Ok (created, outcome) -> return Ok(created, Some outcome)
                         | Error recoveryError -> return Error recoveryError
+                        | Ok (created, outcome) ->
+                            match! applyGraceStatusIfRevision revision outcome.GraceStatus outcome.NewDirectoryVersions (List<FileSystemDifference>()) with
+                            | Ok _ -> return Ok(created, Some outcome)
+                            | Error _ ->
+                                let root = getRootDirectoryVersion outcome.GraceStatus
+
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            $"The save was created with root DirectoryVersion {root.DirectoryVersionId} after rebuilding DirectoryVersions the server no longer had, but local status changed while it ran (grace watch may have saved), so local status was not updated with the rebuilt ids."
+                                            error.CorrelationId
+                                    )
         }
 
     /// Computes a stable path segment from repository identity text without leaking local paths into temp directory names.
@@ -4428,6 +4479,14 @@ module Services =
             GetSavedDirectoryVersions: GraceStatus -> Task<Result<DirectoryVersion array, GraceError>>
             UploadDirectoryVersions: List<DirectoryVersion> -> Task<Result<unit, GraceError>>
             ApplyGraceStatusIncremental: GraceStatus -> IEnumerable<LocalDirectoryVersion> -> IEnumerable<FileSystemDifference> -> Task<unit>
+            /// Reads local status with the revision it reflects, for a write that must not overwrite a concurrent one.
+            ReadGraceStatusWithRevision: unit -> Task<GraceStatus * int64>
+            /// Writes local status only if it is still at the given revision; Error carries the revision found instead.
+            ApplyGraceStatusIncrementalIfRevision: int64
+                -> GraceStatus
+                -> IEnumerable<LocalDirectoryVersion>
+                -> IEnumerable<FileSystemDifference>
+                -> Task<Result<int64, int64>>
             CreateSaveReference: LocalDirectoryVersion -> string -> Task<Result<ReferenceId, GraceError>>
             EnsureLocalFileContent: LocalFileVersion -> Task<bool>
             NewDirectoryVersionId: unit -> DirectoryVersionId
@@ -4567,7 +4626,13 @@ module Services =
             else
                 let createReference root = operations.CreateSaveReference root saveMessage
 
-                match! createWatchReferenceWithRecovery (captureRecoveryOperations operations) operations.ReadGraceStatus createReference rootDirectoryVersion
+                match!
+                    createWatchReferenceWithRecovery
+                        (captureRecoveryOperations operations)
+                        operations.ReadGraceStatusWithRevision
+                        operations.ApplyGraceStatusIncrementalIfRevision
+                        createReference
+                        rootDirectoryVersion
                     with
                 | Error error -> return Error error
                 | Ok (referenceId, recovered) ->
@@ -4575,10 +4640,6 @@ module Services =
                         match recovered with
                         | None -> rootDirectoryVersion
                         | Some outcome -> getRootDirectoryVersion outcome.GraceStatus
-
-                    match recovered with
-                    | Some outcome -> do! operations.ApplyGraceStatusIncremental outcome.GraceStatus outcome.NewDirectoryVersions (List<FileSystemDifference>())
-                    | None -> ()
 
                     return
                         Ok(
@@ -5023,6 +5084,8 @@ module Services =
             GetSavedDirectoryVersions = fun previousGraceStatus -> getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId correlationId
             UploadDirectoryVersions = uploadDirectoryVersionsForCapture
             ApplyGraceStatusIncremental = applyGraceStatusIncremental
+            ReadGraceStatusWithRevision = readGraceStatusWithRevision
+            ApplyGraceStatusIncrementalIfRevision = applyGraceStatusIncrementalIfRevision
             CreateSaveReference = createSaveReferenceForCapture
             EnsureLocalFileContent = ensureLocalFileContentInObjectCache
             NewDirectoryVersionId = fun () -> DirectoryVersionId.NewGuid()

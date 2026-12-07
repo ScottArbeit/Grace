@@ -321,6 +321,10 @@ module MissingDirectoryVersionRecoveryTests =
         member val EnsureCalls = List<RelativePath>()
         member val FreshIds = List<DirectoryVersionId>()
         member val AppliedStatuses = List<GraceStatus * LocalDirectoryVersion list>()
+        /// The local status revision a conditional write compares against.
+        member val StatusRevision = 7L with get, set
+        /// Simulates another writer, such as `grace watch`, committing local status just before a conditional write.
+        member val ConcurrentStatusWrite = false with get, set
 
     /// The synthetic working copy: root ".", child "a", unchanged grandchild "a/b", and sibling "c".
     type private Fixture =
@@ -535,6 +539,20 @@ module MissingDirectoryVersionRecoveryTests =
                 fun status directories _ ->
                     fixture.Counters.AppliedStatuses.Add((status, directories |> Seq.toList))
                     Task.FromResult(())
+            ReadGraceStatusWithRevision = fun () -> Task.FromResult((fixture.PreviousStatus, fixture.Counters.StatusRevision))
+            ApplyGraceStatusIncrementalIfRevision =
+                fun expected status directories _ ->
+                    let counters = fixture.Counters
+
+                    if counters.ConcurrentStatusWrite then
+                        counters.StatusRevision <- counters.StatusRevision + 1L
+
+                    if expected <> counters.StatusRevision then
+                        Task.FromResult(Error counters.StatusRevision)
+                    else
+                        counters.AppliedStatuses.Add((status, directories |> Seq.toList))
+                        counters.StatusRevision <- counters.StatusRevision + 1L
+                        Task.FromResult(Ok counters.StatusRevision)
             CreateSaveReference = fun root _ -> fixture.Server.CreateReference root
             EnsureLocalFileContent =
                 fun fileVersion ->
@@ -964,6 +982,31 @@ module MissingDirectoryVersionRecoveryTests =
 
             appliedStatus.RootDirectoryId
             |> should equal captured.RootDirectoryId
+
+    /// A manual save while `grace watch` runs reads local status to recover, and Watch can write local status before the
+    /// recovery writes it. The write must commit only at the revision the recovery read, so it cannot mix two trees.
+    [<Test>]
+    let ``a watch save recovery does not write local status when another writer moved it`` () =
+        let fixture = fixture ()
+
+        for id in
+            [
+                fixture.PreviousRootId
+                fixture.ChildId
+                fixture.GrandchildId
+            ] do
+            fixture.Server.Store.Remove id |> ignore
+
+        fixture.Counters.ConcurrentStatusWrite <- true
+
+        match saveWithWatch fixture fixture.PreviousRootId with
+        | Ok captured -> Assert.Fail($"Expected the save to report that local status moved, got root {captured.RootDirectoryId}.")
+        | Error error ->
+            error.Error
+            |> should haveSubstring "local status changed while it ran"
+
+            fixture.Counters.AppliedStatuses
+            |> should be Empty
 
     /// F1: a save that changes only "c" keeps pointing at the unchanged "a", but the server lost "a/b" under it. The
     /// Reference route's existing traversal finds the gap and answers with the typed id; recovery rebuilds "a/b" and
