@@ -6,6 +6,8 @@ open Grace.Shared.Utilities
 open Grace.Types.Common
 open NUnit.Framework
 open System
+open System.IO
+open System.Text.RegularExpressions
 open System.Threading.Tasks
 
 /// Covers the server's in-memory organization- and repository-name entries (#1176): a name is cached within its owner
@@ -452,3 +454,197 @@ type NameLifecycleTests() =
             Assert.That(memoryCache.GetOrganizationNameEntry ownerId organizationName, Is.EqualTo noOrganization)
             Assert.That(gate.Count, Is.EqualTo 0)
         }
+
+    [<Test>]
+    member _.``a lookup waits until a physical deletion's erase has completed``() =
+        task {
+            let gate = NameGate()
+            let ownerId, organizationName = freshScope ()
+            let key = organizationNameKey ownerId organizationName
+            let organizationId = Guid.NewGuid()
+            let recordStored = ref true
+            let eraseStarted = TaskCompletionSource()
+            let finishErase = TaskCompletionSource()
+
+            // An erase that completes only when the test says so.
+            let erase () =
+                task {
+                    eraseStarted.SetResult()
+                    do! finishErase.Task
+                    recordStored.Value <- false
+                }
+                :> Task
+
+            let deletionTask =
+                releaseNamesThenErase
+                    gate
+                    [ organizationName ]
+                    (organizationNameKey ownerId)
+                    (fun name ->
+                        memoryCache.RemoveOrganizationNameEntry ownerId name
+                        Task.CompletedTask)
+                    erase
+
+            do! eraseStarted.Task
+
+            let lookupTask =
+                lookupUnderNameGate gate [ key ] (fun () ->
+                    task {
+                        let found = if recordStored.Value then Some organizationId else None
+
+                        found
+                        |> Option.iter (publish ownerId organizationName)
+
+                        return found
+                    })
+
+            Assert.That(lookupTask.IsCompleted, Is.False, "The lookup waits while the erase is still running.")
+
+            finishErase.SetResult()
+            do! deletionTask
+            let! found = lookupTask
+
+            Assert.That(found, Is.EqualTo noOrganization)
+            Assert.That(memoryCache.GetOrganizationNameEntry ownerId organizationName, Is.EqualTo noOrganization)
+            Assert.That(gate.Count, Is.EqualTo 0)
+        }
+
+/// Checks, by reading the production source, that the code which erases or resolves an organization or repository by name
+/// goes through the helpers NameLifecycleTests proves (#1176): every physical deletion releases its names through
+/// releaseNamesThenErase, nothing else erases that record, and the resolvers publish a name only inside a lookup held
+/// under the name's gate and keyed by its scoped name key.
+[<Parallelizable(ParallelScope.All)>]
+type NameLifecycleWiringTests() =
+
+    let actorsDirectory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors"))
+
+    /// Reads one Grace.Actors source file, with line endings normalized.
+    let readActorSource (fileName: string) =
+        File
+            .ReadAllText(Path.Combine(actorsDirectory, fileName))
+            .Replace("\r\n", "\n")
+
+    /// Returns the source from `startMarker` up to the next `endMarker`.
+    let section (source: string) (startMarker: string) (endMarker: string) =
+        let start = source.IndexOf(startMarker, StringComparison.Ordinal)
+        Assert.That(start, Is.GreaterThanOrEqualTo 0, $"Missing: {startMarker}")
+        let finish = source.IndexOf(endMarker, start + startMarker.Length, StringComparison.Ordinal)
+        Assert.That(finish, Is.GreaterThan start, $"Missing after {startMarker}: {endMarker}")
+        source.Substring(start, finish - start)
+
+    /// Counts the occurrences of `value` in `text`.
+    let count (text: string) (value: string) = Regex.Matches(text, Regex.Escape value).Count
+
+    /// Checks one actor's physical-deletion wiring.
+    let assertPhysicalDeletionWiring
+        (fileName: string)
+        (reminderArm: string)
+        (commandArm: string)
+        (nextCommandArm: string)
+        (createdName: string)
+        (keyOf: string)
+        (clearCall: string)
+        (removeCall: string)
+        =
+        let source = readActorSource fileName
+        let release = "do! this.ReleaseNamesThenErase"
+
+        let reminder = section source reminderArm "| reminderType, state ->"
+        Assert.That(reminder, Does.Contain(release), $"{fileName}: the physical-deletion reminder must release names before erasing.")
+
+        let command = section source commandArm nextCommandArm
+        Assert.That(command, Does.Contain(release), $"{fileName}: the DeletePhysical command must release names before erasing.")
+
+        let helper = section source "member private this.ReleaseNamesThenErase" "override this.OnActivateAsync"
+
+        for expected in
+            [
+                "releaseNamesThenErase"
+                "nameLookupGate"
+                $"namesReleasedByPhysicalDeletion ({createdName} state.State)"
+                $"({keyOf})"
+                removeCall
+                clearCall
+                "(fun () -> state.ClearStateAsync())"
+            ] do
+            Assert.That(helper, Does.Contain(expected), $"{fileName}: ReleaseNamesThenErase must use {expected}.")
+
+        Assert.That(
+            count source "state.ClearStateAsync()",
+            Is.EqualTo 1,
+            $"{fileName}: only ReleaseNamesThenErase may erase the record, after its names are released."
+        )
+
+    /// Checks that one resolver publishes a name only from its gated lookup.
+    let assertResolverWiring
+        (lookupStart: string)
+        (resolverStart: string)
+        (resolverEnd: string)
+        (lookupName: string)
+        (keyCall: string)
+        (cacheWrite: string)
+        (actorWrite: string)
+        =
+        let source = readActorSource "Services.Actor.fs"
+        let lookup = section source lookupStart resolverStart
+        let resolver = section source resolverStart resolverEnd
+
+        let gateIndex = resolver.IndexOf("lookupUnderNameGate", StringComparison.Ordinal)
+        Assert.That(gateIndex, Is.GreaterThanOrEqualTo 0, $"{resolverStart}: a miss must be looked up under lookupUnderNameGate.")
+
+        let gated = resolver.Substring(gateIndex)
+        Assert.That(gated, Does.Contain("nameLookupGate"), $"{resolverStart}: the lookup must use the process-wide name gate.")
+        Assert.That(gated, Does.Contain(keyCall), $"{resolverStart}: the gate must be keyed by {keyCall}.")
+        Assert.That(gated, Does.Contain($"return! {lookupName}"), $"{resolverStart}: the gated lookup must call {lookupName}.")
+
+        Assert.That(count source lookupName, Is.EqualTo 2, $"{lookupName} must be defined once and called only from its resolver's gated lookup.")
+
+        for write in [ cacheWrite; actorWrite ] do
+            Assert.That(count lookup write, Is.GreaterThan 0, $"{lookupName} publishes through {write}.")
+            Assert.That(count source write, Is.EqualTo(count lookup write), $"Only {lookupName} may publish through {write}.")
+
+    [<Test>]
+    member _.``every organization physical deletion releases its names before erasing the record``() =
+        assertPhysicalDeletionWiring
+            "Organization.Actor.fs"
+            "ReminderState.OrganizationPhysicalDeletion physicalDeletionReminderState ->"
+            "| OrganizationCommand.DeletePhysical ->"
+            "| OrganizationCommand.Undelete ->"
+            "createdOrganizationName"
+            "organizationNameKey ownerId"
+            "ClearOrganizationId"
+            "RemoveOrganizationNameEntry"
+
+    [<Test>]
+    member _.``every repository physical deletion releases its names before erasing the record``() =
+        assertPhysicalDeletionWiring
+            "Repository.Actor.fs"
+            "ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState ->"
+            "| DeletePhysical ->"
+            "| RepositoryCommand.Undelete ->"
+            "createdRepositoryName"
+            "repositoryNameKey ownerId organizationId"
+            "ClearRepositoryId"
+            "RemoveRepositoryNameEntry"
+
+    [<Test>]
+    member _.``the organization resolver publishes a name only from a lookup under its scoped name gate``() =
+        assertResolverWiring
+            "let private lookupOrganizationIdByName"
+            "let resolveOrganizationId"
+            "let getRecordedRepositoryScope"
+            "lookupOrganizationIdByName"
+            "organizationNameKey ownerId organizationName"
+            "memoryCache.CreateOrganizationNameEntry"
+            ".SetOrganizationId"
+
+    [<Test>]
+    member _.``the repository resolver publishes a name only from a lookup under its scoped name gate``() =
+        assertResolverWiring
+            "let private lookupRepositoryIdByName"
+            "let resolveRepositoryId"
+            "let branchIsDeleted"
+            "lookupRepositoryIdByName"
+            "repositoryNameKey ownerId organizationId repositoryName"
+            "memoryCache.CreateRepositoryNameEntry"
+            ".SetRepositoryId"
