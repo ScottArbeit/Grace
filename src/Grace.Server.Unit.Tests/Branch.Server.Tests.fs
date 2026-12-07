@@ -3474,11 +3474,12 @@ type BranchProjectionRebuildTests() =
              Metadata = metadata
          }: BranchEvent)
 
-    /// Activates the real Branch grain over a Created-only history with the given permissions and calls Get once, with
-    /// the stored References behind the Reference queries. PromotionSet grains answer with the given outcome and count
-    /// their calls.
+    /// Activates the real Branch grain over a stored history of Created with the given permissions, then the given
+    /// non-Reference Branch events, and calls Get once, with the stored References behind the Reference queries.
+    /// PromotionSet grains answer with the given outcome and count their calls.
     let getAfterReactivationWith
         (permissions: ReferenceType array)
+        (laterEvents: BranchEventType list)
         (references: ReferenceDto array)
         (promotionSetOutcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetDto * ReferenceId option)
         =
@@ -3490,7 +3491,13 @@ type BranchProjectionRebuildTests() =
                     (fun () -> List<BranchEvent>())
                 )
 
-            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ createdEvent permissions ]))))
+            let storedEvents =
+                createdEvent permissions
+                :: (laterEvents
+                    |> List.map (fun eventType ->
+                        ({ Event = eventType; Metadata = EventMetadata.New "branch-projection-rebuild-later" GraceSystemUser }: BranchEvent)))
+
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>(storedEvents))))
             let promotionSetCalls = ref 0
 
             let promotionSetGrain (promotionSetId: PromotionSetId) =
@@ -3562,7 +3569,7 @@ type BranchProjectionRebuildTests() =
         }
 
     /// getAfterReactivationWith for a main branch with a new repository's permissions.
-    let getAfterReactivation references promotionSetOutcome = getAfterReactivationWith mainPermissions references promotionSetOutcome
+    let getAfterReactivation references promotionSetOutcome = getAfterReactivationWith mainPermissions [] references promotionSetOutcome
 
     /// The Promotion queries a rebuild opened: exactly one, the paged Promotion query.
     let onlyThePagedPromotionQuery pages : RecordedReferenceStorage.QueryRead array =
@@ -3624,8 +3631,9 @@ type BranchProjectionRebuildTests() =
             Assert.That(promotionSetCalls, Is.EqualTo(0))
         }
 
-    /// A branch whose Promotion and Assign permissions are both off still has historical Promotions. Get after
-    /// reactivation finds the newest through the paged Promotion query, which runs whatever the permissions.
+    /// A main branch whose permissions are all off, with auto-rebase disabled and empty Commit, Checkpoint and Save slots,
+    /// still has historical Promotions. Its latest-by-type read has no type to read, so it opens no query; Get after
+    /// reactivation finds the newest Promotion through the paged Promotion query, which runs whatever the permissions.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RebuildFindsAPromotionAfterPromotionPermissionsAreDisabled() =
         task {
@@ -3634,13 +3642,22 @@ type BranchProjectionRebuildTests() =
                     for second in 1L .. 3L -> promotion second []
                 |]
 
-            let! outcome, queries, _, _ = getAfterReactivationWith [||] promotions (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+            let! outcome, queries, _, _ =
+                getAfterReactivationWith
+                    [||]
+                    [
+                        BranchEventType.EnabledAutoRebase false
+                    ]
+                    promotions
+                    (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
 
             match outcome with
-            | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(promotions[2].ReferenceId))
-            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
+            | Ok branchDto ->
+                Assert.That(branchDto.AutoRebaseEnabled, Is.False)
+                Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(promotions[2].ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}. Queries read: %A{queries}")
 
-            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
+            Assert.That(queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"One Promotion query and no latest-by-type query: %A{queries}")
         }
 
     /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
