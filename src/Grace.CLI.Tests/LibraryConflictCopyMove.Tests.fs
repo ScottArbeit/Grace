@@ -244,6 +244,22 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(operationOfConflictCopyName [| create |] neverMade, Is.EqualTo None))
         )
 
+    /// Review P3 (round 5): Windows allows a filename with an unpaired UTF-16 surrogate, which normalization can't read.
+    /// No Library item can have such a name, so a conflict-copy name made from one names no operation, and looking it up
+    /// doesn't throw. The rule keeps the extension as it is, so the surrogate, high or low, stays in the copy's name.
+    [<Test>]
+    let ``a name with an unpaired surrogate doesn't name its operation`` ([<Values(0xD800, 0xDC00)>] surrogate: int) =
+        let original = $"notes.{string (char surrogate)}txt"
+        let create = captured "Library/notes.txt" "b0" (SavedBase.NewFile(placement "notes.txt")) 1L
+        let copy = conflictName original create.OperationId 0
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(carriesOperationId create.OperationId copy, Is.True)
+                Assert.That(conflictCopyNameOf create.OperationId copy, Is.False)
+                Assert.That(operationOfConflictCopyName [| create |] copy, Is.EqualTo None))
+        )
+
     /// Review P3 (round 4): an original whose kept extension would leave only a device name of its stem gets the whole-name
     /// form, cut to fit, and the name alone still names its operation.
     [<Test>]

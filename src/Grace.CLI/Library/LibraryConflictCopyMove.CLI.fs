@@ -88,11 +88,15 @@ module internal LibraryConflictCopyMove =
                 index <- name.IndexOf(Marker, index + 1, StringComparison.Ordinal)
         ]
 
-    /// Whether a Library item can have this name: one portable segment, stored as normalized.
+    /// Whether a Library item can have this name: one portable segment, stored as normalized. A name normalization
+    /// can't read, such as one with an unpaired UTF-16 surrogate, which Windows allows in a filename, isn't one.
     let private legalName (name: string) =
-        match normalizeName name with
-        | Ok normalized -> String.Equals(normalized, name, StringComparison.Ordinal)
-        | Error _ -> false
+        try
+            match normalizeName name with
+            | Ok normalized -> String.Equals(normalized, name, StringComparison.Ordinal)
+            | Error _ -> false
+        with
+        | :? ArgumentException -> false
 
     /// The legal originals the shared rule may have cut to `stem` for this attempt, enough that every name it makes by
     /// cutting regenerates from one of them. The rule cuts only the whole-name form, at the last rune that fits the
