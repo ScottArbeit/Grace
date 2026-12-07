@@ -6,7 +6,8 @@
   Throughout, it checks that whatever listens on port 1234 or 5000 keeps the same process.
 
   It needs Docker and GRACE_TEST_SERVICEBUS_CONNECTION_STRING in the environment. It refuses to start while either
-  worktree's isolated stack is already running, and at the end it stops only the stacks it started. Each PAT stays in
+  worktree's isolated stack is already running. It owns a stack only once its own launcher job started it, stops only
+  the stacks it owns, and fails when a final stop doesn't finish. Each PAT stays in
   memory: a launch runs in a background job, which hands back the endpoint and PAT it set, and the gate passes them to
   the CLI's process environment. It never prints or writes a PAT.
 
@@ -24,6 +25,7 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'IsolatedLiveGate.psm1') -Force
 $WorktreeA = (Resolve-Path $WorktreeA).Path
 $WorktreeB = (Resolve-Path $WorktreeB).Path
 if ($WorktreeA -eq $WorktreeB) { throw 'Pass two different worktrees.' }
@@ -34,7 +36,7 @@ New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $ownerNotFound = 'The owner was not found.'
 $script:failures = [Collections.Generic.List[string]]::new()
-$script:started = [Collections.Generic.List[object]]::new()
+$script:owned = New-GateLedger
 
 function Assert-That([string] $Case, [bool] $Condition, [string] $Detail = '') {
   if ($Condition) { Write-Host "PASS: $Case" -ForegroundColor Green } else { $script:failures.Add("$Case $Detail"); Write-Host "FAIL: $Case $Detail" -ForegroundColor Red }
@@ -47,22 +49,48 @@ function Get-Stack([string] $Root) {
 
 <#
   Starts `start-debuglocal.ps1` from a worktree in a background job, with all its output in a log file. The job hands
-  back the GRACE_SERVER_URI and GRACE_TOKEN the script set in its session, in memory, or the error that stopped it.
+  back the GRACE_SERVER_URI and GRACE_TOKEN the script set in its session, in memory, or the error that stopped it, and
+  its own process id and start time, which tell the gate whether the stack's AppHost is its launch.
 #>
 function Start-Launcher($Stack, [string[]] $Arguments, [string] $Label) {
-  if ($Arguments -notcontains '-Stop' -and -not ($script:started | Where-Object { $_.RunId -eq $Stack.RunId })) { $script:started.Add($Stack) }
   $log = Join-Path $logRoot "$Label.log"
   Start-Job -WorkingDirectory $Stack.Root -ArgumentList (Join-Path $Stack.Root 'scripts/start-debuglocal.ps1'), $Arguments, $StartupTimeoutSeconds, $log -ScriptBlock {
     param($Script, $Arguments, $Timeout, $Log)
     $parameters = @{ StartupTimeoutSeconds = $Timeout }
     foreach ($argument in $Arguments) { $parameters[$argument.TrimStart('-')] = $true }
+    $jobStartedTicks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
     try {
       & $Script @parameters *> $Log
-      [pscustomobject]@{ Ok = $true; Uri = $env:GRACE_SERVER_URI; Token = $env:GRACE_TOKEN; Error = $null }
+      [pscustomobject]@{ Ok = $true; Uri = $env:GRACE_SERVER_URI; Token = $env:GRACE_TOKEN; Error = $null; JobProcessId = $PID; JobStartedTicks = $jobStartedTicks }
     } catch {
-      [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = $_.Exception.Message }
+      [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = $_.Exception.Message; JobProcessId = $PID; JobStartedTicks = $jobStartedTicks }
     }
   }
+}
+
+<# Starts a stack and records it as the gate's own only when the gate's launcher job started it. #>
+function Start-OwnedStack($Stack, [string[]] $Arguments, [string] $Label) {
+  return [pscustomobject]@{ Stack = $Stack; Job = Start-Launcher $Stack $Arguments $Label }
+}
+
+<# Waits for the launches Start-OwnedStack began and returns their results, recording each stack the gate started. #>
+function Wait-OwnedStacks([object[]] $Launches) {
+  $results = Wait-Launchers @($Launches | ForEach-Object Job)
+  $table = Get-ProcessTable
+  for ($i = 0; $i -lt $Launches.Count; $i++) {
+    if ($results[$i].Ok -and -not (Register-GateStartedStack -Ledger $script:owned -Stack $Launches[$i].Stack -Result $results[$i] -ProcessTable $table)) {
+      Write-Host "Launcher for $($Launches[$i].Stack.RunId) reported success, but no AppHost it launched carries the run's marker; the gate doesn't own that stack." -ForegroundColor Yellow
+      $results[$i] = [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = 'the gate did not start this stack' }
+    }
+  }
+  return @($results)
+}
+
+<# Stops a stack the gate owns, and forgets it once the stop finished. #>
+function Stop-OwnedStack($Stack, [string] $Label) {
+  $result = (Wait-Launchers @(Start-Launcher $Stack @('-Isolated', '-Stop') $Label))[0]
+  if ($result.Ok) { Unregister-GateStack -Ledger $script:owned -Stack $Stack }
+  return $result
 }
 
 function Wait-Launchers([object[]] $Jobs) {
@@ -120,7 +148,7 @@ Write-Host "Before: port 1234 owner '$port1234Owner'; port 5000 owner '$port5000
 
 try {
   foreach ($stack in $a, $b) {
-    $running = Get-RunningProcesses $stack
+    $running = @(Get-RunningProcesses $stack)
     if ($running.Count -gt 0) {
       throw "Worktree $($stack.Root)'s isolated stack $($stack.RunId) is already running ($($running.Count) process(es)). Stop it first; this gate stops only the stacks it starts."
     }
@@ -134,8 +162,9 @@ try {
   }
 
   # 1. Both stacks start at the same time.
-  $accessA, $accessB = Wait-Launchers @((Start-Launcher $a @('-Isolated') 'start-a'), (Start-Launcher $b @('-Isolated') 'start-b'))
+  $accessA, $accessB = Wait-OwnedStacks @((Start-OwnedStack $a @('-Isolated') 'start-a'), (Start-OwnedStack $b @('-Isolated') 'start-b'))
   Assert-That 'both isolated stacks start at the same time' ($accessA.Ok -and $accessB.Ok)
+  if (-not ($accessA.Ok -and $accessB.Ok)) { throw 'Both stacks must start before the gate can compare them.' }
   Assert-That 'each stack hands back its own endpoint and PAT' ($accessA.Uri -ne $accessB.Uri -and -not [string]::IsNullOrWhiteSpace($accessA.Token) -and -not [string]::IsNullOrWhiteSpace($accessB.Token) -and $accessA.Token -ne $accessB.Token)
   Assert-That 'both stacks are healthy' ((Test-Healthy $accessA.Uri) -and (Test-Healthy $accessB.Uri))
   $containersA = Get-ContainerIds $a
@@ -159,11 +188,11 @@ try {
   Assert-That 'stack B says A''s owner was not found' (Test-OwnerNotFound (Invoke-Grace $b $accessB @('owner', 'get', '--owner-name', $ownerA) 'get-b-a'))
 
   # 3. Stack A restarts; B keeps serving its data from the same containers.
-  $stopA = Wait-Launchers @(Start-Launcher $a @('-Isolated', '-Stop') 'restart-stop-a')
-  Assert-That 'stack A stops for its restart' ($stopA[0].Ok)
+  $stopA = Stop-OwnedStack $a 'restart-stop-a'
+  Assert-That 'stack A stops for its restart' ($stopA.Ok) "$($stopA.Error)"
   Assert-That 'stack B stays healthy while A is down' (Test-Healthy $accessB.Uri)
   Assert-That 'stack B still reads its owner while A is down' ((Invoke-Grace $b $accessB @('owner', 'get', '--owner-name', $ownerB) 'get-b-b-during').ExitCode -eq 0)
-  $accessA2 = (Wait-Launchers @(Start-Launcher $a @('-Isolated', '-NoBuild') 'restart-start-a'))[0]
+  $accessA2 = (Wait-OwnedStacks @(Start-OwnedStack $a @('-Isolated', '-NoBuild') 'restart-start-a'))[0]
   Assert-That 'stack A starts again' ($accessA2.Ok)
   Assert-That 'stack A keeps its endpoint across the restart' ($accessA2.Uri -eq $accessA.Uri) "before $($accessA.Uri), after $($accessA2.Uri)"
   Assert-That 'stack A is healthy after its restart' (Test-Healthy $accessA2.Uri)
@@ -177,11 +206,11 @@ try {
   Assert-That 'stack B''s containers are the same ones after A''s restart' ((($containersB2.Values) -join ',') -eq (($containersB.Values) -join ','))
 
   # 4. Stack B stops; A keeps going.
-  $stopB = Wait-Launchers @(Start-Launcher $b @('-Isolated', '-Stop') 'stop-b')
-  Assert-That 'stack B stops' ($stopB[0].Ok)
+  $stopB = Stop-OwnedStack $b 'stop-b'
+  Assert-That 'stack B stops' ($stopB.Ok) "$($stopB.Error)"
   Assert-That 'stack B is down' (-not (Test-Healthy $accessB.Uri))
   Assert-That 'stack B''s containers are gone' (@((Get-ContainerIds $b).Values | Where-Object { $_ -ne '' }).Count -eq 0)
-  Assert-That 'stack B''s processes are gone' ((Get-RunningProcesses $b).Count -eq 0)
+  Assert-That 'stack B''s processes are gone' (@(Get-RunningProcesses $b).Count -eq 0)
   Assert-That 'stack B keeps its data folder' (Test-Path -LiteralPath $b.Paths.AzuriteData)
   Assert-That 'stack B''s stop deleted its topic' ((Get-Content -Raw (Join-Path $logRoot 'stop-b.log')) -match 'deleted Service Bus topic grace-test-')
   Assert-That 'stack A stays healthy after B stops' (Test-Healthy $accessA2.Uri)
@@ -189,9 +218,9 @@ try {
   $containersA2 = Get-ContainerIds $a
   Assert-That 'stack A''s containers survive B''s stop' (@($containersA2.Values | Where-Object { $_ -ne '' }).Count -eq 3)
 } finally {
-  foreach ($stack in $script:started) {
-    $final = (Wait-Launchers @(Start-Launcher $stack @('-Isolated', '-Stop') "final-stop-$($stack.RunId)"))[0]
-    Write-Host "Final stop of $($stack.RunId): $(if ($final.Ok) { 'done' } else { "incomplete: $($final.Error)" })"
+  foreach ($stack in (Get-GateOwnedStacks -Ledger $script:owned)) {
+    $final = Stop-OwnedStack $stack "final-stop-$($stack.RunId)"
+    Assert-That "the final stop of stack $($stack.RunId) finishes" ($final.Ok) "incomplete: $($final.Error)"
   }
 
   Assert-That 'whatever held port 1234 still holds it' ((Get-ListenerOwner 1234) -eq $port1234Owner) "before '$port1234Owner', after '$(Get-ListenerOwner 1234)'"
