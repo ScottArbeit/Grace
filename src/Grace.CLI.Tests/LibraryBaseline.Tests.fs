@@ -679,7 +679,7 @@ module LibraryBaselineTests =
 
     /// Answers the one route a Library apply calls, the catalog read, from a loopback listener, so apply runs here
     /// without a server. Every other route gets 404, which fails the apply.
-    let private withCatalogServer (catalog: unit -> LibraryCatalogDto) (action: unit -> Task) =
+    let internal withCatalogServer (catalog: unit -> LibraryCatalogDto) (action: unit -> Task) =
         task {
             use listener = new TcpListener(IPAddress.Loopback, 0)
             listener.Start()

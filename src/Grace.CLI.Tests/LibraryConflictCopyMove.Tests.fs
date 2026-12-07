@@ -1816,3 +1816,158 @@ module LibraryConflictCopyMoveTests =
             )
         finally
             removeFolder folder
+
+    /// S2 on disk and in a real local database, as copy B holds it after recording its conflict-copy receipt: the file
+    /// Photos holds B's newest bytes, B's create and its chained save are pending, and A's folder Photos, which took the
+    /// name, is the next change to pull.
+    let private folderFirstOnDisk () =
+        task {
+            let folder = windowsFolder ()
+            let start = folderFirst ()
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- rootOf folder
+            configuration.ObjectDirectory <- Path.Combine(rootOf folder, ".grace", "objects")
+            configuration.GraceStatusFile <- Path.Combine(rootOf folder, "grace-local.db")
+            configuration.RepositoryId <- Guid.NewGuid()
+            do! LibraryLocalState.initialize configuration.GraceStatusFile
+
+            LibraryLocalState.enable
+                configuration.GraceStatusFile
+                {
+                    LibraryLocalState.RepositoryId = configuration.RepositoryId
+                    Catalog =
+                        {
+                            RepositoryId = configuration.RepositoryId
+                            Version = Guid.NewGuid()
+                            Libraries = [| "Library" |]
+                            CreatedAt = getCurrentInstant ()
+                            CreatedBy = "library-test"
+                            PreviousVersion = None
+                        }
+                    AppliedCursor = "cursor-2"
+                    BaselinePageToken = None
+                    State = "current"
+                    Paused = false
+                    Baseline = None
+                }
+
+            for operation in start.Operations do
+                LibraryLocalState.insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
+
+            File.WriteAllBytes(Path.Combine(folder, "Photos"), bytesOf "b1")
+
+            let expected =
+                (LibraryLocalState.readRepository configuration.GraceStatusFile configuration.RepositoryId)
+                    .Value
+
+            let photos =
+                { item ItemKind.Directory "Photos" None with
+                    ItemId =
+                        start.Operations[0]
+                            .Accepted
+                            .Value
+                            .Conflict
+                            .Value
+                            .OriginalItemId
+                    LastChangeCursor = "cursor-3"
+                }
+
+            let pulled = { change (Guid.NewGuid()) ChangeKind.CreateDirectory photos None with LibraryCatalogVersion = expected.Catalog.Version }
+            return folder, configuration, start, expected, pulled
+        }
+
+    /// Applies A's folder Photos with this copy's catalog served from loopback, as sync applies a pulled change.
+    let private applyPulled (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) (expected: LibraryLocalState.RepositoryState) pulled =
+        LibraryBaselineTests.withCatalogServer
+            (fun () -> expected.Catalog)
+            (fun () -> LibrarySynchronization.applyChangeWith ignore configuration "conflict-copy-apply" expected pulled)
+
+    /// What B's pending operations hold, in order: each one's id and SourcePath.
+    let private pendingSources (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) =
+        LibraryLocalState.readOperations configuration.GraceStatusFile configuration.RepositoryId
+        |> Array.filter (fun operation -> not operation.Terminal)
+        |> Array.map (fun operation -> operation.OperationId, operation.SourcePath)
+
+    /// After A's folder applies: B's file keeps its newest bytes under the receipt's name, B's create and chained save
+    /// name that path and nothing else was captured, and A's folder holds Photos.
+    let private assertFolderApplied folder configuration (start: Scenario) =
+        let copy = Path.Combine(folder, Path.GetFileName start.ConflictCopy)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(File.ReadAllText(copy), Is.EqualTo "b1")
+                Assert.That(Directory.Exists(Path.Combine(folder, "Photos")), Is.True)
+
+                Assert.That(
+                    pendingSources configuration,
+                    Is.EqualTo(
+                        start.Chain
+                        |> List.map (fun id -> id, start.ConflictCopy)
+                        |> List.toArray
+                    )
+                ))
+        )
+
+    /// Success: S2's pulled folder applies after B's file moves to its conflict copy and the move is recorded, without
+    /// overwriting B's bytes or capturing them again.
+    [<Test>]
+    let ``a pulled folder applies after the file that held its name moves to its conflict copy`` () =
+        task {
+            let! folder, configuration, start, expected, pulled = folderFirstOnDisk ()
+
+            try
+                do! applyPulled configuration expected pulled
+                assertFolderApplied folder configuration start
+            finally
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                removeFolder folder
+        }
+
+    /// Crash recovery: a pass stopped after the rename and before its record leaves B's file moved and B's rows as they
+    /// were. The next run start records the move before capture looks, so capture adds nothing, and the folder applies.
+    [<Test>]
+    let ``a move interrupted before its record is recorded at the next run start`` () =
+        task {
+            let! folder, configuration, start, expected, pulled = folderFirstOnDisk ()
+
+            try
+                let crash = LibraryLocalState.recordConflictCopyMoveWith (fun _ -> invalidOp "interrupted")
+
+                Assert.Throws<InvalidOperationException>(fun () -> LibrarySynchronization.finishConflictCopyMovesWith crash configuration)
+                |> ignore
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(File.ReadAllText(Path.Combine(folder, Path.GetFileName start.ConflictCopy)), Is.EqualTo "b1")
+                        Assert.That(File.Exists(Path.Combine(folder, "Photos")), Is.False)
+
+                        Assert.That(
+                            pendingSources configuration,
+                            Is.EqualTo(
+                                start.Chain
+                                |> List.map (fun id -> id, start.Original)
+                                |> List.toArray
+                            )
+                        ))
+                )
+
+                LibrarySynchronization.finishConflictCopyMoves configuration
+
+                LibrarySynchronization.captureSaved configuration
+                |> ignore
+
+                Assert.That(
+                    pendingSources configuration,
+                    Is.EqualTo(
+                        start.Chain
+                        |> List.map (fun id -> id, start.ConflictCopy)
+                        |> List.toArray
+                    )
+                )
+
+                do! applyPulled configuration expected pulled
+                assertFolderApplied folder configuration start
+            finally
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                removeFolder folder
+        }
