@@ -1187,6 +1187,18 @@ module Common =
         | Error error ->
             renderLifecycleWarningOnce parseResult outputFormat error.Properties
 
+            // A 400 reaches the CLI with the server's GraceError serialized inside Error, so a typed missing answer's ids
+            // would only appear inside that text. Lift them into this error's properties so JSON output carries them.
+            let error =
+                match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
+                | [||] ->
+                    match Grace.SDK.DirectoryVersion.GetMissingDirectoryVersionIds error with
+                    | [||] -> error
+                    | missingIds ->
+                        error
+                        |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
+                | _ -> error
+
             let json =
                 if error.Error.Contains("Stack trace") then
                     Uri.UnescapeDataString(error.Error)

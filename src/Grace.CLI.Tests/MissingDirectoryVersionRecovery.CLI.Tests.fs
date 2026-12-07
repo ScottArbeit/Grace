@@ -1131,6 +1131,46 @@ module MissingDirectoryVersionRecoveryTests =
             fixture.Counters.AppliedStatuses
             |> should be Empty
 
+    /// A save that ends on the server's typed missing answer prints `--output Json` with the ids as
+    /// `Properties.MissingDirectoryVersionIds`, not only inside the server's JSON embedded in the `Error` text.
+    [<Test>]
+    let ``branch save Json output carries the missing DirectoryVersionIds as a property`` () =
+        let missingId = Guid.NewGuid()
+
+        let serverError =
+            GraceError.Create "Reference root DirectoryVersion's tree is missing DirectoryVersions." correlationId
+            |> MissingDirectoryVersions.addTo [ missingId ]
+
+        // The SDK hands a 400 answer to the CLI with the server's serialized GraceError as its Error text.
+        let sdkError = GraceError.Create (Grace.Shared.Utilities.serialize serverError) correlationId
+
+        let parseResult =
+            Grace.CLI.GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "branch"
+                    "save"
+                    "--output"
+                    "Json"
+                |]
+            )
+
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+
+        let exitCode =
+            try
+                Console.SetOut(writer)
+                Grace.CLI.Common.renderOutput parseResult (Error sdkError: GraceResult<string>)
+            finally
+                Console.SetOut(originalOut)
+
+        exitCode |> should equal -1
+
+        let printed = Grace.Shared.Utilities.deserialize<GraceError> (writer.ToString())
+
+        MissingDirectoryVersions.get printed
+        |> should equal [| missingId |]
+
     /// F3: when "a" is lost but "a/b" survives, recovery reads "a/b" once, reuses it, and rebuilds only "a" and the root.
     [<Test>]
     let ``a save rebuilds a missing parent and reuses the surviving child under it`` () =
