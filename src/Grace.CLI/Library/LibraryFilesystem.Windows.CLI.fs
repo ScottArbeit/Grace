@@ -452,3 +452,34 @@ module internal LibraryFilesystem =
                 invalidOp "Library final target verification failed."
         finally
             if File.Exists(staged) then File.Delete(staged)
+
+    /// #1148: moves this copy's own Library file or folder to its conflict-copy name, never over anything already there.
+    /// A rename keeps the entry itself, so its bytes and everything inside a folder go with it, and a save that lands at
+    /// the old name afterwards is a new file there, which capture finds. A program holding the file, or a file inside the
+    /// folder, open without delete sharing blocks the move, as it blocks File.Replace: the run stops and a later run tries
+    /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source.
+    let moveToConflictCopy (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
+        let present () =
+            match kind with
+            | Grace.Types.Common.ItemKind.File -> File.Exists source
+            | Grace.Types.Common.ItemKind.Directory -> Directory.Exists source
+
+        if not (present ()) then
+            false
+        else
+            if kind = Grace.Types.Common.ItemKind.File then beforeDisplace source
+
+            try
+                match kind with
+                | Grace.Types.Common.ItemKind.File -> File.Move(source, destination, false)
+                | Grace.Types.Common.ItemKind.Directory -> Directory.Move(source, destination)
+
+                true
+            with
+            | :? IOException when
+                File.Exists destination
+                || Directory.Exists destination
+                ->
+                invalidOp $"The conflict-copy name '{Path.GetFileName destination}' is taken; Library sync kept both entries as they are."
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException when not (present ()) -> false

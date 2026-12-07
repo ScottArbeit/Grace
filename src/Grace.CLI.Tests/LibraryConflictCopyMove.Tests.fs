@@ -719,3 +719,175 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(keptSaveKey operations latest (Some start.Original), Is.EqualTo(Some start.ConflictCopy))
                 Assert.That(keptSaveKey start.Operations start.Operations[1] (Some start.Original), Is.EqualTo(Some start.Original), "Not moved."))
         )
+
+    /// An owned temporary Library folder on the Windows filesystem, removed by the caller.
+    let private windowsFolder () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        Directory
+            .CreateDirectory(
+                Path.Combine(Path.GetTempPath(), $"grace-conflict-move-{Guid.NewGuid():N}", "Library")
+            )
+            .FullName
+
+    let private removeFolder (folder: string) = Directory.Delete(Path.GetDirectoryName folder, true)
+
+    /// S2 and S4: B's file moves to its conflict-copy name with its own bytes, and nothing stays at the original name.
+    [<Test>]
+    let ``a file moves to its conflict-copy name with its bytes`` () =
+        let folder = windowsFolder ()
+
+        try
+            let source = Path.Combine(folder, "notes.txt")
+            let destination = Path.Combine(folder, conflictName "notes.txt" (Guid.NewGuid()) 0)
+            File.WriteAllText(source, "edited on B")
+
+            Assert.That(LibraryFilesystem.moveToConflictCopy fileKind source destination, Is.True)
+            Assert.That(File.ReadAllText(destination), Is.EqualTo "edited on B")
+            Assert.That(File.Exists(source) || Directory.Exists(source), Is.False)
+        finally
+            removeFolder folder
+
+    /// S1 and S3: B's folder moves with everything saved inside it, b.txt included.
+    [<Test>]
+    let ``a folder moves to its conflict-copy name with everything inside`` () =
+        let folder = windowsFolder ()
+
+        try
+            let source = Path.Combine(folder, "Photos")
+            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            Directory.CreateDirectory(source) |> ignore
+            File.WriteAllText(Path.Combine(source, "a.txt"), "a")
+            File.WriteAllText(Path.Combine(source, "b.txt"), "b")
+
+            Assert.That(LibraryFilesystem.moveToConflictCopy folderKind source destination, Is.True)
+            Assert.That(File.ReadAllText(Path.Combine(destination, "a.txt")), Is.EqualTo "a")
+            Assert.That(File.ReadAllText(Path.Combine(destination, "b.txt")), Is.EqualTo "b")
+            Assert.That(Directory.Exists(source), Is.False)
+        finally
+            removeFolder folder
+
+    /// Never overwrite: an entry already at the conflict-copy name stops the move, and both keep their bytes.
+    [<Test>]
+    let ``the move never overwrites an entry at the conflict-copy name`` ([<Values(true, false)>] fileThere: bool) =
+        let folder = windowsFolder ()
+
+        try
+            let source = Path.Combine(folder, "notes.txt")
+            let destination = Path.Combine(folder, conflictName "notes.txt" (Guid.NewGuid()) 0)
+            File.WriteAllText(source, "mine")
+
+            if fileThere then
+                File.WriteAllText(destination, "already there")
+            else
+                Directory.CreateDirectory(destination) |> ignore
+
+            Assert.Throws<InvalidOperationException> (fun () ->
+                LibraryFilesystem.moveToConflictCopy fileKind source destination
+                |> ignore)
+            |> ignore
+
+            Assert.That(File.ReadAllText(source), Is.EqualTo "mine")
+
+            if fileThere then
+                Assert.That(File.ReadAllText(destination), Is.EqualTo "already there")
+            else
+                Assert.That(Directory.Exists(destination), Is.True)
+        finally
+            removeFolder folder
+
+    /// S2 and S4 +handle: an editor holding the file open without delete sharing blocks the move, as it blocks
+    /// File.Replace. Nothing changes, and once the editor closes the file the move goes ahead.
+    [<Test>]
+    let ``an editor holding the file open blocks the move until it closes`` () =
+        let folder = windowsFolder ()
+
+        try
+            let source = Path.Combine(folder, "Photos")
+            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            File.WriteAllText(source, "b0")
+
+            do
+                use editor = new FileStream(source, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)
+
+                Assert.Throws<IOException> (fun () ->
+                    LibraryFilesystem.moveToConflictCopy fileKind source destination
+                    |> ignore)
+                |> ignore
+
+                Assert.That(File.Exists(destination), Is.False)
+
+            Assert.That(File.ReadAllText(source), Is.EqualTo "b0")
+            Assert.That(LibraryFilesystem.moveToConflictCopy fileKind source destination, Is.True)
+            Assert.That(File.ReadAllText(destination), Is.EqualTo "b0")
+        finally
+            removeFolder folder
+
+    /// A file held open inside B's folder blocks the folder's move the same way (not modelled by the witness).
+    [<Test>]
+    let ``a file held open inside the folder blocks the folder's move until it closes`` () =
+        let folder = windowsFolder ()
+
+        try
+            let source = Path.Combine(folder, "Photos")
+            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            Directory.CreateDirectory(source) |> ignore
+            File.WriteAllText(Path.Combine(source, "a.txt"), "a")
+
+            do
+                use editor = new FileStream(Path.Combine(source, "a.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)
+
+                Assert.Catch<Exception> (fun () ->
+                    LibraryFilesystem.moveToConflictCopy folderKind source destination
+                    |> ignore)
+                |> ignore
+
+                Assert.That(Directory.Exists(destination), Is.False)
+
+            Assert.That(LibraryFilesystem.moveToConflictCopy folderKind source destination, Is.True)
+            Assert.That(File.ReadAllText(Path.Combine(destination, "a.txt")), Is.EqualTo "a")
+        finally
+            removeFolder folder
+
+    /// A save that lands just before the move goes with the file: the move takes the entry, whatever it holds by then.
+    [<Test>]
+    [<NonParallelizable>]
+    let ``a save that lands just before the move goes with the file`` () =
+        let folder = windowsFolder ()
+        let previous = LibraryFilesystem.beforeDisplace
+
+        try
+            let source = Path.Combine(folder, "notes.txt")
+            let destination = Path.Combine(folder, conflictName "notes.txt" (Guid.NewGuid()) 0)
+            File.WriteAllText(source, "e1")
+            LibraryFilesystem.beforeDisplace <- fun path -> File.WriteAllText(path, "e2, saved during the move")
+
+            Assert.That(LibraryFilesystem.moveToConflictCopy fileKind source destination, Is.True)
+            Assert.That(File.ReadAllText(destination), Is.EqualTo "e2, saved during the move")
+            Assert.That(File.Exists(source), Is.False)
+        finally
+            LibraryFilesystem.beforeDisplace <- previous
+            removeFolder folder
+
+    /// Nothing of the operation's kind at the original name: nothing moves and nothing is created.
+    [<Test>]
+    let ``nothing moves when the entry is gone or is the other kind`` () =
+        let folder = windowsFolder ()
+
+        try
+            let source = Path.Combine(folder, "Photos")
+            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+
+            Assert.That(LibraryFilesystem.moveToConflictCopy fileKind source destination, Is.False)
+            Directory.CreateDirectory(source) |> ignore
+            Assert.That(LibraryFilesystem.moveToConflictCopy fileKind source destination, Is.False)
+            Assert.That(Directory.Exists(source), Is.True)
+
+            Assert.That(
+                File.Exists(destination)
+                || Directory.Exists(destination),
+                Is.False
+            )
+        finally
+            removeFolder folder
