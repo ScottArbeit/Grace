@@ -52,6 +52,11 @@ module Library =
             ||| RegexOptions.CultureInvariant
         )
 
+    /// Returns true when Windows would open a name Grace generates as a device. Windows also ignores spaces before the
+    /// extension, so "Con .txt" is the console. Only names Grace makes itself are held to this; names people chose are
+    /// validated by isDeviceName alone.
+    let private opensAsDevice (segment: string) = isDeviceName ((segment.Split('.')[0]).TrimEnd(' '))
+
     /// Normalizes one repository-relative path and rejects every unsupported Product V1 input.
     let normalizeRepositoryRelativePath (path: string) =
         if String.IsNullOrWhiteSpace path then
@@ -218,32 +223,75 @@ module Library =
     /// Names the sibling where Grace keeps a second version of a Library file: the server's conflict copy of a stale
     /// save, and the client's copy of a save it found where an incoming change was going. One rule, so people see one
     /// name for "Grace kept both". Attempt 0 is the first choice; later attempts add a number when that name is taken.
-    let conflictName (name: string) (operationId: Guid) attempt =
+    /// `parentPath` is the repository-relative path of the folder the copy goes in. When the copy's full path would pass
+    /// MaximumPathBytes, the stem is shortened, on a UTF-8 character boundary, until it fits; the .conflict-<operation>
+    /// suffix and the extension stay (#1126). When the folder's path alone leaves no room for them, the name is the one
+    /// the segment limit alone allows, whose full path is over the limit: the server refuses to place it as too long, and
+    /// the client keeps that copy where it is and reports the refusal in status.
+    let conflictName (parentPath: string) (name: string) (operationId: Guid) attempt =
         let baseSuffix = ($".conflict-{operationId:N}")[0..18]
         let suffix = if attempt = 0 then baseSuffix else $"{baseSuffix}.{attempt}"
         let originalExtension = Path.GetExtension name
+        let bytes (value: string) = Encoding.UTF8.GetByteCount value
 
-        let withStem stem extension =
-            let maximumStemBytes =
-                MaximumSegmentBytes
-                - Encoding.UTF8.GetByteCount(suffix + extension)
+        /// Names the copy from a stem and an extension within a byte budget for the whole name, cutting the stem on a
+        /// UTF-8 character boundary, and again while what's left spells a Windows device name. None when the suffix and
+        /// the extension alone don't fit.
+        let withStem budget (stem: string) extension =
+            let maximumStemBytes = budget - bytes (suffix + extension)
 
-            utf8Prefix maximumStemBytes stem
-            + suffix
-            + extension
+            let rec avoidingDevices (kept: string) =
+                let candidate = kept + suffix + extension
 
-        // Without the extension, the whole name is the stem. That form starts with the original name, or with more of it
-        // than any device name holds, so it is portable whenever the original name is.
-        let wholeNameStem = withStem name String.Empty
+                if kept.Length > 0 && opensAsDevice candidate then
+                    avoidingDevices (utf8Prefix (bytes kept - 1) kept)
+                else
+                    candidate
 
-        if Encoding.UTF8.GetByteCount(suffix + originalExtension) < MaximumSegmentBytes then
-            // A long extension can leave room for only a few bytes of the stem, and those can spell a Windows device
-            // name: "Console." and a 232-byte extension would become "Con.conflict-…". Drop the extension instead.
-            let keptExtension = withStem (Path.GetFileNameWithoutExtension name) originalExtension
+            if maximumStemBytes < 0 then
+                None
+            else
+                Some(avoidingDevices (utf8Prefix maximumStemBytes stem))
 
-            if isDeviceName keptExtension then wholeNameStem else keptExtension
+        // The segment limit chooses the name's form. A long extension can leave room for only a few bytes of the stem,
+        // and those can spell a Windows device name: "Console." and a 232-byte extension would become "Con.conflict-…".
+        // Then, as when the extension alone is too long, the extension is dropped and the whole name is the stem. A name
+        // that is a device name only because of spaces before its extension, such as "CON .txt", keeps its extension:
+        // withStem shortens its stem until it isn't one.
+        let keepsExtension =
+            bytes (suffix + originalExtension) < MaximumSegmentBytes
+            && not (
+                isDeviceName (
+                    utf8Prefix
+                        (MaximumSegmentBytes
+                         - bytes (suffix + originalExtension))
+                        (Path.GetFileNameWithoutExtension name)
+                    + suffix
+                    + originalExtension
+                )
+            )
+
+        let stem, extension =
+            if keepsExtension then
+                Path.GetFileNameWithoutExtension name, originalExtension
+            else
+                name, String.Empty
+
+        let segmentName =
+            (withStem MaximumSegmentBytes stem extension)
+                .Value
+
+        let pathBudget =
+            MaximumPathBytes
+            - bytes (parentPath.Normalize(NormalizationForm.FormC))
+            - 1
+
+        // The path limit shortens the stem of that same form.
+        if bytes segmentName <= pathBudget then
+            segmentName
         else
-            wholeNameStem
+            withStem pathBudget stem extension
+            |> Option.defaultValue segmentName
 
     /// Normalizes and sorts one complete root set while enforcing uniqueness, overlap, and count bounds.
     let normalizeLibraries (libraries: string array) =

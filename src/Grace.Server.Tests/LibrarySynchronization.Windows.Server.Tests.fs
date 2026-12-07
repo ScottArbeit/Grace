@@ -2145,7 +2145,8 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(File.ReadAllText(pathB), Is.EqualTo("incoming positive"))
         }
 
-    /// Interrupts a real rename between publication and removal, then preserves distinct saves at either path with their original base.
+    /// Interrupts a real rename between publication and removal, then lands a later save at either path as a plain edit
+    /// of the accepted save it chains on (#1146).
     [<TestCase(false); TestCase(true)>]
     let ``accepted saved edit and later partial rename save survive process restart`` saveAtDestination =
         task {
@@ -2257,13 +2258,25 @@ module LibrarySynchronizationWindowsServerTests =
             let request = deserialize<Parameters.Library.SubmitLibraryChangeParameters> second.RequestJson.Value
             Assert.That(request.ChangeKind, Is.EqualTo(ChangeKind.UpdateContent))
             Assert.That(request.ItemId.Value, Is.EqualTo(original.ItemId))
-            Assert.That(request.ContentPrecondition.Value.ExpectedContentRevision, Is.EqualTo(original.ContentRevision.Value))
-            Assert.That(second.Accepted.Value.Conflict.IsSome, Is.True)
-            let conflictName = second.Accepted.Value.Item.Namespace.Value.Name
-            Assert.That(File.ReadAllText(renamed), Is.EqualTo("Z1"))
-            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", conflictName)), Is.EqualTo("Z2"))
-            Assert.That(File.ReadAllText(Path.Combine(copyA, "Library", conflictName)), Is.EqualTo("Z2"))
+            // #1146: the later save chained on the accepted first save, so it edits that save's revision and lands after it.
+            let accepted = first.Accepted.Value.Item
+            Assert.That(request.ContentPrecondition.Value.ExpectedContentVersionId, Is.EqualTo(accepted.Content.Value.ContentVersionId))
+            Assert.That(request.ContentPrecondition.Value.ExpectedContentRevision, Is.EqualTo(accepted.ContentRevision.Value))
+            Assert.That(second.Accepted.Value.Conflict.IsNone, Is.True)
+            Assert.That(second.Accepted.Value.Item.ItemId, Is.EqualTo(original.ItemId))
+            Assert.That(File.ReadAllText(renamed), Is.EqualTo("Z2"))
+            Assert.That(File.ReadAllText(Path.Combine(copyA, "Library", "renamed.txt")), Is.EqualTo("Z2"))
             Assert.That(File.Exists(pathB), Is.False)
+
+            Assert.That(
+                Directory.GetFiles(Path.Combine(copyB, "Library")),
+                Is.EquivalentTo(
+                    [|
+                        renamed
+                        Path.Combine(copyB, "Library", "capture-control.txt")
+                    |]
+                )
+            )
 
             Assert.That(
                 local
@@ -2343,7 +2356,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             let name =
                 if nameTaken then
-                    Validation.Library.conflictName "source.txt" save.OperationId 0
+                    Validation.Library.conflictName "Library" "source.txt" save.OperationId 0
                 else
                     "source.txt"
 
@@ -2790,7 +2803,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             let name =
                 if replaced then
-                    Validation.Library.conflictName "notes.txt" localOnB[0].OperationId 0
+                    Validation.Library.conflictName "Library" "notes.txt" localOnB[0].OperationId 0
                 else
                     "notes.txt"
 
@@ -2977,7 +2990,7 @@ module LibrarySynchronizationWindowsServerTests =
                     operation.MaterializedBase
                     |> Option.exists (fun item -> item.ItemId = notes.ItemId))
 
-            let conflict = Validation.Library.conflictName "notes.txt" save.OperationId 0
+            let conflict = Validation.Library.conflictName $"Library/{folderName}" "notes.txt" save.OperationId 0
 
             for copy in [ copyA; copyB ] do
                 let current = Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
@@ -3659,7 +3672,7 @@ module LibrarySynchronizationWindowsServerTests =
                         operation.Direction = "local"
                         && not operation.Terminal)
 
-                occupiedName <- Grace.Shared.Validation.Library.conflictName "saved.txt" saved.OperationId 0
+                occupiedName <- Grace.Shared.Validation.Library.conflictName "Library" "saved.txt" saved.OperationId 0
 
                 occupyDirectoryAsync repositoryId saved.Placement.Parent occupiedName
                 |> fun work -> work.GetAwaiter().GetResult() |> ignore)
@@ -4175,6 +4188,210 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(File.ReadAllText(pathA), Is.EqualTo("edited on A"))
         }
 
+    /// #1126: the same as above for a file whose repository-relative path is 1,010 bytes, deep in folders. B's save is
+    /// kept under a conflict-copy name whose stem is shortened to fit the 1,024-byte Library limit, and the next runs
+    /// carry it to A. Then both copies edit the file from the same version, and the server's own conflict copy of B's
+    /// later edit fits the limit too and reaches both copies.
+    [<Test>]
+    let ``a save kept beside a file near the path limit reaches the other copy`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "near-limit"
+            use proxy = createdProxy
+
+            // "Library/" and the folders are 900 bytes, and the file name 109, so the file's path is 1,010 bytes.
+            let folderRelative =
+                "Library/"
+                + String.init 892 (fun index -> if index % 201 = 200 then "/" else "p")
+
+            let name = String.replicate 105 "n" + ".txt"
+            Assert.That(Text.Encoding.UTF8.GetByteCount(folderRelative + "/" + name), Is.EqualTo(1010))
+            let folderOn copy = Path.Combine(copy, folderRelative.Replace('/', Path.DirectorySeparatorChar))
+            let pathA, pathB = Path.Combine(folderOn copyA, name), Path.Combine(folderOn copyB, name)
+
+            /// Lists the conflict copies next to the file on one copy, checking that each one's path fits the limit.
+            let conflictCopies copy =
+                Directory.GetFiles(folderOn copy)
+                |> Array.map Path.GetFileName
+                |> Array.filter (fun file -> file <> name)
+                |> Array.map (fun file ->
+                    Assert.That(
+                        Text.Encoding.UTF8.GetByteCount(folderRelative + "/" + file),
+                        Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes),
+                        file
+                    )
+
+                    Assert.That(
+                        file,
+                        Does
+                            .StartWith("nnnn")
+                            .And.Contains(".conflict-")
+                            .And.EndWith(".txt")
+                    )
+
+                    file, File.ReadAllText(Path.Combine(folderOn copy, file)))
+                |> Array.sort
+
+            Directory.CreateDirectory(folderOn copyA)
+            |> ignore
+
+            File.WriteAllText(pathA, "first version")
+
+            // Each folder syncs once the folder it's in has, so a few runs bring the whole chain and the file to B.
+            let mutable runs = 0
+
+            while runs < 8 && not (File.Exists pathB) do
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+                runs <- runs + 1
+
+            Assert.That(File.ReadAllText(pathB), Is.EqualTo("first version"))
+
+            // A save B keeps as an incoming edit replaces its file.
+            File.WriteAllText(pathA, "edited on A")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! applied = runWithSaveBeforeDisplaceAsync copyB proxy.BaseAddress "saved on B" name
+            Assert.That(applied.ExitCode, Is.Zero, applied.StandardOutput + applied.StandardError)
+            Assert.That(File.ReadAllText(pathB), Is.EqualTo("edited on A"))
+            let keptOnB = conflictCopies copyB
+            Assert.That(keptOnB |> Array.map snd, Is.EqualTo([| "saved on B" |]), "B's save wasn't kept next to the file.")
+
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(conflictCopies copyA, Is.EqualTo(keptOnB), "B's kept save didn't reach A.")
+            Assert.That(File.ReadAllText(pathA), Is.EqualTo("edited on A"))
+
+            // Both copies edit the file from the same version. A's edit lands first, so the server keeps B's as its own
+            // conflict copy.
+            File.WriteAllText(pathA, "A again")
+            File.WriteAllText(pathB, "B again")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            // The server, not B, made this copy: B's edit came back as a conflict copy placed under a name that fits.
+            let edits =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun operation ->
+                    operation.Direction = "local"
+                    && operation.SourcePath = folderRelative + "/" + name)
+
+            Assert.That(edits.Length, Is.EqualTo(1), "B should have captured exactly its one edit of the file.")
+            let receipt = edits[0].Receipt
+            Assert.That(receipt.IsSome, Is.True, "B's edit has no receipt.")
+            Assert.That(receipt.Value.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Value.Outcome} {receipt.Value.ReasonCode}.")
+            let serverCopy = receipt.Value.Change.Value.Item.Namespace.Value.Name
+
+            Assert.That(
+                Text.Encoding.UTF8.GetByteCount(folderRelative + "/" + serverCopy),
+                Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes)
+            )
+
+            Assert.That(serverCopy, Is.EqualTo(Grace.Shared.Validation.Library.conflictName folderRelative name edits[0].OperationId 0))
+
+            let copies = [| copyA; copyB |]
+            let mutable index = 0
+
+            while index < copies.Length do
+                let copy = copies[index]
+                let kept = conflictCopies copy
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(File.ReadAllText(Path.Combine(folderOn copy, name)), Is.EqualTo("A again"), copy)
+                        Assert.That(kept |> Array.map snd |> Array.sort, Is.EqualTo([| "B again"; "saved on B" |]), copy)
+                        Assert.That(kept, Is.EqualTo(conflictCopies copyA), copy)
+                        Assert.That(File.ReadAllText(Path.Combine(folderOn copy, serverCopy)), Is.EqualTo("B again"), copy))
+                )
+
+                let! status = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "status")
+                Assert.That(status, Does.Contain("\"PendingOperationCount\": 0"), status)
+                index <- index + 1
+        }
+
+    /// #1126: when the folder a file sits in leaves no room for any conflict-copy name under the 1,024-byte Library limit,
+    /// a save B keeps as an incoming edit replaces the file stays on B where sync put it. The same run submits it, the
+    /// server refuses it as too long, and 'grace library sync status' reports that refusal with the copy's path. A never
+    /// gets it. The command output is written to the test log as the transcript.
+    [<Test>]
+    let ``a save kept where its folder leaves no room stays on that copy and status reports it`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "no-room"
+            use proxy = createdProxy
+
+            // "Library/" and the folders are 1,001 bytes, so a.txt fits at 1,007 and no conflict-copy name does.
+            let folderRelative =
+                "Library/"
+                + String.init 993 (fun index -> if index % 201 = 200 then "/" else "p")
+
+            let name = "a.txt"
+            let folderOn copy = Path.Combine(copy, folderRelative.Replace('/', Path.DirectorySeparatorChar))
+            let pathA, pathB = Path.Combine(folderOn copyA, name), Path.Combine(folderOn copyB, name)
+
+            Directory.CreateDirectory(folderOn copyA)
+            |> ignore
+
+            File.WriteAllText(pathA, "first version")
+            let mutable runs = 0
+
+            while runs < 8 && not (File.Exists pathB) do
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+                runs <- runs + 1
+
+            Assert.That(File.ReadAllText(pathB), Is.EqualTo("first version"))
+            File.WriteAllText(pathA, "edited on A")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            // The run that applies A's edit keeps B's save, then, in the same run, captures that copy and submits it, and
+            // the server refuses it as too long. So this run is the refusal step and fails with that refusal.
+            let! refused = runWithSaveBeforeDisplaceAsync copyB proxy.BaseAddress "saved on B" name
+            let refusedOutput = refused.StandardOutput + refused.StandardError
+            Console.WriteLine($"> grace library sync run (B){Environment.NewLine}{refusedOutput}")
+            Assert.That(refused.ExitCode, Is.Not.Zero, refusedOutput)
+            Assert.That(refusedOutput, Does.Contain("pathTooLong"), refusedOutput)
+            Assert.That(File.ReadAllText(pathB), Is.EqualTo("edited on A"))
+
+            let kept =
+                Directory.GetFiles(folderOn copyB)
+                |> Array.map Path.GetFileName
+                |> Array.filter (fun file -> file <> name)
+
+            Assert.That(kept.Length, Is.EqualTo(1), "B's save wasn't kept next to the file.")
+            let keptRelative = folderRelative + "/" + kept[0]
+            Assert.That(Text.Encoding.UTF8.GetByteCount keptRelative, Is.GreaterThan(Grace.Shared.Validation.Library.MaximumPathBytes))
+
+            let! status = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "status")
+            Console.WriteLine($"> grace library sync status (B){Environment.NewLine}{status}")
+
+            let failure =
+                (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId)
+                    .LastFailure
+
+            Assert.That(failure.IsSome, Is.True, status)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(status, Does.Contain("pathTooLong"), status)
+                    Assert.That(failure.Value.Message, Does.Contain("pathTooLong"))
+                    Assert.That(failure.Value.Path, Is.EqualTo(Some keptRelative))
+                    Assert.That(File.ReadAllText(Path.Combine(folderOn copyB, kept[0])), Is.EqualTo("saved on B")))
+            )
+
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            Assert.That(
+                Directory.GetFiles(folderOn copyA)
+                |> Array.map Path.GetFileName,
+                Is.EqualTo([| name |]),
+                "A got a copy the server never placed."
+            )
+        }
+
     /// #1122: A deletes a synced file, and B saves it at the instant B's sync run deletes it, after sync's last check.
     /// B's save stays at its path, and sync stops with the existing message instead of deleting it. #1143: the next run
     /// captures the save as an edit, the edit wins over the delete, and A gets the file back.
@@ -4292,8 +4509,9 @@ module LibrarySynchronizationWindowsServerTests =
 
         create.OperationId
 
-    /// Names the conflict copy a create's own operation gives a taken name.
-    let private conflictCopyName name operationId = Grace.Shared.Validation.Library.conflictName name operationId 0
+    /// Names the conflict copy a create's own operation gives a taken name. Every name here is short, so the folder it's
+    /// in doesn't change it.
+    let private conflictCopyName name operationId = Grace.Shared.Validation.Library.conflictName "Library" name operationId 0
 
     /// Creates a file over HTTP, as another copy would, and returns its accepted item.
     let private createFileOverHttpAsync (repositoryId: Guid) name (text: string) =
