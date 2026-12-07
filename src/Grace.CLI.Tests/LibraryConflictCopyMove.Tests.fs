@@ -795,6 +795,33 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(keptSaveKey start.Operations start.Operations[1] (Some start.Original), Is.EqualTo(Some start.Original), "Not moved."))
         )
 
+    /// Review P3: after S4's move, an editor recreates notes.txt with the item's last materialized bytes. That file isn't
+    /// the item's own file, which now sits at the conflict-copy name, so capture must record it and delete must keep it.
+    /// The item counts as moved away only while the recorded move is pending and the item is still the version the edit
+    /// was captured against.
+    [<Test>]
+    let ``an item whose own file moved away doesn't own the entry left at its path`` () =
+        let start, operations, notes = recordedFolderReplacesEdited ()
+        let crashed, _ = finishMoves (Some 1) (start.Disk, start.Operations)
+        let rewritten = { notes with LastChangeCursor = "cursor-9" }
+
+        let ownApplied =
+            operations
+            |> Array.mapi (fun index operation -> if index = 0 then applied operation else operation)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(entryMovedAway operations notes, Is.True, "Recorded move of an edit of this version.")
+                Assert.That(entryMovedAway (snd crashed) notes, Is.False, "Not recorded yet; run start records it before capture.")
+                Assert.That(entryMovedAway start.Operations notes, Is.False, "Not moved.")
+                Assert.That(entryMovedAway operations rewritten, Is.False, "An incoming change rewrote the item here.")
+                Assert.That(entryMovedAway ownApplied notes, Is.False, "The edit's own change applied.")
+
+                let created = folderFirst ()
+                let createdMoved, _ = finishMoves None (created.Disk, created.Operations)
+                Assert.That(entryMovedAway (snd createdMoved) notes, Is.False, "A create edits no item."))
+        )
+
     /// An owned temporary Library folder on the Windows filesystem, removed by the caller.
     let private windowsFolder () =
         if not (OperatingSystem.IsWindows()) then

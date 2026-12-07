@@ -311,3 +311,18 @@ module internal LibraryConflictCopyMove =
     /// moved chain, otherwise where the deleted item's kept file sits now (`keptPath`).
     let keptSaveKey (operations: Operation array) (save: Operation) (keptPath: string option) =
         if inMovedChain operations save then Some save.SourcePath else keptPath
+
+    /// Whether a live item's own file has moved away from the item's path to a conflict copy: a recorded move of a
+    /// pending save that edits exactly this version of the item. Until that save's own change applies, or an incoming
+    /// change rewrites the item here, an entry at the item's path is a new save, even one with the item's materialized
+    /// bytes. Capture mustn't take it for the unchanged item, and an incoming delete of the item mustn't remove it.
+    let entryMovedAway (operations: Operation array) (item: LibraryItemDto) =
+        operations
+        |> Array.exists (fun operation ->
+            operation.Direction = "local"
+            && not operation.Terminal
+            && moveRecorded operation
+            && operation.MaterializedBase
+               |> Option.exists (fun edited ->
+                   edited.ItemId = item.ItemId
+                   && edited.LastChangeCursor = item.LastChangeCursor))
