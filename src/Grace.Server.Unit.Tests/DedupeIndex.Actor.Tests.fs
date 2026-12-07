@@ -1487,7 +1487,23 @@ type DedupeIndexActorTests() =
                             Assert.That(writes (), Is.EqualTo((0, 0, 0)), "Uploading blocks writes no index record")
                             Assert.That(reads (), Is.EqualTo((0, 0, 0)), "Uploading blocks reads no index record")
 
+                            let metadataCalls () =
+                                [|
+                                    "Get"
+                                    "Exists"
+                                    "GetEvents"
+                                    "GetRangePresence"
+                                    "MergePhysicalRanges"
+                                |]
+                                |> Array.map (fun name -> name, cluster.Calls $"Metadata.{name}")
+
+                            let metadataBefore = metadataCalls ()
                             let! _ = handle actor (finalizeCommand file) "finalize"
+
+                            let finalizeMetadata =
+                                Array.map2 (fun (name, after) (_, before) -> name, after - before) (metadataCalls ()) metadataBefore
+                                |> Map.ofArray
+
                             let finalizeWrites = writes ()
                             let finalizeReads = reads ()
                             let finalizeHints = cluster.PendingHints
@@ -1553,6 +1569,19 @@ type DedupeIndexActorTests() =
                             Assert.That(finalizeWrites, Is.EqualTo((1, 0, 0)), "Finalize awaits one manifest write and no other index write")
                             Assert.That(finalizeReads, Is.EqualTo((1, 0, 0)), "Finalize reads only the manifest record")
                             Assert.That(finalizeHints, Is.EqualTo(2 * blockCount))
+
+                            // Finalize's authoritative ContentBlockMetadata work, unchanged by the keyed index: two Get calls
+                            // and one merge per new block, and no other metadata read.
+                            Assert.That(finalizeMetadata["Get"], Is.EqualTo(2 * blockCount), "ContentBlockMetadata.Get calls per Finalize")
+                            Assert.That(finalizeMetadata["MergePhysicalRanges"], Is.EqualTo blockCount, "ContentBlockMetadata merges per Finalize")
+
+                            Assert.That(
+                                finalizeMetadata["Exists"]
+                                + finalizeMetadata["GetEvents"]
+                                + finalizeMetadata["GetRangePresence"],
+                                Is.Zero,
+                                "No other ContentBlockMetadata read per Finalize"
+                            )
 
                             // Upkeep after Finalize: one block-window read and write per block, no posting.
                             Assert.That(finalizedBlockWrites - fb, Is.EqualTo blockCount)
