@@ -14,7 +14,10 @@
   namespace named by GRACE_TEST_SERVICEBUS_CONNECTION_STRING. It runs without the Aspire dashboard. Run it with `&`
   from PowerShell to get the stack's GRACE_SERVER_URI and GRACE_TOKEN in your session; the PAT is never saved:
     & ./scripts/start-debuglocal.ps1 -Isolated
-  An isolated start needs PowerShell 7.7 or later, the first release on .NET 11.
+  Run the script with `&` or `pwsh -File`; dot-sourcing it isn't supported.
+  An isolated start needs PowerShell 7.7 or later, the first release on .NET 11. On an earlier PowerShell, a start run
+  with `&` or `pwsh -File` starts no stack and leaves the calling session's location, modules and environment as they
+  were.
   -Isolated -Stop stops that stack and keeps its data, and still works on PowerShell 7.6. The AppHost runs without a
   window, so this is how to stop the stack.
 #>
@@ -672,11 +675,12 @@ function Assert-IsolatedStartSupported {
   }
   $present = $present -and @([Microsoft.Win32.SafeHandles.SafeFileHandle].GetMethods() | Where-Object { $_.IsStatic -and $_.Name -eq 'CreateAnonymousPipe' }).Count -gt 0
   if (-not $present) {
-    throw "An isolated start needs PowerShell 7.7 or later, the first release on .NET 11, whose process APIs it starts the AppHost with. This is PowerShell $($PSVersionTable.PSVersion) on .NET $([Environment]::Version). Nothing was changed. -Isolated -Stop still works on PowerShell 7.6."
+    throw "An isolated start needs PowerShell 7.7 or later, the first release on .NET 11, whose process APIs it starts the AppHost with. This is PowerShell $($PSVersionTable.PSVersion) on .NET $([Environment]::Version). No stack was started. -Isolated -Stop still works on PowerShell 7.6."
   }
 }
 
-# A start checks this PowerShell before it changes anything, the caller's location and loaded modules included. A stop
+# A start checks this PowerShell before it changes anything; run with & or pwsh -File, that leaves the caller's
+# location, loaded modules and environment as they were. A stop
 # doesn't need these APIs.
 if ($Isolated -and -not $Stop) { Assert-IsolatedStartSupported }
 

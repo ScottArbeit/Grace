@@ -198,12 +198,13 @@ pwsh ./scripts/start-debuglocal.ps1 \
 
 `-Isolated` starts a DebugLocal stack that belongs to one worktree, so two worktrees on one Windows machine can each run
 their own stack beside each other and beside a default DebugLocal stack. A start needs PowerShell 7.7 or later, the
-first release on .NET 11, and `GRACE_TEST_SERVICEBUS_CONNECTION_STRING`, the same test-namespace setting the hosted tests
-use. On an earlier PowerShell, a start stops before it changes anything; `-Isolated -Stop` still works on PowerShell
-7.6.
+first release on .NET 11, and `GRACE_TEST_SERVICEBUS_CONNECTION_STRING`, the same test-namespace setting the hosted
+tests use. On an earlier PowerShell, a start run with `&` or `pwsh -File` starts no stack and leaves the calling
+session's location, modules, and environment as they were; `-Isolated -Stop` still works on PowerShell 7.6.
 
-Run it with `&` from PowerShell, so the stack's `GRACE_SERVER_URI` and `GRACE_TOKEN` land in your session. From bash or
-zsh, start `pwsh` first. The PAT stays in that session's memory; no file, log, or state the launcher writes holds it.
+Run the script with `&` or `pwsh -File`; dot-sourcing it isn't supported. Run it with `&` from PowerShell, so the
+stack's `GRACE_SERVER_URI` and `GRACE_TOKEN` land in your session. From bash or zsh, start `pwsh` first. The PAT stays
+in that session's memory; no file, log, or state the launcher writes holds it.
 
 ```powershell
 & ./scripts/start-debuglocal.ps1 -Isolated

@@ -773,7 +773,7 @@ $elsewhere = Join-Path $scratch 'elsewhere'
 New-Item -ItemType Directory -Path $elsewhere -Force | Out-Null
 $sessionJson = & pwsh -NoProfile -NonInteractive -File $sessionCheck -Launcher $dryScript -Elsewhere $elsewhere -Connection $fakeConnection -DockerBin $fakeDockerBin 2>&1 | Out-String
 $session = try { @($sessionJson -split "`r?`n" | Where-Object { $_.StartsWith('{') })[-1] | ConvertFrom-Json } catch { $null }
-$fullMessage = "^An isolated start needs PowerShell 7\.7 or later, the first release on \.NET 11, whose process APIs it starts the AppHost with\. This is PowerShell $([regex]::Escape("$($PSVersionTable.PSVersion)")) on \.NET $([regex]::Escape("$([Environment]::Version)"))\. Nothing was changed\. -Isolated -Stop still works on PowerShell 7\.6\.$"
+$fullMessage = "^An isolated start needs PowerShell 7\.7 or later, the first release on \.NET 11, whose process APIs it starts the AppHost with\. This is PowerShell $([regex]::Escape("$($PSVersionTable.PSVersion)")) on \.NET $([regex]::Escape("$([Environment]::Version)"))\. No stack was started\. -Isolated -Stop still works on PowerShell 7\.6\.$"
 Assert-That 'a refused start run with & names the PowerShell it needs, the one running, and the stop that still works' ($null -ne $session -and $session.Message -match $fullMessage) "session: $sessionJson"
 Assert-That 'a refused start leaves the caller in its own folder' ($null -ne $session -and $session.LocationKept) "session: $sessionJson"
 Assert-That 'a refused start loads no module, DebugLocalIsolation included' ($null -ne $session -and $session.ModulesBefore -ceq $session.ModulesAfter -and -not $session.IsolationLoaded) "session: $sessionJson"
