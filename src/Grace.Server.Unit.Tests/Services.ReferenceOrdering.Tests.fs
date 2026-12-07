@@ -179,7 +179,38 @@ type ServicesReferenceOrderingTests() =
         )
 
         for query in unorderedQueries do
-            Assert.That(query.QueryText, Does.Not.Contain("TOP"), $"{query.FunctionName} returns every match, so it never limits.")
+            Assert.That(
+                Regex.IsMatch(query.QueryText, @"\b(TOP|OFFSET|LIMIT)\b", RegexOptions.IgnoreCase),
+                Is.False,
+                $"{query.FunctionName} returns every match, so its query never limits rows."
+            )
+
+        // Each whole-set reader hands its query to the one shared reader, which drains every page: its loop runs while
+        // the iterator has results and nothing else, and it returns only after the loop.
+        let servicesSource = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Services.Actor.fs")))
+
+        /// The source of one module-level Services function, up to the next module-level definition.
+        let functionBody (name: string) =
+            let start = Regex.Match(servicesSource, $@"\n    let\s+(?:internal\s+|private\s+)?{name}\b")
+            Assert.That(start.Success, Is.True, $"Services defines {name}.")
+            let next = Regex.Match(servicesSource.Substring(start.Index + 1), @"\n    (?:let|///)\s")
+            servicesSource.Substring(start.Index, (if next.Success then next.Index + 1 else servicesSource.Length - start.Index))
+
+        let sharedReader = functionBody "queryReferenceDtos"
+        let loops = Regex.Matches(sharedReader, @"while\s+([^\r\n]+?)\s+do\b")
+
+        Assert.That(loops.Count, Is.GreaterThanOrEqualTo(1), "The shared reader pages through its query.")
+        Assert.That(loops[0].Groups[1].Value, Is.EqualTo("iterator.HasMoreResults"), "Only the iterator ends the page loop.")
+        Assert.That(sharedReader, Does.Not.Contain("MaxItemCount"), "The shared reader sets no row cap of its own.")
+
+        Assert.That(
+            Regex.IsMatch(sharedReader, @"\breturn\b(?!\s+references\.ToArray\(\))"),
+            Is.False,
+            "The shared reader returns only after draining every page."
+        )
+
+        for reader in unorderedReaders do
+            Assert.That(functionBody reader, Does.Contain("queryReferenceDtos queryDefinition"), $"{reader} reads through the draining reader.")
 
         let createdEvent = document.GetProperty("State")[0]
 

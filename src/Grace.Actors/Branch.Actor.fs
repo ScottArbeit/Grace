@@ -257,7 +257,7 @@ module Branch =
             && expectedTerminalReferenceId = Some referenceDto.ReferenceId
 
     /// Orders distinct Promotion candidates while allowing direct durable actor state to bridge query visibility lag.
-    let internal orderPromotionCandidates
+    let orderPromotionCandidates
         (queriedPromotions: ReferenceDto array)
         (latestTerminalPromotion: ReferenceDto option)
         (currentDurablePromotion: ReferenceDto option)
@@ -277,6 +277,62 @@ module Branch =
         |> Seq.distinctBy (fun referenceDto -> referenceDto.ReferenceId)
         |> Seq.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
         |> Seq.toArray
+
+    /// Reads one PromotionSet's status and the terminal ReferenceId its newest Applied event names.
+    let readPromotionSetOutcome repositoryId correlationId (promotionSetId: PromotionSetId) =
+        task {
+            let promotionSetActorProxy = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
+
+            let! promotionSetDto = promotionSetActorProxy.Get correlationId
+            let! promotionSetEvents = promotionSetActorProxy.GetEvents correlationId
+
+            let expectedTerminalReferenceId =
+                promotionSetEvents
+                |> Seq.rev
+                |> Seq.tryPick (fun promotionSetEvent ->
+                    match promotionSetEvent.Event with
+                    | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminalReferenceId -> Some terminalReferenceId
+                    | _ -> None)
+
+            return promotionSetDto.Status, expectedTerminalReferenceId
+        }
+
+    /// Returns the first of the newest-first Promotions that may advance the public Branch projection: a live ordinary
+    /// Promotion, or the current terminal output of a durably successful PromotionSet. A PromotionSet step written before
+    /// its set finished applying never qualifies.
+    let tryFindProjectablePromotion
+        (readPromotionSetOutcome: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option>)
+        (orderedPromotions: ReferenceDto array)
+        =
+        task {
+            let mutable projectablePromotion: ReferenceDto option = None
+            let mutable index = 0
+
+            while index < orderedPromotions.Length
+                  && projectablePromotion.IsNone do
+                let referenceDto = orderedPromotions[index]
+
+                if referenceDto.DeletedAt.IsNone then
+                    match tryGetPromotionSetId referenceDto with
+                    | None -> projectablePromotion <- Some referenceDto
+                    | Some promotionSetId when isPromotionSetTerminalReference promotionSetId referenceDto ->
+                        let! promotionSetStatus, expectedTerminalReferenceId = readPromotionSetOutcome promotionSetId
+
+                        if canProjectPromotionReference (Some promotionSetStatus) expectedTerminalReferenceId referenceDto then
+                            projectablePromotion <- Some referenceDto
+                    | Some _ -> ()
+
+                index <- index + 1
+
+            return projectablePromotion
+        }
+
+    /// Reports whether one Promotion passes the Branch projection rule in tryFindProjectablePromotion.
+    let isProjectablePromotion readPromotionSetOutcome (referenceDto: ReferenceDto) =
+        task {
+            let! projectable = tryFindProjectablePromotion readPromotionSetOutcome [| referenceDto |]
+            return projectable.IsSome
+        }
 
     /// Reports whether a Commit, Checkpoint, or Save slot names a Reference the latest-Reference query didn't return.
     /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
@@ -497,38 +553,7 @@ module Branch =
 
                 let orderedPromotions = orderPromotionCandidates promotions latestTerminalPromotion currentDurablePromotion
 
-                let mutable projectablePromotion: ReferenceDto option = None
-                let mutable index = 0
-
-                while index < orderedPromotions.Length
-                      && projectablePromotion.IsNone do
-                    let referenceDto = orderedPromotions[index]
-
-                    if referenceDto.DeletedAt.IsNone then
-                        match tryGetPromotionSetId referenceDto with
-                        | None -> projectablePromotion <- Some referenceDto
-                        | Some promotionSetId when isPromotionSetTerminalReference promotionSetId referenceDto ->
-                            let promotionSetActorProxy =
-                                Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId branchDto.RepositoryId correlationId
-
-                            let! promotionSetDto = promotionSetActorProxy.Get correlationId
-                            let! promotionSetEvents = promotionSetActorProxy.GetEvents correlationId
-
-                            let expectedTerminalReferenceId =
-                                promotionSetEvents
-                                |> Seq.rev
-                                |> Seq.tryPick (fun promotionSetEvent ->
-                                    match promotionSetEvent.Event with
-                                    | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminalReferenceId -> Some terminalReferenceId
-                                    | _ -> None)
-
-                            if canProjectPromotionReference (Some promotionSetDto.Status) expectedTerminalReferenceId referenceDto then
-                                projectablePromotion <- Some referenceDto
-                        | Some _ -> ()
-
-                    index <- index + 1
-
-                return projectablePromotion
+                return! tryFindProjectablePromotion (readPromotionSetOutcome branchDto.RepositoryId correlationId) orderedPromotions
             }
 
         /// Updates the branchDto with the latest reference of each type from the branch.
