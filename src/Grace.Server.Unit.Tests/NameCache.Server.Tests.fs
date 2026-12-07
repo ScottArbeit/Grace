@@ -7,6 +7,7 @@ open Grace.Types.Common
 open NUnit.Framework
 open System
 open System.IO
+open System.Text
 open System.Text.RegularExpressions
 open System.Threading.Tasks
 
@@ -466,6 +467,9 @@ type NameLifecycleTests() =
             let eraseStarted = TaskCompletionSource()
             let finishErase = TaskCompletionSource()
 
+            // Bounds every wait, so a helper that faults or never calls erase fails the test instead of hanging it.
+            let timeout = TimeSpan.FromSeconds(30.0)
+
             // An erase that completes only when the test says so.
             let erase () =
                 task {
@@ -475,44 +479,311 @@ type NameLifecycleTests() =
                 }
                 :> Task
 
-            let deletionTask =
-                releaseNamesThenErase
-                    gate
-                    [ organizationName ]
-                    (organizationNameKey ownerId)
-                    (fun name ->
-                        memoryCache.RemoveOrganizationNameEntry ownerId name
-                        Task.CompletedTask)
-                    erase
+            try
+                let deletionTask =
+                    releaseNamesThenErase
+                        gate
+                        [ organizationName ]
+                        (organizationNameKey ownerId)
+                        (fun name ->
+                            memoryCache.RemoveOrganizationNameEntry ownerId name
+                            Task.CompletedTask)
+                        erase
 
-            do! eraseStarted.Task
+                let! first =
+                    Task
+                        .WhenAny(eraseStarted.Task, (deletionTask :> Task))
+                        .WaitAsync(timeout)
 
-            let lookupTask =
-                lookupUnderNameGate gate [ key ] (fun () ->
-                    task {
-                        let found = if recordStored.Value then Some organizationId else None
+                if not (Object.ReferenceEquals(first, eraseStarted.Task)) then
+                    // Surfaces the deletion's fault, if it has one.
+                    do! deletionTask
+                    Assert.Fail("The deletion finished without calling erase.")
 
-                        found
-                        |> Option.iter (publish ownerId organizationName)
+                let lookupTask =
+                    lookupUnderNameGate gate [ key ] (fun () ->
+                        task {
+                            let found = if recordStored.Value then Some organizationId else None
 
-                        return found
-                    })
+                            found
+                            |> Option.iter (publish ownerId organizationName)
 
-            Assert.That(lookupTask.IsCompleted, Is.False, "The lookup waits while the erase is still running.")
+                            return found
+                        })
 
-            finishErase.SetResult()
-            do! deletionTask
-            let! found = lookupTask
+                Assert.That(lookupTask.IsCompleted, Is.False, "The lookup waits while the erase is still running.")
 
-            Assert.That(found, Is.EqualTo noOrganization)
-            Assert.That(memoryCache.GetOrganizationNameEntry ownerId organizationName, Is.EqualTo noOrganization)
-            Assert.That(gate.Count, Is.EqualTo 0)
+                finishErase.SetResult()
+                do! deletionTask.WaitAsync(timeout)
+                let! found = lookupTask.WaitAsync(timeout)
+
+                Assert.That(found, Is.EqualTo noOrganization)
+                Assert.That(memoryCache.GetOrganizationNameEntry ownerId organizationName, Is.EqualTo noOrganization)
+                Assert.That(gate.Count, Is.EqualTo 0)
+            finally
+                finishErase.TrySetResult() |> ignore
         }
 
-/// Checks, by reading the production source, that the code which erases or resolves an organization or repository by name
-/// goes through the helpers NameLifecycleTests proves (#1176): every physical deletion releases its names through
-/// releaseNamesThenErase, nothing else erases that record, and the resolvers publish a name only inside a lookup held
-/// under the name's gate and keyed by its scoped name key.
+/// Source-text checks for the name-lifecycle wiring (#1176). Each check returns the problems it finds, so a test can run
+/// it on the production source and on altered copies of that source built inside the test.
+module NameLifecycleWiring =
+
+    /// Removes `//` and `(* *)` comments, keeping string and character literals intact, so text inside a comment can't
+    ///   satisfy a check.
+    let stripComments (source: string) =
+        let output = StringBuilder(source.Length)
+        let length = source.Length
+        let charAt index = if index < length then source[index] else char 0
+        let mutable index = 0
+
+        while index < length do
+            let current = source[index]
+
+            if current = '/' && charAt (index + 1) = '/' then
+                while index < length && source[index] <> '\n' do
+                    index <- index + 1
+            elif current = '('
+                 && charAt (index + 1) = '*'
+                 && charAt (index + 2) <> ')' then
+                let close = source.IndexOf("*)", index + 2, StringComparison.Ordinal)
+                index <- if close < 0 then length else close + 2
+                output.Append(' ') |> ignore
+            elif current = '"'
+                 && charAt (index + 1) = '"'
+                 && charAt (index + 2) = '"' then
+                let close = source.IndexOf("\"\"\"", index + 3, StringComparison.Ordinal)
+                let finish = if close < 0 then length else close + 3
+
+                output.Append(source, index, finish - index)
+                |> ignore
+
+                index <- finish
+            elif current = '"' then
+                let verbatim = index > 0 && source[index - 1] = '@'
+                output.Append(current) |> ignore
+                index <- index + 1
+                let mutable closed = false
+
+                while not closed && index < length do
+                    let next = source[index]
+                    output.Append(next) |> ignore
+                    index <- index + 1
+
+                    if next = '\\' && not verbatim && index < length then
+                        output.Append(source[index]) |> ignore
+                        index <- index + 1
+                    elif next = '"' then
+                        if verbatim && charAt index = '"' then
+                            output.Append('"') |> ignore
+                            index <- index + 1
+                        else
+                            closed <- true
+            elif current = '\'' && charAt (index + 2) = '\'' then
+                output.Append(source, index, 3) |> ignore
+                index <- index + 3
+            elif current = '\''
+                 && charAt (index + 1) = '\\'
+                 && charAt (index + 3) = '\'' then
+                output.Append(source, index, 4) |> ignore
+                index <- index + 4
+            else
+                output.Append(current) |> ignore
+                index <- index + 1
+
+        output.ToString()
+
+    let private tokenRegex = Regex(@"[A-Za-z_][\w']*|\S")
+
+    /// Whether a token is an identifier rather than punctuation.
+    let private isIdentifier (token: string) = Char.IsLetter token[0] || token[0] = '_'
+
+    /// A pattern that matches `snippet` token by token: any whitespace, including line breaks, may separate tokens, and
+    ///   an identifier at either end must be a whole identifier, not part of a longer one.
+    let codePattern (snippet: string) =
+        let tokens =
+            tokenRegex.Matches(snippet)
+            |> Seq.map (fun tokenMatch -> tokenMatch.Value)
+            |> Seq.toList
+
+        let pattern = StringBuilder()
+
+        if isIdentifier tokens.Head then pattern.Append(@"(?<![\w'])") |> ignore
+
+        tokens
+        |> List.iteri (fun position token ->
+            if position > 0 then
+                let previous = tokens[position - 1]
+
+                pattern.Append(if isIdentifier previous && isIdentifier token then @"\s+" else @"\s*")
+                |> ignore
+
+            pattern.Append(Regex.Escape token) |> ignore)
+
+        if isIdentifier (List.last tokens) then pattern.Append(@"(?![\w'])") |> ignore
+        Regex(pattern.ToString())
+
+    /// Counts the places `snippet` occurs in `code` as code.
+    let countCode (code: string) (snippet: string) = (codePattern snippet).Matches(code).Count
+
+    /// Finds `snippet` in `code` at or after `startAt`.
+    let findCode (code: string) (snippet: string) (startAt: int) =
+        let codeMatch = (codePattern snippet).Match(code, startAt)
+        if codeMatch.Success then Some codeMatch else None
+
+    /// Returns the code from `startSnippet` up to the next `endSnippet`, with its start offset.
+    let section (code: string) (startSnippet: string) (endSnippet: string) =
+        match findCode code startSnippet 0 with
+        | None -> Error $"Missing: {startSnippet}"
+        | Some startMatch ->
+            match findCode code endSnippet (startMatch.Index + startMatch.Length) with
+            | None -> Error $"Missing after {startSnippet}: {endSnippet}"
+            | Some endMatch -> Ok(startMatch.Index, code.Substring(startMatch.Index, endMatch.Index - startMatch.Index))
+
+    /// Returns the parenthesized lambda that starts at `openIndex`, through its matching close parenthesis.
+    let parenthesized (code: string) (openIndex: int) =
+        let mutable depth = 0
+        let mutable index = openIndex
+        let mutable close = -1
+        let mutable inString = false
+
+        while close < 0 && index < code.Length do
+            match code[index] with
+            | '"' -> inString <- not inString
+            | '(' when not inString -> depth <- depth + 1
+            | ')' when not inString ->
+                depth <- depth - 1
+
+                if depth = 0 then close <- index
+            | _ -> ()
+
+            index <- index + 1
+
+        if close < 0 then
+            code.Substring(openIndex)
+        else
+            code.Substring(openIndex, close - openIndex + 1)
+
+    /// What one actor's physical deletion must look like.
+    type PhysicalDeletionWiring =
+        {
+            /// Starts the reminder arm that erases the record.
+            ReminderArm: string
+            /// Starts the DeletePhysical command arm.
+            CommandArm: string
+            /// Starts the command arm after DeletePhysical.
+            NextCommandArm: string
+            /// Code the ReleaseNamesThenErase member must contain once each.
+            ReleaseMember: string list
+            /// Names the member must bind once each.
+            Bindings: string list
+        }
+
+    /// Lists what's wrong with an actor's physical-deletion wiring.
+    let physicalDeletionProblems (wiring: PhysicalDeletionWiring) (source: string) =
+        let code = stripComments source
+
+        [
+            match section code wiring.ReminderArm "| reminderType, state ->" with
+            | Error problem -> problem
+            | Ok (_, reminder) ->
+                if countCode reminder "do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId"
+                   <> 1 then
+                    "The physical-deletion reminder must release names before erasing."
+
+            match section code wiring.CommandArm wiring.NextCommandArm with
+            | Error problem -> problem
+            | Ok (_, command) ->
+                if countCode command "do! this.ReleaseNamesThenErase metadata.CorrelationId"
+                   <> 1 then
+                    "The DeletePhysical command must release names before erasing."
+
+            match section code "member private this.ReleaseNamesThenErase correlationId =" "override this.OnActivateAsync" with
+            | Error problem -> problem
+            | Ok (memberStart, releaseMember) ->
+                for expected in wiring.ReleaseMember do
+                    if countCode releaseMember expected <> 1 then
+                        $"ReleaseNamesThenErase must contain, once: {expected}"
+
+                for binding in wiring.Bindings do
+                    if countCode releaseMember $"let {binding}" <> 1 then
+                        $"ReleaseNamesThenErase must bind {binding} once."
+
+                let erases =
+                    (codePattern "state.ClearStateAsync()")
+                        .Matches(code)
+                    |> Seq.toList
+
+                match erases with
+                | [ erase ] when
+                    erase.Index >= memberStart
+                    && erase.Index < memberStart + releaseMember.Length
+                    ->
+                    ()
+                | _ -> "Only ReleaseNamesThenErase may erase the record, after its names are released."
+        ]
+
+    /// What one resolver's by-name lookup must look like.
+    type ResolverWiring =
+        {
+            /// Starts the lookup function.
+            LookupStart: string
+            /// Starts the resolver.
+            ResolverStart: string
+            /// Starts the code after the resolver.
+            ResolverEnd: string
+            /// The lookup function's name.
+            LookupName: string
+            /// The gated call, through the opening of its callback.
+            GatedCall: string
+            /// The call the callback must make.
+            CallbackCall: string
+            /// Code the lookup must contain, with the number of times.
+            LookupCode: (string * int) list
+            /// Each way to publish a name, with the number of times the whole file uses it, all in the lookup.
+            Publishers: (string * int) list
+        }
+
+    /// Lists what's wrong with a resolver's wiring.
+    let resolverProblems (wiring: ResolverWiring) (source: string) =
+        let code = stripComments source
+
+        [
+            match section code wiring.ResolverStart wiring.ResolverEnd with
+            | Error problem -> problem
+            | Ok (_, resolver) ->
+                match findCode resolver wiring.GatedCall 0 with
+                | None -> $"A miss must be looked up under: {wiring.GatedCall}"
+                | Some gated ->
+                    let openIndex =
+                        gated.Index
+                        + Regex.Match(gated.Value, @"\(\s*fun\b").Index
+
+                    let callback = parenthesized resolver openIndex
+
+                    if countCode callback wiring.CallbackCall <> 1 then
+                        $"The gated callback must call: {wiring.CallbackCall}"
+
+                    if countCode resolver wiring.LookupName <> 1 then
+                        $"The resolver may call {wiring.LookupName} only from the gated callback."
+
+            if countCode code wiring.LookupName <> 2 then
+                $"{wiring.LookupName} must be defined once and called once."
+
+            match section code wiring.LookupStart wiring.ResolverStart with
+            | Error problem -> problem
+            | Ok (_, lookup) ->
+                for expected, times in wiring.LookupCode do
+                    if countCode lookup expected <> times then
+                        $"{wiring.LookupName} must contain {times} time(s): {expected}"
+
+                for publisher, times in wiring.Publishers do
+                    if countCode lookup publisher <> times
+                       || countCode code publisher <> times then
+                        $"Only {wiring.LookupName} may publish through {publisher}, {times} time(s)."
+        ]
+
+/// Runs the name-lifecycle wiring checks on the production source, and on altered copies of it built here that each check
+/// must catch (or, for a change of layout alone, must accept). Nothing here changes or builds production code.
 [<Parallelizable(ParallelScope.All)>]
 type NameLifecycleWiringTests() =
 
@@ -524,127 +795,304 @@ type NameLifecycleWiringTests() =
             .ReadAllText(Path.Combine(actorsDirectory, fileName))
             .Replace("\r\n", "\n")
 
-    /// Returns the source from `startMarker` up to the next `endMarker`.
-    let section (source: string) (startMarker: string) (endMarker: string) =
-        let start = source.IndexOf(startMarker, StringComparison.Ordinal)
-        Assert.That(start, Is.GreaterThanOrEqualTo 0, $"Missing: {startMarker}")
-        let finish = source.IndexOf(endMarker, start + startMarker.Length, StringComparison.Ordinal)
-        Assert.That(finish, Is.GreaterThan start, $"Missing after {startMarker}: {endMarker}")
-        source.Substring(start, finish - start)
+    /// Replaces the only occurrence of `oldText`; fails if the source no longer has exactly one.
+    let replaceOnce (oldText: string) (newText: string) (source: string) =
+        let occurrences =
+            (source.Length - source.Replace(oldText, "").Length)
+            / oldText.Length
 
-    /// Counts the occurrences of `value` in `text`.
-    let count (text: string) (value: string) = Regex.Matches(text, Regex.Escape value).Count
+        Assert.That(occurrences, Is.EqualTo 1, $"The altered copy expects one occurrence of: {oldText}")
+        source.Replace(oldText, newText)
 
-    /// Checks one actor's physical-deletion wiring.
-    let assertPhysicalDeletionWiring
-        (fileName: string)
-        (reminderArm: string)
-        (commandArm: string)
-        (nextCommandArm: string)
-        (createdName: string)
-        (keyOf: string)
-        (clearCall: string)
-        (removeCall: string)
+    /// Replaces the first occurrence of `oldText`.
+    let replaceFirst (oldText: string) (newText: string) (source: string) =
+        let index = source.IndexOf(oldText, StringComparison.Ordinal)
+        Assert.That(index, Is.GreaterThanOrEqualTo 0, $"The altered copy expects: {oldText}")
+
+        source.Substring(0, index)
+        + newText
+        + source.Substring(index + oldText.Length)
+
+    /// Checks that the production source passes, every altered copy fails with the problem named, and every copy that
+    /// changes layout alone passes.
+    let assertCatches
+        (problems: string -> string list)
+        (source: string)
+        (alterations: (string * (string -> string) * string) list)
+        (layoutOnly: (string * (string -> string)) list)
         =
-        let source = readActorSource fileName
-        let release = "do! this.ReleaseNamesThenErase"
+        Assert.That(problems source, Is.Empty, "The production source must pass.")
 
-        let reminder = section source reminderArm "| reminderType, state ->"
-        Assert.That(reminder, Does.Contain(release), $"{fileName}: the physical-deletion reminder must release names before erasing.")
+        for name, alter, expectedProblem in alterations do
+            let found = problems (alter source)
 
-        let command = section source commandArm nextCommandArm
-        Assert.That(command, Does.Contain(release), $"{fileName}: the DeletePhysical command must release names before erasing.")
+            Assert.That(
+                found
+                |> List.exists (fun problem -> problem.Contains(expectedProblem)),
+                Is.True,
+                $"{name}: expected '{expectedProblem}', found {found}"
+            )
 
-        let helper = section source "member private this.ReleaseNamesThenErase" "override this.OnActivateAsync"
+        for name, alter in layoutOnly do
+            Assert.That(problems (alter source), Is.Empty, $"{name}: a change of layout alone must pass.")
 
-        for expected in
-            [
-                "releaseNamesThenErase"
-                "nameLookupGate"
-                $"namesReleasedByPhysicalDeletion ({createdName} state.State)"
-                $"({keyOf})"
-                removeCall
-                clearCall
-                "(fun () -> state.ClearStateAsync())"
-            ] do
-            Assert.That(helper, Does.Contain(expected), $"{fileName}: ReleaseNamesThenErase must use {expected}.")
+    let organizationDeletion: NameLifecycleWiring.PhysicalDeletionWiring =
+        {
+            ReminderArm = "ReminderState.OrganizationPhysicalDeletion physicalDeletionReminderState ->"
+            CommandArm = "| OrganizationCommand.DeletePhysical ->"
+            NextCommandArm = "| OrganizationCommand.Undelete ->"
+            ReleaseMember =
+                [
+                    "let ownerId = organizationDto.OwnerId"
+                    "let names = namesReleasedByPhysicalDeletion (createdOrganizationName state.State) organizationDto.OrganizationName"
+                    "releaseNamesThenErase nameLookupGate names (organizationNameKey ownerId) (fun organizationName ->"
+                    "memoryCache.RemoveOrganizationNameEntry ownerId organizationName"
+                    "let organizationNameActor = OrganizationName.CreateActorProxy ownerId organizationName correlationId"
+                    "do! organizationNameActor.ClearOrganizationId correlationId"
+                    "(fun () -> state.ClearStateAsync())"
+                ]
+            Bindings =
+                [
+                    "ownerId"
+                    "names"
+                    "organizationNameActor"
+                ]
+        }
 
-        Assert.That(
-            count source "state.ClearStateAsync()",
-            Is.EqualTo 1,
-            $"{fileName}: only ReleaseNamesThenErase may erase the record, after its names are released."
-        )
+    let repositoryDeletion: NameLifecycleWiring.PhysicalDeletionWiring =
+        {
+            ReminderArm = "ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState ->"
+            CommandArm = "| DeletePhysical ->"
+            NextCommandArm = "| RepositoryCommand.Undelete ->"
+            ReleaseMember =
+                [
+                    "let ownerId = repositoryDto.OwnerId"
+                    "let organizationId = repositoryDto.OrganizationId"
+                    "let names = namesReleasedByPhysicalDeletion (createdRepositoryName state.State) repositoryDto.RepositoryName"
+                    "releaseNamesThenErase nameLookupGate names (repositoryNameKey ownerId organizationId) (fun repositoryName ->"
+                    "memoryCache.RemoveRepositoryNameEntry ownerId organizationId repositoryName"
+                    "let repositoryNameActor = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId"
+                    "do! repositoryNameActor.ClearRepositoryId correlationId"
+                    "(fun () -> state.ClearStateAsync())"
+                ]
+            Bindings =
+                [
+                    "ownerId"
+                    "organizationId"
+                    "names"
+                    "repositoryNameActor"
+                ]
+        }
 
-    /// Checks that one resolver publishes a name only from its gated lookup.
-    let assertResolverWiring
-        (lookupStart: string)
-        (resolverStart: string)
-        (resolverEnd: string)
-        (lookupName: string)
-        (keyCall: string)
-        (cacheWrite: string)
-        (actorWrite: string)
-        =
-        let source = readActorSource "Services.Actor.fs"
-        let lookup = section source lookupStart resolverStart
-        let resolver = section source resolverStart resolverEnd
+    let organizationResolver: NameLifecycleWiring.ResolverWiring =
+        {
+            LookupStart = "let private lookupOrganizationIdByName"
+            ResolverStart = "let resolveOrganizationId"
+            ResolverEnd = "let getRecordedRepositoryScope"
+            LookupName = "lookupOrganizationIdByName"
+            GatedCall = "lookupUnderNameGate nameLookupGate [ organizationNameKey ownerId organizationName ] (fun () ->"
+            CallbackCall = "return! lookupOrganizationIdByName ownerId organizationName correlationId"
+            LookupCode =
+                [
+                    "let organizationNameActorProxy = OrganizationName.CreateActorProxy ownerId organizationName correlationId", 1
+                    "memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationId", 1
+                    "memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid", 1
+                    "do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId", 1
+                ]
+            Publishers =
+                [
+                    "memoryCache.CreateOrganizationNameEntry", 2
+                    ".SetOrganizationId", 1
+                ]
+        }
 
-        let gateIndex = resolver.IndexOf("lookupUnderNameGate", StringComparison.Ordinal)
-        Assert.That(gateIndex, Is.GreaterThanOrEqualTo 0, $"{resolverStart}: a miss must be looked up under lookupUnderNameGate.")
+    let repositoryResolver: NameLifecycleWiring.ResolverWiring =
+        {
+            LookupStart = "let private lookupRepositoryIdByName"
+            ResolverStart = "let resolveRepositoryId"
+            ResolverEnd = "let branchIsDeleted"
+            LookupName = "lookupRepositoryIdByName"
+            GatedCall = "lookupUnderNameGate nameLookupGate [ repositoryNameKey ownerId organizationId repositoryName ] (fun () ->"
+            CallbackCall = "return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId"
+            LookupCode =
+                [
+                    "let repositoryNameActorProxy = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId", 1
+                    "memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId", 2
+                    "do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId", 1
+                ]
+            Publishers =
+                [
+                    "memoryCache.CreateRepositoryNameEntry", 2
+                    ".SetRepositoryId", 1
+                ]
+        }
 
-        let gated = resolver.Substring(gateIndex)
-        Assert.That(gated, Does.Contain("nameLookupGate"), $"{resolverStart}: the lookup must use the process-wide name gate.")
-        Assert.That(gated, Does.Contain(keyCall), $"{resolverStart}: the gate must be keyed by {keyCall}.")
-        Assert.That(gated, Does.Contain($"return! {lookupName}"), $"{resolverStart}: the gated lookup must call {lookupName}.")
+    [<Test>]
+    member _.``comments are removed, but strings and character literals are kept``() =
+        let source = "let a = \"x // y\" // gone\nlet b = '\"' (* gone *) let c = (*)\nlet d = \"\"\"// kept\"\"\""
 
-        Assert.That(count source lookupName, Is.EqualTo 2, $"{lookupName} must be defined once and called only from its resolver's gated lookup.")
+        let code = NameLifecycleWiring.stripComments source
 
-        for write in [ cacheWrite; actorWrite ] do
-            Assert.That(count lookup write, Is.GreaterThan 0, $"{lookupName} publishes through {write}.")
-            Assert.That(count source write, Is.EqualTo(count lookup write), $"Only {lookupName} may publish through {write}.")
+        Assert.That(code, Does.Contain("\"x // y\""))
+        Assert.That(code, Does.Not.Contain("gone"))
+        Assert.That(code, Does.Contain("'\"'"))
+        Assert.That(code, Does.Contain("(*)"))
+        Assert.That(code, Does.Contain("\"\"\"// kept\"\"\""))
 
     [<Test>]
     member _.``every organization physical deletion releases its names before erasing the record``() =
-        assertPhysicalDeletionWiring
-            "Organization.Actor.fs"
-            "ReminderState.OrganizationPhysicalDeletion physicalDeletionReminderState ->"
-            "| OrganizationCommand.DeletePhysical ->"
-            "| OrganizationCommand.Undelete ->"
-            "createdOrganizationName"
-            "organizationNameKey ownerId"
-            "ClearOrganizationId"
-            "RemoveOrganizationNameEntry"
+        let release = "do! this.ReleaseNamesThenErase metadata.CorrelationId"
+        let indent = "\n                                        "
+
+        assertCatches
+            (NameLifecycleWiring.physicalDeletionProblems organizationDeletion)
+            (readActorSource "Organization.Actor.fs")
+            [
+                "command call commented out, record erased directly",
+                replaceOnce release $"// {release}{indent}do! state.ClearStateAsync()",
+                "The DeletePhysical command must release names"
+
+                "reminder calls a longer identifier",
+                replaceOnce
+                    "do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId"
+                    "do! this.ReleaseNamesThenEraseLater physicalDeletionReminderState.CorrelationId",
+                "The physical-deletion reminder must release names"
+
+                "a second erase, spaced oddly",
+                replaceOnce release $"{release}{indent}do! state .ClearStateAsync( )",
+                "Only ReleaseNamesThenErase may erase the record"
+
+                "the name actor is cleared for the current name only",
+                replaceOnce
+                    "OrganizationName.CreateActorProxy ownerId organizationName correlationId"
+                    "OrganizationName.CreateActorProxy ownerId organizationDto.OrganizationName correlationId",
+                "OrganizationName.CreateActorProxy ownerId organizationName correlationId"
+
+                "the clear gets another argument",
+                replaceOnce "ClearOrganizationId correlationId" "ClearOrganizationId String.Empty",
+                "ClearOrganizationId correlationId"
+
+                "the key's owner is not the organization's",
+                replaceOnce "let ownerId = organizationDto.OwnerId" "let ownerId = OwnerId.Empty",
+                "let ownerId = organizationDto.OwnerId"
+
+                "the owner is rebound after it is set",
+                replaceOnce "let names = namesReleasedByPhysicalDeletion" "let ownerId = OwnerId.Empty\n            let names = namesReleasedByPhysicalDeletion",
+                "must bind ownerId once"
+
+                "the created name is not released", replaceOnce "(createdOrganizationName state.State)" "None", "createdOrganizationName state.State"
+            ]
+            [
+                "the call split across lines",
+                replaceOnce
+                    release
+                    "do!\n                                            this.ReleaseNamesThenErase\n                                                metadata.CorrelationId"
+            ]
 
     [<Test>]
     member _.``every repository physical deletion releases its names before erasing the record``() =
-        assertPhysicalDeletionWiring
-            "Repository.Actor.fs"
-            "ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState ->"
-            "| DeletePhysical ->"
-            "| RepositoryCommand.Undelete ->"
-            "createdRepositoryName"
-            "repositoryNameKey ownerId organizationId"
-            "ClearRepositoryId"
-            "RemoveRepositoryNameEntry"
+        let release = "do! this.ReleaseNamesThenErase metadata.CorrelationId"
+        let indent = "\n                                        "
+
+        assertCatches
+            (NameLifecycleWiring.physicalDeletionProblems repositoryDeletion)
+            (readActorSource "Repository.Actor.fs")
+            [
+                "command call commented out, record erased directly",
+                replaceOnce release $"// {release}{indent}do! state.ClearStateAsync()",
+                "The DeletePhysical command must release names"
+
+                "reminder call in a block comment",
+                replaceOnce
+                    "do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId"
+                    "(* do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId *) ()",
+                "The physical-deletion reminder must release names"
+
+                "the name actor's organization is not the repository's",
+                replaceOnce
+                    "RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId"
+                    "RepositoryName.CreateActorProxy ownerId OrganizationId.Empty repositoryName correlationId",
+                "RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId"
+
+                "the key's organization is not the repository's",
+                replaceOnce "let organizationId = repositoryDto.OrganizationId" "let organizationId = OrganizationId.Empty",
+                "let organizationId = repositoryDto.OrganizationId"
+
+                "the key leaves out the organization",
+                replaceOnce "(repositoryNameKey ownerId organizationId)" "(repositoryNameKey ownerId OrganizationId.Empty)",
+                "repositoryNameKey ownerId organizationId"
+            ]
+            [
+                "the erase lambda spaced differently",
+                replaceOnce "(fun () -> state.ClearStateAsync())" "(fun () ->\n                    state.ClearStateAsync ())"
+            ]
 
     [<Test>]
     member _.``the organization resolver publishes a name only from a lookup under its scoped name gate``() =
-        assertResolverWiring
-            "let private lookupOrganizationIdByName"
-            "let resolveOrganizationId"
-            "let getRecordedRepositoryScope"
-            "lookupOrganizationIdByName"
-            "organizationNameKey ownerId organizationName"
-            "memoryCache.CreateOrganizationNameEntry"
-            ".SetOrganizationId"
+        let callbackCall = "| None -> return! lookupOrganizationIdByName ownerId organizationName correlationId"
+        let gateStart = "                    return!\n                        lookupUnderNameGate"
+
+        assertCatches
+            (NameLifecycleWiring.resolverProblems organizationResolver)
+            (readActorSource "Services.Actor.fs")
+            [
+                "the lookup runs before the gate, outside its callback",
+                (replaceOnce callbackCall "| None -> return None"
+                 >> replaceFirst gateStart $"                    let! _ = lookupOrganizationIdByName ownerId organizationName correlationId\n{gateStart}"),
+                "The gated callback must call"
+
+                "the callback's call is commented out", replaceOnce callbackCall $"| None -> return None // {callbackCall}", "The gated callback must call"
+
+                "the gate uses a key whose name only starts the same",
+                replaceOnce "organizationNameKey ownerId organizationName" "organizationNameKeyGlobal ownerId organizationName",
+                "A miss must be looked up under"
+
+                "the storage path stops publishing to the MemoryCache",
+                replaceOnce "memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid\n" "",
+                "memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid"
+
+                "the resolver publishes outside its lookup",
+                replaceOnce
+                    "                    memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists\n                    return Some $\"{organizationGuid}\""
+                    "                    memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists\n                    memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid\n                    return Some $\"{organizationGuid}\"",
+                "Only lookupOrganizationIdByName may publish through memoryCache.CreateOrganizationNameEntry"
+            ]
+            [
+                "return! split from the call",
+                replaceOnce
+                    callbackCall
+                    "| None ->\n                                        return!\n                                            lookupOrganizationIdByName ownerId organizationName correlationId"
+            ]
 
     [<Test>]
     member _.``the repository resolver publishes a name only from a lookup under its scoped name gate``() =
-        assertResolverWiring
-            "let private lookupRepositoryIdByName"
-            "let resolveRepositoryId"
-            "let branchIsDeleted"
-            "lookupRepositoryIdByName"
-            "repositoryNameKey ownerId organizationId repositoryName"
-            "memoryCache.CreateRepositoryNameEntry"
-            ".SetRepositoryId"
+        let write = "memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId\n"
+
+        assertCatches
+            (NameLifecycleWiring.resolverProblems repositoryResolver)
+            (readActorSource "Services.Actor.fs")
+            [
+                "the gate is keyed without the organization",
+                replaceOnce "repositoryNameKey ownerId organizationId repositoryName\n" "repositoryNameKey ownerId OrganizationId.Empty repositoryName\n",
+                "A miss must be looked up under"
+
+                "the name-actor path stops publishing to the MemoryCache",
+                replaceFirst write "",
+                "memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId"
+
+                "the storage path stops setting the name actor",
+                replaceOnce "do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId" "()",
+                "do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId"
+
+                "the resolver publishes outside its lookup",
+                replaceOnce
+                    "                    // We have already checked and the repository exists.\n"
+                    "                    // We have already checked and the repository exists.\n                    memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryGuid\n",
+                "Only lookupRepositoryIdByName may publish through memoryCache.CreateRepositoryNameEntry"
+            ]
+            [
+                "the gate's key list on one line",
+                replaceOnce
+                    "[\n                                repositoryNameKey ownerId organizationId repositoryName\n                            ]"
+                    "[ repositoryNameKey ownerId organizationId repositoryName ]"
+            ]
