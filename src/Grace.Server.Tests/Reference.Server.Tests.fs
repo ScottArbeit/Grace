@@ -341,7 +341,8 @@ type ReferenceServer() =
                                     branch.BasedOn.Blake3Hash,
                                     referenceType,
                                     "Issue 1237 seeded boundary Reference",
-                                    Seq.empty
+                                    Seq.empty,
+                                    System.Text.Json.Serialization.Skippable.Skip
                                 )
                             Metadata =
                                 {

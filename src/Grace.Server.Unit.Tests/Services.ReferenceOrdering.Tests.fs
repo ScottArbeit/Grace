@@ -59,7 +59,8 @@ type ServicesReferenceOrderingTests() =
                 ReferenceText "stored shape",
                 [
                     ReferenceLinkType.BasedOn(Guid.Parse("77777777-1237-4444-8888-777777777777"))
-                ]
+                ],
+                System.Text.Json.Serialization.Skippable.Skip
             )
 
         let linkAdded = ReferenceEventType.LinkAdded(ReferenceLinkType.BasedOn(Guid.Parse("88888888-1237-4444-8888-888888888888")))
