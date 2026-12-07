@@ -1469,7 +1469,8 @@ type RepositoryContentCounterActorTests() =
         }
 
     /// #1159: a retried Library tracked add replays and is not counted again, whether it is retried while it is still
-    /// pending or after its caller confirmed it.
+    /// pending or after its caller confirmed it. The snapshot writes across add, retry, confirmation, and a direct retry
+    /// after confirmation are exactly main's: 1, 0, 1, and 1.
     [<Test>]
     member this.RetriedLibraryTrackedAddIsNotCountedTwice() =
         task {
@@ -1483,17 +1484,28 @@ type RepositoryContentCounterActorTests() =
 
             let! _ = this.TrackedAdd persist stored "op-library-a"
             let afterAdd = stored
+            Assert.That(writes, Is.EqualTo(1), "The add writes once.")
 
             let! pendingRetry = this.TrackedAdd persist stored "op-library-a"
             Assert.That(pendingRetry.WasIdempotentReplay, Is.True)
             Assert.That(stored, Is.EqualTo(afterAdd), "A retry while the add is pending changes nothing.")
-            Assert.That(writes, Is.EqualTo(1))
+            Assert.That(writes, Is.EqualTo(1), "A retry while the add is pending writes nothing.")
 
             do! this.CompleteTracked persist stored "op-library-a"
+            Assert.That(writes, Is.EqualTo(2), "The confirmation writes once.")
+            let afterConfirmation = stored
+
             let! confirmedRetry = this.TrackedAdd persist stored "op-library-a"
             Assert.That(confirmedRetry.WasIdempotentReplay, Is.True)
+            // Predates #1159 and is out of its scope: a direct retry after confirmation reinstates `PendingTrackedAdd` and
+            // writes it. Production never does this; the Library writes its receipt first and skips the add on retry.
+            Assert.That(writes, Is.EqualTo(3), "A direct retry after confirmation writes once, as on main.")
+            Assert.That(stored.Count, Is.EqualTo(afterConfirmation.Count), "The retry adds nothing to the count.")
             Assert.That(stored.Count, Is.EqualTo(2L))
-            Assert.That(stored.LibraryHolderCount, Is.EqualTo(Some 1L), "A replay after confirmation counts no second holder.")
+
+            Assert.That(stored.LibraryHolderCount, Is.EqualTo(afterConfirmation.LibraryHolderCount), "The retry adds nothing to the Library holders.")
+
+            Assert.That(stored.LibraryHolderCount, Is.EqualTo(Some 1L))
         }
 
     /// #1159: Save adds, Library tracked adds, their replays, and a removal interleaved on one counter keep the count and
@@ -1821,6 +1833,99 @@ type RepositoryContentCounterActorTests() =
                         let! final = (activate ()).Get "corr-final"
                         Assert.That(final.Count, Is.EqualTo(countBefore + 2L))
                         Assert.That(final.LibraryHolderCount, Is.EqualTo(expectedHolders 2L))
+                    }
+                    :> Task)
+        }
+
+    /// #1159: pins the counter grain's own I/O for each step of a Library add, through the real grain on one activation:
+    /// storage writes, storage reloads, storage meter calls, and Redis calls. It names no #1159 field, so the same test
+    /// runs unchanged on main. The direct retry after confirmation writes once; that predates #1159 and is out of scope.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LibraryAddStepsKeepTheCounterGrainIO() =
+        task {
+            let storedDocument = ActorTestHarness.counterDocument ()
+            let mutable reloads = 0
+            storedDocument.BeforeRead <- fun () -> reloads <- reloads + 1
+            let mutable meterCalls = 0
+            let mutable redisCalls = 0
+
+            let meter =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> (fun methodInfo _ ->
+                    meterCalls <- meterCalls + 1
+
+                    match methodInfo.Name with
+                    | "NotifyPendingChange" -> box Task.CompletedTask
+                    | name -> failwith $"Unexpected storage meter call {name}.")
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> then
+                        box meter
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let countingRedis =
+                { new Grace.Actors.IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) =
+                        redisCalls <- redisCalls + 1
+                        Task.FromResult(None)
+
+                    member _.TrySetAsync(_, _, _, _, _) =
+                        redisCalls <- redisCalls + 1
+                        Task.FromResult false
+                }
+
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let counter = ActorTestHarness.activateCounter storedDocument countingRedis key factory
+                        let measured = ResizeArray<string * int * int * int * int>()
+
+                        let step name (call: unit -> Task<bool>) =
+                            task {
+                                let writes, reads, meter, redis = storedDocument.Writes, reloads, meterCalls, redisCalls
+                                let! succeeded = call ()
+                                Assert.That(succeeded, Is.True, $"{name} failed.")
+
+                                measured.Add(name, storedDocument.Writes - writes, reloads - reads, meterCalls - meter, redisCalls - redis)
+                            }
+
+                        let libraryAdd () =
+                            task {
+                                let! result =
+                                    counter.AddTrackedReference "op-library-a" repositoryId storagePoolId manifestAddress 2765L (metadata "corr-library-add")
+
+                                return Result.isOk result
+                            }
+
+                        let confirm () =
+                            task {
+                                let! result = counter.CompleteTrackedReference "op-library-a" (metadata "corr-library-confirm")
+                                return Result.isOk result
+                            }
+
+                        do! step "new Library add" libraryAdd
+                        do! step "retry while pending" libraryAdd
+                        do! step "confirmation" confirm
+                        do! step "receipt path acknowledgement" confirm
+                        do! step "direct retry after confirmation" libraryAdd
+
+                        // (step, writes, reloads, meter calls, Redis calls). The new add crosses 0 to 1, so it hints the meter.
+                        Assert.That(
+                            measured |> Seq.toList,
+                            Is.EqualTo(
+                                [
+                                    "new Library add", 1, 0, 1, 0
+                                    "retry while pending", 0, 0, 0, 0
+                                    "confirmation", 1, 0, 0, 0
+                                    "receipt path acknowledgement", 0, 0, 0, 0
+                                    "direct retry after confirmation", 1, 0, 0, 0
+                                ]
+                            )
+                        )
                     }
                     :> Task)
         }
