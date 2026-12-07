@@ -1460,12 +1460,15 @@ module Watch =
     /// Names the branch and generation that an in-flight SignalR parent refresh is allowed to update.
     type internal SignalRBranchSubscriptionRefreshAuthority = { BranchId: BranchId; Generation: int64 }
 
-    /// What one SignalR branch registration did. `Registered` ran the registration on the active connection and carries
-    /// the parent branch when there is one; `DeferredUntilReconnect` registered nothing because the connection was not
-    /// active, and the Reconnected handler registers again.
+    /// What one SignalR branch registration did. Only `Registered` means the current branch was registered on the active
+    /// connection, so only it may wake current-branch cursor replay.
     type internal SignalRBranchRegistration =
+        /// Registered the current branch, and the parent branch when there is one; `None` means the branch has no parent.
         | Registered of parentBranch: Grace.Types.Branch.BranchDto option
+        /// Registered nothing because the connection was not active; the Reconnected handler registers again.
         | DeferredUntilReconnect
+        /// Stopped because a branch transition replaced the branch it was registering; the transition registers again.
+        | InvalidatedByBranchChange
 
     let private emptySignalRBranchSubscription generation = { BranchId = BranchId.Empty; ParentBranchId = BranchId.Empty; Generation = generation }
 
@@ -1474,7 +1477,13 @@ module Watch =
     let mutable private signalRBranchSubscriptionRefreshNeededAfterTransition = false
     let private signalRSubscriptionRefreshLock = obj ()
     let private signalRBranchSubscriptionRefreshSemaphore = new SemaphoreSlim(1, 1)
-    let mutable private refreshSignalRBranchSubscriptionsForTransitionCompletion = ignore
+    let mutable private refreshSignalRBranchSubscriptionsForTransitionCompletion: unit -> bool = fun () -> false
+    /// The parent registration Watch is waiting for the hub to grant, with the generation it belongs to.
+    let mutable private pendingParentGrant: (SignalRBranchSubscriptionRefreshAuthority * BranchId) option = None
+    /// The latest promotion of the pending parent that arrived before the grant, ready to process once trust is set.
+    let mutable private heldParentPromotion: (unit -> Task) option = None
+    /// Whether the latest SignalR branch registration registered the current branch; startup cursor replay waits for it.
+    let mutable private latestBranchRegistrationCompleted = false
     let private transitionReplayRequestLock = obj ()
     let mutable private requestCurrentBranchReferenceReplayAfterTransitionCompletion = ignore
 
@@ -1489,6 +1498,8 @@ module Watch =
             let generation = signalRBranchSubscription.Generation + 1L
             signalRBranchSubscription <- emptySignalRBranchSubscription generation
             signalRBranchSubscriptionRefreshNeededAfterTransition <- refreshNeededAfterTransition
+            pendingParentGrant <- None
+            heldParentPromotion <- None
             generation)
 
     /// Captures the exact branch and generation that may commit an in-flight parent refresh.
@@ -1497,6 +1508,8 @@ module Watch =
             let generation = signalRBranchSubscription.Generation + 1L
             let currentBranchId = Current().BranchId
             signalRBranchSubscription <- emptySignalRBranchSubscription generation
+            pendingParentGrant <- None
+            heldParentPromotion <- None
 
             { BranchId = currentBranchId; Generation = generation })
 
@@ -1513,6 +1526,55 @@ module Watch =
                 true
             else
                 false)
+
+    /// Notes that Watch is about to ask the hub for the parent registration, so a promotion of that parent that arrives
+    /// before the hub answers is held instead of acted on or lost.
+    let private beginParentGrant refreshAuthority parentBranchId =
+        lock signalRBranchSubscriptionLock (fun () ->
+            pendingParentGrant <- Some(refreshAuthority, parentBranchId)
+            heldParentPromotion <- None)
+
+    /// Discards the pending parent grant and any promotion held for it, because the hub did not grant it.
+    let private abandonParentGrant () =
+        lock signalRBranchSubscriptionLock (fun () ->
+            pendingParentGrant <- None
+            heldParentPromotion <- None)
+
+    /// Records parent trust after the hub granted the parent registration and, in the same step, takes the promotion held
+    /// while the grant was pending. Returns whether trust was recorded and the held promotion to process once.
+    let private trustGrantedParent refreshAuthority parentBranchId =
+        lock signalRBranchSubscriptionLock (fun () ->
+            let held =
+                match pendingParentGrant with
+                | Some (authority, pendingParentBranchId) when
+                    authority = refreshAuthority
+                    && pendingParentBranchId = parentBranchId
+                    ->
+                    heldParentPromotion
+                | _ -> None
+
+            pendingParentGrant <- None
+            heldParentPromotion <- None
+
+            if trySetSignalRBranchSubscription refreshAuthority parentBranchId then
+                true, held
+            else
+                false, None)
+
+    /// Holds a promotion of the parent whose grant is pending, replacing any promotion held before it. Returns false when
+    /// no grant for that parent is pending in the current generation.
+    let private holdPromotionForPendingParentGrant targetBranchId processPromotion =
+        lock signalRBranchSubscriptionLock (fun () ->
+            match pendingParentGrant with
+            | Some (authority, parentBranchId) when
+                parentBranchId = targetBranchId
+                && parentBranchId <> BranchId.Empty
+                && authority.Generation = signalRBranchSubscription.Generation
+                && authority.BranchId = Current().BranchId
+                ->
+                heldParentPromotion <- Some processPromotion
+                true
+            | _ -> false)
 
     /// Reports whether a SignalR refresh still owns the current branch before it joins the same-branch delivery group.
     let private signalRBranchSubscriptionRefreshStillCurrent refreshAuthority =
@@ -1548,7 +1610,9 @@ module Watch =
 
             signalRBranchSubscription <- { BranchId = branchId; ParentBranchId = parentBranchId; Generation = generation }
 
-            signalRBranchSubscriptionRefreshNeededAfterTransition <- false)
+            signalRBranchSubscriptionRefreshNeededAfterTransition <- false
+            pendingParentGrant <- None
+            heldParentPromotion <- None)
 
     /// Begins a test-controlled SignalR parent refresh for the current branch.
     let internal beginSignalRBranchSubscriptionRefreshForWatchTests () = beginSignalRBranchSubscriptionRefresh ()
@@ -1590,22 +1654,26 @@ module Watch =
         lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion <- refresh)
 
         { new IDisposable with
-            member _.Dispose() = lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion <- ignore)
+            member _.Dispose() = lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion <- fun () -> false)
         }
 
-    /// Runs the current SignalR subscription refresh after transition identity reloads.
-    let private refreshSignalRSubscriptionsAfterTransitionCompletion () =
+    /// Runs the current SignalR subscription refresh after transition identity reloads, and wakes current-branch cursor
+    /// replay only when the refresh registered the current branch.
+    let private refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion () =
         let refresh = lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion)
-        refresh ()
+
+        if refresh () then
+            requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
 
     /// Refreshes SignalR branch groups after reconnect or branch transition recovery.
-    /// Only a registration that ran on the active connection counts as recovered, so cursor replay never starts after
-    /// a deferred one.
+    /// Only a registration that registered the current branch counts as recovered, so cursor replay never starts after a
+    /// deferred or invalidated one.
     let private refreshSignalRSubscriptionsForActiveConnection (refresh: unit -> Task<Result<SignalRBranchRegistration, GraceError>>) =
         try
             match refresh().GetAwaiter().GetResult() with
             | Ok (Registered _) -> true
-            | Ok DeferredUntilReconnect -> false
+            | Ok DeferredUntilReconnect
+            | Ok InvalidatedByBranchChange -> false
             | Error error ->
                 completeSignalRBranchSubscriptionRefreshWithoutTrust ()
                 logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
@@ -1637,14 +1705,37 @@ module Watch =
     let internal completeSignalRReconnectWithReplayForWatchTests refreshSignalRSubscriptions replayCurrentBranchReferences =
         completeSignalRReconnectWithReplay refreshSignalRSubscriptions replayCurrentBranchReferences
 
+    /// Records whether a SignalR branch registration registered the current branch.
+    let private recordBranchRegistrationOutcome (registration: Result<SignalRBranchRegistration, GraceError>) =
+        let completed =
+            match registration with
+            | Ok (Registered _) -> true
+            | _ -> false
+
+        lock signalRBranchSubscriptionLock (fun () -> latestBranchRegistrationCompleted <- completed)
+
+    /// Wakes startup cursor replay only when the latest SignalR branch registration registered the current branch; after a
+    /// deferred, invalidated, or failed one, the registration that later succeeds wakes replay itself.
+    let private replayAfterCompletedBranchRegistration (replayCurrentBranchReferences: unit -> Task<unit>) =
+        if lock signalRBranchSubscriptionLock (fun () -> latestBranchRegistrationCompleted) then
+            replayCurrentBranchReferences ()
+        else
+            logToAnsiConsole Colors.Verbose "Grace Watch skipped startup cursor replay until SignalR branch registration completes."
+            Task.FromResult(())
+
+    /// Exposes the startup cursor-replay gate to Watch tests.
+    let internal replayAfterCompletedBranchRegistrationForWatchTests replayCurrentBranchReferences =
+        replayAfterCompletedBranchRegistration replayCurrentBranchReferences
+
     /// Installs the SignalR parent-branch refresh operation used by transition-completion tests.
     let internal setSignalRSubscriptionRefreshForWatchTests refresh =
         lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion <- refresh)
 
     /// Restores SignalR subscription refresh state after transition-completion tests.
     let internal resetSignalRSubscriptionRefreshForWatchTests () =
-        lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion <- ignore)
+        lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion <- fun () -> false)
         clearSignalRBranchSubscription ()
+        lock signalRBranchSubscriptionLock (fun () -> latestBranchRegistrationCompleted <- false)
 
     let private updateMarkerWatcherRebindLock = obj ()
     let mutable private rebindUpdateMarkerWatcherForTransitionCompletion = ignore
@@ -4968,8 +5059,7 @@ module Watch =
                                     && not (isGraceWatchResyncPending ())
                                 then
                                     try
-                                        refreshSignalRSubscriptionsAfterTransitionCompletion ()
-                                        requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
+                                        refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion ()
 
                                         let transitionPublicationVerified =
                                             tryPublishWatchIpcWithFreshPendingWorkProbe graceStatus graceStatusDirectoryIds (fun () ->
@@ -5504,22 +5594,25 @@ module Watch =
         with
         | _ -> Option.None
 
-    /// Returns a trusted SignalR branch snapshot only for promotion events targeting the watched parent.
-    let private trustedSignalRBranchSubscriptionForAutomationEvent (envelope: AutomationEventEnvelope) =
+    /// Returns the target branch of a promotion event, or `None` for other events.
+    let private promotionTargetBranchId (envelope: AutomationEventEnvelope) =
         if envelope.EventType = AutomationEventType.PromotionSetApplied then
-            let targetBranchId =
-                tryParseAutomationEventGuidProperty "targetBranchId" envelope.DataJson
-                |> Option.defaultValue BranchId.Empty
-
-            signalRBranchSubscriptionForWatchedParentBranch targetBranchId
+            tryParseAutomationEventGuidProperty "targetBranchId" envelope.DataJson
+            |> Option.defaultValue BranchId.Empty
+            |> Some
         else
             Option.None
 
-    /// Handles SignalR automation events that can drive Watch auto-rebase.
-    let private handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) =
+    /// Handles SignalR automation events that can drive Watch auto-rebase. A promotion of the parent whose registration
+    /// the hub has not granted yet is held, and processed once after the grant sets trust.
+    let rec private handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) : Task<unit> =
         task {
             try
-                match trustedSignalRBranchSubscriptionForAutomationEvent envelope with
+                let targetBranchId = promotionTargetBranchId envelope
+
+                match targetBranchId
+                      |> Option.bind signalRBranchSubscriptionForWatchedParentBranch
+                    with
                 | Some trustedSubscription ->
                     let terminalReferenceId =
                         tryParseAutomationEventGuidProperty "terminalPromotionReferenceId" envelope.DataJson
@@ -5544,7 +5637,14 @@ module Watch =
                         logToAnsiConsole
                             Colors.Important
                             $"Skipped auto-rebase for parent branch {trustedSubscription.ParentBranchId} because Watch branch identity changed before rebase."
-                | None -> ()
+                | None ->
+                    match targetBranchId with
+                    | Some parentBranchId when
+                        holdPromotionForPendingParentGrant parentBranchId (fun () ->
+                            handleSignalRAutomationEvent readStatus rebaseCurrentBranch envelope :> Task)
+                        ->
+                        logToAnsiConsole Colors.Important $"Held a promotion of parent branch {parentBranchId} until the hub grants its registration."
+                    | _ -> ()
             with
             | ex -> logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {Markup.Escape(ex.Message)}."
         }
@@ -7883,25 +7983,42 @@ module Watch =
                         | Ok returnValue ->
                             let parentBranchDto = returnValue.ReturnValue
 
-                            // Trust the parent only after the hub admitted this connection to its group: a promotion that
-                            // arrives while the registration is pending finds no trusted parent and starts no auto-rebase.
+                            // Trust the parent only after the hub admitted this connection to its group. The latest promotion
+                            // that arrives while the registration is pending is held, processed once after trust, and discarded
+                            // when the hub refuses or the branch changes.
                             if signalRBranchSubscriptionRefreshStillCurrent refreshAuthority then
-                                do! registerParentBranch refreshAuthority.BranchId parentBranchDto.BranchId cancellationToken
+                                beginParentGrant refreshAuthority parentBranchDto.BranchId
 
-                                if trySetSignalRBranchSubscription refreshAuthority parentBranchDto.BranchId then
+                                try
+                                    do! registerParentBranch refreshAuthority.BranchId parentBranchDto.BranchId cancellationToken
+                                with
+                                | ex ->
+                                    abandonParentGrant ()
+                                    raise ex
+
+                                match trustGrantedParent refreshAuthority parentBranchDto.BranchId with
+                                | true, heldPromotion ->
                                     logToAnsiConsole
                                         Colors.Highlighted
                                         $"SignalR Hub connection state: {connectionState ()}. Listening for changes in parent branch {parentBranchDto.BranchName} ({parentBranchDto.BranchId}); connectionId: {connectionId ()}."
-                                else
+
+                                    match heldPromotion with
+                                    | Some processPromotion -> do! processPromotion ()
+                                    | None -> ()
+
+                                    return Ok(Registered(Some parentBranchDto))
+                                | false, _ ->
                                     logToAnsiConsole
                                         Colors.Important
                                         $"Grace Watch ignored stale SignalR parent subscription refresh for branch {refreshAuthority.BranchId}; current branch identity changed before registration completed."
+
+                                    return Ok InvalidatedByBranchChange
                             else
                                 logToAnsiConsole
                                     Colors.Important
                                     $"Grace Watch ignored stale SignalR parent subscription refresh for branch {refreshAuthority.BranchId}; current branch identity changed before registration completed."
 
-                            return Ok(Registered(Some parentBranchDto))
+                                return Ok InvalidatedByBranchChange
                         | Error error when error.Error = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist ->
                             completeSignalRBranchSubscriptionRefreshWithoutTrust ()
                             return Ok(Registered None)
@@ -7915,7 +8032,7 @@ module Watch =
                             Colors.Important
                             $"Grace Watch skipped stale SignalR parent subscription lookup for branch {refreshAuthority.BranchId}; current branch identity changed after current-branch registration."
 
-                        return Ok(Registered None)
+                        return Ok InvalidatedByBranchChange
                 else
                     completeSignalRBranchSubscriptionRefreshWithoutTrust ()
 
@@ -7923,7 +8040,7 @@ module Watch =
                         Colors.Important
                         $"Grace Watch skipped stale SignalR current-branch subscription registration for branch {refreshAuthority.BranchId}; current branch identity changed before hub registration."
 
-                    return Ok(Registered None)
+                    return Ok InvalidatedByBranchChange
             }
 
         /// Whether the hub connection can carry a registration now: connected, with an ID.
@@ -7969,7 +8086,14 @@ module Watch =
             do! signalRBranchSubscriptionRefreshSemaphore.WaitAsync(cancellationToken)
 
             try
-                return! registerOnActiveConnection maxSignalRRegistrationRestarts
+                try
+                    let! registration = registerOnActiveConnection maxSignalRRegistrationRestarts
+                    recordBranchRegistrationOutcome registration
+                    return registration
+                with
+                | ex ->
+                    recordBranchRegistrationOutcome (Error(GraceError.Create ex.Message String.Empty))
+                    return raise ex
             finally
                 signalRBranchSubscriptionRefreshSemaphore.Release()
                 |> ignore
@@ -9029,8 +9153,7 @@ module Watch =
 
                                                 if signalRBranchSubscriptionRefreshNeededForTransition () then
                                                     try
-                                                        refreshSignalRSubscriptionsAfterTransitionCompletion ()
-                                                        requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
+                                                        refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion ()
                                                     with
                                                     | ex ->
                                                         completeSignalRBranchSubscriptionRefreshWithoutTrust ()
@@ -9098,8 +9221,7 @@ module Watch =
 
                                             if signalRBranchSubscriptionRefreshNeededForTransition () then
                                                 try
-                                                    refreshSignalRSubscriptionsAfterTransitionCompletion ()
-                                                    requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
+                                                    refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion ()
                                                 with
                                                 | ex ->
                                                     completeSignalRBranchSubscriptionRefreshWithoutTrust ()
@@ -10107,8 +10229,7 @@ module Watch =
 
                     use refreshSignalRSubscriptions =
                         registerSignalRSubscriptionRefresh (fun () ->
-                            refreshSignalRSubscriptionsForActiveConnection (fun () -> registerCurrentSignalRParentBranch signalRConnection cancellationToken)
-                            |> ignore)
+                            refreshSignalRSubscriptionsForActiveConnection (fun () -> registerCurrentSignalRParentBranch signalRConnection cancellationToken))
 
                     use notifyRepository =
                         signalRConnection.On<RepositoryId, ReferenceId>(
@@ -10269,7 +10390,7 @@ module Watch =
                             readGraceStatusFile
                             updateGraceWatchInterprocessFile
                             processChangedFiles
-                            (fun () -> replayCurrentBranchReferenceEvents cancellationToken)
+                            (fun () -> replayAfterCompletedBranchRegistration (fun () -> replayCurrentBranchReferenceEvents cancellationToken))
 
                     // Create a timer to process the file changes detected by the FileSystemWatcher.
                     // This timer is the reason that there's a delay in stopping `grace watch`.
@@ -10330,7 +10451,7 @@ module Watch =
                                         readGraceStatusFile
                                         updateGraceWatchInterprocessFile
                                         processChangedFiles
-                                        (fun () -> replayCurrentBranchReferenceEvents cancellationToken))
+                                        (fun () -> replayAfterCompletedBranchRegistration (fun () -> replayCurrentBranchReferenceEvents cancellationToken)))
                                 hasPendingWatchWork
                                 isGraceWatchResyncPending
                                 (fun _ -> replayCurrentBranchReferenceEvents cancellationToken)
