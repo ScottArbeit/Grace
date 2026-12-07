@@ -2203,11 +2203,7 @@ module Services =
         match Current().ObjectStorageProvider with
         | ObjectStorageProvider.Unknown -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
         | AzureBlobStorage ->
-            uploadWholeFilesToAzureBlobStorageWithClients
-                stillAllowed
-                Storage.GetUploadMetadataForFiles
-                (Storage.SaveFileToObjectStorageWhile stillAllowed)
-                parameters
+            uploadWholeFilesToAzureBlobStorageWithClients stillAllowed Storage.GetUploadMetadataForFiles Storage.SaveFileToObjectStorage parameters
         | AWSS3 -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
         | GoogleCloudStorage -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
 
@@ -2313,20 +2309,14 @@ module Services =
     let internal uploadFilesToObjectStorageWithClients manifestUpload wholeFileUpload parameters =
         uploadFilesToObjectStorageWithClientsWhile (fun () -> true) manifestUpload wholeFileUpload parameters
 
-    /// Runs one server write only while `stillAllowed` holds: it is asked before the write starts and again, through the
-    /// SDK, after authentication and immediately before each Grace Server request the write sends. A refusal before the
-    /// write starts returns `refused ()`.
-    let internal runWriteWhileAllowed (stillAllowed: unit -> bool) (refused: unit -> GraceError) (write: unit -> Task<Result<'T, GraceError>>) =
-        if stillAllowed () then
-            Grace.SDK.Common.runWithSendCheck stillAllowed write
-        else
-            Task.FromResult(Error(refused ()))
-
     /// Wraps the write calls of a manifest upload client so each asks `stillAllowed` first and fails without writing
     /// on a refusal. ContentBlock discovery is a read and is left alone.
     let internal guardManifestUploadClient (stillAllowed: unit -> bool) (client: ManifestUpload.ManifestUploadClient) : ManifestUpload.ManifestUploadClient =
         let guarded (correlationId: CorrelationId) (write: unit -> Task<GraceResult<'T>>) =
-            runWriteWhileAllowed stillAllowed (fun () -> uploadConfidenceLostError correlationId) write
+            if stillAllowed () then
+                write ()
+            else
+                Task.FromResult(Error(uploadConfidenceLostError correlationId))
 
         {
             StartSession = fun parameters -> guarded parameters.CorrelationId (fun () -> client.StartSession parameters)
@@ -2358,11 +2348,7 @@ module Services =
     /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it immediately before each
     /// file upload and each blob write.
     let internal uploadFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
-        uploadFilesToObjectStorageWithStorageClientsWhile
-            stillAllowed
-            (ManifestUpload.serverClientWhile stillAllowed)
-            uploadWholeFilesToObjectStorageWhile
-            parameters
+        uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
 
     /// Uploads all new or changed files from a directory to object storage.
     let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
@@ -3714,8 +3700,8 @@ module Services =
     /// status with fresh ids and retries that step once. A healthy save makes the same calls as before.
     ///
     /// `stillAllowed` is asked before every server write the save or its recovery makes: each file-content upload, each
-    /// DirectoryVersion upload, and each Reference request, including the retries, and again after authentication,
-    /// immediately before each request is sent. A refusal stops the save with an error. `afterUpload` runs once the upload succeeds; false stops the save there and returns None.
+    /// DirectoryVersion upload, and each Reference request, including the retries. A refusal stops the save with an error
+    /// naming the step. `afterUpload` runs once the upload succeeds; false stops the save there and returns None.
     let saveWatchChangesWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
         (readSavedTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
@@ -3731,7 +3717,10 @@ module Services =
         =
         /// Runs one server write only while Watch still trusts this save.
         let guarded step (write: unit -> Task<Result<'R, GraceError>>) =
-            runWriteWhileAllowed (fun () -> stillAllowed step) (fun () -> GraceError.Create $"Watch confidence lost before {step}." correlationId) write
+            if stillAllowed step then
+                write ()
+            else
+                Task.FromResult(Error(GraceError.Create $"Watch confidence lost before {step}." correlationId))
 
         let operations =
             { operations with

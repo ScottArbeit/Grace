@@ -303,65 +303,8 @@ module Storage =
 
     let storageTransferOptions = StorageTransferOptions(MaximumConcurrency = Constants.ParallelOptions.MaxDegreeOfParallelism)
 
-    /// Writes one whole file's bytes through `exists` and `upload`. A file larger than 1 MB (compressed, for text) that
-    /// `exists` reports present is not uploaded, and Conflict is returned. Text files are gzipped first, after
-    /// `markCompressed` runs. `beforeUpload` is asked immediately before the upload starts, after the existence check and
-    /// compression; when it refuses, nothing is written and None is returned. Otherwise returns the upload's HTTP status.
-    let internal uploadWholeFileContent
-        (beforeUpload: unit -> bool)
-        (exists: unit -> Task<bool>)
-        (upload: Stream -> Task<int>)
-        (markCompressed: unit -> unit)
-        (fileVersion: FileVersion)
-        (fileStream: Stream)
-        =
-        task {
-            let uploadIfAllowed (content: Stream) =
-                task {
-                    if beforeUpload () then
-                        let! status = upload content
-                        return Some status
-                    else
-                        return None
-                }
-
-            // If the file is a binary file, stream it to Blob Storage without compressing it.
-            if fileVersion.IsBinary then
-                if fileVersion.Size > 1024L * 1024L then
-                    // If the file is larger than 1 MB, check if it is already uploaded to Blob Storage.
-                    let! fileExists = exists ()
-
-                    if fileExists then
-                        return Some(int HttpStatusCode.Conflict)
-                    else
-                        return! uploadIfAllowed fileStream
-                else
-                    return! uploadIfAllowed fileStream
-            else
-                // If the file is not a binary file, gzip it, and stream the compressed file to Blob Storage.
-                markCompressed ()
-                use memoryStream = new MemoryStream(64 * 1024) // Setting initial capacity larger than most files will need.
-                use gzipStream = new GZipStream(stream = memoryStream, compressionLevel = CompressionLevel.SmallestSize, leaveOpen = false)
-                do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
-                do! gzipStream.FlushAsync()
-                memoryStream.Position <- 0
-
-                if memoryStream.Length > 1024L * 1024L then
-                    // If the file is larger than 1 MB, check if it is already uploaded to Blob Storage.
-                    let! fileExists = exists ()
-
-                    if fileExists then
-                        return Some(int HttpStatusCode.Conflict)
-                    else
-                        return! uploadIfAllowed memoryStream
-                else
-                    return! uploadIfAllowed memoryStream
-        }
-
-    /// Saves a file to object storage with the specified metadata, asking `beforeUpload` immediately before the blob
-    /// upload starts. A refusal writes nothing and returns an error.
-    let internal SaveFileToObjectStorageWithMetadataWhile
-        (beforeUpload: unit -> bool)
+    /// Saves a file to object storage with the specified metadata.
+    let SaveFileToObjectStorageWithMetadata
         (repositoryId: RepositoryId)
         (fileVersion: FileVersion)
         (blobUriWithSasToken: Uri)
@@ -424,53 +367,66 @@ module Storage =
                         //   By doing it this way, we trade some client upload bandwidth for saving time waiting for
                         //   ExistsAsync() to return false, plus we're saving the cost of the ExistsAsync() call.
                         let! status =
-                            uploadWholeFileContent
-                                beforeUpload
-                                (fun () ->
-                                    task {
+                            task {
+                                // If the file is a binary file, stream it to Blob Storage without compressing it.
+                                if fileVersion.IsBinary then
+                                    if fileVersion.Size > 1024L * 1024L then
+                                        // If the file is larger than 1 MB, check if it is already uploaded to Blob Storage.
                                         let! fileExists = blockBlobClient.ExistsAsync()
-                                        return fileExists.Value
-                                    })
-                                (fun content ->
-                                    task {
-                                        let! response = blockBlobClient.UploadAsync(content, blobUploadOptions)
+
+                                        if fileExists.Value = true then
+                                            return int HttpStatusCode.Conflict
+                                        else
+                                            let! response = blockBlobClient.UploadAsync(fileStream, blobUploadOptions)
+                                            return response.GetRawResponse().Status
+                                    else
+                                        let! response = blockBlobClient.UploadAsync(fileStream, blobUploadOptions)
                                         return response.GetRawResponse().Status
-                                    })
-                                (fun () -> blobUploadOptions.HttpHeaders.ContentEncoding <- "gzip")
-                                fileVersion
-                                fileStream
+                                else
+                                    // If the file is not a binary file, gzip it, and stream the compressed file to Blob Storage.
+                                    blobUploadOptions.HttpHeaders.ContentEncoding <- "gzip"
+                                    use memoryStream = new MemoryStream(64 * 1024) // Setting initial capacity larger than most files will need.
+                                    use gzipStream = new GZipStream(stream = memoryStream, compressionLevel = CompressionLevel.SmallestSize, leaveOpen = false)
+                                    do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
+                                    do! gzipStream.FlushAsync()
+                                    memoryStream.Position <- 0
 
-                        match status with
-                        | None ->
-                            return
-                                Error(
-                                    GraceError.Create
-                                        $"Upload of {fileVersion.RelativePath} stopped before writing because the caller no longer allows it."
-                                        correlationId
-                                )
-                        | Some status ->
-                            //logToConsole $"In SaveFileToObjectStorageWithMetadata: {fileVersion.RelativePath}; upload status: {status}."
+                                    if memoryStream.Length > 1024L * 1024L then
+                                        // If the file is larger than 1 MB, check if it is already uploaded to Blob Storage.
+                                        let! fileExists = blockBlobClient.ExistsAsync()
 
-                            if status = int HttpStatusCode.Created then
-                                let returnValue = GraceReturnValue.Create "File successfully saved to object storage." correlationId
+                                        if fileExists.Value = true then
+                                            return int HttpStatusCode.Conflict
+                                        else
+                                            let! response = blockBlobClient.UploadAsync(memoryStream, blobUploadOptions)
+                                            return response.GetRawResponse().Status
+                                    else
+                                        let! response = blockBlobClient.UploadAsync(memoryStream, blobUploadOptions)
+                                        return response.GetRawResponse().Status
+                            }
 
-                                returnValue.Properties.Add(nameof Sha256Hash, fileVersion.Sha256Hash)
-                                returnValue.Properties.Add(nameof Blake3Hash, fileVersion.Blake3Hash)
-                                returnValue.Properties.Add(nameof RelativePath, fileVersion.RelativePath)
-                                returnValue.Properties.Add(nameof RepositoryId, repositoryId)
-                                return Ok returnValue
-                            elif status = int HttpStatusCode.Conflict then
-                                // If the file already exists in Blob Storage, we don't need to do anything.
-                                let returnValue = GraceReturnValue.Create "File already exists in object storage." correlationId
+                        //logToConsole $"In SaveFileToObjectStorageWithMetadata: {fileVersion.RelativePath}; upload status: {status}."
 
-                                returnValue.Properties.Add(nameof Sha256Hash, fileVersion.Sha256Hash)
-                                returnValue.Properties.Add(nameof Blake3Hash, fileVersion.Blake3Hash)
-                                returnValue.Properties.Add(nameof RelativePath, fileVersion.RelativePath)
-                                returnValue.Properties.Add(nameof RepositoryId, repositoryId)
-                                return Ok returnValue
-                            else
-                                let error = (GraceError.Create $"Failed to upload file {normalizedObjectFilePath} to object storage." correlationId)
-                                return Error error
+                        if status = int HttpStatusCode.Created then
+                            let returnValue = GraceReturnValue.Create "File successfully saved to object storage." correlationId
+
+                            returnValue.Properties.Add(nameof Sha256Hash, fileVersion.Sha256Hash)
+                            returnValue.Properties.Add(nameof Blake3Hash, fileVersion.Blake3Hash)
+                            returnValue.Properties.Add(nameof RelativePath, fileVersion.RelativePath)
+                            returnValue.Properties.Add(nameof RepositoryId, repositoryId)
+                            return Ok returnValue
+                        elif status = int HttpStatusCode.Conflict then
+                            // If the file already exists in Blob Storage, we don't need to do anything.
+                            let returnValue = GraceReturnValue.Create "File already exists in object storage." correlationId
+
+                            returnValue.Properties.Add(nameof Sha256Hash, fileVersion.Sha256Hash)
+                            returnValue.Properties.Add(nameof Blake3Hash, fileVersion.Blake3Hash)
+                            returnValue.Properties.Add(nameof RelativePath, fileVersion.RelativePath)
+                            returnValue.Properties.Add(nameof RepositoryId, repositoryId)
+                            return Ok returnValue
+                        else
+                            let error = (GraceError.Create $"Failed to upload file {normalizedObjectFilePath} to object storage." correlationId)
+                            return Error error
                     with
                     | ex ->
                         if ex.Message.Contains("The specified blob already exists.") then
@@ -491,26 +447,6 @@ module Storage =
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
         }
-
-    /// Saves a file to object storage with the specified metadata.
-    let SaveFileToObjectStorageWithMetadata
-        (repositoryId: RepositoryId)
-        (fileVersion: FileVersion)
-        (blobUriWithSasToken: Uri)
-        (metadata: Dictionary<string, string>)
-        correlationId
-        =
-        SaveFileToObjectStorageWithMetadataWhile (fun () -> true) repositoryId fileVersion blobUriWithSasToken metadata correlationId
-
-    /// Saves a file to object storage, asking `beforeUpload` immediately before the blob upload starts.
-    let SaveFileToObjectStorageWhile
-        (beforeUpload: unit -> bool)
-        (repositoryId: RepositoryId)
-        (fileVersion: FileVersion)
-        (blobUriWithSasToken: Uri)
-        correlationId
-        =
-        SaveFileToObjectStorageWithMetadataWhile beforeUpload repositoryId fileVersion blobUriWithSasToken (Dictionary<string, string>()) correlationId
 
     /// Saves a file to object storage.
     let SaveFileToObjectStorage (repositoryId: RepositoryId) (fileVersion: FileVersion) (blobUriWithSasToken: Uri) correlationId =

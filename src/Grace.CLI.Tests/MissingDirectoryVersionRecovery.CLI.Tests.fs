@@ -2030,16 +2030,9 @@ module MissingDirectoryVersionSdkTests =
                             >= int64 (headerEnd + 4 + contentLength)
         }
 
-    /// Answers every request with one status code and body, counting them in `requests`, and runs the action with
-    /// Grace.SDK pointed at it and `tokenProvider` supplying its bearer token.
-    let private withLoopbackServer
-        (statusCode: int)
-        (reasonPhrase: string)
-        (body: string)
-        (tokenProvider: Auth.TokenProvider)
-        (requests: int ref)
-        (action: unit -> unit)
-        =
+    /// Answers every request with one status code and body, and runs the action with Grace.SDK pointed at it and no
+    /// bearer token.
+    let private withLoopbackResponse (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
@@ -2056,10 +2049,6 @@ module MissingDirectoryVersionSdkTests =
                         use client = client
                         use stream = client.GetStream()
                         do! readRequest stream
-
-                        Interlocked.Increment(&requests.contents)
-                        |> ignore
-
                         let bodyBytes = Encoding.UTF8.GetBytes(body)
 
                         let headerBytes =
@@ -2078,7 +2067,7 @@ module MissingDirectoryVersionSdkTests =
         let serverTask = Task.Run(Func<Task>(fun () -> serve ()))
         let port = (listener.LocalEndpoint :?> IPEndPoint).Port
         let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
-        Auth.setTokenProvider tokenProvider
+        Auth.setTokenProvider (fun () -> Task.FromResult(None))
 
         try
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, $"http://127.0.0.1:{port}")
@@ -2091,39 +2080,6 @@ module MissingDirectoryVersionSdkTests =
 
             serverTask.Wait(TimeSpan.FromSeconds(5.0))
             |> ignore
-
-    /// Answers every request with one status code and body, and runs the action with Grace.SDK pointed at it and no
-    /// bearer token.
-    let private withLoopbackResponse (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
-        withLoopbackServer statusCode reasonPhrase body (fun () -> Task.FromResult(None)) (ref 0) action
-
-    /// A token provider whose token request is where Watch loses confidence, as a token refresh can take a while.
-    let private tokenProviderThatDropsConfidence (trusted: bool ref) : Auth.TokenProvider =
-        fun () ->
-            trusted.Value <- false
-            Task.FromResult(Some "test-token")
-
-    /// A token provider that genuinely suspends, resuming on the thread pool, as a token refresh would. When `dropTrust`
-    /// is set, Watch loses confidence while it is suspended.
-    let private suspendingTokenProvider (trusted: bool ref) (dropTrust: bool) : Auth.TokenProvider =
-        fun () ->
-            task {
-                do! Task.Yield()
-
-                do!
-                    Task
-                        .Delay(TimeSpan.FromMilliseconds(25.0))
-                        .ConfigureAwait(false)
-
-                if dropTrust then trusted.Value <- false
-
-                do!
-                    Task
-                        .Delay(TimeSpan.FromMilliseconds(5.0))
-                        .ConfigureAwait(false)
-
-                return Some "test-token"
-            }
 
     /// The GraceError body Grace Server writes for a save that names missing DirectoryVersions.
     let private missingAnswer (missingIds: DirectoryVersionId list) =
@@ -2175,135 +2131,3 @@ module MissingDirectoryVersionSdkTests =
             | Error error ->
                 DirectoryVersion.GetMissingDirectoryVersionIds error
                 |> should be Empty)
-
-    /// A Watch DirectoryVersion upload whose confidence is lost while its token is fetched is not sent; a trusted one
-    /// sends exactly the one request it sent before.
-    [<Test>]
-    let ``a Watch DirectoryVersion upload is not sent when confidence is lost during authentication`` () =
-        let runGuardedSave (tokenProvider: Auth.TokenProvider) (trusted: bool ref) =
-            let requests = ref 0
-            let mutable result = Unchecked.defaultof<GraceResult<string>>
-
-            withLoopbackServer 400 "Bad Request" (serialize (GraceError.Create "Rejected." correlationId)) tokenProvider requests (fun () ->
-                let parameters = SaveDirectoryVersionsParameters(CorrelationId = correlationId)
-                parameters.DirectoryVersions <- List<Grace.Types.Common.DirectoryVersion>()
-
-                result <-
-                    (Grace.CLI.Services.runWriteWhileAllowed
-                        (fun () -> trusted.Value)
-                        (fun () -> GraceError.Create "Refused before the write started." correlationId)
-                        (fun () -> DirectoryVersion.SaveDirectoryVersions(parameters)))
-                        .GetAwaiter()
-                        .GetResult())
-
-            result, requests.Value
-
-        let lost = ref true
-        let lostResult, lostRequests = runGuardedSave (tokenProviderThatDropsConfidence lost) lost
-
-        lostRequests |> should equal 0
-
-        match lostResult with
-        | Ok _ -> Assert.Fail("A DirectoryVersion upload without confidence must fail.")
-        | Error error ->
-            error.Error
-            |> should haveSubstring "was not sent because the caller no longer allows it"
-
-        let kept = ref true
-        let _, keptRequests = runGuardedSave (fun () -> Task.FromResult(Some "test-token")) kept
-
-        keptRequests |> should equal 1
-
-    /// A guarded manifest finalize whose confidence is lost while its token is fetched is not sent.
-    [<Test>]
-    let ``a guarded manifest finalize is not sent when confidence is lost during authentication`` () =
-        let trusted = ref true
-        let requests = ref 0
-        let mutable result = Unchecked.defaultof<GraceResult<Grace.Types.UploadSession.UploadSessionDecision>>
-
-        withLoopbackServer
-            400
-            "Bad Request"
-            (serialize (GraceError.Create "Rejected." correlationId))
-            (tokenProviderThatDropsConfidence trusted)
-            requests
-            (fun () ->
-                let client = Grace.CLI.Services.guardManifestUploadClient (fun () -> trusted.Value) ManifestUpload.serverClient
-                let parameters = Grace.Shared.Parameters.Storage.FinalizeManifestUploadParameters()
-                parameters.CorrelationId <- correlationId
-
-                result <-
-                    (client.FinalizeManifest parameters)
-                        .GetAwaiter()
-                        .GetResult())
-
-        requests.Value |> should equal 0
-
-        match result with
-        | Ok _ -> Assert.Fail("A manifest finalize without confidence must fail.")
-        | Error error ->
-            error.Error
-            |> should haveSubstring "was not sent because the caller no longer allows it"
-
-    /// A guarded DirectoryVersion upload and manifest finalize whose token request genuinely suspends, and during which
-    /// Watch loses confidence, send no request; when trust holds through the suspension, each sends its one request.
-    [<Test>]
-    let ``guarded writes send nothing when confidence is lost while authentication is suspended`` () =
-        let rejected = serialize (GraceError.Create "Rejected." correlationId)
-
-        let saveRequests (dropTrust: bool) =
-            let trusted = ref true
-            let requests = ref 0
-            let mutable result = Unchecked.defaultof<GraceResult<string>>
-
-            withLoopbackServer 400 "Bad Request" rejected (suspendingTokenProvider trusted dropTrust) requests (fun () ->
-                let parameters = SaveDirectoryVersionsParameters(CorrelationId = correlationId)
-                parameters.DirectoryVersions <- List<Grace.Types.Common.DirectoryVersion>()
-
-                result <-
-                    (Grace.CLI.Services.runWriteWhileAllowed
-                        (fun () -> trusted.Value)
-                        (fun () -> GraceError.Create "Refused before the write started." correlationId)
-                        (fun () -> DirectoryVersion.SaveDirectoryVersions(parameters)))
-                        .GetAwaiter()
-                        .GetResult())
-
-            result, requests.Value
-
-        let finalizeRequests (dropTrust: bool) =
-            let trusted = ref true
-            let requests = ref 0
-            let mutable result = Unchecked.defaultof<GraceResult<Grace.Types.UploadSession.UploadSessionDecision>>
-
-            withLoopbackServer 400 "Bad Request" rejected (suspendingTokenProvider trusted dropTrust) requests (fun () ->
-                let client = Grace.CLI.Services.guardManifestUploadClient (fun () -> trusted.Value) ManifestUpload.serverClient
-                let parameters = Grace.Shared.Parameters.Storage.FinalizeManifestUploadParameters()
-                parameters.CorrelationId <- correlationId
-
-                result <-
-                    (client.FinalizeManifest parameters)
-                        .GetAwaiter()
-                        .GetResult())
-
-            result, requests.Value
-
-        let expectNotSent (result: GraceResult<'T>) =
-            match result with
-            | Ok _ -> Assert.Fail("A write without confidence must fail.")
-            | Error error ->
-                error.Error
-                |> should haveSubstring "was not sent because the caller no longer allows it"
-
-        let lostSave, lostSaveRequests = saveRequests true
-        lostSaveRequests |> should equal 0
-        expectNotSent lostSave
-
-        let lostFinalize, lostFinalizeRequests = finalizeRequests true
-        lostFinalizeRequests |> should equal 0
-        expectNotSent lostFinalize
-
-        let _, keptSaveRequests = saveRequests false
-        keptSaveRequests |> should equal 1
-
-        let _, keptFinalizeRequests = finalizeRequests false
-        keptFinalizeRequests |> should equal 1

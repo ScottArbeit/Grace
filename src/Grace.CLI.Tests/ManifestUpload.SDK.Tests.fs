@@ -1422,9 +1422,9 @@ type ManifestUploadSdkTests() =
             let first = FileVersion.CreateWithHashes "first.fs" (Sha256Hash "first-sha") (Blake3Hash "first-blake3") String.Empty false 64L
             let second = FileVersion.CreateWithHashes "second.fs" (Sha256Hash "second-sha") (Blake3Hash "second-blake3") String.Empty false 64L
             /// Watch's confidence in the save, dropped while the upload metadata request is in flight.
-            let trusted = ref true
-            let metadataRequests = ref 0
-            let blobWrites = ref 0
+            let mutable trusted = true
+            let mutable metadataRequests = 0
+            let mutable blobWrites = 0
 
             let uploadMetadata (fileVersion: FileVersion) : Parameters.Storage.UploadMetadata =
                 {
@@ -1437,24 +1437,24 @@ type ManifestUploadSdkTests() =
 
             let getUploadMetadata (parameters: GetUploadMetadataForFilesParameters) =
                 task {
-                    metadataRequests.Value <- metadataRequests.Value + 1
-                    trusted.Value <- false
+                    metadataRequests <- metadataRequests + 1
+                    trusted <- false
                     let metadata = List<Parameters.Storage.UploadMetadata>(parameters.FileVersions |> Seq.map uploadMetadata)
                     return Ok(GraceReturnValue.Create metadata correlationId)
                 }
 
             let saveFile (_: RepositoryId) (_: FileVersion) (_: Uri) (_: CorrelationId) =
-                Threading.Interlocked.Increment(&blobWrites.contents)
+                Threading.Interlocked.Increment(&blobWrites)
                 |> ignore
 
                 Task.FromResult(Ok(GraceReturnValue.Create "saved" correlationId))
 
             let parameters = ManifestUploadSdkTests.UploadParameters correlationId [| first; second |]
 
-            let! result = Services.uploadWholeFilesToAzureBlobStorageWithClients (fun () -> trusted.Value) getUploadMetadata saveFile parameters
+            let! result = Services.uploadWholeFilesToAzureBlobStorageWithClients (fun () -> trusted) getUploadMetadata saveFile parameters
 
-            Assert.That(metadataRequests.Value, Is.EqualTo(1))
-            Assert.That(blobWrites.Value, Is.EqualTo(0))
+            Assert.That(metadataRequests, Is.EqualTo(1))
+            Assert.That(blobWrites, Is.EqualTo(0))
 
             match result with
             | Ok _ -> Assert.Fail("A whole-file upload without confidence must fail.")
@@ -1470,14 +1470,14 @@ type ManifestUploadSdkTests() =
             let second = FileVersion.CreateWithHashes "second.bin" (Sha256Hash "second-sha") (Blake3Hash "second-blake3") String.Empty true 2048L
             let third = FileVersion.CreateWithHashes "third.fs" (Sha256Hash "third-sha") (Blake3Hash "third-blake3") String.Empty false 64L
             /// Watch's confidence in the save, dropped while the first file uploads.
-            let trusted = ref true
+            let mutable trusted = true
             let manifestAttempts = ResizeArray<string>()
-            let wholeFileUploads = ref 0
+            let mutable wholeFileUploads = 0
 
             let manifestUpload (fileVersion: FileVersion) : Task<GraceResult<ManifestUpload.ManifestUploadResult>> =
                 task {
                     manifestAttempts.Add(fileVersion.RelativePath)
-                    trusted.Value <- false
+                    trusted <- false
 
                     let result: ManifestUpload.ManifestUploadResult =
                         { FileVersion = fileVersion; Manifest = None; UploadSessionId = None; UploadedBlockCount = 0; UsedManifestUpload = false }
@@ -1486,15 +1486,15 @@ type ManifestUploadSdkTests() =
                 }
 
             let wholeFileUpload (parameters: GetUploadMetadataForFilesParameters) =
-                wholeFileUploads.Value <- wholeFileUploads.Value + 1
+                wholeFileUploads <- wholeFileUploads + 1
                 Task.FromResult(Ok(GraceReturnValue.Create parameters.FileVersions correlationId))
 
             let parameters = ManifestUploadSdkTests.UploadParameters correlationId [| first; second; third |]
 
-            let! result = Services.uploadFilesToObjectStorageWithClientsWhile (fun () -> trusted.Value) manifestUpload wholeFileUpload parameters
+            let! result = Services.uploadFilesToObjectStorageWithClientsWhile (fun () -> trusted) manifestUpload wholeFileUpload parameters
 
             Assert.That(manifestAttempts, Is.EqualTo([| first.RelativePath |]))
-            Assert.That(wholeFileUploads.Value, Is.EqualTo(0))
+            Assert.That(wholeFileUploads, Is.EqualTo(0))
 
             match result with
             | Ok _ -> Assert.Fail("An upload without confidence must fail.")
@@ -1512,7 +1512,7 @@ type ManifestUploadSdkTests() =
             let correlationId = "corr-cli-manifest-confidence-lost"
             let calls = ResizeArray<string>()
             /// Watch's confidence in the save, dropped while the upload session starts.
-            let trusted = ref true
+            let mutable trusted = true
 
             try
                 File.WriteAllBytes(tempPath, payload)
@@ -1531,7 +1531,7 @@ type ManifestUploadSdkTests() =
                         StartSession =
                             fun parameters ->
                                 calls.Add("start")
-                                trusted.Value <- false
+                                trusted <- false
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                         DiscoverContentBlocks =
                             fun parameters ->
@@ -1566,7 +1566,7 @@ type ManifestUploadSdkTests() =
                                 ManifestUploadSdkTests.Decision correlationId parameters.UploadSessionId parameters.OperationId
                     }
 
-                let guardedClient = Services.guardManifestUploadClient (fun () -> trusted.Value) client
+                let guardedClient = Services.guardManifestUploadClient (fun () -> trusted) client
 
                 let! result = ManifestUpload.uploadFileWithClient guardedClient (ManifestUploadSdkTests.CreateRequest tempPath fileVersion correlationId)
 
@@ -1577,96 +1577,4 @@ type ManifestUploadSdkTests() =
                 | Error error -> Assert.That(error.Error, Does.Contain("Watch confidence lost before file-content upload."))
             finally
                 if File.Exists(tempPath) then File.Delete(tempPath)
-        }
-
-    /// Verifies that a large whole file whose caller loses confidence during the blob existence check starts no upload,
-    /// and that a trusted one makes the same existence check and single upload as before.
-    [<Test>]
-    member _.WholeFileContentStartsNoUploadWhenConfidenceIsLostDuringTheExistenceCheck() =
-        task {
-            let fileVersion =
-                FileVersion.CreateWithHashes "large.bin" (Sha256Hash "large-sha") (Blake3Hash "large-blake3") String.Empty true (2L * 1024L * 1024L)
-
-            let run (dropConfidenceDuringExists: bool) =
-                task {
-                    let trusted = ref true
-                    let existsCalls = ref 0
-                    let uploadCalls = ref 0
-
-                    let exists () =
-                        existsCalls.Value <- existsCalls.Value + 1
-
-                        if dropConfidenceDuringExists then trusted.Value <- false
-
-                        Task.FromResult(false)
-
-                    let upload (_: Stream) =
-                        uploadCalls.Value <- uploadCalls.Value + 1
-                        Task.FromResult(201)
-
-                    use content = new MemoryStream([| 1uy; 2uy; 3uy |])
-                    let! status = Storage.uploadWholeFileContent (fun () -> trusted.Value) exists upload ignore fileVersion content
-                    return status, existsCalls.Value, uploadCalls.Value
-                }
-
-            let! lostStatus, lostExists, lostUploads = run true
-            Assert.That(lostStatus, Is.EqualTo(None))
-            Assert.That(lostExists, Is.EqualTo(1))
-            Assert.That(lostUploads, Is.EqualTo(0))
-
-            let! trustedStatus, trustedExists, trustedUploads = run false
-            Assert.That(trustedStatus, Is.EqualTo(Some 201))
-            Assert.That(trustedExists, Is.EqualTo(1))
-            Assert.That(trustedUploads, Is.EqualTo(1))
-        }
-
-    /// Verifies that a ContentBlock whose caller loses confidence during the signed upload URI request starts no write,
-    /// and that a trusted one makes the same single URI request and write as before.
-    [<Test>]
-    member _.ContentBlockUploadStartsNoWriteWhenConfidenceIsLostDuringTheUploadUriRequest() =
-        task {
-            let correlationId = "corr-sdk-content-block-confidence"
-
-            let run (dropConfidenceDuringUriRequest: bool) =
-                task {
-                    let trusted = ref true
-                    let uriRequests = ref 0
-                    let writes = ref 0
-
-                    let getUploadUri (_: GetContentBlockUploadUriParameters) =
-                        uriRequests.Value <- uriRequests.Value + 1
-
-                        if dropConfidenceDuringUriRequest then trusted.Value <- false
-
-                        Task.FromResult(Ok(GraceReturnValue.Create "https://example.test/blocks/block-1" correlationId))
-
-                    let saveContentBlock (address: ContentBlockAddress) (_: byte array) (_: Uri) (_: CorrelationId) =
-                        writes.Value <- writes.Value + 1
-                        Task.FromResult(Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement address None) correlationId))
-
-                    let parameters = GetContentBlockUploadUriParameters()
-                    parameters.ContentBlockAddress <- ContentAddress.computeBlake3Hex [| 1uy |]
-                    parameters.CorrelationId <- correlationId
-
-                    let! result = ManifestUpload.uploadContentBlockWith (fun () -> trusted.Value) getUploadUri saveContentBlock parameters [| 1uy |]
-                    return result, uriRequests.Value, writes.Value
-                }
-
-            let! lostResult, lostUriRequests, lostWrites = run true
-
-            match lostResult with
-            | Ok _ -> Assert.Fail("A ContentBlock upload without confidence must fail.")
-            | Error error -> Assert.That(error.Error, Does.Contain("stopped before writing"))
-
-            Assert.That(lostUriRequests, Is.EqualTo(1))
-            Assert.That(lostWrites, Is.EqualTo(0))
-
-            let! trustedResult, trustedUriRequests, trustedWrites = run false
-
-            match trustedResult with
-            | Ok _ -> ()
-            | Error error -> Assert.Fail(error.Error)
-
-            Assert.That(trustedUriRequests, Is.EqualTo(1))
-            Assert.That(trustedWrites, Is.EqualTo(1))
         }

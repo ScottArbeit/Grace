@@ -79,27 +79,6 @@ module Common =
                 return Error(GraceError.Create (serialize exceptionResponse) parameters.CorrelationId)
         }
 
-    /// The send check set by the caller of the current asynchronous flow, if any.
-    let private sendCheck = System.Threading.AsyncLocal<(unit -> bool) option>()
-
-    /// Asks the current flow's send check, allowing the send when none is set.
-    let private sendStillAllowed () =
-        match sendCheck.Value with
-        | Some check -> check ()
-        | None -> true
-
-    /// Runs `send` with `check` asked after authentication and immediately before each Grace Server POST that `send`
-    /// starts; when it refuses, that POST is not sent and returns an error. The check follows `send`'s asynchronous
-    /// flow, so it applies to POSTs `send` starts after awaiting, and not to anything outside it.
-    let runWithSendCheck (check: unit -> bool) (send: unit -> Task<'T>) : Task<'T> =
-        let previous = sendCheck.Value
-        sendCheck.Value <- Some check
-
-        try
-            send ()
-        finally
-            sendCheck.Value <- previous
-
     /// <summary>
     /// Sends POST commands to Grace Server.
     /// </summary>
@@ -114,47 +93,42 @@ module Common =
                 //checkMemoryCache ()
                 use httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                 do! Auth.addAuthorizationHeader httpClient
+                let serverUriWithRoute = Uri($"{resolveGraceServerUri ()}/{route}")
+                let startTime = getCurrentInstant ()
+                let! response = httpClient.PostAsync(serverUriWithRoute, createJsonContent parameters)
 
-                // Authentication can wait on a token refresh, so a caller's send check is asked only now.
-                if not (sendStillAllowed ()) then
-                    return Error(GraceError.Create $"The {route} request was not sent because the caller no longer allows it." parameters.CorrelationId)
+                let endTime = getCurrentInstant ()
+
+                if response.IsSuccessStatusCode then
+                    let! graceReturnValue = response.Content.ReadFromJsonAsync<GraceReturnValue<'U>>(Constants.JsonSerializerOptions)
+                    //let! blah = response.Content.ReadAsStringAsync()
+                    //logToConsole $"blah: {blah}"
+                    //let graceReturnValue = JsonSerializer.Deserialize<GraceReturnValue<'U>>(blah, Constants.JsonSerializerOptions)
+
+                    return
+                        Ok graceReturnValue
+                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
+                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+                else if response.StatusCode = HttpStatusCode.NotFound then
+                    return
+                        Error(GraceError.Create $"Server endpoint {route} not found." parameters.CorrelationId)
+                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+                elif response.StatusCode = HttpStatusCode.BadRequest then
+                    let! errorMessage = response.Content.ReadAsStringAsync()
+
+                    return
+                        Error(GraceError.Create $"{errorMessage}" parameters.CorrelationId)
+                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
+                        |> enhance "StatusCode" $"{response.StatusCode}"
+                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
                 else
-                    let serverUriWithRoute = Uri($"{resolveGraceServerUri ()}/{route}")
-                    let startTime = getCurrentInstant ()
-                    let! response = httpClient.PostAsync(serverUriWithRoute, createJsonContent parameters)
+                    let! graceError = ResponseErrors.fromResponse parameters.CorrelationId route response
 
-                    let endTime = getCurrentInstant ()
-
-                    if response.IsSuccessStatusCode then
-                        let! graceReturnValue = response.Content.ReadFromJsonAsync<GraceReturnValue<'U>>(Constants.JsonSerializerOptions)
-                        //let! blah = response.Content.ReadAsStringAsync()
-                        //logToConsole $"blah: {blah}"
-                        //let graceReturnValue = JsonSerializer.Deserialize<GraceReturnValue<'U>>(blah, Constants.JsonSerializerOptions)
-
-                        return
-                            Ok graceReturnValue
-                            |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                            |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                    else if response.StatusCode = HttpStatusCode.NotFound then
-                        return
-                            Error(GraceError.Create $"Server endpoint {route} not found." parameters.CorrelationId)
-                            |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                    elif response.StatusCode = HttpStatusCode.BadRequest then
-                        let! errorMessage = response.Content.ReadAsStringAsync()
-
-                        return
-                            Error(GraceError.Create $"{errorMessage}" parameters.CorrelationId)
-                            |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                            |> enhance "StatusCode" $"{response.StatusCode}"
-                            |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                    else
-                        let! graceError = ResponseErrors.fromResponse parameters.CorrelationId route response
-
-                        return
-                            Error graceError
-                            |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                            |> enhance "StatusCode" $"{response.StatusCode}"
-                            |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+                    return
+                        Error graceError
+                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
+                        |> enhance "StatusCode" $"{response.StatusCode}"
+                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
             with
             | ex ->
                 let exceptionResponse = Utilities.ExceptionResponse.Create ex
