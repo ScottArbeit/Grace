@@ -6,6 +6,7 @@ open NUnit.Framework
 open System
 open System.IO
 open System.Text.RegularExpressions
+open System.Threading.Tasks
 
 /// Contains tests covering endpoint authorization manifest behavior.
 [<Parallelizable(ParallelScope.All)>]
@@ -165,6 +166,101 @@ type EndpointAuthorizationManifestTests() =
             Assert.That(abbreviatedNames, Is.Empty, $"{method_} {path} must not use stale abbreviated operation names.")
         | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
         | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
+
+    /// Reads the manifest entry for one route.
+    let manifestSecurity method_ path =
+        definitions
+        |> List.find (fun definition ->
+            definition.Method = method_
+            && definition.Path = path)
+        |> fun definition -> definition.Security
+
+    /// Parses an `Operation` case name as written in Startup.Server.fs.
+    let parseOperation (name: string) =
+        let unionCase =
+            Microsoft.FSharp.Reflection.FSharpType.GetUnionCases(typeof<Operation>)
+            |> Array.find (fun case -> case.Name = name)
+
+        Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(unionCase, [||]) :?> Operation
+
+    /// The Branch guards Startup.Server.fs defines: guard name to the middleware helper it calls and the operations it
+    /// checks, in order.
+    let parseBranchGuards () =
+        let text = File.ReadAllText(startupPath)
+
+        let guardRegex =
+            Regex(
+                "let\\s+(?<name>require\\w+)\\s*:\\s*HttpHandler\\s*=\\s*AuthorizationMiddleware\\.(?<helper>requiresPermission|requiresAnyPermission)\\s+(?:Operation\\.(?<op>\\w+)|\\[(?<ops>[^\\]]*)\\])\\s+branchResourceFromContext\\b"
+            )
+
+        guardRegex.Matches(text)
+        |> Seq.map (fun guard ->
+            let operations =
+                if guard.Groups["op"].Success then
+                    [
+                        parseOperation guard.Groups["op"].Value
+                    ]
+                else
+                    Regex.Matches(guard.Groups["ops"].Value, "Operation\\.(\\w+)")
+                    |> Seq.map (fun operation -> parseOperation operation.Groups[1].Value)
+                    |> Seq.toList
+
+            guard.Groups["name"].Value, (guard.Groups["helper"].Value, operations))
+        |> Map.ofSeq
+
+    /// The security a Branch guard enforces, written as a manifest entry.
+    let branchGuardSecurity (helper: string, operations: Operation list) =
+        match helper, operations with
+        | "requiresPermission", [ operation ] -> Authorized(operation, ResourceKind.Branch)
+        | _ ->
+            operations
+            |> List.map (fun operation -> Authorized(operation, ResourceKind.Branch))
+            |> AnyOf
+
+    /// The guard each `/branch` route registers in Startup.Server.fs, or None when the route runs its handler bare.
+    let parseBranchRouteGuards () =
+        let text = File.ReadAllText(startupPath)
+        let start = Regex.Match(text, "subRoute\\s+\"/branch\"").Index
+
+        let finish =
+            Regex
+                .Match(
+                    text.Substring(start + 1),
+                    "subRoute\\s+\""
+                )
+                .Index
+            + start
+            + 1
+
+        let block = text.Substring(start, finish - start)
+
+        Regex.Matches(block, "route\\s+\"(?<path>/\\w+)\"\\s+(?:\\(composeHandlers\\s+(?<guard>\\w+)\\s+Branch\\.\\w+\\)|Branch\\.\\w+)")
+        |> Seq.map (fun registration ->
+            let guard =
+                if registration.Groups["guard"].Success then
+                    Some registration.Groups["guard"].Value
+                else
+                    None
+
+            let path = registration.Groups["path"].Value
+            $"/branch{path}", guard)
+        |> Map.ofSeq
+
+    /// The eleven Branch command routes #1242 guards.
+    let branchCommandRoutes =
+        [
+            "/branch/delete"
+            "/branch/enableAssign"
+            "/branch/enableAutoRebase"
+            "/branch/enableCheckpoint"
+            "/branch/enableExternal"
+            "/branch/enablePromotion"
+            "/branch/enableSave"
+            "/branch/enableTag"
+            "/branch/setPromotionMode"
+            "/branch/updateParentBranch"
+            "/branch/rebase"
+        ]
 
     /// Verifies that manifest covers all routes.
     [<Test>]
@@ -477,6 +573,158 @@ type EndpointAuthorizationManifestTests() =
     /// Verifies that rebase checks BranchWrite once. Every role that grants BranchAdmin also grants BranchWrite.
     [<Test>]
     member _.BranchRebaseRequiresOneBranchWriteCheck() = assertRouteSecurity "POST" "/branch/rebase" (Authorized(Operation.BranchWrite, ResourceKind.Branch))
+
+    /// Verifies that each of the eleven Branch command routes registers, in Startup.Server.fs, a guard that enforces
+    /// exactly its manifest entry. Removing or swapping a guard fails here even while the manifest stays right.
+    [<Test>]
+    member _.BranchCommandRoutesRegisterTheGuardTheirManifestEntryNames() =
+        let guards = parseBranchGuards ()
+        let registrations = parseBranchRouteGuards ()
+
+        Assert.Multiple(
+            Action (fun () ->
+                for path in branchCommandRoutes do
+                    match registrations |> Map.tryFind path with
+                    | None -> Assert.Fail($"Startup.Server.fs does not register POST {path} in a form this check reads.")
+                    | Some None -> Assert.Fail($"POST {path} is registered with no permission guard.")
+                    | Some (Some guardName) ->
+                        match guards |> Map.tryFind guardName with
+                        | None -> Assert.Fail($"POST {path} uses {guardName}, which is not a Branch permission guard.")
+                        | Some guard ->
+                            let expected = manifestSecurity "POST" path
+
+                            Assert.That(
+                                branchGuardSecurity guard,
+                                Is.EqualTo(expected),
+                                $"POST {path} registers {guardName}, which does not enforce its manifest entry {expected}."
+                            ))
+        )
+
+    /// Verifies that the guard Startup.Server.fs registers for rebase makes one permission evaluation, and five
+    /// assignment reads, for a caller holding BranchWriter or BranchAdmin. Grants are synthetic and the evaluator's
+    /// assignment loader is injected; nothing leaves the process.
+    [<Test>]
+    member _.BranchRebaseGuardMakesOnePermissionEvaluation() =
+        task {
+            // The middleware's logger comes from ApplicationContext, whose first use reads Azure settings. "Local" keeps
+            // that read off managed identity, as Grace.Server.Unit.Tests' PermissionUnavailable fixture does.
+            let debugEnvironment = Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment
+            let originalDebugEnvironment = Environment.GetEnvironmentVariable debugEnvironment
+            Environment.SetEnvironmentVariable(debugEnvironment, "Local")
+
+            try
+                if isNull Grace.Server.ApplicationContext.loggerFactory then
+                    Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            finally
+                Environment.SetEnvironmentVariable(debugEnvironment, originalDebugEnvironment)
+
+            let guardName =
+                match parseBranchRouteGuards ()
+                      |> Map.tryFind "/branch/rebase"
+                    with
+                | Some (Some guardName) -> guardName
+                | _ -> failwith "POST /branch/rebase is registered with no permission guard."
+
+            let helper, operations =
+                match parseBranchGuards () |> Map.tryFind guardName with
+                | Some guard -> guard
+                | None -> failwith $"POST /branch/rebase uses {guardName}, which is not a Branch permission guard."
+
+            let principal = { PrincipalType = PrincipalType.User; PrincipalId = "rebase-evaluation-count" }
+            let branch = Resource.Branch(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())
+
+            let branchScope =
+                match branch with
+                | Resource.Branch (ownerId, organizationId, repositoryId, branchId) -> Scope.Branch(ownerId, organizationId, repositoryId, branchId)
+                | _ -> failwith "Expected a Branch resource."
+
+            for roleId in [ "BranchWriter"; "BranchAdmin" ] do
+                let evaluations = ref 0
+                let assignmentReads = ref 0
+                let reached = ref false
+
+                let loadAssignments (scope: Scope, _correlationId: string) =
+                    System.Threading.Interlocked.Increment(&assignmentReads.contents)
+                    |> ignore
+
+                    if scope = branchScope then
+                        Task.FromResult [ {
+                                              Principal = principal
+                                              Scope = scope
+                                              RoleId = roleId
+                                              Source = "test"
+                                              SourceDetail = None
+                                              CreatedAt = Grace.Shared.Utilities.getCurrentInstant ()
+                                          } ]
+                    else
+                        Task.FromResult []
+
+                let realEvaluator =
+                    Grace.Server.Security.GracePermissionEvaluator(loadAssignments, (fun _ -> Task.FromResult []))
+                    :> Grace.Server.Security.IGracePermissionEvaluator
+
+                let countingEvaluator =
+                    { new Grace.Server.Security.IGracePermissionEvaluator with
+                        member _.CheckAsync(principals, claims, operation, resource) =
+                            System.Threading.Interlocked.Increment(&evaluations.contents)
+                            |> ignore
+
+                            realEvaluator.CheckAsync(principals, claims, operation, resource)
+                    }
+
+                let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+
+                context.User <-
+                    System.Security.Claims.ClaimsPrincipal(
+                        System.Security.Claims.ClaimsIdentity(
+                            [
+                                System.Security.Claims.Claim(Grace.Server.Security.PrincipalMapper.GraceUserIdClaim, principal.PrincipalId)
+                            ],
+                            "test"
+                        )
+                    )
+
+                let services = Microsoft.Extensions.DependencyInjection.ServiceCollection()
+
+                Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(
+                    services,
+                    countingEvaluator
+                )
+                |> ignore
+
+                context.RequestServices <- Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services)
+
+                let fromContext = fun (_: Microsoft.AspNetCore.Http.HttpContext) -> Task.FromResult branch
+
+                let guard =
+                    match helper with
+                    | "requiresPermission" -> Grace.Server.Security.AuthorizationMiddleware.requiresPermission operations.Head fromContext
+                    | _ -> Grace.Server.Security.AuthorizationMiddleware.requiresAnyPermission operations fromContext
+
+                let next =
+                    fun (context: Microsoft.AspNetCore.Http.HttpContext) ->
+                        reached.Value <- true
+                        Task.FromResult(Some context)
+
+                let! _ = guard next context
+
+                Assert.That(reached.Value, Is.True, $"A {roleId} caller must pass the rebase guard {guardName}.")
+
+                Assert.That(
+                    evaluations.Value,
+                    Is.EqualTo 1,
+                    $"The rebase guard {guardName} made {evaluations.Value} permission evaluations for a {roleId} caller."
+                )
+
+                Assert.That(
+                    assignmentReads.Value,
+                    Is.EqualTo(
+                        Grace.Shared.Authorization.scopesForResource branch
+                        |> List.length
+                    ),
+                    $"The rebase guard {guardName} made {assignmentReads.Value} assignment reads for a {roleId} caller."
+                )
+        }
 
     /// Verifies that repository contained creation routes require repository write or admin operations.
     [<Test>]
