@@ -787,6 +787,42 @@ module internal LibraryLocalState =
     /// Completes one verified application without injected transaction failures.
     let complete dbPath state operation = completeWith (fun _ _ -> ()) dbPath state operation
 
+    /// #1148: records a conflict-copy move after its rename. The moved operation and each pending save chained on it get
+    /// the conflict-copy path as SourcePath, in one transaction (LibraryConflictCopyMove.sourcePathRewrite gives the
+    /// rows). Each row must still be exactly as read and change only SourcePath, so an interruption or another writer
+    /// leaves every row as it was or every row moved. afterRow runs after each row is written, before the commit.
+    let recordConflictCopyMoveWith afterRow dbPath (repositoryId: Guid) (rows: (PendingOperation * PendingOperation) array) =
+        if rows.Length = 0
+           || rows
+              |> Array.exists (fun (expected, updated) -> not (LibraryConflictCopyMove.onlySourcePathChanged expected updated)) then
+            invalidOp "A conflict-copy move record changes only SourcePath."
+
+        use connection = openConnection dbPath
+        use transaction = connection.BeginTransaction()
+
+        for expected, updated in rows do
+            let changed =
+                execute
+                    connection
+                    (Some transaction)
+                    "UPDATE library_operations SET operation_json=$json WHERE repository_id=$repository AND operation_id=$operation AND operation_json=$expected AND terminal=0;"
+                    [
+                        "$repository", box (repositoryId.ToString("D"))
+                        "$operation", box (expected.OperationId.ToString("D"))
+                        "$expected", box (serialize expected)
+                        "$json", box (serialize updated)
+                    ]
+
+            if changed <> 1 then
+                invalidOp "Library pending operation changed before persistence."
+
+            afterRow expected.OperationId
+
+        transaction.Commit()
+
+    /// #1148: records a conflict-copy move, without an interruption.
+    let recordConflictCopyMove dbPath repositoryId rows = recordConflictCopyMoveWith ignore dbPath repositoryId rows
+
     /// Consumes the observable completed publication once; completion has already retired superseded echoes.
     let consumeEcho dbPath repositoryId relativePath fingerprint =
         let matches =
