@@ -3591,6 +3591,160 @@ module WatchTests =
             subscription.ParentBranchId
             |> should equal parentId)
 
+    /// A fake hub connection whose ID can change, with the server's rule for parent-branch registration: a connection
+    /// joins a parent-branch group only after it registered that branch as its current branch.
+    type private FakeSignalRConnection(initialConnectionId: string) =
+        let currentBranchByConnection = Dictionary<string, BranchId>()
+        let calls = ResizeArray<string * string * BranchId>()
+
+        /// The ID of the connection that is active now; empty while it reconnects.
+        member val ConnectionId = initialConnectionId with get, set
+
+        /// Each hub call in order: the call, the connection it arrived on, and the branch it named.
+        member _.Calls = calls.ToArray()
+
+        /// Registers the current branch on the active connection.
+        member this.RegisterCurrentBranch (_: RepositoryId) (branchId: BranchId) (_: CancellationToken) =
+            calls.Add("current", this.ConnectionId, branchId)
+            currentBranchByConnection[this.ConnectionId] <- branchId
+            Task.CompletedTask
+
+        /// Registers the parent branch, refused as the hub refuses it when the active connection has no current branch.
+        member this.RegisterParentBranch (branchId: BranchId) (parentBranchId: BranchId) (_: CancellationToken) =
+            match currentBranchByConnection.TryGetValue this.ConnectionId with
+            | true, currentBranchId when currentBranchId = branchId ->
+                calls.Add("parent", this.ConnectionId, parentBranchId)
+                Task.CompletedTask
+            | _ ->
+                calls.Add("parent refused", this.ConnectionId, parentBranchId)
+                Task.FromException(HubException("Parent-branch SignalR registration requires repository read permission."))
+
+    /// #1244: when the hub connection is replaced during the parent lookup, Watch registers the current branch and then
+    /// the parent branch again on the new connection instead of failing.
+    [<Test>]
+    let ``signalr registration restarts on a new connection that replaced the old one during the parent lookup`` () =
+        withTempRepo (fun root ->
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+            let parentId = Guid.NewGuid()
+
+            try
+                writeRepositoryConfiguration root repositoryId "signalr-connection-restart-repo" branchId "feature/connection-restart"
+                resetConfiguration ()
+                Current() |> ignore
+
+                let parentBranchDto =
+                    { Grace.Types.Branch.BranchDto.Default with RepositoryId = repositoryId; BranchId = parentId; BranchName = BranchName "main" }
+
+                let connection = FakeSignalRConnection("connection-1")
+                let mutable parentLookups = 0
+
+                /// Reconnects to a new connection during the first parent lookup, as a transient disconnect would.
+                let getParentBranch (_: GetBranchParameters) =
+                    parentLookups <- parentLookups + 1
+                    if parentLookups = 1 then connection.ConnectionId <- "connection-2"
+                    Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "connection-restart-test"))
+
+                let result =
+                    (Watch.registerCurrentSignalRParentBranchOnConnectionForWatchTests
+                        (fun () -> connection.ConnectionId)
+                        getParentBranch
+                        connection.RegisterCurrentBranch
+                        connection.RegisterParentBranch
+                        CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                match result with
+                | Ok (Some parentBranch) -> parentBranch.BranchId |> should equal parentId
+                | Ok None -> Assert.Fail("Expected the parent branch to be registered on the new connection.")
+                | Error error -> Assert.Fail($"Expected registration to recover on the new connection: {error}")
+
+                connection.Calls
+                |> should
+                    equal
+                    [|
+                        "current", "connection-1", branchId
+                        "parent refused", "connection-2", parentId
+                        "current", "connection-2", branchId
+                        "parent", "connection-2", parentId
+                    |]
+
+                let subscription = Watch.signalRBranchSubscriptionForWatchTests ()
+                subscription.BranchId |> should equal branchId
+
+                subscription.ParentBranchId
+                |> should equal parentId
+            finally
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
+
+    /// #1244: when the hub connection drops during the parent lookup and is still reconnecting, Watch does not fail;
+    /// the next registration, which the Reconnected handler runs, registers both branches on the new connection.
+    [<Test>]
+    let ``signalr registration waits for reconnect when the connection dropped during the parent lookup`` () =
+        withTempRepo (fun root ->
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+            let parentId = Guid.NewGuid()
+
+            try
+                writeRepositoryConfiguration root repositoryId "signalr-connection-dropped-repo" branchId "feature/connection-dropped"
+                resetConfiguration ()
+                Current() |> ignore
+
+                let parentBranchDto =
+                    { Grace.Types.Branch.BranchDto.Default with RepositoryId = repositoryId; BranchId = parentId; BranchName = BranchName "main" }
+
+                let connection = FakeSignalRConnection("connection-1")
+                let mutable dropDuringLookup = true
+
+                /// Drops the connection during the first parent lookup; it has no ID until it reconnects.
+                let getParentBranch (_: GetBranchParameters) =
+                    if dropDuringLookup then
+                        dropDuringLookup <- false
+                        connection.ConnectionId <- String.Empty
+
+                    Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "connection-dropped-test"))
+
+                let register () =
+                    (Watch.registerCurrentSignalRParentBranchOnConnectionForWatchTests
+                        (fun () -> connection.ConnectionId)
+                        getParentBranch
+                        connection.RegisterCurrentBranch
+                        connection.RegisterParentBranch
+                        CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                match register () with
+                | Ok None -> ()
+                | Ok (Some _) -> Assert.Fail("Expected no parent registration while the connection is reconnecting.")
+                | Error error -> Assert.Fail($"Expected Watch to wait for the reconnect instead of failing: {error}")
+
+                Watch
+                    .signalRBranchSubscriptionForWatchTests()
+                    .ParentBranchId
+                |> should equal BranchId.Empty
+
+                connection.ConnectionId <- "connection-2"
+
+                match register () with
+                | Ok (Some parentBranch) -> parentBranch.BranchId |> should equal parentId
+                | Ok None -> Assert.Fail("Expected the parent branch to be registered after the reconnect.")
+                | Error error -> Assert.Fail($"Expected registration after the reconnect to succeed: {error}")
+
+                connection.Calls
+                |> should
+                    equal
+                    [|
+                        "current", "connection-1", branchId
+                        "parent refused", String.Empty, parentId
+                        "current", "connection-2", branchId
+                        "parent", "connection-2", parentId
+                    |]
+            finally
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
+
     /// Verifies that a parentless/default branch still joins current-branch delivery without creating parent trust.
     [<Test>]
     let ``parentless signalr refresh registers current branch without parent registration`` () =

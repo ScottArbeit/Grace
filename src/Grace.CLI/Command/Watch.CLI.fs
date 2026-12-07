@@ -7849,6 +7849,9 @@ module Watch =
                 return None
         }
 
+    /// How many times one registration runs again because the hub connection changed under it.
+    let private maxSignalRRegistrationRestarts = 3
+
     /// Registers SignalR branch groups only after the local refresh still has authority for the active branch.
     let private registerCurrentSignalRParentBranchWithClients
         connectionState
@@ -7858,10 +7861,9 @@ module Watch =
         (registerParentBranch: BranchId -> BranchId -> CancellationToken -> Task)
         (cancellationToken: CancellationToken)
         =
-        task {
-            do! signalRBranchSubscriptionRefreshSemaphore.WaitAsync(cancellationToken)
-
-            try
+        /// Runs the whole registration sequence, current branch then parent branch, on the active connection.
+        let registerSequence () =
+            task {
                 let refreshAuthority = beginSignalRBranchSubscriptionRefresh ()
 
                 let current = Current()
@@ -7933,10 +7935,65 @@ module Watch =
                         $"Grace Watch skipped stale SignalR current-branch subscription registration for branch {refreshAuthority.BranchId}; current branch identity changed before hub registration."
 
                     return Ok None
+            }
+
+        /// Runs the sequence again when the hub connection changed under it: a new connection has none of the
+        /// registrations the old one made, so the server refuses a parent registration that arrives on it first.
+        /// While the connection has no ID it is still reconnecting, and its Reconnected handler registers again.
+        let rec registerOnActiveConnection restartsLeft =
+            task {
+                let startingConnectionId = connectionId ()
+
+                try
+                    return! registerSequence ()
+                with
+                | _ when
+                    connectionId () <> startingConnectionId
+                    && (String.IsNullOrEmpty(connectionId ())
+                        || restartsLeft > 0)
+                    ->
+                    completeSignalRBranchSubscriptionRefreshWithoutTrust ()
+                    let activeConnectionId = connectionId ()
+
+                    if String.IsNullOrEmpty activeConnectionId then
+                        logToAnsiConsole
+                            Colors.Important
+                            $"SignalR connection {startingConnectionId} dropped during branch registration; Grace Watch registers again when it reconnects."
+
+                        return Ok None
+                    else
+                        logToAnsiConsole
+                            Colors.Important
+                            $"SignalR connection changed from {startingConnectionId} to {activeConnectionId} during branch registration; registering again on the new connection."
+
+                        return! registerOnActiveConnection (restartsLeft - 1)
+            }
+
+        task {
+            do! signalRBranchSubscriptionRefreshSemaphore.WaitAsync(cancellationToken)
+
+            try
+                return! registerOnActiveConnection maxSignalRRegistrationRestarts
             finally
                 signalRBranchSubscriptionRefreshSemaphore.Release()
                 |> ignore
         }
+
+    /// Exposes SignalR branch registration on a hub connection whose ID can change to Watch tests without opening one.
+    let internal registerCurrentSignalRParentBranchOnConnectionForWatchTests
+        connectionId
+        getParentBranch
+        registerCurrentBranch
+        registerParentBranch
+        cancellationToken
+        =
+        registerCurrentSignalRParentBranchWithClients
+            (fun () -> "Test")
+            connectionId
+            getParentBranch
+            registerCurrentBranch
+            registerParentBranch
+            cancellationToken
 
     /// Exposes SignalR branch registration ordering to Watch tests without opening a HubConnection.
     let internal registerCurrentSignalRParentBranchWithClientsForWatchTests getParentBranch registerCurrentBranch registerParentBranch cancellationToken =
