@@ -1047,7 +1047,7 @@ module Review =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process query processing for Grace Server.
@@ -1120,7 +1120,7 @@ module Review =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Packages the outcome of a candidate action with its projection identity, applied operations, and diagnostics.
@@ -1281,7 +1281,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets candidate projection details from PromotionSet, Queue, and Review sources.
@@ -1320,7 +1320,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets deterministic required actions for a candidate.
@@ -1365,7 +1365,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets candidate attestation state from policy and review checkpoint contexts.
@@ -1426,7 +1426,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets a unified review report for candidate-first reviewer workflows.
@@ -1466,7 +1466,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Retries a candidate by recomputing the PromotionSet and re-enqueueing queue work.
@@ -1506,7 +1506,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Cancels queued candidate processing through queue dequeue semantics.
@@ -1546,7 +1546,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Reruns a candidate gate through deterministic backend recomputation semantics.
@@ -1593,7 +1593,7 @@ module Review =
 
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets review notes.

@@ -248,7 +248,7 @@ module Repository =
 
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -322,7 +322,7 @@ module Repository =
 
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Create a new repository.
@@ -763,9 +763,9 @@ module Repository =
 
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Checks if a repository is empty - that is, just created - or not.
@@ -816,9 +816,9 @@ module Repository =
 
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Decides whether a Repository record answers for the repository a request names (#1155). A record that is gone
@@ -915,9 +915,9 @@ module Repository =
 
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Gets a repository's branches.
@@ -986,9 +986,9 @@ module Repository =
 
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Gets a list of references, given a list of reference IDs.
@@ -1061,9 +1061,9 @@ module Repository =
 
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
     /// Gets a list of branches, given a list of branch IDs.
@@ -1142,7 +1142,7 @@ module Repository =
 
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }

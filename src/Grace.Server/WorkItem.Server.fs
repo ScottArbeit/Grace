@@ -310,7 +310,7 @@ module WorkItem =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process query processing for Grace Server.
@@ -381,7 +381,7 @@ module WorkItem =
 
                 return!
                     context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Converts non-empty update parameters into the ordered work-item actor commands for a PATCH request.
@@ -2025,10 +2025,10 @@ module WorkItem =
                 | ex ->
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.CreateWithException ex String.Empty correlationId
-                            |> withContext
-                        )
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty correlationId
+                             |> withContext)
             }
 
     /// Shows a reviewer attachment for a work item using deterministic type-filtered selection.
@@ -2557,9 +2557,7 @@ module WorkItem =
                                     | _ ->
                                         return!
                                             context
-                                            |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                                                GraceError.Create "Attachment deletion state was not persisted." correlationId
-                                            )
+                                            |> result500ServerError (GraceError.Create "Attachment deletion state was not persisted." correlationId)
                             | _ ->
                                 return!
                                     context

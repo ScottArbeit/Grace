@@ -161,18 +161,42 @@ module AuthorizationMiddleware =
 
         Unchecked.defaultof<'T>
 
-    /// The retryable 503 for a visibility check that could not run during this request, if one was recorded.
-    let tryUnavailableVisibilityCheck (context: HttpContext) : HttpHandler option =
+    /// Whether a handled exception is the recorded one, either itself or wrapped by an inner or aggregate exception.
+    let rec private isOrWraps (recorded: exn) (handled: exn) =
+        if isNull handled then
+            false
+        elif Object.ReferenceEquals(handled, recorded) then
+            true
+        else
+            match handled with
+            | :? AggregateException as aggregate when
+                aggregate.InnerExceptions
+                |> Seq.exists (isOrWraps recorded)
+                ->
+                true
+            | _ -> isOrWraps recorded handled.InnerException
+
+    /// Takes the retryable 503 for the visibility check that could not run when it is what made the request fail with
+    /// `handled`. The record is removed, so the failure is answered once; a different failure leaves it in place and
+    /// gets no 503.
+    let tryTakeUnavailableVisibilityCheck (context: HttpContext) (handled: exn) : HttpHandler option =
         match context.Items.TryGetValue unavailableVisibilityCheckItemKey with
         | true, (:? (Operation * Resource * exn) as recorded) ->
             let operation, resource, ex = recorded
-            Some(permissionUnavailable context operation resource ex)
+
+            if isOrWraps ex handled then
+                context.Items.Remove unavailableVisibilityCheckItemKey
+                |> ignore
+
+                Some(permissionUnavailable context operation resource ex)
+            else
+                None
         | _ -> None
 
-    /// Answers a request that failed unexpectedly: the retryable 503 when a visibility check could not run, otherwise the
-    /// 500 it always had.
-    let serverErrorOrUnavailableVisibilityCheck (graceError: GraceError) (context: HttpContext) =
-        match tryUnavailableVisibilityCheck context with
+    /// Answers a request that failed unexpectedly with `handled`: the retryable 503 when that failure is a visibility check
+    /// that could not run, otherwise the 500 it always had.
+    let serverErrorOrUnavailableVisibilityCheck (handled: exn) (graceError: GraceError) (context: HttpContext) =
+        match tryTakeUnavailableVisibilityCheck context handled with
         | Some unavailable -> unavailable earlyReturn context
         | None -> result500ServerError graceError context
 
@@ -184,17 +208,28 @@ module AuthorizationMiddleware =
                 do! next ()
             with
             | ex ->
-                match tryUnavailableVisibilityCheck context with
-                | Some unavailable when not context.Response.HasStarted ->
+                let unavailable =
+                    if context.Response.HasStarted then
+                        None
+                    else
+                        tryTakeUnavailableVisibilityCheck context ex
+
+                match unavailable with
+                | Some unavailable ->
                     let! _ = unavailable earlyReturn context
                     ()
-                | _ ->
+                | None ->
                     Runtime
                         .ExceptionServices
                         .ExceptionDispatchInfo
                         .Capture(ex)
                         .Throw()
         }
+
+    /// The request pipeline step Startup registers ahead of the endpoints, so a handler that lets a visibility failure
+    /// escape still answers the retryable 503.
+    let answerUnavailableVisibilityChecks =
+        Func<HttpContext, RequestDelegate, Task>(fun context next -> runAnsweringUnavailableVisibilityCheck context (fun () -> next.Invoke(context)))
 
     /// Handles the Grace Server requires permission request.
     let requiresPermission (operation: Operation) (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =

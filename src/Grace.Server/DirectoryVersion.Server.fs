@@ -360,7 +360,7 @@ module DirectoryVersion =
 
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -420,9 +420,9 @@ module DirectoryVersion =
             | ex ->
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                        GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId
-                    )
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                        ex
+                        (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
 
     /// Create a new directory version.
@@ -673,9 +673,9 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Coordinates add grace ids processing for Grace Server.
@@ -761,9 +761,9 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
-                            GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId
-                        )
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Get the Uri of the zip file for a directory version.

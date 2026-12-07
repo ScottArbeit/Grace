@@ -309,6 +309,35 @@ module private StoragePlacementTestHelpers =
             ETag = eTag
         }
 
+    /// Defines storage connection string from upload URI behavior for the surrounding tests used by the server integration storage scenario.
+    let storageConnectionStringFromUploadUri (uploadUri: Uri) =
+        let pathSegments =
+            uploadUri
+                .AbsolutePath
+                .Trim('/')
+                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+
+        let isPathStyleAzurite =
+            uploadUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || IPAddress.TryParse(uploadUri.Host) |> fst
+
+        let accountName =
+            if isPathStyleAzurite && pathSegments.Length > 0 then
+                pathSegments[0]
+            else
+                uploadUri.Host.Substring(0, uploadUri.Host.IndexOf('.'))
+
+        let blobEndpoint =
+            if isPathStyleAzurite then
+                $"{uploadUri.Scheme}://{uploadUri.Authority}/{accountName}"
+            else
+                $"{uploadUri.Scheme}://{uploadUri.Authority}"
+
+        let connectionString =
+            $"DefaultEndpointsProtocol={uploadUri.Scheme};AccountName={accountName};AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint={blobEndpoint};"
+
+        connectionString
+
 /// Covers storage whole file compatibility scenarios.
 [<NonParallelizable>]
 type StorageWholeFileCompatibility() =
@@ -405,12 +434,26 @@ type StorageWholeFileCompatibility() =
 
             let! response = blockBlobClient.UploadAsync(payloadStream, uploadOptions)
             Assert.That(response.GetRawResponse().Status, Is.EqualTo(int HttpStatusCode.Created))
+            return uploadUri
         }
 
-    /// Saves a visible reference that reaches the whole-file version under test.
-    let createReachableReferenceForFile repositoryId (fileVersion: FileVersion) (payload: byte array) =
+    /// Deletes the whole-file blob behind a server-issued upload URI so a reachable file can lose its stored object.
+    let deleteWholeFileBlobAsync (uploadUri: Uri) =
         task {
-            do! uploadWholeFileWithClientAsync Client repositoryId fileVersion payload
+            let placement = StoragePlacementTestHelpers.contentBlockPlacementFromUri uploadUri None
+            let connectionString = StoragePlacementTestHelpers.storageConnectionStringFromUploadUri uploadUri
+            let containerClient = BlobContainerClient(connectionString, placement.StorageContainerName)
+            let blobClient = containerClient.GetBlockBlobClient(placement.ObjectKey)
+            let! deleted = blobClient.DeleteIfExistsAsync()
+            Assert.That(deleted.Value, Is.True, $"Expected whole-file blob '{placement.ObjectKey}' to exist before deletion.")
+            let! exists = blobClient.ExistsAsync()
+            Assert.That(exists.Value, Is.False)
+        }
+
+    /// Saves a visible reference that reaches the whole-file version under test, returning it with the upload URI.
+    let createReachableReferenceWithUploadUriForFile repositoryId (fileVersion: FileVersion) (payload: byte array) =
+        task {
+            let! uploadUri = uploadWholeFileWithClientAsync Client repositoryId fileVersion payload
             let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
@@ -419,7 +462,14 @@ type StorageWholeFileCompatibility() =
             let! saveBody = saveResponse.Content.ReadAsStringAsync()
             Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
             let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
-            return savedBranch.LatestSave.ReferenceId
+            return savedBranch.LatestSave.ReferenceId, uploadUri
+        }
+
+    /// Saves a visible reference that reaches the whole-file version under test.
+    let createReachableReferenceForFile repositoryId (fileVersion: FileVersion) (payload: byte array) =
+        task {
+            let! referenceId, _ = createReachableReferenceWithUploadUriForFile repositoryId fileVersion payload
+            return referenceId
         }
 
     /// Builds create download parameters for route calls.
@@ -641,6 +691,41 @@ type StorageWholeFileCompatibility() =
             Assert.That(downloadUriText, Does.Not.Contain(shaOnlyBlobName))
         }
 
+    /// Verifies a reachable small whole file download uses the current BLAKE3 key when its blob is absent from storage.
+    [<Test>]
+    member _.SmallWholeFileDownloadUsesCurrentBlake3KeyWhenReachableBlobIsAbsent() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let relativeDirectory = $"wholefile-absent-blob/{Guid.NewGuid():N}"
+            let relativePath = $"{relativeDirectory}/small.txt"
+            let payload = Encoding.UTF8.GetBytes($"Grace absent whole-file blob {Guid.NewGuid():N}")
+            let sha256Hash = computeSha256Hash payload
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath relativePath)
+                    (Sha256Hash sha256Hash)
+                    (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let currentBlobName = StorageKeys.wholeFileContentObjectKey fileVersion
+            let shaOnlyBlobName = StorageKeys.legacyWholeFileContentObjectKey fileVersion
+            Assert.That(currentBlobName, Is.Not.EqualTo(shaOnlyBlobName))
+
+            let! referenceId, uploadUri = createReachableReferenceWithUploadUriForFile repositoryId fileVersion payload
+            do! deleteWholeFileBlobAsync uploadUri
+
+            let! downloadResponse =
+                Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId referenceId fileVersion))
+
+            let! downloadUriText = downloadResponse.Content.ReadAsStringAsync()
+            Assert.That(downloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), downloadUriText)
+            Assert.That(downloadUriText, Does.Contain(currentBlobName))
+            Assert.That(downloadUriText, Does.Not.Contain(shaOnlyBlobName))
+        }
+
     /// Verifies whole-file download URI authorization requires a visible reference reachability proof.
     [<Test>]
     member _.WholeFileDownloadUriRequiresVisibleReferenceReachabilityProof() =
@@ -711,8 +796,8 @@ type StorageWholeFileCompatibility() =
             let publicRoot = BranchServerTestHelpers.createRootDirectoryVersion repositoryId publicFileVersion
             let privateRoot = BranchServerTestHelpers.createRootDirectoryVersion repositoryId privateFileVersion
 
-            do! uploadWholeFileWithClientAsync creatorClient repositoryId publicFileVersion publicPayload
-            do! uploadWholeFileWithClientAsync creatorClient repositoryId privateFileVersion privatePayload
+            let! _ = uploadWholeFileWithClientAsync creatorClient repositoryId publicFileVersion publicPayload
+            let! _ = uploadWholeFileWithClientAsync creatorClient repositoryId privateFileVersion privatePayload
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ publicRoot; privateRoot ]
 
             let! publicSaveResponse =
@@ -1634,38 +1719,9 @@ module private StorageManifestUploadHelpers =
         let containerClient = BlobContainerClient(connectionString, containerName)
         containerClient.GetBlockBlobClient(objectKey)
 
-    /// Defines storage connection string from upload URI behavior for the surrounding tests used by the server integration storage scenario.
-    let storageConnectionStringFromUploadUri (uploadUri: Uri) =
-        let pathSegments =
-            uploadUri
-                .AbsolutePath
-                .Trim('/')
-                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
-
-        let isPathStyleAzurite =
-            uploadUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || IPAddress.TryParse(uploadUri.Host) |> fst
-
-        let accountName =
-            if isPathStyleAzurite && pathSegments.Length > 0 then
-                pathSegments[0]
-            else
-                uploadUri.Host.Substring(0, uploadUri.Host.IndexOf('.'))
-
-        let blobEndpoint =
-            if isPathStyleAzurite then
-                $"{uploadUri.Scheme}://{uploadUri.Authority}/{accountName}"
-            else
-                $"{uploadUri.Scheme}://{uploadUri.Authority}"
-
-        let connectionString =
-            $"DefaultEndpointsProtocol={uploadUri.Scheme};AccountName={accountName};AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint={blobEndpoint};"
-
-        connectionString
-
     /// Defines content block client from placement via upload URI behavior for the surrounding tests used by the server integration storage scenario.
     let contentBlockClientFromPlacementViaUploadUri (uploadUri: Uri) (placement: ContentBlockStoragePlacement) =
-        let connectionString = storageConnectionStringFromUploadUri uploadUri
+        let connectionString = StoragePlacementTestHelpers.storageConnectionStringFromUploadUri uploadUri
         let containerClient = BlobContainerClient(connectionString, placement.StorageContainerName)
         containerClient.GetBlockBlobClient(placement.ObjectKey)
 

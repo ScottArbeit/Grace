@@ -12,7 +12,8 @@ module Program =
     let main argv =
         match argv with
         | [| command; kind; scenario |] when command = PhysicalDeletionActorChild.Command -> PhysicalDeletionActorChild.run kind scenario
-        | [| command; route; maxCount |] when command = BranchReferenceListHandlerChild.Command -> BranchReferenceListHandlerChild.run route (int maxCount)
+        | [| command; route; maxCount; evaluation |] when command = BranchReferenceListHandlerChild.Command ->
+            BranchReferenceListHandlerChild.run route (int maxCount) evaluation
         | [| command; scenario |] when command = Grace.Server.Tests.LibraryActorTests.FolderRestoreCommand ->
             Grace.Server.Tests.LibraryActorTests.RunFolderRestoreChild scenario
         | _ -> 0

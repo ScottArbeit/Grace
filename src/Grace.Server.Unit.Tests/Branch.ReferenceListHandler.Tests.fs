@@ -8,6 +8,7 @@ open Grace.Server.Security
 open Grace.Shared
 open Grace.Types
 open Grace.Types.Common
+open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.DependencyInjection
@@ -438,18 +439,45 @@ module BranchReferenceListHandlerChild =
                     hiddenByStoredTextDescending
             ]
 
-    /// Calls one real handler through a DefaultHttpContext with a synthetic, ordinary caller and returns what it wrote.
-    let invokeAsync (route: string) (maxCount: int) =
+    /// Every permission check is decided: the caller is denied administration.
+    [<Literal>]
+    let DecidedChecks = "decided"
+
+    /// Every permission check fails to run, starting with the two that decide whether the branch is observable.
+    [<Literal>]
+    let UnavailableBranchChecks = "unavailable-branch"
+
+    /// The two branch checks are decided; every check after them, for the Reference window, fails to run.
+    [<Literal>]
+    let UnavailableReferenceChecks = "unavailable-references"
+
+    /// The failure a permission check that could not run reports.
+    let unavailableCheck = TimeoutException("branch-reference-list permission store detail")
+
+    /// Calls one real handler with a synthetic, ordinary caller through a request pipeline that runs the step Startup
+    /// registers ahead of the endpoints, and returns what it wrote.
+    let invokeAsync (route: string) (maxCount: int) (evaluation: string) =
         task {
             use activity = new Diagnostics.Activity("branch-reference-list-handler")
             activity.Start() |> ignore
             let correlationId = "branch-reference-list-handler"
+            let checks = ref 0
 
             // #638's visible-Reference filter asks whether the caller administers the branch; this caller does not. The
             // References here carry no inherited visibility, so they stay public and the filter keeps every one.
+            let denied = Decided(Authorization.Denied "The test caller has no branch administration.")
+
             let evaluator =
                 { new IGracePermissionEvaluator with
-                    member _.CheckAsync(_, _, _, _) = Task.FromResult(Decided(Authorization.Denied "The test caller has no branch administration."))
+                    member _.CheckAsync(_, _, _, _) =
+                        let check = Interlocked.Increment(&checks.contents)
+
+                        match evaluation with
+                        | DecidedChecks -> Task.FromResult denied
+                        | UnavailableBranchChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
+                        | UnavailableReferenceChecks when check <= 2 -> Task.FromResult denied
+                        | UnavailableReferenceChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
+                        | other -> failwith $"Unknown evaluation {other}."
                 }
 
             use services =
@@ -509,13 +537,20 @@ module BranchReferenceListHandlerChild =
                 | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
                 | other -> failwith $"Unknown route {other}."
 
-            let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+            let pipeline = ApplicationBuilder(services)
+
+            pipeline.Use(Grace.Server.Security.AuthorizationMiddleware.answerUnavailableVisibilityChecks)
+            |> ignore
+
+            pipeline.Run(RequestDelegate(fun context -> handler (fun ctx -> Task.FromResult(Some ctx)) context :> Task))
+            do! pipeline.Build().Invoke(context)
             let body = Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
             return context.Response.StatusCode, body
         }
 
-    /// Runs one route at one MaxCount and prints its outcome as one base64 JSON line. Returns the process exit code.
-    let run (route: string) (maxCount: int) =
+    /// Runs one route at one MaxCount with one evaluation mode and prints its outcome as one base64 JSON line. Returns
+    /// the process exit code.
+    let run (route: string) (maxCount: int) (evaluation: string) =
         try
             // Services reads the logger factory when it first loads, so this comes before anything touches it.
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
@@ -535,7 +570,7 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setOrleansClient factory
 
             let status, body =
-                (invokeAsync route maxCount)
+                (invokeAsync route maxCount evaluation)
                     .GetAwaiter()
                     .GetResult()
 
@@ -580,8 +615,8 @@ module BranchReferenceListHandlerChild =
 [<NonParallelizable>]
 type BranchReferenceListHandlerTests() =
 
-    /// Runs one route at one MaxCount in a child process and returns the parsed outcome.
-    let runChild (route: string) (maxCount: int) =
+    /// Runs one route at one MaxCount with one evaluation mode in a child process and returns the parsed outcome.
+    let runChild (route: string) (maxCount: int) (evaluation: string) =
         let startInfo = Diagnostics.ProcessStartInfo("dotnet")
         startInfo.UseShellExecute <- false
         startInfo.CreateNoWindow <- true
@@ -597,6 +632,7 @@ type BranchReferenceListHandlerTests() =
         startInfo.ArgumentList.Add(BranchReferenceListHandlerChild.Command)
         startInfo.ArgumentList.Add(route)
         startInfo.ArgumentList.Add($"{maxCount}")
+        startInfo.ArgumentList.Add(evaluation)
 
         // Explicit local settings, as in PhysicalDeletionFailedWriteTests: Grace.Actors' context builds a Blob client from
         // them and never connects. UseDevelopmentStorage=true is Azurite's public value. Inherited credential settings are
@@ -644,10 +680,42 @@ type BranchReferenceListHandlerTests() =
         |> Seq.map (fun parameter -> parameter.GetProperty("Name").GetString(), parameter.GetProperty("Value").GetString())
         |> dict
 
+    /// Asserts the retryable 503 from a check that could not run, with no Reference and no exception text, and returns the
+    /// recorded queries and Branch grain keys.
+    let assertUnavailable (outcome: JsonDocument) =
+        let root = outcome.RootElement
+        let status = root.GetProperty("Status").GetInt32()
+        let body = root.GetProperty("Body").GetString()
+        Assert.That(status, Is.EqualTo 503, body)
+
+        use error = JsonDocument.Parse body
+        Assert.That(error.RootElement.GetProperty("Error").GetString(), Is.EqualTo PermissionEvaluation.UnavailableMessage, body)
+        Assert.That(body, Does.Not.Contain BranchReferenceListHandlerChild.unavailableCheck.Message)
+
+        for referenceId in
+            [
+                BranchReferenceListHandlerChild.newer
+                BranchReferenceListHandlerChild.whole
+                BranchReferenceListHandlerChild.tenth
+                BranchReferenceListHandlerChild.half
+            ] do
+            Assert.That(body, Does.Not.Contain $"{referenceId}", "No Reference reaches the body.")
+
+        let queries =
+            root.GetProperty("Queries").EnumerateArray()
+            |> Seq.toArray
+
+        let grainKeys =
+            root.GetProperty("GrainKeys").EnumerateArray()
+            |> Seq.map (fun key -> key.GetString())
+            |> Seq.toArray
+
+        queries, grainKeys
+
     /// Checks the forwarded queries and the response for one route at one MaxCount; typeFilter is the reader's ReferenceType
     /// filter, if any, and expectedIds are the References the route must return, oldest first.
     let assertRoute (route: string) (typeFilter: string option) (maxCount: int) (expectedIds: Guid array) =
-        use outcome = runChild route maxCount
+        use outcome = runChild route maxCount BranchReferenceListHandlerChild.DecidedChecks
         let root = outcome.RootElement
 
         let queries =
@@ -826,3 +894,38 @@ type BranchReferenceListHandlerTests() =
             [|
                 BranchReferenceListHandlerChild.half
             |]
+
+    /// When the checks that decide whether the branch is observable can't run, the real getReferences handler answers the
+    /// retryable 503 before reading any Reference, never a hidden-branch 400.
+    [<Test>]
+    member _.GetReferencesHandlerAnswers503WhenTheBranchVisibilityCheckCannotRun() =
+        use outcome = runChild "/branch/getReferences" 2 BranchReferenceListHandlerChild.UnavailableBranchChecks
+        let queries, grainKeys = assertUnavailable outcome
+        Assert.That(queries, Is.Empty, "No Reference is read when the branch check can't run.")
+
+        Assert.That(
+            grainKeys,
+            Is.EqualTo(
+                [|
+                    string BranchReferenceListHandlerChild.branchId
+                |]
+            )
+        )
+
+    /// When the branch is observable but a Reference window check can't run, the real getReferences handler answers the
+    /// retryable 503 from its query's error path, never a shortened list.
+    [<Test>]
+    member _.GetReferencesHandlerAnswers503WhenAReferenceVisibilityCheckCannotRun() =
+        use outcome = runChild "/branch/getReferences" 2 BranchReferenceListHandlerChild.UnavailableReferenceChecks
+        let queries, grainKeys = assertUnavailable outcome
+        Assert.That(queries, Is.Not.Empty, "The Reference window is read before its checks run.")
+
+        Assert.That(
+            grainKeys,
+            Is.EqualTo(
+                [|
+                    string BranchReferenceListHandlerChild.branchId
+                    string BranchReferenceListHandlerChild.branchId
+                |]
+            )
+        )

@@ -6,6 +6,7 @@ open Grace.Server.Security
 open Grace.Shared
 open Grace.Types.Authorization
 open Grace.Types.Reference
+open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open NodaTime
@@ -317,12 +318,13 @@ type PermissionUnavailableTests() =
                 | ex ->
                     return!
                         AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
                             (Grace.Types.Common.GraceError.CreateWithException ex String.Empty "visibility-unavailable-test")
                             context
             }
 
-    /// Runs a handler the way PromotionSet and ApprovalRequest handlers run: failures escape the handler to the request
-    /// pipeline, which runs it through `runAnsweringUnavailableVisibilityCheck`.
+    /// Runs a handler the way PromotionSet and ApprovalRequest handlers run: failures escape the handler to a request
+    /// pipeline built with the step Startup registers, `answerUnavailableVisibilityChecks`.
     member private _.RunEscaping (decide: HttpContext -> Task<string>) (context: HttpContext) =
         task {
             use activity = new System.Diagnostics.Activity("permission-unavailable-test")
@@ -335,7 +337,13 @@ type PermissionUnavailableTests() =
                         return! text $"data:{data}" next context
                     }
 
-            do! AuthorizationMiddleware.runAnsweringUnavailableVisibilityCheck context (fun () -> handler earlyReturn context :> Task)
+            let pipeline = ApplicationBuilder(context.RequestServices)
+
+            pipeline.Use(AuthorizationMiddleware.answerUnavailableVisibilityChecks)
+            |> ignore
+
+            pipeline.Run(RequestDelegate(fun context -> handler earlyReturn context :> Task))
+            do! pipeline.Build().Invoke(context)
             context.Response.Body.Position <- 0L
             use reader = new StreamReader(context.Response.Body)
             let! body = reader.ReadToEndAsync()
@@ -472,3 +480,100 @@ type PermissionUnavailableTests() =
             Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ())
             |> ignore
         }
+
+    /// A visibility failure a handler handled itself does not turn a later, different failure into a 503: that failure
+    /// keeps its 500 on the catch path and propagates from the pipeline.
+    [<Test>]
+    member this.``a different failure after a handled visibility failure keeps its answer``() =
+        task {
+            let branchDto = this.ContributorBranch()
+
+            let failLater context =
+                task {
+                    try
+                        let! _ = Repository.canObserveBranch context branchDto
+                        ()
+                    with
+                    | :? TimeoutException -> ()
+
+                    return! Task.FromException<string>(InvalidOperationException "a later failure")
+                }
+
+            let! status, body = run (this.CatchingHandler failLater) (createContext true None)
+            Assert.That(status, Is.EqualTo 500, body)
+            Assert.That(errorText body, Is.Not.EqualTo PermissionEvaluation.UnavailableMessage)
+
+            let escaping () = this.RunEscaping failLater (createContext true None) :> Task
+
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ())
+            |> ignore
+        }
+
+    /// The recorded failure is answered once: taking it removes it, so a second error path for the same failure gets
+    /// nothing; a wrapper around the failure still counts as that failure.
+    [<Test>]
+    member this.``a visibility failure is answered once``() =
+        task {
+            let branchDto = this.ContributorBranch()
+            let context = createContext true None
+            let mutable recorded: exn = null
+
+            try
+                let! _ = Repository.canObserveBranch context branchDto
+                Assert.Fail("The check should not have answered.")
+            with
+            | ex -> recorded <- ex
+
+            Assert.That(recorded, Is.TypeOf<TimeoutException>())
+
+            let unrelated = InvalidOperationException "not the recorded failure"
+
+            Assert.That(
+                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context unrelated)
+                    .IsNone,
+                Is.True
+            )
+
+            let wrapped = AggregateException(InvalidOperationException("outer", recorded))
+
+            Assert.That(
+                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context wrapped)
+                    .IsSome,
+                Is.True
+            )
+
+            Assert.That(
+                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context recorded)
+                    .IsNone,
+                Is.True
+            )
+        }
+
+    /// Startup registers the 503 step once, after the request is routed and its ids validated and before the endpoints
+    /// run, so every endpoint's escaping failure passes through it.
+    [<Test>]
+    member _.``Startup registers the unavailable visibility check step before the endpoints``() =
+        let startupPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
+        // Formatting may wrap the calls, so whitespace is ignored.
+        let startup = RegularExpressions.Regex.Replace(File.ReadAllText startupPath, @"\s+", String.Empty)
+        let registration = ".Use(AuthorizationMiddleware.answerUnavailableVisibilityChecks)"
+        let registrationIndex = startup.IndexOf(registration, StringComparison.Ordinal)
+
+        Assert.That(registrationIndex, Is.GreaterThanOrEqualTo 0, "Startup must register the step.")
+        Assert.That(startup.IndexOf(registration, registrationIndex + 1, StringComparison.Ordinal), Is.EqualTo -1, "Startup registers the step once.")
+
+        let routing = startup.IndexOf(".UseRouting()", StringComparison.Ordinal)
+        let validateIds = startup.IndexOf(".UseMiddleware<ValidateIdsMiddleware>()", StringComparison.Ordinal)
+        let endpoints = startup.IndexOf(".UseEndpoints(", StringComparison.Ordinal)
+
+        Assert.That(routing, Is.GreaterThanOrEqualTo 0)
+        Assert.That(validateIds, Is.GreaterThan routing)
+        Assert.That(registrationIndex, Is.GreaterThan validateIds)
+        Assert.That(endpoints, Is.GreaterThan registrationIndex)
+
+        Assert.That(
+            startup
+                .Substring(registrationIndex, endpoints - registrationIndex)
+                .Trim(),
+            Is.EqualTo registration
+        )
