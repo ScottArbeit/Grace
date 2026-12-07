@@ -199,62 +199,101 @@ function Get-GateServiceBusSecrets {
 }
 
 <#
-  Returns the files a stack's run wrote at or after $WrittenSinceUtc: under its run folder and Grace.Server's log
-  folder, and the launcher's AppHost logs for that run in its worktree's .grace/logs. The run id comes from the
-  worktree's path, so the same folders hold earlier runs' files; those aren't this run's.
+  Returns a stack's files: under its run folder and Grace.Server's log folder, and the launcher's AppHost logs for that
+  run in its worktree's .grace/logs. The run id comes from the worktree's path, so these folders also hold earlier
+  runs' files; New-GateFileSnapshot and Find-GateFilesHoldingSecrets -Before tell them apart.
 #>
 function Get-GateStackFiles {
-  param([Parameter(Mandatory)] $Stack, [Parameter(Mandatory)][datetime] $WrittenSinceUtc)
+  param([Parameter(Mandatory)] $Stack)
   $files = [Collections.Generic.List[string]]::new()
-  $candidates = [Collections.Generic.List[IO.FileInfo]]::new()
   foreach ($directory in $Stack.Paths.StateRoot, $Stack.Paths.LogDirectory) {
     if (Test-Path -LiteralPath $directory -PathType Container) {
-      foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File -Force) { $candidates.Add($file) }
+      foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File -Force) { $files.Add($file.FullName) }
     }
   }
   $launcherLogs = Join-Path $Stack.Root '.grace/logs'
   if (Test-Path -LiteralPath $launcherLogs -PathType Container) {
     foreach ($file in Get-ChildItem -LiteralPath $launcherLogs -File -Force) {
-      if ($file.Name.Contains($Stack.RunId, [StringComparison]::Ordinal)) { $candidates.Add($file) }
+      if ($file.Name.Contains($Stack.RunId, [StringComparison]::Ordinal)) { $files.Add($file.FullName) }
     }
-  }
-  foreach ($file in $candidates) {
-    if ($file.LastWriteTimeUtc -ge $WrittenSinceUtc.ToUniversalTime()) { $files.Add($file.FullName) }
   }
   return $files.ToArray()
 }
 
+<# Reads a file's bytes, sharing it with any process that has it open for writing or deleting. #>
+function Read-GateFileBytes {
+  param([Parameter(Mandatory)][string] $Path)
+  $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+  try {
+    $memory = [IO.MemoryStream]::new()
+    $stream.CopyTo($memory)
+    return , $memory.ToArray()
+  } finally {
+    $stream.Dispose()
+  }
+}
+
 <#
-  Returns each of $Path's files that holds one of $Secrets, read as UTF-8 and as UTF-16, and each file it couldn't read,
-  marked "(unreadable)", since the gate can't show that file holds none. It names files only, never a secret or an
-  error's text. It reads files that running processes still have open for writing. A file that is gone by the time it
-  is read holds nothing.
+  Records each of $Path's files as it is now: its length and the SHA-256 of its bytes. The gate takes this before it
+  launches anything, so what a file holds beyond what it held then is this run's, whatever the clock or a file's write
+  time says. A file it can't read isn't recorded, so all of it counts as this run's.
+#>
+function New-GateFileSnapshot {
+  param([AllowEmptyCollection()][string[]] $Path)
+  $snapshot = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($file in $Path) {
+    try { $bytes = Read-GateFileBytes -Path $file } catch { continue }
+    $snapshot[$file] = [pscustomobject]@{ Length = $bytes.Length; Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
+  }
+  return , $snapshot
+}
+
+<#
+  Returns where this run's bytes begin in $Bytes: past the bytes $Record says the file held before the run, when the
+  file still starts with exactly those bytes, or 0 when the file is new or was rewritten.
+#>
+function Get-GateNewBytesStart {
+  param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes, $Record)
+  if ($null -eq $Record -or $Bytes.Length -lt $Record.Length) { return 0 }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { $prefix = [Convert]::ToHexString($sha.ComputeHash($Bytes, 0, $Record.Length)) } finally { $sha.Dispose() }
+  if ($prefix -ceq $Record.Hash) { return $Record.Length }
+  return 0
+}
+
+<#
+  Returns each of $Path's files that holds one of $Secrets, as UTF-8 or UTF-16 bytes, and each file it couldn't read,
+  marked "(unreadable)", since the gate can't show that file holds none. With -Before, a file only counts when a secret
+  ends in what it holds beyond what the snapshot recorded. It names files only, never a secret or an error's text. It
+  reads files that running processes still have open for writing. A file that is gone by the time it is read holds
+  nothing.
 #>
 function Find-GateFilesHoldingSecrets {
-  param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets)
+  param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets, $Before)
   $wanted = @($Secrets | Where-Object { -not [string]::IsNullOrEmpty($_) })
   $found = [Collections.Generic.List[string]]::new()
   if ($wanted.Count -eq 0) { return $found.ToArray() }
+  # Latin-1 maps each byte to one character, so an ordinal search of this text is a search of the bytes.
+  $needles = @(foreach ($secret in $wanted) { foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) { [Text.Encoding]::Latin1.GetString($encoding.GetBytes($secret)) } })
   foreach ($file in $Path) {
     try {
-      $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-      try {
-        $memory = [IO.MemoryStream]::new()
-        $stream.CopyTo($memory)
-        $bytes = $memory.ToArray()
-      } finally {
-        $stream.Dispose()
-      }
+      $bytes = Read-GateFileBytes -Path $file
     } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
       continue
     } catch {
+      if ($_.Exception.InnerException -is [IO.FileNotFoundException] -or $_.Exception.InnerException -is [IO.DirectoryNotFoundException]) { continue }
       $found.Add("$file (unreadable)")
       continue
     }
-    $texts = @([Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes))
+    $record = $null
+    if ($null -ne $Before) { [void] $Before.TryGetValue($file, [ref] $record) }
+    $newFrom = Get-GateNewBytesStart -Bytes $bytes -Record $record
+    $text = [Text.Encoding]::Latin1.GetString($bytes)
     $holds = $false
-    foreach ($secret in $wanted) {
-      foreach ($text in $texts) { if ($text.Contains($secret, [StringComparison]::Ordinal)) { $holds = $true } }
+    foreach ($needle in $needles) {
+      # A secret that ends past $newFrom was written, at least in part, by this run.
+      $from = [Math]::Max(0, $newFrom - $needle.Length + 1)
+      if ($from -le $text.Length -and $text.IndexOf($needle, $from, [StringComparison]::Ordinal) -ge 0) { $holds = $true }
     }
     if ($holds) { $found.Add($file) }
   }

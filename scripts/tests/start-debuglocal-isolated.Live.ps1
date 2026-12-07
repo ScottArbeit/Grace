@@ -10,8 +10,9 @@
   the stacks it owns, and fails when a final stop doesn't finish. Each PAT stays in
   memory: a launch runs in a background job, which hands back the endpoint and PAT it set, and the gate passes them to
   the CLI's process environment. It never prints or writes a PAT. Once both stacks start, and again at the end, it fails
-  if any file this run wrote for a stack it launched, or any file of the gate, holds a PAT it was handed or the test
-  namespace's key: the run folder, Grace.Server's log folder, and the launcher's AppHost logs for the run.
+  if any file of the gate, or anything this run added to a file of a stack it launched, holds a PAT it was handed or
+  the test namespace's key: the run folder, Grace.Server's log folder, and the launcher's AppHost logs for the run. It
+  records those files' contents before it launches anything, so earlier runs' logs in the same folders don't count.
 
     pwsh ./scripts/tests/start-debuglocal-isolated.Live.ps1 -WorktreeA <path> -WorktreeB <path>
 #>
@@ -33,8 +34,6 @@ $WorktreeB = (Resolve-Path $WorktreeB).Path
 if ($WorktreeA -eq $WorktreeB) { throw 'Pass two different worktrees.' }
 if ([string]::IsNullOrWhiteSpace($env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING)) { throw 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING is not set.' }
 
-# Only files written from here on are this run's: earlier runs from the same worktrees use the same folders.
-$script:startedUtc = [datetime]::UtcNow
 $logRoot = Join-Path ([IO.Path]::GetTempPath()) "grace-1258-live-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -69,15 +68,21 @@ function Start-Launcher($Stack, [string[]] $Arguments, [string] $Label) {
     $parameters = @{ StartupTimeoutSeconds = $Timeout }
     foreach ($argument in $Arguments) { $parameters[$argument.TrimStart('-')] = $true }
     $jobStartedTicks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+    # The job inherits the gate's environment. A PAT is the launch's only if the launch set it.
+    $inheritedToken = $env:GRACE_TOKEN
     try {
       & $Script @parameters *> $Log
     } catch {
       # The gate still learns any PAT the launch handed back before it failed, so it can look for it in files.
-      return [pscustomobject]@{ Ok = $false; Uri = $null; Token = $env:GRACE_TOKEN; Error = $_.Exception.Message; Identity = $null }
+      $token = if ($env:GRACE_TOKEN -cne $inheritedToken) { $env:GRACE_TOKEN } else { $null }
+      return [pscustomobject]@{ Ok = $false; Uri = $null; Token = $token; Error = $_.Exception.Message; Identity = $null }
     }
     $uri = $env:GRACE_SERVER_URI
-    $token = $env:GRACE_TOKEN
+    $token = if ($env:GRACE_TOKEN -cne $inheritedToken) { $env:GRACE_TOKEN } else { $null }
     try {
+      # Any error reading the launch's identity, even one a command would only report, means the gate can't own it. The
+      # preference is set globally because the probe's commands live in modules, which read the global one.
+      $global:ErrorActionPreference = 'Stop'
       $identity = $null
       if ($Arguments -notcontains '-Stop') {
         Import-Module $GateModule
@@ -123,9 +128,15 @@ function Stop-OwnedStack($Launch, [string] $Label) {
   return $result
 }
 
+<#
+  Waits for launcher jobs and returns their results, recording each PAT they hand back. An error a job reports doesn't
+  stop the gate collecting every job's result, so it still knows each PAT and each launch it must stop.
+#>
 function Wait-Launchers([object[]] $Jobs) {
   $results = foreach ($job in $Jobs) {
-    $result = Receive-Job -Job $job -Wait -AutoRemoveJob | Select-Object -Last 1
+    $relayed = $null
+    $result = Receive-Job -Job $job -Wait -AutoRemoveJob -ErrorAction SilentlyContinue -ErrorVariable relayed | Select-Object -Last 1
+    if (@($relayed).Count -gt 0) { Write-Host "A launcher job reported $(@($relayed).Count) error(s)." -ForegroundColor Yellow }
     if ($null -eq $result) { [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = 'the launcher job returned nothing' } } else { $result }
   }
   foreach ($result in @($results)) {
@@ -168,15 +179,21 @@ function Get-ListenerOwner([int] $Port) {
 }
 
 <#
-  Checks that no file this run wrote for $Stack, and no file of this gate, holds a PAT a launch handed back or the test
-  namespace's key. A stack this run never launched isn't checked: its files aren't this run's. The failure names the
-  files, never a secret.
+  Checks that no file of this gate, and nothing this run added to a file of a stack it launched, holds a PAT a launch
+  handed back or the test namespace's key. The gate's files are all this run's, so they're checked even when the run
+  stopped before it launched anything. A stack this run never launched isn't checked: nothing in its files is this
+  run's. A failure names the files, never a secret.
 #>
-function Assert-NoSecretInFiles($Stack, [string] $When) {
-  if (-not $script:launched.Contains($Stack.RunId)) { return }
-  $files = @(Get-GateStackFiles -Stack $Stack -WrittenSinceUtc $script:startedUtc) + @(Get-ChildItem -LiteralPath $logRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
-  $holding = @(Find-GateFilesHoldingSecrets -Path $files -Secrets $script:secrets.ToArray())
-  Assert-That "no file of stack $($Stack.RunId) or of this gate holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
+function Assert-NoSecretInFiles([string] $When) {
+  $secrets = $script:secrets.ToArray()
+  $gateFiles = @(Get-ChildItem -LiteralPath $logRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
+  $holding = @(Find-GateFilesHoldingSecrets -Path $gateFiles -Secrets $secrets)
+  Assert-That "no file of this gate holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
+  foreach ($stack in $a, $b) {
+    if (-not $script:launched.Contains($stack.RunId)) { continue }
+    $holding = @(Find-GateFilesHoldingSecrets -Path @(Get-GateStackFiles -Stack $stack) -Secrets $secrets -Before $script:before)
+    Assert-That "no file of stack $($stack.RunId) holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
+  }
 }
 
 function Get-RunningProcesses($Stack) {
@@ -188,6 +205,8 @@ $b = Get-Stack $WorktreeB
 Write-Host "Logs: $logRoot"
 Write-Host "Worktree A: $($a.Root) (run $($a.RunId))"
 Write-Host "Worktree B: $($b.Root) (run $($b.RunId))"
+# What each stack's files hold before this run launches anything; only what the run adds to them is its own.
+$script:before = New-GateFileSnapshot -Path @(foreach ($stack in $a, $b) { Get-GateStackFiles -Stack $stack })
 $port1234Owner = Get-ListenerOwner 1234
 $port5000Owner = Get-ListenerOwner 5000
 Write-Host "Before: port 1234 owner '$port1234Owner'; port 5000 owner '$port5000Owner'"
@@ -216,7 +235,7 @@ try {
   $containersA = Get-ContainerIds $a
   $containersB = Get-ContainerIds $b
   Assert-That 'each stack runs its own three containers' (@($containersA.Values + $containersB.Values | Where-Object { $_ -ne '' }).Count -eq 6)
-  foreach ($stack in $a, $b) { Assert-NoSecretInFiles $stack 'once both stacks start' }
+  Assert-NoSecretInFiles 'once both stacks start'
 
   # 2. Each stack takes a distinct owner through the real CLI and sees only its own.
   $ownerA = "fixture-a-$suffix"
@@ -263,7 +282,7 @@ try {
     Assert-That "the final stop of stack $($final.RunId) finishes" ($final.Ok) "incomplete: $($final.Error)"
   }
   # Files written later in the run, by a restart, a stop, or a log flushed at exit, are checked too.
-  foreach ($stack in $a, $b) { Assert-NoSecretInFiles $stack 'at the end of the run' }
+  Assert-NoSecretInFiles 'at the end of the run'
 
   Assert-That 'whatever held port 1234 still holds it' ((Get-ListenerOwner 1234) -eq $port1234Owner) "before '$port1234Owner', after '$(Get-ListenerOwner 1234)'"
   Assert-That 'whatever held port 5000 still holds it' ((Get-ListenerOwner 5000) -eq $port5000Owner) "before '$port5000Owner', after '$(Get-ListenerOwner 5000)'"
