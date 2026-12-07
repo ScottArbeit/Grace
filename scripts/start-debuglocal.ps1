@@ -15,8 +15,8 @@
   from PowerShell to get the stack's GRACE_SERVER_URI and GRACE_TOKEN in your session; the PAT is never saved:
     & ./scripts/start-debuglocal.ps1 -Isolated
   An isolated start needs PowerShell 7.7 or later, the first release on .NET 11.
-  -Isolated -Stop stops that stack and keeps its data, on any PowerShell 7. The AppHost runs without a window, so this
-  is how to stop the stack.
+  -Isolated -Stop stops that stack and keeps its data, and still works on PowerShell 7.6. The AppHost runs without a
+  window, so this is how to stop the stack.
 #>
 
 [CmdletBinding()]
@@ -656,6 +656,30 @@ function Write-FailureDiagnostics(
   }
 }
 
+<#
+  Stops an isolated start when this PowerShell's .NET lacks the process APIs the launcher starts the AppHost with: a
+  pipe it can create, and a start that takes explicit standard handles and a list of handles to inherit. .NET 11 added
+  them; PowerShell 7.7 is the first release on .NET 11. Tests set -SimulateMissingProcessApis through
+  $PSDefaultParameterValues; nothing can make the check pass without the APIs.
+#>
+function Assert-IsolatedStartSupported {
+  [CmdletBinding()]
+  param([switch] $SimulateMissingProcessApis)
+
+  $present = -not $SimulateMissingProcessApis
+  foreach ($property in 'InheritedHandles', 'StandardInputHandle', 'StandardOutputHandle', 'StandardErrorHandle') {
+    $present = $present -and $null -ne [Diagnostics.ProcessStartInfo].GetProperty($property)
+  }
+  $present = $present -and @([Microsoft.Win32.SafeHandles.SafeFileHandle].GetMethods() | Where-Object { $_.IsStatic -and $_.Name -eq 'CreateAnonymousPipe' }).Count -gt 0
+  if (-not $present) {
+    throw "An isolated start needs PowerShell 7.7 or later, the first release on .NET 11, whose process APIs it starts the AppHost with. This is PowerShell $($PSVersionTable.PSVersion) on .NET $([Environment]::Version). Nothing was changed. -Isolated -Stop still works on PowerShell 7.6."
+  }
+}
+
+# A start checks this PowerShell before it changes anything, the caller's location and loaded modules included. A stop
+# doesn't need these APIs.
+if ($Isolated -and -not $Stop) { Assert-IsolatedStartSupported }
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
 Set-Location $repoRoot
@@ -672,17 +696,11 @@ if ($Isolated -and $PSBoundParameters.ContainsKey("LaunchProfile")) {
   throw "-LaunchProfile doesn't apply with -Isolated: an isolated stack starts from the DebugLocal profile's settings without its fixed ports."
 }
 
-if ($Isolated) {
-  Import-Module (Join-Path $scriptDir "DebugLocalIsolation.psm1") -Force
-  # A start checks, before it creates or changes anything, that this PowerShell can start the AppHost. A stop needs no
-  # such check, so it runs on any PowerShell 7.
-  if (-not $Stop) { Assert-IsolatedStartSupported }
-}
-
 $logRoot = Join-Path $repoRoot ".grace/logs"
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 
 if ($Isolated) {
+  Import-Module (Join-Path $scriptDir "DebugLocalIsolation.psm1") -Force
   $isolatedRunId = Get-IsolatedRunId -RepoRoot $repoRoot
   $isolatedPaths = Get-IsolatedRunPaths -RunId $isolatedRunId
 

@@ -178,14 +178,6 @@ try {
   Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value $null
   Assert-Throws 'a file that isn''t an executable names no architecture' { Get-IsolatedExecutableArchitecture -Path $recorder } "isn't a Windows executable"
 
-  # An isolated start needs the process APIs .NET 11 added. This PowerShell has them; without them, the check names the
-  # PowerShell a start needs and the one running.
-  Assert-That 'this PowerShell has the process APIs an isolated start needs' (Test-IsolatedProcessStartSupport)
-  $supportMessage = $null
-  try { Assert-IsolatedStartSupported } catch { $supportMessage = $_.Exception.Message }
-  Assert-That 'on this PowerShell an isolated start goes on' ($null -eq $supportMessage) "message: $supportMessage"
-  Assert-Throws 'without those APIs an isolated start names the PowerShell it needs and the one running' { Assert-IsolatedStartSupported -ProcessApisPresent $false } "needs PowerShell 7\.7 or later, the first release on \.NET 11.*This is PowerShell $([regex]::Escape("$($PSVersionTable.PSVersion)")) on \.NET $([regex]::Escape("$([Environment]::Version)"))\. Nothing was changed\. -Isolated -Stop works"
-
   # The AppHost process alone gets the string, under Grace.Server's name, with the plan's settings and the run marker.
   # The settings handed over leave out the plan's own clearing of the test namespace name, so the start itself must
   # keep the name the launcher's environment has from the AppHost. The AppHost gets the runtime root of the dotnet that
@@ -677,7 +669,7 @@ function Invoke-StartScript([string[]] $Arguments, [string] $Connection = $null,
     $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $Connection
     foreach ($name in $Environment.Keys) { Set-IsolatedEnvironmentValue -Name $name -Value $Environment[$name] }
     $tokens = @(foreach ($argument in $Arguments) { if ($argument.StartsWith('-')) { $argument } else { "'$($argument.Replace("'", "''"))'" } })
-    $missingApis = if ($WithoutProcessApis) { "`$global:PSDefaultParameterValues['Assert-IsolatedStartSupported:ProcessApisPresent'] = `$false; " } else { '' }
+    $missingApis = if ($WithoutProcessApis) { "`$global:PSDefaultParameterValues['Assert-IsolatedStartSupported:SimulateMissingProcessApis'] = `$true; " } else { '' }
     $command = "$missingApis`$global:PSDefaultParameterValues['Get-IsolatedRunPaths:UserProfile'] = '$scratch'; & '$Script' $($tokens -join ' ')"
     $output = & pwsh -NoProfile -NonInteractive -Command $command 2>&1 | Out-String
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
@@ -754,6 +746,38 @@ $written = @(@((Join-Path $dryRoot '.grace'), (Join-Path $dryRoot 'scripts/Debug
 $versionPattern = "needs PowerShell 7\.7 or later.*This is PowerShell $([regex]::Escape("$($PSVersionTable.PSVersion)"))"
 Assert-That 'without the process APIs a start fails and names the PowerShell it needs and the one running' ($withoutApis.ExitCode -ne 0 -and ($withoutApis.Output -replace '\s+', ' ') -match $versionPattern) "exit $($withoutApis.ExitCode); output: $($withoutApis.Output)"
 Assert-That 'without the process APIs a start prepares, builds and creates nothing' ($withoutApis.Output -notmatch 'Preparing isolated|Building|Creating this stack' -and $written.Count -eq 0 -and @(Get-Content -LiteralPath $dockerSaw -ErrorAction SilentlyContinue).Count -eq $dockerCallsBefore) "left: $($written -join ', '); output: $($withoutApis.Output)"
+
+# A refused start leaves the session that ran it as it was: run with & from another folder, it changes neither the
+# location, the loaded modules nor the environment. The session reports what changed, never a value.
+$sessionCheck = Join-Path $scratch 'session-check.ps1'
+Set-Content -LiteralPath $sessionCheck -Encoding utf8NoBOM -Value @(
+  'param([string] $Launcher, [string] $Elsewhere, [string] $Connection, [string] $DockerBin)'
+  '$env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $Connection'
+  '$env:grace__azure_service_bus__connectionstring = ''grace-1258-synthetic-connection'''
+  '$env:Path = "$DockerBin;$env:Path"'
+  '$global:PSDefaultParameterValues[''Assert-IsolatedStartSupported:SimulateMissingProcessApis''] = $true'
+  "`$global:PSDefaultParameterValues['Get-IsolatedRunPaths:UserProfile'] = '$scratch'"
+  'Set-Location -LiteralPath $Elsewhere'
+  '$locationBefore = (Get-Location).Path'
+  '$modulesBefore = @(Get-Module | ForEach-Object Name | Sort-Object) -join '','''
+  '$environmentBefore = @(Get-ChildItem Env: | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" })'
+  '$message = '''''
+  'try { & $Launcher -Isolated } catch { $message = $_.Exception.Message }'
+  '$locationAfter = (Get-Location).Path'
+  '$modulesAfter = @(Get-Module | ForEach-Object Name | Sort-Object) -join '','''
+  '$environmentAfter = @(Get-ChildItem Env: | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" })'
+  '$changedNames = @(Compare-Object $environmentBefore $environmentAfter | ForEach-Object { ($_.InputObject -split ''='', 2)[0] } | Sort-Object -Unique) -join '','''
+  '[pscustomobject]@{ Message = $message; LocationKept = $locationBefore -eq $locationAfter; ModulesBefore = $modulesBefore; ModulesAfter = $modulesAfter; IsolationLoaded = $null -ne (Get-Module -Name DebugLocalIsolation); ChangedNames = $changedNames } | ConvertTo-Json -Compress'
+)
+$elsewhere = Join-Path $scratch 'elsewhere'
+New-Item -ItemType Directory -Path $elsewhere -Force | Out-Null
+$sessionJson = & pwsh -NoProfile -NonInteractive -File $sessionCheck -Launcher $dryScript -Elsewhere $elsewhere -Connection $fakeConnection -DockerBin $fakeDockerBin 2>&1 | Out-String
+$session = try { @($sessionJson -split "`r?`n" | Where-Object { $_.StartsWith('{') })[-1] | ConvertFrom-Json } catch { $null }
+$fullMessage = "^An isolated start needs PowerShell 7\.7 or later, the first release on \.NET 11, whose process APIs it starts the AppHost with\. This is PowerShell $([regex]::Escape("$($PSVersionTable.PSVersion)")) on \.NET $([regex]::Escape("$([Environment]::Version)"))\. Nothing was changed\. -Isolated -Stop still works on PowerShell 7\.6\.$"
+Assert-That 'a refused start run with & names the PowerShell it needs, the one running, and the stop that still works' ($null -ne $session -and $session.Message -match $fullMessage) "session: $sessionJson"
+Assert-That 'a refused start leaves the caller in its own folder' ($null -ne $session -and $session.LocationKept) "session: $sessionJson"
+Assert-That 'a refused start loads no module, DebugLocalIsolation included' ($null -ne $session -and $session.ModulesBefore -ceq $session.ModulesAfter -and -not $session.IsolationLoaded) "session: $sessionJson"
+Assert-That 'a refused start leaves the caller''s environment as it was' ($null -ne $session -and $session.ChangedNames -eq '') "session: $sessionJson"
 
 # A stop runs on that PowerShell, so it can clean up a stack a later PowerShell started.
 $stopWithoutApis = Invoke-StartScript @('-Isolated', '-Stop') -Environment $withFakeDocker -WithoutProcessApis

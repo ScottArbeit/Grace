@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.7
 <#
   Live check for `start-debuglocal.ps1 -Isolated` on one Windows machine. It starts DebugLocal stacks from two worktrees
   of the same commit at once, bootstraps each one's PAT, writes a distinct owner through each worktree's own Grace CLI,
