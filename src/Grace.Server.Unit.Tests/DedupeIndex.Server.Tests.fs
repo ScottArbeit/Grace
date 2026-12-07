@@ -872,6 +872,74 @@ type DedupeIndexServerTests() =
                 ] do
                 Assert.That(text, Does.Not.Contain(queryMarker), $"{relativePath} must not use {queryMarker}.")
 
+    /// Every production file that uses the dedupe index runs no Cosmos query, and each index record is a grain with one
+    /// string key, which grain storage maps to its own partition (see OrleansFiltersServerTests), so every index read
+    /// and write is a single-partition point operation.
+    [<Test>]
+    member _.EveryPathThatUsesTheIndexRunsNoQuery() =
+        let sourceRoot = IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, ".."))
+        let usesIndex = Text.RegularExpressions.Regex(@"\bDedupeIndex(Actor)?\.|\bmodule DedupeIndex(Actor)? =")
+
+        let indexUsers =
+            [
+                "Grace.Actors"
+                "Grace.Server"
+                "Grace.Shared"
+            ]
+            |> List.collect (fun project ->
+                IO.Directory.GetFiles(IO.Path.Combine(sourceRoot, project), "*.fs", IO.SearchOption.AllDirectories)
+                |> Array.filter (fun path ->
+                    let relative =
+                        IO
+                            .Path
+                            .GetRelativePath(sourceRoot, path)
+                            .Replace('\\', '/')
+
+                    not (relative.Contains("/obj/"))
+                    && not (relative.Contains("/bin/")))
+                |> Array.toList)
+            |> List.filter (fun path -> usesIndex.IsMatch(IO.File.ReadAllText path))
+            |> List.map (fun path ->
+                IO
+                    .Path
+                    .GetRelativePath(sourceRoot, path)
+                    .Replace('\\', '/'))
+
+        for expected in
+            [
+                "Grace.Actors/ContentBlockMetadata.Actor.fs"
+                "Grace.Actors/DedupeIndex.Actor.fs"
+                "Grace.Actors/DirectoryVersion.Actor.fs"
+                "Grace.Actors/UploadSession.Actor.fs"
+                "Grace.Server/NormalFileMaterialization.Server.fs"
+                "Grace.Server/Storage.Server.fs"
+                "Grace.Shared/DedupeIndex.Shared.fs"
+            ] do
+            Assert.That(indexUsers, Does.Contain(expected), "The scan must reach every known index path.")
+
+        for relativePath in indexUsers do
+            let text = IO.File.ReadAllText(IO.Path.Combine(sourceRoot, relativePath))
+
+            for queryMarker in
+                [
+                    "GetItemQueryIterator"
+                    "GetItemQueryStreamIterator"
+                    "GetItemLinqQueryable"
+                    "QueryDefinition"
+                    "ReadManyItems"
+                    "GetChangeFeed"
+                    "CosmosClient"
+                ] do
+                Assert.That(text, Does.Not.Contain(queryMarker), $"{relativePath} uses the dedupe index and must not use {queryMarker}.")
+
+        for grainInterface in
+            [
+                typeof<Grace.Actors.Interfaces.IDedupeManifestActor>
+                typeof<Grace.Actors.Interfaces.IDedupeBlockWindowsActor>
+                typeof<Grace.Actors.Interfaces.IDedupeTokenPostingActor>
+            ] do
+            Assert.That(typeof<Orleans.IGrainWithStringKey>.IsAssignableFrom grainInterface, Is.True, $"{grainInterface.Name} addresses one key.")
+
     /// Save and normal-file materialization check a whole manifest through the lookups that read its record once.
     [<Test>]
     member _.WholeManifestChecksUseTheReadOnceLookups() =
