@@ -86,6 +86,21 @@ module Branch =
             | EnabledSave true, ReferenceType.Save -> true
             | _ -> false)
 
+    /// Selects the Commit, Checkpoint, and Save types the rebuild reads only because the Branch's durable history once
+    /// enabled them: each is disabled now and its slot is empty. Nothing but a read can say whether a Reference made
+    /// before the type was disabled is still live, so the rebuild reads all of them together in one query.
+    let internal historyOnlyReconstructionReferenceTypes (branchEvents: BranchEvent seq) (branchDto: BranchDto) =
+        [|
+            ReferenceType.Commit, branchDto.CommitEnabled, branchDto.LatestCommit
+            ReferenceType.Checkpoint, branchDto.CheckpointEnabled, branchDto.LatestCheckpoint
+            ReferenceType.Save, branchDto.SaveEnabled, branchDto.LatestSave
+        |]
+        |> Array.filter (fun (referenceType, enabled, slot) ->
+            not enabled
+            && slot.ReferenceId = ReferenceId.Empty
+            && wasEnabledInHistory branchEvents referenceType)
+        |> Array.map (fun (referenceType, _, _) -> referenceType)
+
     /// Selects the Reference types whose newest Reference the latest-by-type read returns when the public Branch
     /// projection is rebuilt from `branchDto` and the Branch's durable events. A Commit, Checkpoint, or Save type is read
     /// while it's enabled, while its slot names a Reference, or when the durable history ever enabled it: its Reference
@@ -607,13 +622,32 @@ module Branch =
                     |> Seq.fold (fun current branchEvent -> current |> BranchDto.UpdateDto branchEvent) BranchDto.Default
 
                 let referenceTypes = projectionReconstructionReferenceTypes state.State branchDto
-                let! queriedReferences = getLatestReferenceByReferenceTypes referenceTypes branchDto.RepositoryId branchDto.BranchId
+                let historyOnlyTypes = historyOnlyReconstructionReferenceTypes state.State branchDto
+
+                // Each type the Branch can prove it reads is one query, as before; the types only its history admits share one.
+                let provenTypes =
+                    referenceTypes
+                    |> Array.filter (fun referenceType -> not (historyOnlyTypes |> Array.contains referenceType))
+
+                let! provenReferences = getLatestReferenceByReferenceTypes provenTypes branchDto.RepositoryId branchDto.BranchId
+                let! historyOnlyReferences = getLatestReferenceOfEachTypeInOneQuery historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
+                let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
+
+                for KeyValue (referenceType, referenceDto) in Seq.append provenReferences historyOnlyReferences do
+                    queriedReferences[referenceType] <- referenceDto
+
                 let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
 
                 return!
-                    projectLatestReferences branchDto durableBranchDto referenceTypes queriedReferences latestProjectablePromotion (fun referenceId ->
-                        let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
-                        referenceActorProxy.Get correlationId)
+                    projectLatestReferences
+                        branchDto
+                        durableBranchDto
+                        referenceTypes
+                        (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+                        latestProjectablePromotion
+                        (fun referenceId ->
+                            let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
+                            referenceActorProxy.Get correlationId)
             }
 
         /// Stores the correlation id used by this actor while reporting timings and errors.

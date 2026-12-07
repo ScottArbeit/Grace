@@ -233,6 +233,7 @@ type ServicesReferenceOrderingTests() =
                     "getReferencesByType"
                     "getLatestReference"
                     "getLatestReferenceByReferenceTypes"
+                    "getLatestReferenceOfEachTypeInOneQuery"
                     "getLatestReferenceByType"
                     "getLatestPromotion"
                     "findLatestPromotion"
@@ -926,5 +927,93 @@ type ServicesReferenceSelectionTests() =
                     )
                     // Seven boundary-second rows span pages 1 to 4; page 4 also holds the first older row, so page 5 is never read.
                     Assert.That(pagesRead, Is.EqualTo(4)))
+            )
+        }
+
+    /// One mixed-type source finds each type's newest by recorded time, through a misordered boundary second, and stops
+    /// reading once every type is settled; a type with no qualifying row reads the source to its end.
+    [<Test>]
+    member _.OneMixedQueryFindsTheNewestOfEachType() =
+        task {
+            let typed number referenceType createdAt = { reference number createdAt with ReferenceType = referenceType }
+
+            let newestSave = typed 1 ReferenceType.Save (at 200_000_000L)
+            let wholeSecondSave = typed 2 ReferenceType.Save second
+            let newestCommit = typed 3 ReferenceType.Commit (at 120_000_000L)
+            let olderCommit = typed 4 ReferenceType.Commit (at 100_000_000L)
+            let deletedCheckpoint = { typed 5 ReferenceType.Checkpoint nextSecond with DeletedAt = Some nextSecond }
+            let liveCheckpoint = typed 6 ReferenceType.Checkpoint previousSecond
+            let olderSave = typed 7 ReferenceType.Save (previousSecond.Plus(Duration.FromSeconds(-1L)))
+            let oldestSave = typed 8 ReferenceType.Save (previousSecond.Plus(Duration.FromSeconds(-2L)))
+
+            let store =
+                [|
+                    newestSave
+                    wholeSecondSave
+                    newestCommit
+                    olderCommit
+                    deletedCheckpoint
+                    liveCheckpoint
+                    olderSave
+                    oldestSave
+                |]
+
+            let read (referenceTypes: ReferenceType array) =
+                task {
+                    let reads = List<string>()
+
+                    let! newest =
+                        findNewestQualifyingReferenceOfEachTypeAsync
+                            isNotDeletedReference
+                            referenceTypes
+                            (pageSource reads "page" (paged 2 (storedTextNewestFirst store)))
+
+                    return
+                        newest
+                        |> Seq.map (fun pair -> pair.Key, pair.Value.ReferenceId)
+                        |> Seq.sortBy fst
+                        |> Seq.toArray,
+                        reads.Count
+                }
+
+            let! all, allPages =
+                read [| ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                        ReferenceType.Save |]
+
+            let! withMissingTag, missingPages =
+                read [| ReferenceType.Save
+                        ReferenceType.Tag |]
+
+            let! none, nonePages = read Array.empty
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        all,
+                        Is.EqualTo(
+                            [|
+                                ReferenceType.Commit, newestCommit.ReferenceId
+                                ReferenceType.Checkpoint, liveCheckpoint.ReferenceId
+                                ReferenceType.Save, newestSave.ReferenceId
+                            |]
+                            |> Array.sortBy fst
+                        )
+                    )
+                    // The Checkpoint settles at the older-second row on page 4, which is the last page read.
+                    Assert.That(allPages, Is.EqualTo(4))
+
+                    Assert.That(
+                        withMissingTag,
+                        Is.EqualTo(
+                            [|
+                                ReferenceType.Save, newestSave.ReferenceId
+                            |]
+                        )
+                    )
+
+                    Assert.That(missingPages, Is.EqualTo(4))
+                    Assert.That(none, Is.Empty)
+                    Assert.That(nonePages, Is.EqualTo(0)))
             )
         }

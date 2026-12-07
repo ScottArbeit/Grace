@@ -2689,6 +2689,61 @@ module Services =
     let internal findNewestQualifyingReferenceAsync (qualifies: ReferenceDto -> bool) (source: ReferencePageSource) =
         findNewestQualifyingReferenceWithAsync (fun referenceDto -> Task.FromResult(qualifies referenceDto)) source
 
+    /// Finds the newest qualifying Reference of each given type in one source of mixed types, ordered by the stored
+    /// timestamp text DESC. Each type follows findNewestQualifyingReferenceWithAsync's rule: its first qualifying row fixes
+    /// its boundary second, and the type is settled once a row from an older second shows that second is exhausted.
+    /// Pages are read only while some type is unsettled, so a type with no qualifying row reads the source to its end.
+    let internal findNewestQualifyingReferenceOfEachTypeAsync
+        (qualifies: ReferenceDto -> bool)
+        (referenceTypes: ReferenceType array)
+        (source: ReferencePageSource)
+        =
+        task {
+            let newest = Dictionary<ReferenceType, ReferenceDto>()
+            let boundarySeconds = Dictionary<ReferenceType, int64>()
+
+            let isSettled rowSecond referenceType =
+                match boundarySeconds.TryGetValue referenceType with
+                | true, boundarySecond -> rowSecond < boundarySecond
+                | false, _ -> false
+
+            let mutable finished = referenceTypes.Length = 0
+
+            while not finished && source.HasMoreResults() do
+                let! page = source.ReadNextAsync()
+                let mutable index = 0
+
+                while not finished && index < page.Length do
+                    let referenceDto = page[index]
+                    let rowSecond = recordedSecond referenceDto
+
+                    if
+                        referenceTypes
+                        |> Array.forall (isSettled rowSecond)
+                    then
+                        finished <- true
+                    elif
+                        referenceTypes
+                        |> Array.contains referenceDto.ReferenceType
+                        && not (isSettled rowSecond referenceDto.ReferenceType)
+                    then
+                        let couldBeNewest =
+                            match newest.TryGetValue referenceDto.ReferenceType with
+                            | true, current -> isNewerReference referenceDto current
+                            | false, _ -> true
+
+                        if couldBeNewest && qualifies referenceDto then
+                            newest[referenceDto.ReferenceType] <- referenceDto
+
+                            boundarySeconds[referenceDto.ReferenceType] <- match boundarySeconds.TryGetValue referenceDto.ReferenceType with
+                                                                           | true, boundarySecond -> min boundarySecond rowSecond
+                                                                           | false, _ -> rowSecond
+
+                    index <- index + 1
+
+            return newest :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+        }
+
     /// Gets a list of references that match a provided SHA-256 hash.
     let getReferencesBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) (maxCount: int) =
         task {
@@ -3214,6 +3269,79 @@ module Services =
                 | MongoDB -> ()
 
                 return referenceDtos :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+        }
+
+    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first.
+    /// The query reads pages until each type's newest is settled, so a type with no live Reference reads every Reference
+    /// of the given types on the branch. An empty type list opens no query.
+    let getLatestReferenceOfEachTypeInOneQuery (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
+        task {
+            match actorStateStorageProvider with
+            | AzureCosmosDb when referenceTypes.Length > 0 ->
+                let indexMetrics = stringBuilderPool.Get()
+                let requestCharge = stringBuilderPool.Get()
+
+                try
+                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
+                        task {
+                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+
+                            indexMetrics.Append($"{results.IndexMetrics}, ")
+                            |> ignore
+
+                            requestCharge.Append($"{results.RequestCharge:F3}, ")
+                            |> ignore
+
+                            return results
+                        }
+
+                    // Stored ReferenceType casing differs from the case name ("save"), so each type compares case-insensitively.
+                    let typeFilter =
+                        referenceTypes
+                        |> Array.mapi (fun index _ -> $"STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType{index}, true)")
+                        |> String.concat " OR "
+
+                    let scopedDefinition =
+                        QueryDefinition(
+                            $"""
+                            SELECT c.State
+                            FROM c
+                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                                AND ({typeFilter})
+                                AND c.GrainType = @grainType
+                                AND c.PartitionKey = @partitionKey
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
+                            """
+                        )
+                            .WithParameter("@branchId", branchId)
+                            .WithParameter("@grainType", StateName.Reference)
+                            .WithParameter("@partitionKey", repositoryId)
+
+                    let queryDefinition =
+                        referenceTypes
+                        |> Array.indexed
+                        |> Array.fold
+                            (fun (definition: QueryDefinition) (index, referenceType) ->
+                                definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
+                            scopedDefinition
+
+                    let! latestReferences =
+                        findNewestQualifyingReferenceOfEachTypeAsync isNotDeletedReference referenceTypes (openReferenceQuery readPage queryDefinition)
+
+                    if (indexMetrics.Length >= 2)
+                       && (requestCharge.Length >= 2)
+                       && Activity.Current <> null then
+                        Activity
+                            .Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
+
+                    return latestReferences
+                finally
+                    stringBuilderPool.Return(indexMetrics)
+                    stringBuilderPool.Return(requestCharge)
+            | _ -> return Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
     /// Gets the latest reference for a given ReferenceType in a branch.

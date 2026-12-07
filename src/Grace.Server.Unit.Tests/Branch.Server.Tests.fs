@@ -3386,16 +3386,24 @@ module RecordedReferenceStorage =
         let json = System.Text.Json.JsonSerializer.Serialize({| State = [| created |] |}, JsonSerializerOptions)
         System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
 
-    /// Answers a Reference query with the stored References of its @referenceType, newest first, in pages of the query's
+    /// The Reference types a query asks for, in parameter order: its @referenceType, or its @referenceType0, 1, and so on.
+    let queriedTypes (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition) =
+        queryDefinition.GetQueryParameters()
+        |> Seq.choose (fun struct (name, value) ->
+            if name.StartsWith("@referenceType", StringComparison.Ordinal) then
+                Some $"{value}"
+            else
+                None)
+        |> Seq.toArray
+
+    /// Answers a Reference query with the stored References of its types, newest first, in pages of the query's
     /// MaxItemCount (100 when it sets none). Every stored Reference is on the queried branch. This evaluates no query text.
     let answer
         (references: ReferenceDto array)
         (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
         (options: Microsoft.Azure.Cosmos.QueryRequestOptions)
         =
-        let referenceType =
-            queryDefinition.GetQueryParameters()
-            |> Seq.pick (fun struct (name, value) -> if name = "@referenceType" then Some $"{value}" else None)
+        let referenceTypes = queriedTypes queryDefinition
 
         let pageSize =
             if not (isNull options)
@@ -3407,7 +3415,9 @@ module RecordedReferenceStorage =
 
         let rows =
             references
-            |> Array.filter (fun referenceDto -> Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType = referenceType)
+            |> Array.filter (fun referenceDto ->
+                referenceTypes
+                |> Array.contains (Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType))
             |> Array.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
             |> Array.map (fun referenceDto -> box (storedRow referenceDto))
 
@@ -3434,17 +3444,15 @@ module RecordedReferenceStorage =
                 Grace.Actors.Context.setCosmosContainer previousContainer
         }
 
-    /// One recorded Reference query: the @referenceType it asked for, the page size it was opened with (0 when it set
-    /// none), and how many pages were read from it.
+    /// One recorded Reference query: the Reference types it asked for, joined by "+" in parameter order, the page size
+    /// it was opened with (0 when it set none), and how many pages were read from it.
     type QueryRead = { ReferenceType: string; PageSize: int; Pages: int }
 
     /// The recorded Reference queries, in the order they were opened.
     let queriesRead (container: Grace.Server.Unit.Tests.RecordingReferenceContainer) =
         Array.zip3 container.Received container.ReceivedOptions container.PagesRead
         |> Array.map (fun (queryDefinition, options, pages) ->
-            let referenceType =
-                queryDefinition.GetQueryParameters()
-                |> Seq.pick (fun struct (name, value) -> if name = "@referenceType" then Some $"{value}" else None)
+            let referenceType = String.Join("+", queriedTypes queryDefinition)
 
             let pageSize =
                 if
@@ -3753,8 +3761,8 @@ type BranchProjectionRebuildTests() =
         }
 
     /// A main branch promoted, saved, committed, and checkpointed, then had those types disabled. Its stored events don't
-    /// seed the slots, so Get after reactivation reads each once-enabled type and keeps the live Reference a warm
-    /// activation still names: one latest-by-type query per such type, plus the paged Promotion query.
+    /// seed the slots, so Get after reactivation reads the once-enabled types and keeps the live Reference a warm
+    /// activation still names: one query for all three types together, plus the paged Promotion query.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RebuildKeepsLiveTypedReferencesAfterTheirTypesAreDisabled() =
         task {
@@ -3807,21 +3815,10 @@ type BranchProjectionRebuildTests() =
                 queries
                 |> Array.filter (fun query -> query.ReferenceType <> "Promotion")
                 |> Array.map (fun query -> query.ReferenceType, query.Pages)
-                |> Array.sort
 
-            Assert.That(
-                typedQueries,
-                Is.EqualTo(
-                    [|
-                        "Checkpoint", 1
-                        "Commit", 1
-                        "Save", 1
-                    |]
-                ),
-                $"%A{queries}"
-            )
-
+            Assert.That(typedQueries, Is.EqualTo([| "Commit+Checkpoint+Save", 1 |]), $"At most one extra query, for all three types: %A{queries}")
             Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
+            Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
         }
 
     /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
