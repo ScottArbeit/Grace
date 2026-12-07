@@ -693,6 +693,7 @@ type DedupeIndexActorTests() =
                 let! actor = finalizeAndSave cluster file
                 let! before = discover file
                 let manifestWrites, blockWrites, postingWrites = cluster.Writes Manifest, cluster.Writes BlockWindows, cluster.Writes Posting
+                let postingCalls = cluster.Calls "Posting.AddReference"
 
                 for block in file.Blocks do
                     let grain = cluster.BlockWindowsGrain block.Address :> IDedupeBlockWindowsActor
@@ -716,6 +717,7 @@ type DedupeIndexActorTests() =
                 Assert.That(cluster.Writes Manifest, Is.EqualTo manifestWrites, "A replayed Finalize rewrites no manifest record")
                 Assert.That(cluster.Writes BlockWindows, Is.EqualTo blockWrites, "Repeated hints rewrite no block-window record")
                 Assert.That(cluster.Writes Posting, Is.EqualTo postingWrites, "Repeated hints rewrite no posting")
+                Assert.That(cluster.Calls "Posting.AddReference", Is.EqualTo postingCalls, "Posted windows are not posted again")
                 Assert.That(after, Is.EqualTo before)
             })
 
@@ -755,6 +757,8 @@ type DedupeIndexActorTests() =
                 let blockWrites, postingWrites = cluster.Writes BlockWindows, cluster.Writes Posting
 
                 Assert.That(afterRetry.CandidateContentBlocks, Has.Length.EqualTo 1)
+                let! finished = (grain :> IDedupeBlockWindowsActor).Get "finished"
+                Assert.That(DedupeIndex.hasPendingPostings finished, Is.False, "The retry finished the upkeep")
 
                 do! grain.CompleteUpkeep()
                 Assert.That(cluster.Writes BlockWindows, Is.EqualTo blockWrites, "A further retry writes no block-window record")
