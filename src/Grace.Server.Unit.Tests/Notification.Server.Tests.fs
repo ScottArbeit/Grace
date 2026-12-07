@@ -27,6 +27,8 @@ type NotificationServerTests() =
             member _.CheckAsync(_, _, operation, resource) =
                 observed.Add(operation, resource)
                 Task.FromResult(Decided decision)
+
+            member _.CheckForRouteAsync(_, _, _, _) = failwith "Notification subscriptions don't use route checks."
         }
 
     /// Creates a branch dto with stable identity for subscription authorization tests.
@@ -978,6 +980,8 @@ type NotificationServerTests() =
             let evaluator =
                 { new IGracePermissionEvaluator with
                     member _.CheckAsync(_, _, _, _) = Task.FromResult(CouldNotEvaluate failure)
+
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Notification subscriptions don't use route checks."
                 }
 
             let principal =

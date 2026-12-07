@@ -1,11 +1,13 @@
 namespace Grace.Server.Security
 
 open Grace.Actors
+open Grace.Server
 open Grace.Shared
 open Grace.Shared.Authorization
 open Grace.Shared.Utilities
 open Grace.Types.Authorization
 open Grace.Types.Common
+open Microsoft.AspNetCore.Http
 open System
 open System.Threading.Tasks
 
@@ -23,11 +25,83 @@ module PermissionEvaluation =
     [<Literal>]
     let UnavailableMessage = "Permission could not be checked. Retry the request."
 
+/// Whether the caller can see the Organization, Repository or Branch that an authorization resource names. Owner names
+/// are public, so an Owner or System resource is always `Visible`. `Hidden` means the entity may exist, but the caller
+/// must not learn that it does.
+[<RequireQualifiedAccess>]
+type EntityVisibility =
+    | Visible
+    | Hidden
+
+/// The rule for seeing an entity, decided from the role assignments a permission check has already loaded.
+module EntityVisibility =
+
+    /// The read permission that makes the entity a resource names visible: OrganizationRead on an Organization,
+    /// RepositoryRead on a Repository (and on the Repository that holds a Path), and BranchRead on a Branch. Its scopes
+    /// are the resource's own, so the assignments loaded for any check on the resource decide it with no further read.
+    let readPermissionFor (resource: Resource) =
+        match resource with
+        | Resource.System
+        | Resource.Owner _ -> None
+        | Resource.Organization _ -> Some(Operation.OrganizationRead, resource)
+        | Resource.Repository _ -> Some(Operation.RepositoryRead, resource)
+        | Resource.Branch _ -> Some(Operation.BranchRead, resource)
+        | Resource.Path (ownerId, organizationId, repositoryId, _relativePath) ->
+            Some(Operation.RepositoryRead, Resource.Repository(ownerId, organizationId, repositoryId))
+
+    /// Decides whether the principals can see the entity `resource` names, from assignments already loaded for it.
+    let decide (roleCatalog: RoleDefinition list) (assignments: RoleAssignment list) (principalSet: Principal list) (resource: Resource) =
+        match readPermissionFor resource with
+        | None -> EntityVisibility.Visible
+        | Some (readOperation, entity) ->
+            if (effectiveOperations roleCatalog assignments principalSet entity)
+                .Contains readOperation then
+                EntityVisibility.Visible
+            else
+                EntityVisibility.Hidden
+
+/// The one answer for an Organization, Repository or Branch that doesn't exist or that the caller can't see (#1117).
+/// ValidateIds answers a missing entity with it, and a route guard answers a denial on an entity the caller can't see
+/// with it, so the two can't be told apart by status, headers, body or message.
+module EntityNotFound =
+
+    /// The message both cases carry. It names no entity kind, so it doesn't say which level of the request failed.
+    [<Literal>]
+    let Message = "The organization, repository, or branch in this request doesn't exist, or you don't have access to it."
+
+    /// The error body both cases carry.
+    let error (correlationId: CorrelationId) = GraceError.Create Message correlationId
+
+    /// Writes the answer: 404 with the error body.
+    let respond (context: HttpContext) = Services.returnResult StatusCodes.Status404NotFound (error (Services.getCorrelationId context)) context
+
+/// How a route answers a permission check that denied the caller.
+[<RequireQualifiedAccess>]
+type DenialAnswer =
+    /// The caller can see the entity but lacks the operation: 403, as before.
+    | Forbidden of reason: string
+    /// The caller can't see the entity: the same answer as an entity that doesn't exist.
+    | NotFound
+
+/// The single point that turns a denial into its answer.
+module DenialAnswer =
+
+    /// A denial on an entity the caller can see keeps its 403; one on an entity the caller can't see is not-found.
+    let decide (visibility: EntityVisibility) (reason: string) =
+        match visibility with
+        | EntityVisibility.Visible -> DenialAnswer.Forbidden reason
+        | EntityVisibility.Hidden -> DenialAnswer.NotFound
+
 /// Defines the contract for igrace permission evaluator.
 type IGracePermissionEvaluator =
     /// Evaluates one permission. Any failure to evaluate is reported as `CouldNotEvaluate`, never as a denial.
     abstract member CheckAsync:
         principalSet: Principal list * effectiveClaims: Set<string> * operation: Operation * resource: Resource -> Task<PermissionEvaluation>
+
+    /// Evaluates one permission for a route guard and, from the same role assignments, whether the caller can see the
+    /// entity the resource names. Seeing costs no read beyond the check's own. The visibility matters only with a denial.
+    abstract member CheckForRouteAsync:
+        principalSet: Principal list * effectiveClaims: Set<string> * operation: Operation * resource: Resource -> Task<PermissionEvaluation * EntityVisibility>
 
 /// Contains Grace Server permission evaluator defaults behavior and supporting helpers.
 module PermissionEvaluatorDefaults =
@@ -56,28 +130,41 @@ type GracePermissionEvaluator
 
     new() = GracePermissionEvaluator(PermissionEvaluatorDefaults.getAssignmentsForScope, PermissionEvaluatorDefaults.getPathPermissionsForRepository)
 
+    /// Loads the role assignments and path permissions for one resource once, and decides both the permission and
+    /// whether the caller can see the entity the resource names.
+    member private _.Evaluate(principalSet, effectiveClaims, operation, resource) =
+        task {
+            try
+                let correlationId = generateCorrelationId ()
+                let roleCatalog = RoleCatalog.getAll ()
+                let scopes = scopesForResource resource
+
+                let! assignments =
+                    scopes
+                    |> List.map (fun scope -> getAssignmentsForScope (scope, correlationId))
+                    |> Task.WhenAll
+
+                let allAssignments = assignments |> Seq.collect id |> Seq.toList
+
+                let! pathPermissions =
+                    match resource with
+                    | Resource.Path (_, _, repositoryId, _) -> getPathPermissionsForRepository (repositoryId, correlationId)
+                    | _ -> Task.FromResult List.empty
+
+                let decision = checkPermission roleCatalog allAssignments pathPermissions principalSet effectiveClaims operation resource
+                let visibility = EntityVisibility.decide roleCatalog allAssignments principalSet resource
+                return Decided decision, visibility
+            with
+            | ex -> return CouldNotEvaluate ex, EntityVisibility.Hidden
+        }
+
     interface IGracePermissionEvaluator with
         /// Evaluates principals, scoped role assignments, and path permissions for one authorization decision.
-        member _.CheckAsync(principalSet, effectiveClaims, operation, resource) =
+        member this.CheckAsync(principalSet, effectiveClaims, operation, resource) =
             task {
-                try
-                    let correlationId = generateCorrelationId ()
-                    let roleCatalog = RoleCatalog.getAll ()
-                    let scopes = scopesForResource resource
-
-                    let! assignments =
-                        scopes
-                        |> List.map (fun scope -> getAssignmentsForScope (scope, correlationId))
-                        |> Task.WhenAll
-
-                    let allAssignments = assignments |> Seq.collect id |> Seq.toList
-
-                    let! pathPermissions =
-                        match resource with
-                        | Resource.Path (_, _, repositoryId, _) -> getPathPermissionsForRepository (repositoryId, correlationId)
-                        | _ -> Task.FromResult List.empty
-
-                    return Decided(checkPermission roleCatalog allAssignments pathPermissions principalSet effectiveClaims operation resource)
-                with
-                | ex -> return CouldNotEvaluate ex
+                let! evaluation, _visibility = this.Evaluate(principalSet, effectiveClaims, operation, resource)
+                return evaluation
             }
+
+        /// Evaluates one route permission and whether the caller can see the entity, from one set of reads.
+        member this.CheckForRouteAsync(principalSet, effectiveClaims, operation, resource) = this.Evaluate(principalSet, effectiveClaims, operation, resource)
