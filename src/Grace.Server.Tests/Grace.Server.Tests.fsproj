@@ -14,6 +14,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\Grace.Server.Unit.Tests\ServiceBusReceiveBudget.fs" Link="ServiceBusReceiveBudget.fs" />
     <Compile Include="AspireTestHost.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionMeasurement.fs" Link="ManifestContributionMeasurement.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionDeadLetterMeasurement.fs" Link="ManifestContributionDeadLetterMeasurement.fs" />

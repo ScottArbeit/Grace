@@ -50,6 +50,8 @@
     <Compile Include="ManifestContributionDeadLetterMeasurement.Tests.fs" />
     <Compile Include="ManifestContributionServerRestart.Measurement.Tests.fs" />
     <Compile Include="ManifestContributionGroupedMeasurement.Tests.fs" />
+    <Compile Include="ServiceBusReceiveBudget.fs" />
+    <Compile Include="ServiceBusReceiveBudget.Tests.fs" />
     <Compile Include="Notification.Server.Tests.fs" />
     <Compile Include="PromotionSet.CommandValidation.Tests.fs" />
     <Compile Include="PromotionSet.DirectoryHash.Tests.fs" />
