@@ -73,14 +73,13 @@ module Branch =
         if not (properties.ContainsKey(nameof ReferenceId)) then
             properties[nameof ReferenceId] <- $"{referenceId}"
 
-    /// Selects Reference types whose durable history can reconstruct the public Branch projection. Every Commit,
-    /// Checkpoint, or Save slot the Branch names is recomputed, even after its type was disabled, so a slot whose
-    /// Reference expired can clear; a disabled type with an empty slot is left out.
+    /// Selects the Reference types whose newest Reference the latest-by-type read returns when the public Branch
+    /// projection is rebuilt. Every Commit, Checkpoint, or Save slot the Branch names is recomputed, even after its type
+    /// was disabled, so a slot whose Reference expired can clear; a disabled type with an empty slot is left out.
+    /// Promotion is never one of them: the paged Promotion lookup finds the newest Promotion the projection may use,
+    /// whatever the Branch's current permissions.
     let internal projectionReconstructionReferenceTypes (branchDto: BranchDto) =
         let referenceTypes = List<ReferenceType>()
-
-        // A later permission snapshot cannot erase an ordinary Promotion that previously changed the branch base.
-        referenceTypes.Add(ReferenceType.Promotion)
 
         if branchDto.CommitEnabled
            || branchDto.LatestCommit.ReferenceId

@@ -169,9 +169,9 @@
     GetReferenceMaterializationBoundaryParameters:
       description: >-
         Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by
-        DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the latest Promotion and
-        otherwise falls back to the branch base. The inherited Sha256Hash field is accepted for client compatibility but
-        is not read.
+        DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest
+        Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The
+        inherited Sha256Hash field is accepted for client compatibility but is not read.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object

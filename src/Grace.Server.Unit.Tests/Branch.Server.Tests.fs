@@ -659,9 +659,11 @@ type BranchActorReferenceRetryTests() =
 
         Assert.That(initiallyEmptyProperties[nameof ReferenceId], Is.EqualTo($"{basedOnReferenceId}"))
 
-    /// Verifies historical Promotions remain reconstruction inputs after Assign and Promotion are both disabled.
+    /// The latest-by-type read never includes Promotion, whatever the permissions: the rebuild's paged Promotion lookup
+    /// alone finds the Promotion, so historical Promotions stay visible after Assign and Promotion are disabled
+    /// (BranchProjectionRebuildTests.RebuildFindsAPromotionAfterPromotionPermissionsAreDisabled).
     [<Test>]
-    member _.DisabledPromotionPermissionsStillReconstructHistoricalPromotion() =
+    member _.LatestByTypeReadLeavesPromotionToThePagedLookup() =
         let assignOnly = { BranchDto.Default with AssignEnabled = true }
         let promotionOnly = { BranchDto.Default with PromotionEnabled = true }
         let both = { assignOnly with PromotionEnabled = true }
@@ -676,8 +678,8 @@ type BranchActorReferenceRetryTests() =
             ] do
             Assert.That(
                 projectionReconstructionReferenceTypes branch,
-                Does.Contain(ReferenceType.Promotion),
-                "Durable ordinary Promotions must remain visible to activation reconstruction after permissions change."
+                Does.Not.Contain(ReferenceType.Promotion),
+                "The paged Promotion lookup, not the latest-by-type read, finds the Promotion."
             )
 
     /// Verifies an exact Rebase retry repairs both latest Reference and BasedOn projections.
@@ -3392,14 +3394,6 @@ module RecordedReferenceStorage =
 
             { ReferenceType = referenceType; PageSize = pageSize; Pages = pages })
 
-    /// The pages read from the paged Promotion queries: those opened with promotionPageSize.
-    let pagedPromotionPages (queries: QueryRead array) =
-        queries
-        |> Array.filter (fun query ->
-            query.ReferenceType = "Promotion"
-            && query.PageSize = Grace.Actors.Services.promotionPageSize)
-        |> Array.map (fun query -> query.Pages)
-
 /// A PromotionSet grain reference that Orleans can identify, for a turn-simulating test double.
 type IGatedPromotionSetActor =
     inherit Grace.Actors.Interfaces.IPromotionSetActor
@@ -3452,8 +3446,16 @@ type BranchProjectionRebuildTests() =
                 promotion (afterSecond + int64 step) links
         |]
 
-    /// The main branch's stored Created event: no base, and the permissions a new repository's main branch gets.
-    let createdEvent () =
+    /// The permissions a new repository's main branch gets.
+    let mainPermissions =
+        [|
+            ReferenceType.Promotion
+            ReferenceType.Tag
+            ReferenceType.External
+        |]
+
+    /// The main branch's stored Created event: no base, and the given permissions.
+    let createdEvent (permissions: ReferenceType array) =
         let metadata = EventMetadata.New "branch-projection-rebuild-created" GraceSystemUser
         metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
 
@@ -3467,18 +3469,16 @@ type BranchProjectionRebuildTests() =
                      ownerId,
                      organizationId,
                      repositoryId,
-                     [|
-                         ReferenceType.Promotion
-                         ReferenceType.Tag
-                         ReferenceType.External
-                     |]
+                     permissions
                  )
              Metadata = metadata
          }: BranchEvent)
 
-    /// Activates the real Branch grain over a Created-only history and calls Get once, with the stored References behind
-    /// the Reference queries. PromotionSet grains answer with the given outcome and count their calls.
-    let getAfterReactivation
+    /// Activates the real Branch grain over a Created-only history with the given permissions and calls Get once, with
+    /// the stored References behind the Reference queries. PromotionSet grains answer with the given outcome and count
+    /// their calls.
+    let getAfterReactivationWith
+        (permissions: ReferenceType array)
         (references: ReferenceDto array)
         (promotionSetOutcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetDto * ReferenceId option)
         =
@@ -3490,7 +3490,7 @@ type BranchProjectionRebuildTests() =
                     (fun () -> List<BranchEvent>())
                 )
 
-            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ createdEvent () ]))))
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ createdEvent permissions ]))))
             let promotionSetCalls = ref 0
 
             let promotionSetGrain (promotionSetId: PromotionSetId) =
@@ -3561,6 +3561,19 @@ type BranchProjectionRebuildTests() =
             return outcome, RecordedReferenceStorage.queriesRead container, promotionSetCalls.Value, branchDocument.Writes
         }
 
+    /// getAfterReactivationWith for a main branch with a new repository's permissions.
+    let getAfterReactivation references promotionSetOutcome = getAfterReactivationWith mainPermissions references promotionSetOutcome
+
+    /// The Promotion queries a rebuild opened: exactly one, the paged Promotion query.
+    let onlyThePagedPromotionQuery pages : RecordedReferenceStorage.QueryRead array =
+        [|
+            { ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = pages }
+        |]
+
+    let promotionQueries (queries: RecordedReferenceStorage.QueryRead array) =
+        queries
+        |> Array.filter (fun query -> query.ReferenceType = "Promotion")
+
 
     /// The initial ordinary Promotion, then a PromotionSet that wrote 500 step Promotions and failed before it wrote a
     /// terminal. Get after reactivation pages past every step to the initial Promotion, reading no PromotionSet: no step
@@ -3581,7 +3594,7 @@ type BranchProjectionRebuildTests() =
                 Assert.That(branchDto.BasedOn.ReferenceId, Is.EqualTo(initial.ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
 
-            Assert.That(RecordedReferenceStorage.pagedPromotionPages queries, Is.EqualTo([| 6 |]), $"501 Promotions at 100 per page: %A{queries}")
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 6), $"501 Promotions at 100 per page: %A{queries}")
             Assert.That(promotionSetCalls, Is.EqualTo(0))
             Assert.That(writes, Is.EqualTo(0), "Get writes no Branch history.")
         }
@@ -3604,11 +3617,30 @@ type BranchProjectionRebuildTests() =
             | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(newest.ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}.")
 
-            Assert.That(RecordedReferenceStorage.pagedPromotionPages queries, Is.EqualTo([| 1 |]), $"%A{queries}")
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"Exactly one Promotion query, one page: %A{queries}")
 
             Assert.That(queries |> Array.map (fun query -> query.Pages), Has.All.EqualTo(1), $"Every rebuild query reads one page: %A{queries}")
 
             Assert.That(promotionSetCalls, Is.EqualTo(0))
+        }
+
+    /// A branch whose Promotion and Assign permissions are both off still has historical Promotions. Get after
+    /// reactivation finds the newest through the paged Promotion query, which runs whatever the permissions.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildFindsAPromotionAfterPromotionPermissionsAreDisabled() =
+        task {
+            let promotions =
+                [|
+                    for second in 1L .. 3L -> promotion second []
+                |]
+
+            let! outcome, queries, _, _ = getAfterReactivationWith [||] promotions (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(promotions[2].ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
+
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
         }
 
     /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
@@ -3638,7 +3670,7 @@ type BranchProjectionRebuildTests() =
             | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
 
-            Assert.That(RecordedReferenceStorage.pagedPromotionPages queries, Is.EqualTo([| 1 |]), $"%A{queries}")
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
             Assert.That(promotionSetCalls, Is.EqualTo(2), "One PromotionSet read: Get and GetEvents.")
         }
 
@@ -4107,6 +4139,89 @@ type FreshRepositoryDefaultConnectTests() =
                         ),
                         "Default Connect opens exactly one Rebase query and no other query."
                     ))
+            )
+        }
+
+    /// The original HTTP 500 symptom through the full default Connect path. The real main Branch grain reactivates over a
+    /// Created-only history, behind the initial Promotion and 500 newer steps of a PromotionSet that failed before
+    /// writing a terminal. The route's Branch read runs the grain's Get, which rebuilds the projection with the paged
+    /// Promotion query, so Connect offers the initial Promotion instead of failing on a Branch with no base.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DefaultConnectReachesTheReactivatedBranchBehindAFailedLargePromotionSet() =
+        task {
+            let failedSetId = Guid.Parse("77777777-1191-4000-8000-0000000000f3")
+
+            let steps =
+                [|
+                    for step in 1..500 ->
+                        { reference (Guid.NewGuid()) ReferenceType.Promotion laterRoot (int64 step) with
+                            Links =
+                                [
+                                    ReferenceLinkType.IncludedInPromotionSet failedSetId
+                                ]
+                        }
+                |]
+
+            let branchDocument =
+                StoredGrainDocument<List<BranchEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+                    (fun () -> List<BranchEvent>())
+                )
+
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ branchEvent created ]))))
+
+            let reactivatedFactory =
+                ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"The reactivated Branch makes no {grainInterface.Name} call here.")
+
+            /// Reactivates the real Branch grain over its stored Created-only history and runs its Get.
+            let reactivatedGet () =
+                task {
+                    let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                    ActorTestHarness.attachGrain
+                        grain
+                        (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                        reactivatedFactory
+                        ignore
+
+                    do! grain.OnActivateAsync CancellationToken.None
+
+                    return!
+                        (grain :> Grace.Actors.Interfaces.IBranchActor)
+                            .Get "fresh-connect-1191"
+                }
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences (Array.append [| initialPromotion |] steps) (fun () ->
+                    runRoute (defaultParameters ()) reactivatedGet [ emptyRoot; laterRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+
+            Assert.That(status, Is.EqualTo(200), $"{body} Queries: %A{queries}")
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
+            Assert.That(branchGets, Is.EqualTo(1))
+            Assert.That(branchDocument.Writes, Is.EqualTo(0), "Neither the rebuild nor Connect writes Branch history.")
+
+            Assert.That(
+                queries
+                |> Array.filter (fun query -> query.ReferenceType = "Promotion"),
+                Is.EqualTo(
+                    [|
+                        ({ ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = 6 }: RecordedReferenceStorage.QueryRead)
+                    |]
+                ),
+                $"One paged Promotion query: %A{queries}"
+            )
+
+            Assert.That(
+                queries
+                |> Array.filter (fun query -> query.ReferenceType = "Rebase")
+                |> Array.length,
+                Is.EqualTo(2),
+                $"The rebuild's latest-Rebase read and default Connect's Rebase query: %A{queries}"
             )
         }
 
