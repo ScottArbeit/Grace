@@ -103,6 +103,13 @@ type IGracePermissionEvaluator =
     abstract member CheckForRouteAsync:
         principalSet: Principal list * effectiveClaims: Set<string> * operation: Operation * resource: Resource -> Task<PermissionEvaluation * EntityVisibility>
 
+    /// Evaluates one permission for `principalSet` and, from the same role assignments, whether `callerPrincipals` can
+    /// see the entity. For a check made for fewer principals than the caller has, such as a cache permit that requires
+    /// a direct user grant: the caller's groups still decide whether a denial is 403 or not-found. No extra read.
+    abstract member CheckWithCallerVisibilityAsync:
+        principalSet: Principal list * effectiveClaims: Set<string> * operation: Operation * resource: Resource * callerPrincipals: Principal list ->
+            Task<PermissionEvaluation * EntityVisibility>
+
 /// Contains Grace Server permission evaluator defaults behavior and supporting helpers.
 module PermissionEvaluatorDefaults =
 
@@ -130,9 +137,9 @@ type GracePermissionEvaluator
 
     new() = GracePermissionEvaluator(PermissionEvaluatorDefaults.getAssignmentsForScope, PermissionEvaluatorDefaults.getPathPermissionsForRepository)
 
-    /// Loads the role assignments and path permissions for one resource once, and decides both the permission and
-    /// whether the caller can see the entity the resource names.
-    member private _.Evaluate(principalSet, effectiveClaims, operation, resource) =
+    /// Loads the role assignments and path permissions for one resource once, and decides both the permission, for
+    /// `principalSet`, and whether `visibilityPrincipals` can see the entity the resource names.
+    member private _.Evaluate(principalSet, effectiveClaims, operation, resource, visibilityPrincipals) =
         task {
             try
                 let correlationId = generateCorrelationId ()
@@ -152,7 +159,7 @@ type GracePermissionEvaluator
                     | _ -> Task.FromResult List.empty
 
                 let decision = checkPermission roleCatalog allAssignments pathPermissions principalSet effectiveClaims operation resource
-                let visibility = EntityVisibility.decide roleCatalog allAssignments principalSet resource
+                let visibility = EntityVisibility.decide roleCatalog allAssignments visibilityPrincipals resource
                 return Decided decision, visibility
             with
             | ex -> return CouldNotEvaluate ex, EntityVisibility.Hidden
@@ -162,9 +169,15 @@ type GracePermissionEvaluator
         /// Evaluates principals, scoped role assignments, and path permissions for one authorization decision.
         member this.CheckAsync(principalSet, effectiveClaims, operation, resource) =
             task {
-                let! evaluation, _visibility = this.Evaluate(principalSet, effectiveClaims, operation, resource)
+                let! evaluation, _visibility = this.Evaluate(principalSet, effectiveClaims, operation, resource, principalSet)
                 return evaluation
             }
 
         /// Evaluates one route permission and whether the caller can see the entity, from one set of reads.
-        member this.CheckForRouteAsync(principalSet, effectiveClaims, operation, resource) = this.Evaluate(principalSet, effectiveClaims, operation, resource)
+        member this.CheckForRouteAsync(principalSet, effectiveClaims, operation, resource) =
+            this.Evaluate(principalSet, effectiveClaims, operation, resource, principalSet)
+
+        /// Evaluates one permission for `principalSet` and whether `callerPrincipals` can see the entity, from one set of
+        /// reads.
+        member this.CheckWithCallerVisibilityAsync(principalSet, effectiveClaims, operation, resource, callerPrincipals) =
+            this.Evaluate(principalSet, effectiveClaims, operation, resource, callerPrincipals)

@@ -200,7 +200,15 @@ module Cache =
                         { PrincipalType = PrincipalType.User; PrincipalId = userId }
                     ]
 
-                let! evaluation, visibility = evaluator.CheckForRouteAsync(principals, Set.empty, Operation.RepositoryRead, repositoryResource repository)
+                // The permit requires the user's own RepositoryRead, as before. Whether a denial is 403 or not-found
+                // follows what the caller can see, including through the caller's groups, as on every route guard.
+                let callerPrincipals =
+                    principals
+                    @ PrincipalMapper.getPrincipals context.User
+                    |> List.distinct
+
+                let! evaluation, visibility =
+                    evaluator.CheckWithCallerVisibilityAsync(principals, Set.empty, Operation.RepositoryRead, repositoryResource repository, callerPrincipals)
 
                 match evaluation with
                 | CouldNotEvaluate ex -> return Error(permissionUnavailable context repository ex)

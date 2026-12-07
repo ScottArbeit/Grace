@@ -230,7 +230,8 @@ type EntityNotFoundWiringTests() =
             [
                 "loadRepository repositoryId"
                 "| None -> return Error notFound"
-                "CheckForRouteAsync"
+                "PrincipalMapper.getPrincipals context.User"
+                "CheckWithCallerVisibilityAsync"
                 "DenialAnswer.decide visibility"
                 "DenialAnswer.NotFound -> return Error notFound"
                 "loadRootDirectoryVersion repositoryId"
