@@ -11,13 +11,20 @@ Import-Module (Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1')
 # ----- Reading the launcher state -----
 # The gate reads the launcher state's JSON itself, with no type coercion: ConvertFrom-Json turns a round-trip timestamp
 # into a DateTime, and PowerShell casts a one-element array to its element, so neither can tell a field the launcher
-# wrote from one that only converts to it.
+# wrote from one that only converts to it. Every string the gate decides on is compared ordinally: PowerShell's -eq
+# family compares by culture, which ignores characters such as a trailing NUL.
 
-<# Returns $Object's property named exactly $Name, or $null when it has none, or more than one in any casing. #>
+<# Reports whether two strings are the same characters. A $null equals only $null. #>
+function Test-SameText {
+  param([AllowNull()] $Left, [AllowNull()] $Right)
+  return [string]::Equals([string] $Left, [string] $Right, [StringComparison]::Ordinal) -and (($null -eq $Left) -eq ($null -eq $Right))
+}
+
+<# Returns $Object's property named exactly $Name, or $null when it has none, or more than one that differs only in casing. #>
 function Get-JsonProperty {
   param([Parameter(Mandatory)] $Object, [Parameter(Mandatory)][string] $Name)
-  $found = @(foreach ($property in $Object.EnumerateObject()) { if ($property.Name -ieq $Name) { $property } })
-  if ($found.Count -ne 1 -or $found[0].Name -cne $Name) { return $null }
+  $found = @(foreach ($property in $Object.EnumerateObject()) { if ([string]::Equals($property.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) { $property } })
+  if ($found.Count -ne 1 -or -not (Test-SameText $found[0].Name $Name)) { return $null }
   return $found[0].Value
 }
 
@@ -41,7 +48,7 @@ function ConvertFrom-LaunchStartedAtUtc {
   $parsed = [datetime]::MinValue
   $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
   if (-not [datetime]::TryParseExact($Text, [string[]] @($rewritten), $culture, $styles, [ref] $parsed)) { return $null }
-  if ($parsed.ToString('o', $culture) -cne $Text -and $parsed.ToString($rewritten, $culture) -cne $Text) { return $null }
+  if (-not (Test-SameText $parsed.ToString('o', $culture) $Text) -and -not (Test-SameText $parsed.ToString($rewritten, $culture) $Text)) { return $null }
   return $parsed.Ticks
 }
 
@@ -98,7 +105,7 @@ function Read-GateLauncherState {
 function Get-LaunchIdentity {
   param([Parameter(Mandatory)][string] $RunId, $State, [object[]] $ProcessTable, [int] $JobProcessId, [long] $JobStartedTicks)
 
-  if ($null -eq $State -or $State.RunId -cne $RunId -or $null -eq $State.StartedTicks -or $null -eq $State.Processes) { return $null }
+  if ($null -eq $State -or -not (Test-SameText $State.RunId $RunId) -or $null -eq $State.StartedTicks -or $null -eq $State.Processes) { return $null }
   if ($State.StartedTicks -lt $JobStartedTicks) { return $null }
 
   $launched = @($ProcessTable | Where-Object {
@@ -124,7 +131,7 @@ function New-GateLedger {
 <# Records $Stack's launch as the gate's own when its job captured an identity, and returns whether it did. #>
 function Register-GateLaunch {
   param([Parameter(Mandatory)] $Ledger, [Parameter(Mandatory)] $Stack, $Identity)
-  if ($null -eq $Identity -or $Identity.RunId -ne $Stack.RunId) { return $false }
+  if ($null -eq $Identity -or -not (Test-SameText $Identity.RunId $Stack.RunId)) { return $false }
   $Ledger[$Stack.RunId] = [pscustomobject]@{ Stack = $Stack; Identity = $Identity }
   return $true
 }
@@ -145,7 +152,7 @@ function Get-GateStopRefusal {
     return "${unverifiable}: its launcher state couldn't be read: $($_.Exception.Message)"
   }
   if ($null -eq $state) { return "${unverifiable}: it has no launcher state" }
-  if ($state.RunId -cne $Identity.RunId) { return "${unverifiable}: its launcher state doesn't name run $($Identity.RunId)" }
+  if (-not (Test-SameText $state.RunId $Identity.RunId)) { return "${unverifiable}: its launcher state doesn't name run $($Identity.RunId)" }
   if ($null -eq $state.StartedTicks) { return "${unverifiable}: its launcher state has no start time" }
   if ($state.StartedTicks -ne $Identity.StartedTicks) { return "stack $($Identity.RunId) was relaunched outside the gate, so the gate leaves it running" }
   return $null

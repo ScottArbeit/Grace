@@ -54,6 +54,7 @@ $notOwned = [ordered]@{
   'the launcher state doesn''t record the job''s process'     = @{ State = New-State -ProcessId 4300; Table = New-Table }
   'the launcher state''s run id is an array, not a string'    = @{ Json = New-StateJson -RunId "[""$runA""]"; Table = New-Table }
   'the launcher state''s process id is a string, not a number' = @{ Json = New-StateJson -Processes "[{ ""ProcessId"": ""4200"", ""CreatedTicks"": $($t0.AddMinutes(1).Ticks) }]"; Table = New-Table }
+  'the launcher state''s run id ends in a NUL'                = @{ Json = New-StateJson -RunId """$runA\u0000"""; Table = New-Table }
 }
 foreach ($case in $notOwned.GetEnumerator()) {
   $state = Read-SavedState -State $case.Value['State'] -Json $case.Value['Json']
@@ -90,6 +91,11 @@ $runArrayState = Join-Path $stateFiles 'run-array.json'
 Set-Content -LiteralPath $runArrayState -Value (New-StateJson -RunId "[""$runA""]") -Encoding utf8NoBOM
 $runArrayRelaunchedState = Join-Path $stateFiles 'run-array-relaunched.json'
 Set-Content -LiteralPath $runArrayRelaunchedState -Value (New-StateJson -RunId "[""$runA""]" -StartedAtUtc """$($t0.AddMinutes(30).ToString('o'))""") -Encoding utf8NoBOM
+# JSON's \u0000 escape puts a NUL in the name or value, which PowerShell's culture-aware comparisons ignore.
+$nulNameState = Join-Path $stateFiles 'nul-name.json'
+Set-Content -LiteralPath $nulNameState -Value (New-StateJson).Replace('"RunId":', '"RunId\u0000":') -Encoding utf8NoBOM
+$nulValueState = Join-Path $stateFiles 'nul-value.json'
+Set-Content -LiteralPath $nulValueState -Value (New-StateJson -RunId """$runA\u0000""") -Encoding utf8NoBOM
 $timeOnlyState = Join-Path $stateFiles 'time-only.json'
 Set-Content -LiteralPath $timeOnlyState -Value (New-StateJson -StartedAtUtc '"12:30 PM"') -Encoding utf8NoBOM
 $startArrayState = Join-Path $stateFiles 'start-array.json'
@@ -121,6 +127,10 @@ $refusal = Get-RefusalOrError $runArrayState
 Assert-That 'a launcher state whose run id is an array, with the same start time, is unverifiable, not stoppable' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
 $refusal = Get-RefusalOrError $runArrayRelaunchedState
 Assert-That 'a launcher state whose run id is an array, with another start time, is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
+$refusal = Get-RefusalOrError $nulNameState
+Assert-That 'a launcher state whose run id property name ends in a NUL is unverifiable, not stoppable' ((Get-Content -Raw -LiteralPath $nulNameState).Contains('"RunId\u0000":') -and $refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
+$refusal = Get-RefusalOrError $nulValueState
+Assert-That 'a launcher state whose run id ends in a NUL is unverifiable, not stoppable' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
 $refusal = Get-RefusalOrError $timeOnlyState
 Assert-That 'a launcher state whose start time is only a time of day is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state has no start time$") "got: $refusal"
 $refusal = Get-RefusalOrError $startArrayState
