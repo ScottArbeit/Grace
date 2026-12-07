@@ -147,8 +147,8 @@ module LibraryAdmissionHttpTests =
     let private placementOf (item: LibraryItemDto) = { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
 
     /// Every change kind that needs the real server rejects a resulting full path over 1,024 UTF-8 bytes: a file
-    /// create, a directory rename or move that would push a descendant over, and a conflict copy whose generated name
-    /// is longer than the original.
+    /// create, and a directory rename or move that would push a descendant over. A stale edit's conflict copy near the
+    /// limit is placed instead, with its stem shortened until the copy's path fits (#1126).
     [<Test>]
     let ``changes whose resulting path passes 1,024 bytes are rejected`` () =
         task {
@@ -196,13 +196,24 @@ module LibraryAdmissionHttpTests =
 
             Assert.That(moved.ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong), "directory move")
 
-            // Conflict copy: the original fits at 1,009 bytes; its conflict name adds 19.
-            let! original = createFile repository catalog root (String.replicate 121 "o" + ".txt") "base"
+            // Conflict copy: the original fits at 1,009 bytes. Its full conflict name would add 19, so the stem is
+            // shortened and the copy keeps its suffix and extension.
+            let originalName = String.replicate 121 "o" + ".txt"
+            let! original = createFile repository catalog root originalName "base"
             let original = acceptedItem original
             let! edited = updateContent repository catalog original original "first edit"
             let edited = acceptedItem edited
             let! conflict = updateContent repository catalog edited original "stale edit"
-            Assert.That(conflict.ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong), "conflict copy")
+            Assert.That(conflict.Outcome, Is.EqualTo OutcomeKind.ConflictCopy, $"conflict copy: got {conflict.Outcome} {conflict.ReasonCode}.")
+            let placed = conflict.Change.Value.Item.Namespace.Value.Name
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(Encoding.UTF8.GetByteCount(longRoot + "/" + placed), Is.LessThanOrEqualTo Validation.Library.MaximumPathBytes)
+                    Assert.That(placed, Is.EqualTo(Validation.Library.conflictName longRoot originalName conflict.OperationId 0))
+                    Assert.That(placed, Does.StartWith "ooo")
+                    Assert.That(placed, Does.EndWith ".txt"))
+            )
         }
 
     /// #1127: a file created at a name another copy took first keeps both versions. The same bytes merge into the file
