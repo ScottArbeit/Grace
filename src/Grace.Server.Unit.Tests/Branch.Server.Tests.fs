@@ -1549,22 +1549,54 @@ type ReferenceMaterializationBoundarySelectionTests() =
 
         Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf newer))
 
-    /// The default boundary is the latest Promotion on the branch, else its newest Rebase, else none.
+    /// The default boundary is the later of the branch's latest Promotion and its newest Rebase, with its own cursor. On
+    /// equal creation times the Promotion wins. With only one of them, that one; with neither, none.
     [<Test>]
-    member _.DefaultSelectionUsesPromotionThenNewestRebase() =
+    member _.DefaultSelectionUsesTheLaterOfPromotionAndRebase() =
         let parameters = GetReferenceMaterializationBoundaryParameters()
+        let olderPromotion = reference 100L ReferenceType.Promotion
+        let rebase = reference 200L ReferenceType.Rebase
+        let newerPromotion = reference 300L ReferenceType.Promotion
+        let tiedPromotion = reference 200L ReferenceType.Promotion
+
+        let selected latestPromotion newestRebase =
+            select parameters [] latestPromotion newestRebase
+            |> Option.map (fun boundary -> boundary.DirectoryId, boundary.EventCursor)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(selected olderPromotion (Some rebase), Is.EqualTo(Some(rebase.DirectoryId, cursorOf rebase)), "A newer Rebase wins.")
+
+                Assert.That(
+                    selected newerPromotion (Some rebase),
+                    Is.EqualTo(Some(newerPromotion.DirectoryId, cursorOf newerPromotion)),
+                    "A newer Promotion wins."
+                )
+
+                Assert.That(
+                    selected tiedPromotion (Some rebase),
+                    Is.EqualTo(Some(tiedPromotion.DirectoryId, cursorOf tiedPromotion)),
+                    "A tie goes to the Promotion."
+                )
+
+                Assert.That(selected olderPromotion None, Is.EqualTo(Some(olderPromotion.DirectoryId, cursorOf olderPromotion)), "Only a Promotion.")
+                Assert.That(selected ReferenceDto.Default (Some rebase), Is.EqualTo(Some(rebase.DirectoryId, cursorOf rebase)), "Only a Rebase.")
+                Assert.That(selected ReferenceDto.Default None, Is.EqualTo(None), "Neither."))
+        )
+
+    /// The explicit selectors ignore the default's Promotion and Rebase inputs: a Promotion type selection keeps the
+    /// selected Promotion even when a newer Rebase is supplied.
+    [<Test>]
+    member _.ExplicitSelectionIgnoresTheDefaultPrecedence() =
         let promotion = reference 100L ReferenceType.Promotion
         let rebase = reference 200L ReferenceType.Rebase
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        parameters.ReferenceType <- "Promotion"
 
-        let promoted = select parameters [] promotion (Some rebase)
-        let rebased = select parameters [] ReferenceDto.Default (Some rebase)
-        let neither = select parameters [] ReferenceDto.Default None
+        let result = select parameters [ promotion ] promotion (Some rebase)
 
-        Assert.That(promoted.Value.DirectoryId, Is.EqualTo(promotion.DirectoryId))
-        Assert.That(promoted.Value.EventCursor, Is.EqualTo(cursorOf promotion))
-        Assert.That(rebased.Value.DirectoryId, Is.EqualTo(rebase.DirectoryId))
-        Assert.That(rebased.Value.EventCursor, Is.EqualTo(cursorOf rebase))
-        Assert.That(neither, Is.EqualTo(None))
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(promotion.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf promotion))
 
     /// A Reference on this branch selected by ID supplies its own root and cursor.
     [<Test>]
@@ -3807,6 +3839,309 @@ type FreshRepositoryDefaultConnectTests() =
     let decodeBoundary body =
         (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceMaterializationBoundaryDto>> body)
             .ReturnValue
+
+    let parentBranchId = Guid.Parse("88888888-1191-4000-8000-0000000000f1")
+
+    /// A Promotion on the parent branch, which a Rebase on this branch can name as its base.
+    let parentPromotion (referenceId: ReferenceId) (directoryVersion: DirectoryVersion) (seconds: int64) =
+        { reference referenceId ReferenceType.Promotion directoryVersion seconds with BranchId = parentBranchId }
+
+    let parentPromotion1 = parentPromotion (Guid.Parse("88888888-1191-4000-8000-0000000000a1")) savedRoot 1L
+    let parentPromotion2 = parentPromotion (Guid.Parse("88888888-1191-4000-8000-0000000000a2")) emptyRoot 3L
+
+    /// A Rebase on this branch onto the given base, created the given number of seconds after the start. Like the Branch
+    /// actor's Rebase, it carries its base's root and names its base.
+    let rebaseOnto (target: ReferenceDto) (seconds: int64) =
+        { reference (Guid.NewGuid()) ReferenceType.Rebase emptyRoot seconds with
+            DirectoryId = target.DirectoryId
+            Sha256Hash = target.Sha256Hash
+            Blake3Hash = target.Blake3Hash
+            Links =
+                [
+                    ReferenceLinkType.BasedOn target.ReferenceId
+                ]
+        }
+
+    /// A Rebased transition, carrying its base the way Branch.Actor.ApplyEvent records it before applying the event.
+    let rebased (target: ReferenceDto) =
+        let branchEvent = branchEvent (BranchEventType.Rebased target.ReferenceId)
+        branchEvent.Metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize target
+        branchEvent
+
+    /// The Branch projection after these Branch events are applied in grain order.
+    let applied (events: BranchEvent list) =
+        events
+        |> List.fold (fun dto event -> BranchDto.UpdateDto event dto) BranchDto.Default
+
+    /// Rebuilds a reactivated Branch the way Get does: from its durable Created-only state, the newest Reference of each
+    /// reconstructed type, and the newest projectable Promotion. A Rebase's base is read by its ID.
+    let rebuilt (durable: BranchDto) (newest: ReferenceDto list) (latestPromotion: ReferenceDto) (bases: ReferenceDto list) =
+        let referenceTypes = Grace.Actors.Branch.projectionReconstructionReferenceTypes durable
+
+        let queried =
+            newest
+            |> List.filter (fun referenceDto ->
+                referenceTypes
+                |> Array.contains referenceDto.ReferenceType)
+            |> List.map (fun referenceDto -> referenceDto.ReferenceType, referenceDto)
+            |> readOnlyDict
+
+        let readReference (referenceId: ReferenceId) =
+            bases
+            |> List.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
+            |> Option.defaultValue ReferenceDto.Default
+            |> Task.FromResult
+
+        (Grace.Actors.Branch.projectLatestReferences durable durable referenceTypes queried (Some latestPromotion) readReference)
+            .GetAwaiter()
+            .GetResult()
+
+    /// Default Connect through the real route after real Branch transitions: the Branch projection the transitions
+    /// leave, over stored References. Default Connect reads the Branch once and opens one Rebase query, then offers the
+    /// later of the latest Promotion and the newest Rebase, with its own cursor; on a tie the Promotion wins. Each case
+    /// also records whether the Branch's own fields (BasedOn naming LatestPromotion) would have claimed no Rebase is newer;
+    /// the rebase onto the Branch's own latest Promotion and the rebuild without auto-rebase show they can claim that
+    /// wrongly, so the Rebase query always runs.
+    [<TestCase("promote-then-rebase")>]
+    [<TestCase("rebase-then-promote")>]
+    [<TestCase("rebase-onto-parents-newer-promotion")>]
+    [<TestCase("rebase-with-no-own-promotion")>]
+    [<TestCase("initial-empty-base")>]
+    [<TestCase("reactivation-rebuild")>]
+    [<TestCase("reactivation-rebuild-without-auto-rebase")>]
+    [<TestCase("undelete")>]
+    [<TestCase("equal-created-at-rebase-applied-last")>]
+    [<TestCase("equal-created-at-promotion-applied-last")>]
+    [<TestCase("rebase-onto-own-latest-promotion")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DefaultConnectOffersTheLaterOfPromotionAndRebase(transition: string) =
+        task {
+            let createdEvent = branchEvent created
+            let promotedEvent referenceDto = branchEvent (promoted referenceDto)
+
+            // The projection the transition leaves, the stored References, the expected boundary Reference, and whether
+            // BasedOn names LatestPromotion.
+            let projectionAfter, stored, (expected: ReferenceDto), basedOnNamesLatestPromotion =
+                match transition with
+                | "promote-then-rebase" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    false
+                | "rebase-then-promote" ->
+                    let rebase = rebaseOnto parentPromotion1 1L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              rebased parentPromotion1
+                              promotedEvent laterPromotion ],
+                    [
+                        initialPromotion
+                        rebase
+                        laterPromotion
+                    ],
+                    laterPromotion,
+                    true
+                | "rebase-onto-parents-newer-promotion" ->
+                    let olderRebase = rebaseOnto parentPromotion1 1L
+                    let newerRebase = rebaseOnto parentPromotion2 4L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              rebased parentPromotion1
+                              promotedEvent laterPromotion
+                              rebased parentPromotion2 ],
+                    [
+                        initialPromotion
+                        olderRebase
+                        laterPromotion
+                        newerRebase
+                    ],
+                    newerRebase,
+                    false
+                | "rebase-with-no-own-promotion" ->
+                    let rebase = rebaseOnto parentPromotion1 1L
+
+                    applied [ createdEvent
+                              rebased parentPromotion1 ],
+                    [ rebase ],
+                    rebase,
+                    false
+                | "initial-empty-base" ->
+                    applied [ createdEvent
+                              promotedEvent initialPromotion ],
+                    [ initialPromotion ],
+                    initialPromotion,
+                    true
+                | "reactivation-rebuild" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    rebuilt (applied [ createdEvent ]) [ laterPromotion; rebase ] laterPromotion [ parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    false
+                | "reactivation-rebuild-without-auto-rebase" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    rebuilt
+                        (applied [ createdEvent
+                                   branchEvent (BranchEventType.EnabledAutoRebase false) ])
+                        [ laterPromotion; rebase ]
+                        laterPromotion
+                        [ parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    true
+                | "undelete" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased parentPromotion1
+                              branchEvent (BranchEventType.LogicalDeleted(false, "test", false, None))
+                              branchEvent BranchEventType.Undeleted ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    false
+                | "equal-created-at-rebase-applied-last" ->
+                    let rebase = rebaseOnto parentPromotion1 2L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    laterPromotion,
+                    false
+                | "equal-created-at-promotion-applied-last" ->
+                    let rebase = rebaseOnto parentPromotion1 2L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              rebased parentPromotion1
+                              promotedEvent laterPromotion ],
+                    [
+                        initialPromotion
+                        rebase
+                        laterPromotion
+                    ],
+                    laterPromotion,
+                    true
+                | "rebase-onto-own-latest-promotion" ->
+                    let rebase = rebaseOnto laterPromotion 3L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased laterPromotion ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    true
+                | other -> failwith $"Unknown transition {other}."
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences (List.toArray stored) (fun () ->
+                    runRoute (defaultParameters ()) (fun () -> Task.FromResult projectionAfter) [ emptyRoot; laterRoot; savedRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+
+            TestContext.Out.WriteLine(
+                $"{transition}: BasedOn names LatestPromotion = {projectionAfter.BasedOn.ReferenceId = projectionAfter.LatestPromotion.ReferenceId
+                                                                 && projectionAfter.LatestPromotion.ReferenceId
+                                                                    <> ReferenceId.Empty}; offered {expected.ReferenceType}; queries %A{queries}"
+            )
+
+            Assert.That(status, Is.EqualTo(200), body)
+            let boundary = decodeBoundary body
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        projectionAfter.LatestPromotion.ReferenceId
+                        <> ReferenceId.Empty
+                        && projectionAfter.BasedOn.ReferenceId = projectionAfter.LatestPromotion.ReferenceId,
+                        Is.EqualTo(basedOnNamesLatestPromotion),
+                        "Whether BasedOn names LatestPromotion after this transition."
+                    )
+
+                    Assert.That(boundary.DirectoryId, Is.EqualTo(expected.DirectoryId), $"{transition} offers the {expected.ReferenceType}.")
+                    Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor expected.CreatedAt))
+                    Assert.That(branchGets, Is.EqualTo(1))
+
+                    Assert.That(
+                        queries,
+                        Is.EqualTo(
+                            [|
+                                ({ ReferenceType = "Rebase"; PageSize = 0; Pages = 1 }: RecordedReferenceStorage.QueryRead)
+                            |]
+                        ),
+                        "Default Connect opens exactly one Rebase query and no other query."
+                    ))
+            )
+        }
+
+    /// The explicit Promotion selector is unchanged by the default's precedence: with a Rebase newer than every
+    /// Promotion, it still offers the newest Promotion, reads no Branch and opens no Rebase query.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExplicitPromotionSelectionIgnoresANewerRebase() =
+        task {
+            let rebase = rebaseOnto parentPromotion1 3L
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+
+            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences
+                    [|
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    |]
+                    (fun () -> runRoute parameters noBranchRead [ emptyRoot; laterRoot; savedRoot ])
+
+            Assert.That(status, Is.EqualTo(200), body)
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
+            Assert.That(branchGets, Is.EqualTo(0))
+
+            Assert.That(
+                RecordedReferenceStorage.queriesRead container
+                |> Array.map (fun query -> query.ReferenceType),
+                Is.EqualTo([| "Promotion" |])
+            )
+        }
 
     /// A new repository's main branch: Repository creation records the initial Promotion on its Reference, and the
     /// Branch's Promotion slot names it. Default Connect gets the empty root with that Promotion's creation cursor from

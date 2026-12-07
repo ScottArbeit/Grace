@@ -384,7 +384,8 @@ module Branch =
     /// Selects a root and cursor from References. `selected` is what the selector read: the Reference read by ID, the
     /// branch's References with the requested root, or its newest Reference of the requested type; it's empty for the
     /// default. A Reference on another branch is accepted only as the base this branch's newest Rebase names, and then
-    /// the Rebase supplies the cursor. The default is the latest Promotion on the branch, else its newest Rebase.
+    /// the Rebase supplies the cursor. The default is the later of the branch's latest Promotion and its newest Rebase;
+    /// on equal creation times the Promotion wins.
     let internal trySelectReferenceMaterializationBoundary
         repositoryId
         branchId
@@ -432,11 +433,17 @@ module Branch =
                 |> Option.map fromReference
             | None -> None
         else
-            Some latestPromotion
-            |> Option.filter (fun referenceDto ->
-                live referenceDto
-                && referenceDto.ReferenceType = ReferenceType.Promotion)
-            |> Option.orElse liveRebase
+            let promotion =
+                Some latestPromotion
+                |> Option.filter (fun referenceDto ->
+                    live referenceDto
+                    && referenceDto.ReferenceType = ReferenceType.Promotion)
+
+            // The later of the two wins; on equal creation times the Promotion wins, as in the Branch's BasedOn projection.
+            match promotion, liveRebase with
+            | Some promotion, Some rebase when rebase.CreatedAt > promotion.CreatedAt -> Some rebase
+            | Some promotion, _ -> Some promotion
+            | None, rebase -> rebase
             |> Option.map fromReference
 
     /// Rebuilds a selected Reference boundary from the current durable root DirectoryVersion while retaining its event cursor.
@@ -2235,8 +2242,10 @@ module Branch =
 
                         context |> result400BadRequest error
 
-                    // The default needs the Branch's latest Promotion; it and a cross-branch ID need the newest Rebase. A
-                    // Branch whose projection can't be returned has no default root to offer.
+                    // The default needs the Branch's latest Promotion and its newest Rebase, and takes the later; a cross-branch ID
+                    // needs the newest Rebase too. The Branch's fields can't prove no Rebase is newer than its Promotion: a Rebase onto
+                    // the Branch's own latest Promotion leaves BasedOn naming that Promotion. A Branch whose projection can't be
+                    // returned has no default root to offer.
                     let! latestPromotion =
                         if usesDefault then
                             task {
@@ -2257,9 +2266,7 @@ module Branch =
                         |> Option.defaultValue Reference.ReferenceDto.Default
 
                     let needsRebase =
-                        (usesDefault
-                         && not projectionUnavailable
-                         && latestPromotion.ReferenceId = ReferenceId.Empty)
+                        (usesDefault && not projectionUnavailable)
                         || (selected
                             |> Array.exists (fun referenceDto ->
                                 referenceDto.ReferenceId <> ReferenceId.Empty
