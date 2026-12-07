@@ -2002,8 +2002,9 @@ module UploadSession =
 
                                         match metadataMergeResult with
                                         | Error error -> return Error error
-                                        | Ok mergedMetadata ->
-                                            do! this.RegisterFinalizedManifestInDedupe decision finalize mergedMetadata metadata
+                                        | Ok _ ->
+                                            // ContentBlockMetadata.HandleCommand already wrote each merged record to DedupeIndex.
+                                            do! this.RegisterFinalizedManifestInDedupe decision finalize Array.empty metadata
 
                                             let returnValue =
                                                 (GraceReturnValue.Create decision metadata.CorrelationId)
