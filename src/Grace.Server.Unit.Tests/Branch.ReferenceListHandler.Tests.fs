@@ -333,9 +333,25 @@ module BranchReferenceListHandlerChild =
     let tenth = Guid.Parse("00000000-0000-4000-8000-00000000000c")
     let half = Guid.Parse("00000000-0000-4000-8000-00000000000d")
 
+    /// The caller the handler runs as.
+    let callerUserId = "branch-reference-list-caller"
+
+    /// #638's visible Reference window reads TOP max(32, MaxCount) newest References and filters them, rather than TOP
+    /// MaxCount. The literal is the window's first read, stated here rather than read from Branch.Server.
+    let visibleWindowScanLimit (maxCount: int) = max 32 maxCount
+
+    /// References in the boundary second that the caller can't see: contributor-owned and private to another user. Their
+    /// times are .61s to .91s, so their stored text ("…05.61Z" and so on) sorts above W's fractional neighbours but below
+    /// W ("…05Z"). With them, the TOP read is full at the visible window's limit, and still stops before G (…05.5Z).
+    let hiddenRows (count: int) =
+        [|
+            for index in 0 .. count - 1 ->
+                Guid.Parse($"00000000-0000-4000-8000-0000000001{index:x2}"), boundarySecond.PlusNanoseconds((610L + int64 index * 10L) * 1_000_000L)
+        |]
+
     /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
     /// options the Cosmos client uses.
-    let storedRow (referenceId: Guid) (timestamp: Instant) =
+    let storedRowWith (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
         let created: Reference.ReferenceEvent =
             {
                 Event =
@@ -359,36 +375,67 @@ module BranchReferenceListHandlerChild =
                         CorrelationId = "branch-reference-list-handler"
                         Principal = "branch-reference-list-handler"
                         ClientType = None
-                        Properties = Dictionary<string, string>()
+                        Properties = properties
                     }
             }
 
         let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
 
-    /// Fixed pages: the TOP page holds what an ordinal ORDER BY on the stored text would return for TOP maxCount, and the
-    /// boundary page holds every row in W's second. At MaxCount 2 the TOP page is N, then W; at MaxCount 1 there is no N,
-    /// so the newest second is the boundary second itself and the TOP page is W alone. Nothing here evaluates TOP, ORDER BY,
-    /// or STARTSWITH.
+    /// A Reference every caller can see: no inherited visibility, so it is public.
+    let storedRow referenceId timestamp = storedRowWith (Dictionary<string, string>()) referenceId timestamp
+
+    /// A Reference the caller can't see: private and contributor-owned, created by another user.
+    let hiddenStoredRow referenceId timestamp =
+        let properties = Dictionary<string, string>()
+        properties["InheritedVisibility"] <- "Private"
+        properties["InheritedOwnership"] <- "ContributorOwned"
+        properties["InheritedCreatorUserId"] <- "another-contributor"
+        storedRowWith properties referenceId timestamp
+
+    /// The visible References the TOP page holds at one MaxCount: N, then W at MaxCount 2; W alone at MaxCount 1.
+    let visibleTopRows (maxCount: int) = if maxCount = 1 then 1 else 2
+
+    /// Fixed pages: the TOP page holds what an ordinal ORDER BY on the stored text would return for TOP max(32, MaxCount),
+    /// and the boundary page holds every row in W's second. At MaxCount 2 the TOP page is N, then W, then hidden rows; at
+    /// MaxCount 1 there is no N, so the newest second is the boundary second itself and the TOP page is W, then hidden
+    /// rows. The hidden rows fill the TOP page to the visible window's limit, so it is full and G is still beyond it.
+    /// Nothing here evaluates TOP, ORDER BY, or STARTSWITH.
     let answer (maxCount: int) (queryDefinition: QueryDefinition) : obj array list =
         let row referenceId (timestamp: Instant) = box (storedRow referenceId timestamp)
 
+        let hidden =
+            hiddenRows (
+                visibleWindowScanLimit maxCount
+                - visibleTopRows maxCount
+            )
+            |> Array.map (fun (referenceId, timestamp) -> box (hiddenStoredRow referenceId timestamp))
+
+        // Stored text sorts the hidden rows newest first, as their times are.
+        let hiddenByStoredTextDescending = Array.rev hidden
+
         if queryDefinition.QueryText.Contains("STARTSWITH", StringComparison.Ordinal) then
             [
-                [|
-                    row half (boundarySecond.PlusNanoseconds(500_000_000L))
-                    row tenth (boundarySecond.PlusNanoseconds(100_000_000L))
-                    row whole boundarySecond
-                |]
+                Array.append
+                    hiddenByStoredTextDescending
+                    [|
+                        row half (boundarySecond.PlusNanoseconds(500_000_000L))
+                        row tenth (boundarySecond.PlusNanoseconds(100_000_000L))
+                        row whole boundarySecond
+                    |]
             ]
         elif maxCount = 1 then
-            [ [| row whole boundarySecond |] ]
+            [
+                Array.append [| row whole boundarySecond |] hiddenByStoredTextDescending
+            ]
         else
             [
-                [|
-                    row newer (boundarySecond.Plus(Duration.FromMilliseconds(1300L)))
-                    row whole boundarySecond
-                |]
+                Array.append
+                    [|
+                        row newer (boundarySecond.Plus(Duration.FromMilliseconds(1300L)))
+                        row whole boundarySecond
+                    |]
+                    hiddenByStoredTextDescending
             ]
 
     /// Calls one real handler through a DefaultHttpContext with a synthetic, ordinary caller and returns what it wrote.
@@ -450,7 +497,7 @@ module BranchReferenceListHandlerChild =
                 ClaimsPrincipal(
                     ClaimsIdentity(
                         [
-                            Claim(PrincipalMapper.GraceUserIdClaim, "branch-reference-list-caller")
+                            Claim(PrincipalMapper.GraceUserIdClaim, callerUserId)
                         ],
                         "test"
                     )
@@ -635,7 +682,12 @@ type BranchReferenceListHandlerTests() =
 
         let sortedPairs (pairs: (string * string) seq) = pairs |> Seq.sortBy fst |> Seq.toArray
 
-        let expectedTopParameters = sortedPairs (("@maxCount", $"{maxCount}") :: scopeParameters)
+        // #638: the visible window's first read asks for max(32, MaxCount) References, then filters them to MaxCount.
+        let expectedTopParameters =
+            sortedPairs (
+                ("@maxCount", $"{BranchReferenceListHandlerChild.visibleWindowScanLimit maxCount}")
+                :: scopeParameters
+            )
 
         let expectedBoundaryParameters =
             sortedPairs (
@@ -656,9 +708,10 @@ type BranchReferenceListHandlerTests() =
                     Is.EqualTo(
                         [|
                             string BranchReferenceListHandlerChild.branchId
+                            string BranchReferenceListHandlerChild.branchId
                         |]
                     ),
-                    "The handler asks for the requested branch's grain."
+                    "The handler asks for the requested branch's grain twice: #638's observable-branch check, then the query."
                 )
 
                 Assert.That(queries.Length, Is.EqualTo 2, "A full TOP read is followed by exactly one boundary-second read.")

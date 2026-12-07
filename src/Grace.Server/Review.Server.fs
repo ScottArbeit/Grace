@@ -1045,7 +1045,9 @@ module Review =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Coordinates process query processing for Grace Server.
@@ -1116,7 +1118,9 @@ module Review =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Packages the outcome of a candidate action with its projection identity, applied operations, and diagnostics.
@@ -1275,7 +1279,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (ResolveCandidateIdentityParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Gets candidate projection details from PromotionSet, Queue, and Review sources.
@@ -1312,7 +1318,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Gets deterministic required actions for a candidate.
@@ -1355,7 +1363,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Gets candidate attestation state from policy and review checkpoint contexts.
@@ -1414,7 +1424,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Gets a unified review report for candidate-first reviewer workflows.
@@ -1452,7 +1464,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Retries a candidate by recomputing the PromotionSet and re-enqueueing queue work.
@@ -1490,7 +1504,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Cancels queued candidate processing through queue dequeue semantics.
@@ -1528,7 +1544,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Reruns a candidate gate through deterministic backend recomputation semantics.
@@ -1573,7 +1591,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateGateRerunParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck candidateError
             }
 
     /// Gets review notes.

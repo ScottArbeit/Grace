@@ -76,7 +76,7 @@ module DirectoryVersion =
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
             | Decided (Allowed _) -> return true
             | Decided (Denied _) -> return false
-            | CouldNotEvaluate ex -> return raise ex
+            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
         }
 
     /// Checks whether RBAC already grants the caller elevated authority over the branch.
@@ -121,7 +121,7 @@ module DirectoryVersion =
         }
 
     /// Checks branch and reference visibility before a reference can reach directory read, hash, recursive, or zip surfaces.
-    let private canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: ReferenceDto) =
+    let internal canObserveReferenceInBranch (context: HttpContext) (branchDto: BranchDto) (referenceDto: ReferenceDto) =
         task {
             let! caller = getVisibilityCallerAudience context branchDto
             let! branchAudience = getBranchResourceAudience context branchDto
@@ -357,7 +357,10 @@ module DirectoryVersion =
                 let graceError = GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context)
 
                 graceError.Properties.Add("Path", context.Request.Path.Value)
-                return! context |> result500ServerError graceError
+
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -417,7 +420,9 @@ module DirectoryVersion =
             | ex ->
                 return!
                     context
-                    |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                        GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId
+                    )
         }
 
     /// Create a new directory version.
@@ -668,7 +673,9 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId
+                        )
             }
 
     /// Coordinates add grace ids processing for Grace Server.
@@ -754,7 +761,9 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId
+                        )
             }
 
     /// Get the Uri of the zip file for a directory version.

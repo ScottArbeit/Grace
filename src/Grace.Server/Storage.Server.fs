@@ -1731,8 +1731,11 @@ module Storage =
                                     return! context.WriteStringAsync $"{downloadUri}"
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                    match AuthorizationMiddleware.tryUnavailableVisibilityCheck context with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        return! context.WriteTextAsync $"Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
     /// Handles the Grace Server get content block upload uri request.
@@ -1811,10 +1814,13 @@ module Storage =
                                         return! context.WriteStringAsync downloadUri.AbsoluteUri
                 with
                 | ex ->
-                    context.SetStatusCode StatusCodes.Status500InternalServerError
-                    logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
+                    match AuthorizationMiddleware.tryUnavailableVisibilityCheck context with
+                    | Some unavailable -> return! unavailable earlyReturn context
+                    | None ->
+                        context.SetStatusCode StatusCodes.Status500InternalServerError
+                        logToConsole $"Exception in GetContentBlockDownloadUri: {(ExceptionResponse.Create ex)}"
 
-                    return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
+                        return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
     /// Discovers reusable ContentBlocks for key chunks without exposing a per-chunk existence oracle.
@@ -1868,7 +1874,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId
+                        )
             }
 
     /// Handles the Grace Server start manifest upload session request.
@@ -1925,7 +1933,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server issue dedupe discovery request.
@@ -2002,7 +2010,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server claim reuse ranges request.
@@ -2098,7 +2106,7 @@ module Storage =
                     else
                         return!
                             context
-                            |> result500ServerError (GraceError.Create exceptionText correlationId)
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.Create exceptionText correlationId)
             }
 
     /// Handles the Grace Server register content block upload request.
@@ -2133,7 +2141,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server confirm content block upload request.
@@ -2254,7 +2262,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Handles the Grace Server finalize manifest upload request.
@@ -2339,7 +2347,7 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{exceptionResponse}" correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.Create $"{exceptionResponse}" correlationId)
             }
 
     /// Gets an upload URI for the specified file version that can be used by a Grace client.
@@ -2471,7 +2479,9 @@ module Storage =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId
+                        )
             }
 
     /// Deletes all documents from Cosmos DB. After calling, the web connection will time-out, but the method will continue to run until Cosmos DB is empty.
@@ -2511,7 +2521,7 @@ module Storage =
 
                         return!
                             context
-                            |> result500ServerError (
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
                                 GraceError.Create
                                     $"Failed to delete all rows from Cosmos DB. Failures: {failed.Count}.{Environment.NewLine}{sb.ToString()}"
                                     (getCorrelationId context)
@@ -2560,7 +2570,7 @@ module Storage =
 
                         return!
                             context
-                            |> result500ServerError (
+                            |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
                                 GraceError.Create
                                     $"Failed to delete all reminders from Cosmos DB. Failures: {failed.Count}.{Environment.NewLine}{sb.ToString()}"
                                     (getCorrelationId context)

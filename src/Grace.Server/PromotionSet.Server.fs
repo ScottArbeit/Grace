@@ -75,7 +75,7 @@ module PromotionSet =
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
             | Decided (Allowed _) -> return true
             | Decided (Denied _) -> return false
-            | CouldNotEvaluate ex -> return raise ex
+            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
         }
 
     /// Converts the authenticated request into caller facts for PromotionSet visibility checks.

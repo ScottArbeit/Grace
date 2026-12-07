@@ -601,7 +601,7 @@ module Branch =
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
             | Decided (Allowed _) -> return true
             | Decided (Denied _) -> return false
-            | CouldNotEvaluate ex -> return raise ex
+            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context operation resource ex
         }
 
     /// Checks whether RBAC already grants the caller elevated authority over the branch.
@@ -1439,7 +1439,9 @@ module Branch =
                         .enhance(nameof BranchId, graceIds.BranchId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -1677,7 +1679,9 @@ module Branch =
                         .enhance(nameof BranchId, graceIds.BranchId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Runs the normal branch query pipeline only after the target branch is observable to the caller.
@@ -2789,7 +2793,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Resolves Reference-bearing candidates from one durable branch-event snapshot.
@@ -2939,7 +2945,7 @@ module Branch =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Resolves a missing Watch cursor without materializing any Reference from the branch history snapshot.
@@ -2982,7 +2988,7 @@ module Branch =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Replays eligible Reference events strictly after a branch-scoped opaque cursor from one actor snapshot.
@@ -3039,7 +3045,7 @@ module Branch =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Gets the events handled by this branch.
@@ -3094,7 +3100,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets details about the parent branch of the provided branch.
@@ -3173,7 +3181,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets details about the reference with the provided ReferenceId.
@@ -3236,7 +3246,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets details about multiple references in one API call.
@@ -3294,7 +3306,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Reveals one private reference after revalidating graph completeness and hidden-link safety.
@@ -3412,7 +3426,7 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Annotates a server-known file from an existing reference in a branch.
@@ -3485,7 +3499,7 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Gets a list of references, given a list of reference IDs.
@@ -3553,7 +3567,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Retrieves the diffs between references in a branch by ReferenceType.
@@ -3658,7 +3674,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets the promotions in a branch.
@@ -3716,7 +3734,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets the commits in a branch.
@@ -3774,7 +3794,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets the checkpoints in a branch.
@@ -3832,7 +3854,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets the saves in a branch.
@@ -3891,7 +3915,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets the tags in a branch.
@@ -3949,7 +3975,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Gets the external references in a branch.
@@ -4007,7 +4035,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.CreateWithException ex String.Empty (getCorrelationId context)
+                        )
             }
 
     /// Handles the Grace Server get recursive size request.
@@ -4118,7 +4148,7 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Handles the Grace Server list contents request.
@@ -4233,7 +4263,7 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Builds the validation checks for a version query based on the requested target type.
@@ -4422,5 +4452,5 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (GraceError.CreateWithException ex String.Empty correlationId)
             }

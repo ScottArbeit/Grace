@@ -144,6 +144,58 @@ module AuthorizationMiddleware =
 
         ServerErrors.SERVICE_UNAVAILABLE(GraceError.Create PermissionEvaluation.UnavailableMessage (getCorrelationId context))
 
+    /// The request item that holds a visibility decision's permission check that could not run.
+    let private unavailableVisibilityCheckItemKey = "Grace.Server.UnavailableVisibilityCheck"
+
+    /// Stops a visibility decision whose permission check could not run. The check is recorded on the request and its
+    /// exception is rethrown, so the decision never answers hidden, denied, or visible; the request's error path then
+    /// answers it with `permissionUnavailable`.
+    let failVisibilityCheck<'T> (context: HttpContext) (operation: Operation) (resource: Resource) (ex: exn) : 'T =
+        context.Items[ unavailableVisibilityCheckItemKey ] <- box (operation, resource, ex)
+
+        Runtime
+            .ExceptionServices
+            .ExceptionDispatchInfo
+            .Capture(ex)
+            .Throw()
+
+        Unchecked.defaultof<'T>
+
+    /// The retryable 503 for a visibility check that could not run during this request, if one was recorded.
+    let tryUnavailableVisibilityCheck (context: HttpContext) : HttpHandler option =
+        match context.Items.TryGetValue unavailableVisibilityCheckItemKey with
+        | true, (:? (Operation * Resource * exn) as recorded) ->
+            let operation, resource, ex = recorded
+            Some(permissionUnavailable context operation resource ex)
+        | _ -> None
+
+    /// Answers a request that failed unexpectedly: the retryable 503 when a visibility check could not run, otherwise the
+    /// 500 it always had.
+    let serverErrorOrUnavailableVisibilityCheck (graceError: GraceError) (context: HttpContext) =
+        match tryUnavailableVisibilityCheck context with
+        | Some unavailable -> unavailable earlyReturn context
+        | None -> result500ServerError graceError context
+
+    /// Runs the rest of the request pipeline, answering the retryable 503 when it fails because a visibility check could
+    /// not run. Any other failure propagates unchanged.
+    let runAnsweringUnavailableVisibilityCheck (context: HttpContext) (next: unit -> Task) : Task =
+        task {
+            try
+                do! next ()
+            with
+            | ex ->
+                match tryUnavailableVisibilityCheck context with
+                | Some unavailable when not context.Response.HasStarted ->
+                    let! _ = unavailable earlyReturn context
+                    ()
+                | _ ->
+                    Runtime
+                        .ExceptionServices
+                        .ExceptionDispatchInfo
+                        .Capture(ex)
+                        .Throw()
+        }
+
     /// Handles the Grace Server requires permission request.
     let requiresPermission (operation: Operation) (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =
         fun next context ->

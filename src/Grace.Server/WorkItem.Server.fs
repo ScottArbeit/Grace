@@ -308,7 +308,9 @@ module WorkItem =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Coordinates process query processing for Grace Server.
@@ -377,7 +379,9 @@ module WorkItem =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Converts non-empty update parameters into the ordered work-item actor commands for a PATCH request.
@@ -2021,7 +2025,7 @@ module WorkItem =
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
                             GraceError.CreateWithException ex String.Empty correlationId
                             |> withContext
                         )
@@ -2553,7 +2557,9 @@ module WorkItem =
                                     | _ ->
                                         return!
                                             context
-                                            |> result500ServerError (GraceError.Create "Attachment deletion state was not persisted." correlationId)
+                                            |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                                                GraceError.Create "Attachment deletion state was not persisted." correlationId
+                                            )
                             | _ ->
                                 return!
                                     context

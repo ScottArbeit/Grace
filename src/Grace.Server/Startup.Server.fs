@@ -2501,6 +2501,11 @@ module Application =
                 .UseStatusCodePages()
                 //.UseMiddleware<TimingMiddleware>()
                 .UseMiddleware<ValidateIdsMiddleware>()
+                // A handler that lets a failure escape still answers the retryable 503 when a visibility check could not run.
+                .Use(
+                    Func<HttpContext, RequestDelegate, Task> (fun (context: HttpContext) (next: RequestDelegate) ->
+                        AuthorizationMiddleware.runAnsweringUnavailableVisibilityCheck context (fun () -> next.Invoke(context)))
+                )
                 .UseEndpoints(fun endpointBuilder ->
                     // Add Giraffe (Web API) endpoints
                     endpointBuilder.MapGiraffeEndpoints(endpoints)

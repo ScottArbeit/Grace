@@ -34,7 +34,7 @@ module ApprovalRequest =
         || isDevelopment (Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT"))
 
     /// Checks whether the current caller may observe a loaded PromotionSet attached to an approval request.
-    let private canObservePromotionSet (context: HttpContext) (promotionSet: Grace.Types.PromotionSet.PromotionSetDto) =
+    let internal canObservePromotionSet (context: HttpContext) (promotionSet: Grace.Types.PromotionSet.PromotionSetDto) =
         task {
             let callerUserId =
                 PrincipalMapper.tryGetUserId context.User
@@ -54,7 +54,7 @@ module ApprovalRequest =
                         match repositoryAdminDecision with
                         | Decided (Allowed _) -> true
                         | Decided (Denied _) -> false
-                        | CouldNotEvaluate ex -> raise ex
+                        | CouldNotEvaluate ex -> AuthorizationMiddleware.failVisibilityCheck context Operation.RepositoryAdmin resource ex
                 }
 
             let resource =

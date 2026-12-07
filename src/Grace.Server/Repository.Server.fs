@@ -61,7 +61,7 @@ module Repository =
             match! evaluator.CheckAsync(principals, claims, Operation.BranchAdmin, resource) with
             | Decided (Allowed _) -> return true
             | Decided (Denied _) -> return false
-            | CouldNotEvaluate ex -> return raise ex
+            | CouldNotEvaluate ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.BranchAdmin resource ex
         }
 
     /// Determines whether the caller may observe a branch in repository branch list materialization.
@@ -246,7 +246,9 @@ module Repository =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -318,7 +320,9 @@ module Repository =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck graceError
         }
 
     /// Create a new repository.
@@ -759,7 +763,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
+                        )
             }
 
     /// Checks if a repository is empty - that is, just created - or not.
@@ -810,7 +816,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
+                        )
             }
 
     /// Decides whether a Repository record answers for the repository a request names (#1155). A record that is gone
@@ -907,7 +915,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
+                        )
             }
 
     /// Gets a repository's branches.
@@ -976,7 +986,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
+                        )
             }
 
     /// Gets a list of references, given a list of reference IDs.
@@ -1049,7 +1061,9 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
+                        )
             }
 
     /// Gets a list of branches, given a list of branch IDs.
@@ -1128,5 +1142,7 @@ module Repository =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck (
+                            GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context)
+                        )
             }
