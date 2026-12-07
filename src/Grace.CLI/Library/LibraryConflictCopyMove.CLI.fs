@@ -18,9 +18,10 @@ open Grace.CLI.LibraryOperation
 /// Everything here is a pure decision. Sync supplies what's on disk and makes the effects.
 module internal LibraryConflictCopyMove =
 
-    /// What a conflict-copy name says about the name it was made from and the operation that made it. The name keeps
-    /// only the first nine hex digits of the operation id (see conflictName), so a prefix identifies the operation only
-    /// among this copy's own operations, and only together with the exact name check in conflictCopyNameOf.
+    /// One reading of a conflict-copy name: the name it may have been made from, the operation id prefix it carries and
+    /// the attempt number. The name keeps only the first nine hex digits of the operation id (see conflictName), so a
+    /// prefix identifies the operation only among this copy's own operations, and only together with the exact name
+    /// check in conflictCopyNameOf.
     type ConflictCopyName = { OriginalName: string; OperationIdPrefix: string; Attempt: int }
 
     /// The ".conflict-" marker plus the nine hex digits conflictName keeps.
@@ -30,75 +31,73 @@ module internal LibraryConflictCopyMove =
     [<Literal>]
     let private PrefixLength = 9
 
-    /// Reads a conflict-copy name back into its parts, or None when the name isn't one. The original name is the stem
-    /// and the extension around the suffix; near the 255-byte segment limit the stem may be shortened (#1126). A name
-    /// like "log.conflict-<id>.123" reads as attempt 123 of "log", though it's also attempt 0 of "log.123": both give
-    /// the same name, so the operation it names is the same either way.
-    let tryParseConflictCopyName (name: string) =
+    /// The suffix conflictName gives every name made for this operation, whatever the attempt.
+    let private suffixOf (operationId: Guid) =
+        Marker
+        + operationId
+            .ToString("N")
+            .Substring(0, PrefixLength)
+
+    /// Whether a name carries this operation's conflict-copy suffix. The stored receipt's exact name is the authority
+    /// for where a copy goes; this only checks that the name was made for this operation.
+    let carriesOperationId (operationId: Guid) (name: string) = name.Contains(suffixOf operationId, StringComparison.Ordinal)
+
+    /// Every way a name can be read as a conflict copy, or none when it isn't one. A name can read more than one way:
+    /// "bundle.conflict-<id>.001" is attempt 0 of "bundle.001", and "log.conflict-<id>.123" is attempt 0 of "log.123"
+    /// and attempt 123 of "log". conflictCopyNameOf keeps only the readings the shared rule actually produces.
+    let conflictCopyNameReadings (name: string) =
         let isHex (text: string) = text |> Seq.forall Char.IsAsciiHexDigitLower
+        let extensionLike (text: string) = text = "" || text.StartsWith('.')
 
-        let rec search from =
-            let index = name.LastIndexOf(Marker, from, StringComparison.Ordinal)
+        [
+            let mutable index = name.IndexOf(Marker, StringComparison.Ordinal)
 
-            if index <= 0 then
-                None
-            else
+            while index >= 0 do
                 let digitsAt = index + Marker.Length
-                let after = digitsAt + PrefixLength
 
-                let parsed =
-                    if
-                        after > name.Length
-                        || not (isHex (name.Substring(digitsAt, PrefixLength)))
-                    then
-                        None
-                    else
-                        let prefix = name.Substring(digitsAt, PrefixLength)
-                        let rest = name.Substring(after)
+                if
+                    digitsAt + PrefixLength <= name.Length
+                    && isHex (name.Substring(digitsAt, PrefixLength))
+                then
+                    let before = name.Substring(0, index)
+                    let prefix = name.Substring(digitsAt, PrefixLength)
+                    let rest = name.Substring(digitsAt + PrefixLength)
 
-                        // An attempt after the first is ".<number>"; what remains is the extension, or nothing.
-                        let attempt, extension =
-                            if rest.StartsWith('.') then
-                                let digits =
-                                    rest.Substring(1)
-                                    |> Seq.takeWhile Char.IsAsciiDigit
-                                    |> Seq.toArray
-                                    |> String
+                    if extensionLike rest then
+                        yield { OriginalName = before + rest; OperationIdPrefix = prefix; Attempt = 0 }
 
-                                let remainder = rest.Substring(1 + digits.Length)
+                    // A later attempt is ".<number>", written without leading zeros, before the extension.
+                    if rest.StartsWith('.') then
+                        let digits =
+                            rest.Substring(1)
+                            |> Seq.takeWhile Char.IsAsciiDigit
+                            |> Seq.toArray
+                            |> String
 
-                                if digits.Length > 0
-                                   && (remainder = "" || remainder.StartsWith('.')) then
-                                    Int32.Parse(digits, CultureInfo.InvariantCulture), remainder
-                                else
-                                    0, rest
-                            else
-                                0, rest
+                        let extension = rest.Substring(1 + digits.Length)
 
-                        let wellFormed =
-                            (rest = "" || rest.StartsWith('.'))
-                            && extension.LastIndexOf('.') <= 0
+                        match Int32.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture) with
+                        | true, attempt when
+                            attempt > 0
+                            && not (digits.StartsWith('0'))
+                            && extensionLike extension
+                            ->
+                            yield { OriginalName = before + extension; OperationIdPrefix = prefix; Attempt = attempt }
+                        | _ -> ()
 
-                        if wellFormed then
-                            Some { OriginalName = name.Substring(0, index) + extension; OperationIdPrefix = prefix; Attempt = attempt }
-                        else
-                            None
-
-                match parsed with
-                | Some _ -> parsed
-                | None -> search (index - 1)
-
-        if name.Length = 0 then None else search (name.Length - 1)
+                index <- name.IndexOf(Marker, index + 1, StringComparison.Ordinal)
+        ]
 
     /// Whether `name` is exactly the conflict-copy name this operation's id gives some original name, by the one shared
     /// rule the server and sync use.
     let conflictCopyNameOf (operationId: Guid) (name: string) =
-        tryParseConflictCopyName name
-        |> Option.exists (fun parsed ->
-            operationId
-                .ToString("N")
-                .StartsWith(parsed.OperationIdPrefix, StringComparison.Ordinal)
-            && conflictName parsed.OriginalName operationId parsed.Attempt = name)
+        carriesOperationId operationId name
+        && conflictCopyNameReadings name
+           |> List.exists (fun reading ->
+               operationId
+                   .ToString("N")
+                   .StartsWith(reading.OperationIdPrefix, StringComparison.Ordinal)
+               && conflictName reading.OriginalName operationId reading.Attempt = name)
 
     /// The one operation among these whose id a conflict-copy name carries, or None when no operation or more than one
     /// does.
@@ -115,8 +114,8 @@ module internal LibraryConflictCopyMove =
         if slash <= 0 then None else Some(path.Substring(0, slash + 1))
 
     /// Where a local save or folder's own entry belongs when its stored receipt is a conflict copy: beside its
-    /// SourcePath, under the receipt's conflict-copy name. None when there's no such receipt, or when the receipt puts
-    /// the copy under another parent or under a name that doesn't carry this operation's id; those aren't moved.
+    /// SourcePath, under the receipt's exact conflict-copy name. None when there's no such receipt, or when the receipt
+    /// puts the copy under another parent or under a name without this operation's suffix; those aren't moved.
     let conflictCopyPath (operation: Operation) =
         match operation.Work, acceptance operation with
         | (OperationWork.SavedFile _
@@ -128,7 +127,7 @@ module internal LibraryConflictCopyMove =
             match receipt.Change.Item.Namespace with
             | Some ns when
                 ns.Parent = operation.Placement.Parent
-                && conflictCopyNameOf operation.OperationId ns.Name
+                && carriesOperationId operation.OperationId ns.Name
                 ->
                 folderOf operation.SourcePath
                 |> Option.map (fun folder -> folder + ns.Name)

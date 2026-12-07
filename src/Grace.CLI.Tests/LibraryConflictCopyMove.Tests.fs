@@ -134,7 +134,7 @@ module LibraryConflictCopyMoveTests =
         |> LibraryOperation.complete
 
     /// Conflict-copy names read back into the name they came from and the operation id prefix they carry, by the shared
-    /// rule's own output.
+    /// rule's own output. Names that aren't conflict copies have no reading.
     [<Test>]
     let ``a conflict-copy name reads back into its original name and operation`` () =
         let operationId = Guid.Parse "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
@@ -149,7 +149,7 @@ module LibraryConflictCopyMoveTests =
             ] do
             let name = conflictName original operationId attempt
 
-            Assert.That(tryParseConflictCopyName name, Is.EqualTo(Some { OriginalName = original; OperationIdPrefix = "1a2b3c4d5"; Attempt = attempt }), name)
+            Assert.That(conflictCopyNameReadings name, Does.Contain { OriginalName = original; OperationIdPrefix = "1a2b3c4d5"; Attempt = attempt }, name)
 
             Assert.That(conflictCopyNameOf operationId name, Is.True, name)
 
@@ -161,13 +161,39 @@ module LibraryConflictCopyMoveTests =
                         "notes.txt"
                         "x.conflict-12345678.txt"
                         "x.conflict-XYZXYZXYZ"
-                        ".conflict-1a2b3c4d5"
+                        "x.conflict-1a2b3c4d5txt"
                         ""
                     ] do
-                    Assert.That(tryParseConflictCopyName name, Is.EqualTo None, name)
+                    Assert.That(conflictCopyNameReadings name, Is.Empty, name)
 
                 Assert.That(conflictCopyNameOf (Guid.NewGuid()) (conflictName "notes.txt" operationId 0), Is.False, "Another operation's name."))
         )
+
+    /// Every name the server's rule makes reads back to its operation, including names whose extension is all digits
+    /// (bundle.001 isn't attempt 1 of "bundle"), a dotfile, an extension past Int32, and later attempts. The stored
+    /// receipt's exact name is the destination.
+    [<Test>]
+    let ``every server-made conflict-copy name names its operation``
+        ([<Values(".config", "bundle.001", "ledger.2026.123", "ledger.2147483648", "notes.txt", "Photos")>] original: string)
+        ([<Values(0, 1)>] attempt: int)
+        =
+        let create = captured $"Library/{original}" "b0" (SavedBase.NewFile(placement original)) 1L
+        let copy = conflictName original create.OperationId attempt
+
+        let received =
+            create
+            |> withReceipt ChangeKind.CreateFile (item ItemKind.File copy (Some "b0")) (Some(Guid.NewGuid()))
+
+        Assert.That(conflictCopyNameOf create.OperationId copy, Is.True, copy)
+
+        Assert.That(
+            operationOfConflictCopyName [| create |] copy
+            |> Option.map (fun value -> value.OperationId),
+            Is.EqualTo(Some create.OperationId),
+            copy
+        )
+
+        Assert.That(conflictCopyPath received, Is.EqualTo(Some $"Library/{copy}"), copy)
 
     /// The name finds its operation among this copy's operations, and only when exactly one carries it.
     [<Test>]
