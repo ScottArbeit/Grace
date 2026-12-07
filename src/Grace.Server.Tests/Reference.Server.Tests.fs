@@ -47,10 +47,13 @@ module ReferenceServerTestHelpers =
                     .ReturnValue
         }
 
-    /// Creates a child branch and waits until the branch route can read it.
-    let createBranchAsync (repositoryId: string) (parentBranch: Branch.BranchDto) =
+    /// Creates a child branch, waits until the branch route can read it, and returns it with the ReferenceId the test sent.
+    /// When the parent branch has a based-on Reference, the server creates the child's Rebase Reference with that
+    /// ReferenceId (Branch.Server.fs Create, Branch.Actor.fs BranchCommand.Create).
+    let createBranchWithRebaseReferenceIdAsync (repositoryId: string) (parentBranch: Branch.BranchDto) =
         task {
             let branchId = Guid.NewGuid()
+            let rebaseReferenceId = Guid.NewGuid()
             let parameters = Parameters.Branch.CreateBranchParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
@@ -59,7 +62,7 @@ module ReferenceServerTestHelpers =
             parameters.BranchName <- $"ReferenceOrder{branchId:N}"
             parameters.ParentBranchId <- $"{parentBranch.BranchId}"
             parameters.ParentBranchName <- $"{parentBranch.BranchName}"
-            parameters.ReferenceId <- Guid.NewGuid()
+            parameters.ReferenceId <- rebaseReferenceId
             parameters.CorrelationId <- generateCorrelationId ()
 
             use! response = Client.PostAsync("/branch/create", createJsonContent parameters)
@@ -90,10 +93,17 @@ module ReferenceServerTestHelpers =
                     do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
             match branch with
-            | Some branch -> return branch
+            | Some branch -> return branch, rebaseReferenceId
             | None ->
                 Assert.Fail($"Timed out waiting for branch {branchId} in repository {repositoryId}.")
-                return Unchecked.defaultof<Branch.BranchDto>
+                return Unchecked.defaultof<Branch.BranchDto>, rebaseReferenceId
+        }
+
+    /// Creates a child branch and waits until the branch route can read it.
+    let createBranchAsync (repositoryId: string) (parentBranch: Branch.BranchDto) =
+        task {
+            let! branch, _ = createBranchWithRebaseReferenceIdAsync repositoryId parentBranch
+            return branch
         }
 
     /// Creates one Reference through a public reference route and returns the ReferenceId the client chose.
@@ -117,8 +127,8 @@ module ReferenceServerTestHelpers =
             return referenceId
         }
 
-    /// Lists References through a bounded public list route.
-    let listReferencesAsync (route: string) (repositoryId: string) (branchId: BranchId) (maxCount: int) =
+    /// Lists References through a bounded public list route; cancellationToken also bounds the request in flight.
+    let listReferencesWithCancellationAsync (route: string) (repositoryId: string) (branchId: BranchId) (maxCount: int) (cancellationToken: CancellationToken) =
         task {
             let parameters = Parameters.Branch.GetReferencesParameters()
             parameters.OwnerId <- ownerId
@@ -128,13 +138,17 @@ module ReferenceServerTestHelpers =
             parameters.MaxCount <- maxCount
             parameters.CorrelationId <- generateCorrelationId ()
 
-            use! response = Client.PostAsync(route, createJsonContent parameters)
+            use! response = Client.PostAsync(route, createJsonContent parameters, cancellationToken)
             let! body = requireOkAsync route response
 
             return
                 (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
                     .ReturnValue
         }
+
+    /// Lists References through a bounded public list route.
+    let listReferencesAsync (route: string) (repositoryId: string) (branchId: BranchId) (maxCount: int) =
+        listReferencesWithCancellationAsync route repositoryId branchId maxCount CancellationToken.None
 
     /// Lists the ReferenceIds a bounded public list route returns, in the route's output order.
     let listReferenceIdsAsync route repositoryId branchId maxCount =
@@ -146,30 +160,41 @@ module ReferenceServerTestHelpers =
                 |> Array.map (fun reference -> reference.ReferenceId)
         }
 
-    /// Waits until an unbounded branch listing can see every expected Reference, so bounded reads test ordering rather than visibility.
-    let waitForReferencesAsync repositoryId branchId (expected: ReferenceId array) =
+    /// Waits until an unbounded branch listing holds every expected Reference, so bounded reads test ordering rather than
+    /// visibility, and returns the last listing, oldest first. One 15-second budget covers the polls, the delays between
+    /// them, and any request still in flight, so a slow request can't overrun it.
+    let waitForReferenceDtosAsync repositoryId branchId (expected: ReferenceId array) =
         task {
-            let timeoutAt = DateTime.UtcNow.AddSeconds(15.0)
-            let mutable visible = Array.empty<ReferenceId>
+            use budget = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
+            let mutable visible = Array.empty<Reference.ReferenceDto>
 
-            while not (
-                      expected
-                      |> Array.forall (fun referenceId -> Array.contains referenceId visible)
-                  )
-                  && DateTime.UtcNow < timeoutAt do
-                let! referenceIds = listReferenceIdsAsync "/branch/getReferences" repositoryId branchId 100
-                visible <- referenceIds
+            let allVisible () =
+                expected
+                |> Array.forall (fun referenceId ->
+                    visible
+                    |> Array.exists (fun reference -> reference.ReferenceId = referenceId))
 
-                if
-                    not
-                        (
-                            expected
-                            |> Array.forall (fun referenceId -> Array.contains referenceId visible)
-                        )
-                then
-                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+            try
+                while not (allVisible ()) do
+                    let! references = listReferencesWithCancellationAsync "/branch/getReferences" repositoryId branchId 100 budget.Token
+                    visible <- references
+
+                    if not (allVisible ()) then
+                        do! Task.Delay(TimeSpan.FromMilliseconds(250.0), budget.Token)
+            with
+            | :? OperationCanceledException when budget.IsCancellationRequested -> ()
 
             return visible
+        }
+
+    /// Waits as waitForReferenceDtosAsync does and returns the last listing's ReferenceIds, oldest first.
+    let waitForReferencesAsync repositoryId branchId (expected: ReferenceId array) =
+        task {
+            let! references = waitForReferenceDtosAsync repositoryId branchId expected
+
+            return
+                references
+                |> Array.map (fun reference -> reference.ReferenceId)
         }
 
 /// Covers how hosted Reference list routes choose the newest References before applying their limit.
@@ -246,16 +271,30 @@ type ReferenceServer() =
         task {
             let repositoryId = repositoryIds[0]
             let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
-            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
+            let! branch, rebaseReferenceId = ReferenceServerTestHelpers.createBranchWithRebaseReferenceIdAsync repositoryId parentBranch
 
-            // Creating a Branch from a based-on Reference also creates the Branch's Rebase Reference. The Branch's first Get
-            // (inside createBranchAsync) rebuilt its latest-Reference projection, so LatestReference is that Rebase Reference
-            // when there is one. Nothing below changes the Branch, so the routes read only it and the seeded documents.
-            let existing =
-                if branch.LatestReference.ReferenceId = ReferenceId.Empty then
-                    Array.empty
+            // A Branch created from a parent with a based-on Reference gets a Rebase Reference with the ReferenceId this test
+            // sent; with no based-on Reference there is none. Wait for that exact Reference on this Branch and read its
+            // recorded time from the Branch's own listing, rather than trusting the Branch projection, which can still show
+            // the parent's Reference while the server's query session hasn't seen the new one. Nothing below changes the
+            // Branch, so the routes read only that Reference and the seeded documents.
+            let! existing =
+                if parentBranch.BasedOn.ReferenceId = ReferenceId.Empty then
+                    Task.FromResult(Array.empty<Reference.ReferenceDto>)
                 else
-                    [| branch.LatestReference |]
+                    task {
+                        let! listed = ReferenceServerTestHelpers.waitForReferenceDtosAsync repositoryId branch.BranchId [| rebaseReferenceId |]
+
+                        let rebase =
+                            listed
+                            |> Array.filter (fun reference -> reference.ReferenceId = rebaseReferenceId)
+
+                        if rebase.Length <> 1 then
+                            Assert.Fail($"The Branch's Rebase Reference {rebaseReferenceId} was not listed on Branch {branch.BranchId}.")
+
+                        Assert.That(rebase[0].ReferenceType, Is.EqualTo(ReferenceType.Rebase), "The Branch's own Reference is its Rebase Reference.")
+                        return rebase
+                    }
 
             // Seeded seconds start ten seconds after the Branch's newest recorded time, read once, so every seed is newer
             // than every Reference the Branch already has, whatever the clock says.
@@ -272,10 +311,21 @@ type ReferenceServer() =
             let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
             let partitionKey = $"{Guid.Parse repositoryId}"
 
-            /// Writes one Reference grain document holding a Created event recorded at the given time.
-            let seed (referenceType: ReferenceType) (timestamp: Instant) =
+            // Seeded ReferenceIds share 15 random bytes and differ only in the last, which Guid comparison reads last, so
+            // their ID order is exactly the given rank. The ranks below follow neither the recorded-time order nor its
+            // reverse, so ordering or selecting by ReferenceId instead of recorded time fails every time.
+            let idPrefix = Guid.NewGuid().ToByteArray()
+
+            let rankedId (rank: byte) =
+                let bytes = Array.copy idPrefix
+                bytes[15] <- rank
+                Guid(bytes)
+
+            /// Writes one Reference grain document, with the ReferenceId of the given rank, holding a Created event recorded
+            /// at the given time.
+            let seed (rank: byte) (referenceType: ReferenceType) (timestamp: Instant) =
                 task {
-                    let referenceId = Guid.NewGuid()
+                    let referenceId = rankedId rank
 
                     let created: Reference.ReferenceEvent =
                         {
@@ -315,15 +365,16 @@ type ReferenceServer() =
             // Ordinal text order instead puts each whole second and the shorter fractions first: B+1Z, B+1.3Z, BZ, B.9Z,
             // B.1Z, B.12Z, B.123456Z, B.1234561Z, B-1.5Z. So every limit below cuts inside a second whose text is out of
             // order: MaxCount 1 inside the newest second, and MaxCount 3 and 4 inside the boundary second.
-            let! newestLater = seed ReferenceType.Save (newestSecond.Plus(Duration.FromMilliseconds(300L)))
-            let! newestWhole = seed ReferenceType.Save newestSecond
-            let! wholeSecond = seed ReferenceType.Save boundarySecond
-            let! oneDigit = seed ReferenceType.Save (at 100_000_000L)
-            let! twoDigits = seed ReferenceType.Save (at 120_000_000L)
-            let! sixDigits = seed ReferenceType.Save (at 123_456_000L)
-            let! sevenDigits = seed ReferenceType.Save (at 123_456_100L)
-            let! checkpoint = seed ReferenceType.Checkpoint (at 900_000_000L)
-            let! olderSecond = seed ReferenceType.Save (boundarySecond.Minus(Duration.FromMilliseconds(500L)))
+            // ID ranks, oldest first by recorded time: 5, 1, 8, 3, 9, 2, 7, 4, 6.
+            let! newestLater = seed 6uy ReferenceType.Save (newestSecond.Plus(Duration.FromMilliseconds(300L)))
+            let! newestWhole = seed 4uy ReferenceType.Save newestSecond
+            let! wholeSecond = seed 1uy ReferenceType.Save boundarySecond
+            let! oneDigit = seed 8uy ReferenceType.Save (at 100_000_000L)
+            let! twoDigits = seed 3uy ReferenceType.Save (at 120_000_000L)
+            let! sixDigits = seed 9uy ReferenceType.Save (at 123_456_000L)
+            let! sevenDigits = seed 2uy ReferenceType.Save (at 123_456_100L)
+            let! checkpoint = seed 7uy ReferenceType.Checkpoint (at 900_000_000L)
+            let! olderSecond = seed 5uy ReferenceType.Save (boundarySecond.Minus(Duration.FromMilliseconds(500L)))
 
             // Every Reference on the Branch, oldest first by recorded time: the Branch's own Reference first, then the seeds.
             let allOldestFirst =
