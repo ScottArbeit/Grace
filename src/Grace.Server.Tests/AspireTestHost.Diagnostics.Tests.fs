@@ -817,7 +817,9 @@ type TestRunIsolationTests() =
                     LogDirectory = paths.GetProperty("LogDirectory").GetString()
                     ServiceBusTopic = element.GetProperty("ServiceBusTopic").GetString()
                     Marker =
-                        element.GetProperty("DotnetArgs").EnumerateArray()
+                        element
+                            .GetProperty("AppHostArgs")
+                            .EnumerateArray()
                         |> Seq.last
                         |> fun argument -> argument.GetString()
                     Environment =

@@ -220,7 +220,7 @@ The run id is `wt-` plus a hash of the worktree's path. An isolated stack:
   Grace.Server address, launcher state, the endpoint files, and Grace.Server's request logs (its `TEMP`) under
   `~/.grace/aspire/test-runs/<run-id>`, with Grace.Server logs under `~/.grace/aspire/logs/test-runs/<run-id>`;
 - creates a `grace-test-<guid>` topic with a `grace-server` subscription in the test namespace, with the same Azure SDK
-  calls and options as the hosted tests (`scripts/DebugLocalServiceBus.fsx`), and never uses the developer's namespace,
+  calls and options as the hosted tests (`scripts/DebugLocalServiceBus`), and never uses the developer's namespace,
   topic, or user secrets for Service Bus;
 - runs without the Aspire dashboard: Grace.Server inherits the connection string from the AppHost process, and the
   dashboard would show it among Grace.Server's environment variables. Grace.Server sends no traces and no Azure Monitor

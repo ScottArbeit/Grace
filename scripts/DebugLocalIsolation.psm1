@@ -20,7 +20,9 @@ Set-StrictMode -Version Latest
 $script:ContainerPrefixes = @('cosmosdb-emulator', 'azurite', 'redis')
 $script:ServiceBusSubscription = 'grace-server'
 $script:MarkerName = '--grace-isolated-run-id'
-$script:ServiceBusScript = Join-Path $PSScriptRoot 'DebugLocalServiceBus.fsx'
+$script:ServiceBusProject = Join-Path $PSScriptRoot 'DebugLocalServiceBus/DebugLocalServiceBus.fsproj'
+$script:ServiceBusHelper = Join-Path $PSScriptRoot 'DebugLocalServiceBus/bin/DebugLocalServiceBus.exe'
+$script:ServiceBusHelperBuilt = $false
 
 # Settings an isolated AppHost never takes from the developer's shell or the launch profile: the dashboard's and a
 # telemetry collector's addresses, and the test namespace's connection string under its launcher name.
@@ -34,7 +36,7 @@ $script:ClearedSettings = @(
 # child process gets the string only when the launcher hands it over.
 $script:ServiceBusConnectionSettings = @('GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring')
 
-# Settings that keep the MSBuild work a `dotnet fsi` package restore starts from leaving a shared build server behind.
+# Settings that keep a build step's MSBuild and compiler work from leaving a shared build server behind.
 $script:NoBuildServerSettings = [ordered]@{ MSBUILDDISABLENODEREUSE = '1'; DOTNET_CLI_USE_MSBUILD_SERVER = '0'; UseSharedCompilation = 'false' }
 
 # Two creation times name the same process when they differ by less than this. Win32_Process reports microseconds.
@@ -209,66 +211,115 @@ function New-IsolatedDebugLocalPlan {
   $environment['GRACE_SERVER_URI'] = $null
   $environment['GRACE_TOKEN'] = $null
 
-  # The AppHost is built first, without the Service Bus connection string or build servers, and then run without a
-  # build, so the string reaches only the AppHost's own processes and never a build process that outlives the launch.
+  # The AppHost is built first, as a build step, then started from its built executable, never through `dotnet run`,
+  # so no MSBuild evaluation ever runs beside the Service Bus connection string.
   $buildArgs = $null
   if (-not $NoBuild) { $buildArgs = @('build', $project, '--disable-build-servers', '-nologo') }
-  $buildEnvironment = @{}
-  foreach ($name in $script:ServiceBusConnectionSettings) { $buildEnvironment[$name] = $null }
-  $dotnetArgs = @('run', '--project', $project, '--no-launch-profile', '--no-build', '--', (Get-IsolatedRunMarker -RunId $runId))
+  $appHostArgs = @(Get-IsolatedRunMarker -RunId $runId)
 
   return [pscustomobject]@{
     RunId                  = $runId
     RepoRoot               = $root
     Project                = $project
-    Paths                 = Get-IsolatedRunPaths -RunId $runId -UserProfile $UserProfile
+    Paths                  = Get-IsolatedRunPaths -RunId $runId -UserProfile $UserProfile
     ContainerNames         = Get-IsolatedContainerNames -RunId $runId
     ServiceBusTopic        = $topic
     ServiceBusSubscription = $script:ServiceBusSubscription
     BuildArgs              = $buildArgs
     BuildCommandLine       = if ($null -eq $buildArgs) { $null } else { Join-CommandLine -Arguments $buildArgs }
-    BuildEnvironment       = $buildEnvironment
-    DotnetArgs             = $dotnetArgs
-    DotnetCommandLine      = Join-CommandLine -Arguments $dotnetArgs
+    AppHostArgs            = $appHostArgs
+    AppHostCommandLine     = Join-CommandLine -Arguments $appHostArgs
     Environment            = $environment
   }
 }
 
 <#
-  Builds a plan's AppHost, with the plan's build environment, which removes every Service Bus connection string from
-  what the build inherits, and writes all of the build's output to $LogPath. Throws when the build fails. $FilePath
-  replaces `dotnet` in tests.
+  Runs one build step: a build, a restore, or an MSBuild query. The step's environment holds neither Service Bus
+  connection string name, its standard input is closed before it can read anything, and it starts no build server that
+  outlives it. Returns its exit code, output, and error output. $FilePath is usually `dotnet`.
+#>
+function Invoke-IsolatedBuildStep {
+  param([Parameter(Mandatory)][string] $FilePath, [string[]] $Arguments = @(), [Parameter(Mandatory)][string] $WorkingDirectory)
+
+  $start = [Diagnostics.ProcessStartInfo]::new($FilePath)
+  foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+  $start.WorkingDirectory = $WorkingDirectory
+  $start.UseShellExecute = $false
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $start.RedirectStandardError = $true
+  foreach ($name in $script:ServiceBusConnectionSettings) { [void] $start.Environment.Remove($name) }
+  foreach ($setting in $script:NoBuildServerSettings.GetEnumerator()) { $start.Environment[$setting.Key] = $setting.Value }
+
+  $process = [Diagnostics.Process]::Start($start)
+  try {
+    $process.StandardInput.Close()
+    $output = $process.StandardOutput.ReadToEndAsync()
+    $errors = $process.StandardError.ReadToEndAsync()
+    $process.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $output.GetAwaiter().GetResult(); Error = $errors.GetAwaiter().GetResult() }
+  } finally {
+    $process.Dispose()
+  }
+}
+
+<#
+  Builds a plan's AppHost as a build step and writes the build's output to $LogPath and its error output to
+  $LogPath.err. Throws when the build fails. $FilePath replaces `dotnet` in tests.
 #>
 function Invoke-IsolatedAppHostBuild {
   param([Parameter(Mandatory)] $Plan, [Parameter(Mandatory)][string] $LogPath, [string] $FilePath = 'dotnet')
 
-  $build = Start-Process -FilePath $FilePath -ArgumentList $Plan.BuildCommandLine -WorkingDirectory $Plan.RepoRoot -Environment $Plan.BuildEnvironment `
-    -RedirectStandardOutput $LogPath -RedirectStandardError "$LogPath.err" -NoNewWindow -Wait -PassThru
+  $build = Invoke-IsolatedBuildStep -FilePath $FilePath -Arguments $Plan.BuildArgs -WorkingDirectory $Plan.RepoRoot
+  Set-Content -LiteralPath $LogPath -Value $build.Output -NoNewline
+  Set-Content -LiteralPath "$LogPath.err" -Value $build.Error -NoNewline
   if ($build.ExitCode -ne 0) { throw "Building this worktree's AppHost failed with exit code $($build.ExitCode). See $LogPath and $LogPath.err." }
 }
 
 <#
-  Checks, for a launch that skips the build, that this worktree's AppHost is already built, so the launch stops before
-  it creates anything. MSBuild says where the build puts the AppHost; it runs without either Service Bus connection
-  string name. $FilePath replaces `dotnet` in tests.
+  Returns the built AppHost executable a launch starts, and stops the launch before it creates anything when there is
+  none. MSBuild, run as a build step, says where the AppHost builds to; the executable sits beside that assembly.
+  $FilePath replaces `dotnet` in tests.
 #>
-function Assert-IsolatedAppHostBuilt {
+function Resolve-IsolatedAppHostExecutable {
   param([Parameter(Mandatory)] $Plan, [string] $FilePath = 'dotnet')
 
-  $saved = Remove-IsolatedServiceBusSettings
-  try {
-    $lines = @(& $FilePath msbuild $Plan.Project -getProperty:TargetPath -nologo 2>$null)
-    $targetPath = if ($LASTEXITCODE -eq 0) { ($lines -join '').Trim() } else { '' }
-  } finally {
-    Restore-IsolatedServiceBusSettings -Saved $saved
+  $query = Invoke-IsolatedBuildStep -FilePath $FilePath -Arguments @('msbuild', $Plan.Project, '-getProperty:TargetPath', '-nologo') -WorkingDirectory $Plan.RepoRoot
+  $targetPath = if ($query.ExitCode -eq 0) { "$($query.Output)".Trim() } else { '' }
+  if ([string]::IsNullOrWhiteSpace($targetPath)) {
+    throw "MSBuild couldn't say where $($Plan.Project) builds to, so there is no AppHost to start. Run without -NoBuild to build it."
   }
 
-  if ([string]::IsNullOrWhiteSpace($targetPath)) {
-    throw "-NoBuild needs this worktree's AppHost already built, but MSBuild couldn't say where $($Plan.Project) builds to. Run without -NoBuild."
+  $executable = [IO.Path]::ChangeExtension($targetPath, '.exe')
+  if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+    throw "This worktree's AppHost isn't built: $executable doesn't exist. Run without -NoBuild to build it."
   }
-  if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
-    throw "-NoBuild needs this worktree's AppHost already built, but $targetPath doesn't exist. Run without -NoBuild."
-  }
+  return $executable
+}
+
+<#
+  Starts the built AppHost executable itself. The test namespace's connection string goes only into this process's
+  environment, under the name Grace.Server reads; the AppHost takes it out of its own environment and gives it to
+  Grace.Server alone. $Environment is the plan's.
+#>
+function Start-IsolatedAppHost {
+  param(
+    [Parameter(Mandatory)][string] $FilePath,
+    [string[]] $Arguments = @(),
+    [Parameter(Mandatory)][string] $WorkingDirectory,
+    [Parameter(Mandatory)][Collections.IDictionary] $Environment,
+    [string] $ConnectionString,
+    [Parameter(Mandatory)][string] $StdoutLog,
+    [Parameter(Mandatory)][string] $StderrLog
+  )
+
+  $appHostEnvironment = @{}
+  foreach ($key in $Environment.Keys) { $appHostEnvironment[$key] = $Environment[$key] }
+  foreach ($name in $script:ServiceBusConnectionSettings) { $appHostEnvironment[$name] = $null }
+  $appHostEnvironment['grace__azure_service_bus__connectionstring'] = $ConnectionString
+
+  return Start-Process -FilePath $FilePath -ArgumentList (Join-CommandLine -Arguments $Arguments) -WorkingDirectory $WorkingDirectory `
+    -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -Environment $appHostEnvironment -PassThru
 }
 
 <#
@@ -352,28 +403,44 @@ function Test-IsolatedEndpointOwned {
 # ----- Service Bus -----
 
 <#
-  Runs the Service Bus helper script and hands it the test namespace's connection string on its standard input. The
-  helper's process environment holds neither connection string name, so neither does the `dotnet msbuild` its package
-  restore starts, and that restore runs with build servers off. No argument or output carries the string. $FilePath and
-  $Prefix replace `dotnet fsi --quiet` in tests.
+  Builds the Service Bus helper, as a build step, once per module load, and returns the built helper executable. The
+  build, and the package restore it runs, happen before the launcher hands any process the connection string, and get
+  neither its name nor anything on standard input. $FilePath replaces `dotnet` in tests.
+#>
+function Get-IsolatedServiceBusHelper {
+  param([string] $FilePath = 'dotnet')
+
+  if (-not $script:ServiceBusHelperBuilt) {
+    $build = Invoke-IsolatedBuildStep -FilePath $FilePath -Arguments @('build', $script:ServiceBusProject, '-c', 'Release', '--disable-build-servers', '-nologo', '-v', 'q') `
+      -WorkingDirectory (Split-Path -Parent $script:ServiceBusProject)
+    if ($build.ExitCode -ne 0) {
+      throw "Building the Service Bus helper $($script:ServiceBusProject) failed with exit code $($build.ExitCode):$([Environment]::NewLine)$("$($build.Output)$($build.Error)".Trim())"
+    }
+    if (-not (Test-Path -LiteralPath $script:ServiceBusHelper -PathType Leaf)) {
+      throw "Building the Service Bus helper finished, but $($script:ServiceBusHelper) doesn't exist."
+    }
+    $script:ServiceBusHelperBuilt = $true
+  }
+  return $script:ServiceBusHelper
+}
+
+<#
+  Runs the built Service Bus helper and hands it the test namespace's connection string on its standard input. The
+  helper's process environment holds neither connection string name, and no argument or output carries the string.
+  $Prefix goes before $Arguments; tests use it to run a recorder through pwsh.
 #>
 function Invoke-IsolatedServiceBusProcess {
   param(
-    [Parameter(Mandatory)][string] $ScriptPath,
+    [Parameter(Mandatory)][string] $FilePath,
     [string[]] $Arguments = @(),
     [string] $ConnectionString,
-    [string] $FilePath = 'dotnet',
-    [string[]] $Prefix = @('fsi', '--quiet')
+    [string[]] $Prefix = @()
   )
 
   $errorFile = [IO.Path]::GetTempFileName()
   $saved = Remove-IsolatedServiceBusSettings
-  foreach ($setting in $script:NoBuildServerSettings.GetEnumerator()) {
-    $saved[$setting.Key] = [Environment]::GetEnvironmentVariable($setting.Key)
-    [Environment]::SetEnvironmentVariable($setting.Key, $setting.Value)
-  }
   try {
-    $output = @($ConnectionString | & $FilePath @Prefix $ScriptPath @Arguments 2> $errorFile)
+    $output = @($ConnectionString | & $FilePath @Prefix @Arguments 2> $errorFile)
     [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Error = (Get-Content -Raw -LiteralPath $errorFile) }
   } finally {
     Restore-IsolatedServiceBusSettings -Saved $saved
@@ -383,19 +450,21 @@ function Invoke-IsolatedServiceBusProcess {
 
 <#
   Runs the Service Bus helper with the Azure SDK, the same operations and options as the hosted test harness, with the
-  test namespace's connection string. $Runner replaces Invoke-IsolatedServiceBusProcess in tests.
+  test namespace's connection string. The helper is built before it gets the string. $Runner replaces the build and
+  Invoke-IsolatedServiceBusProcess in tests.
 #>
 function Invoke-IsolatedServiceBus {
   param(
     [Parameter(Mandatory)][string[]] $Arguments,
     [string] $ConnectionString,
     [scriptblock] $Runner = {
-      param($ScriptPath, $Arguments, $ConnectionString)
-      Invoke-IsolatedServiceBusProcess -ScriptPath $ScriptPath -Arguments $Arguments -ConnectionString $ConnectionString
+      param($Arguments, $ConnectionString)
+      $helper = Get-IsolatedServiceBusHelper
+      Invoke-IsolatedServiceBusProcess -FilePath $helper -Arguments $Arguments -ConnectionString $ConnectionString
     }
   )
 
-  return & $Runner $script:ServiceBusScript $Arguments $ConnectionString
+  return & $Runner $Arguments $ConnectionString
 }
 
 <# Checks the test namespace's connection string without any network call and returns the namespace it names. #>

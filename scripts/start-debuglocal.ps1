@@ -823,17 +823,16 @@ if ($Isolated) {
         -BootstrapUsers $bootstrap.EffectiveUsers `
         -NoBuild:$NoBuild
 
-      # The AppHost is built before anything of the stack exists, without the Service Bus connection string or build
-      # servers; the launch below then runs it without a build.
+      # The AppHost is built, and its executable found, before anything of the stack exists, without the Service Bus
+      # connection string, standard input, or build servers; the launch below starts that executable itself.
       if ($null -ne $plan.BuildArgs) {
         $isolatedBuildLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.build.log"
         Write-Step "Building this worktree's AppHost, without the Service Bus connection string or build servers."
         Write-Detail "Command: dotnet $($plan.BuildCommandLine)"
         Write-Detail "Build log: $isolatedBuildLog"
         Invoke-IsolatedAppHostBuild -Plan $plan -LogPath $isolatedBuildLog
-      } else {
-        Assert-IsolatedAppHostBuilt -Plan $plan
       }
+      $appHostExecutable = Resolve-IsolatedAppHostExecutable -Plan $plan
 
       # Record the topic before creating it, so a stop deletes it even if this launch fails partway.
       $launchedAtUtc = (Get-Date).ToUniversalTime()
@@ -859,22 +858,20 @@ if ($Isolated) {
       Write-Detail "Topic: $($plan.ServiceBusTopic); subscription: $($plan.ServiceBusSubscription)"
 
       Write-Step "Starting this worktree's Grace.Aspire.AppHost in the background." "Green"
-      $appHostEnvironment = @{}
-      foreach ($key in $plan.Environment.Keys) { $appHostEnvironment[$key] = $plan.Environment[$key] }
-      # The AppHost takes this out of its own environment before Aspire starts anything, and gives it to Grace.Server alone.
-      $appHostEnvironment["grace__azure_service_bus__connectionstring"] = $serviceBusConnection
-      Write-Detail "Command: dotnet $($plan.DotnetCommandLine)"
+      Write-Detail "Command: $appHostExecutable $($plan.AppHostCommandLine)"
       Write-Detail "AppHost stdout log: $isolatedStdoutLog"
       Write-Detail "AppHost stderr log: $isolatedStderrLog"
 
-      $appHostProcess = Start-Process `
-        -FilePath "dotnet" `
-        -ArgumentList $plan.DotnetCommandLine `
+      # Only this process gets the connection string. The AppHost takes it out of its own environment before Aspire
+      # starts anything, and gives it to Grace.Server alone.
+      $appHostProcess = Start-IsolatedAppHost `
+        -FilePath $appHostExecutable `
+        -Arguments $plan.AppHostArgs `
         -WorkingDirectory $repoRoot `
-        -RedirectStandardOutput $isolatedStdoutLog `
-        -RedirectStandardError $isolatedStderrLog `
-        -Environment $appHostEnvironment `
-        -PassThru
+        -Environment $plan.Environment `
+        -ConnectionString $serviceBusConnection `
+        -StdoutLog $isolatedStdoutLog `
+        -StderrLog $isolatedStderrLog
 
       $launcher = Get-ProcessTable | Where-Object { $_.ProcessId -eq $appHostProcess.Id } | Select-Object -First 1
       if ($null -ne $launcher) { $newState.Processes = @(ConvertTo-ProcessRecord -Process $launcher) }
