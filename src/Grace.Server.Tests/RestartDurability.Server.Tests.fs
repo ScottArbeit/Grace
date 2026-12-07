@@ -371,6 +371,1079 @@ module RestartDurabilityHelpers =
             return returnValue.ReturnValue
         }
 
+/// Drives one manifest's repository content counter through a real Orleans client connected to the hosted silo, for the
+/// #1157 hosted fixtures. They hold removal confirmations back on purpose, through the counter's own supported grain
+/// operations, so the counter's pending list really is full; no route reaches that state, and nothing here is a test
+/// switch in production code.
+module ManifestCounterFixtures =
+    open Grace.Actors.Interfaces
+    open Grace.Types.RepositoryContentCounter
+    open System.Threading.Tasks
+
+    /// The pending-removal cap #1157 decided, written as a literal so a change to the production constant fails these
+    /// fixtures instead of moving their boundary with it.
+    [<Literal>]
+    let ExpectedPendingRemovalCap = 128
+
+    /// A counter whose pending list holds exactly `ExpectedPendingRemovalCap` unconfirmed removals from synthetic
+    /// DirectoryVersion holders, plus one synthetic holder that is never released, so the count stays above zero.
+    type Saturation =
+        {
+            RepositoryId: Guid
+            StoragePoolId: StoragePoolId
+            ManifestAddress: ManifestAddress
+            /// The counter as stored before this fixture touched it.
+            Before: RepositoryContentCounterDto
+            /// The removals applied and deliberately left unconfirmed, in the order they were applied.
+            WithheldRemovals: RepositoryContentCounterOperationId list
+            /// The decision the first withheld removal returned when it was applied.
+            FirstRemoval: RepositoryContentCounterDecision
+            /// The completed change the last withheld removal recorded, which the counter must reload exactly.
+            LastStagedRemoval: RepositoryContentCounterCompletedChange
+            /// The counter as stored once the pending list is full.
+            Saturated: RepositoryContentCounterDto
+        }
+
+    /// Writes a fixed, value-free receipt that a #1157 hosted fixture passed, to NUnit progress and standard error, so
+    /// default `dotnet test` output names each passing case. Call it only after every assertion in the test.
+    let writeReceipt (message: string) =
+        let receipt = $"Grace.Server.Tests progress: #1157 fixture {message}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
+    /// Builds metadata for one fixture call to the counter.
+    let metadata () = EventMetadata.New (generateCorrelationId ()) "manifest-counter-fixture"
+
+    /// Builds the operation id a DirectoryVersion uses for one manifest edge, for a synthetic holder, so the pending list
+    /// holds the same shape of ids production writes.
+    let holderOperationId (holderId: Guid) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) (suffix: string) =
+        $"directory-version:{holderId:N}:{storagePoolId}:{manifestAddress}:{suffix}"
+
+    /// Unwraps a counter answer, failing the test with the counter's own error.
+    let expectOk description (result: GraceResult<'T>) =
+        match result with
+        | Ok returnValue -> returnValue.ReturnValue
+        | Error error ->
+            Assert.Fail($"{description} failed: {error.Error}")
+            Unchecked.defaultof<'T>
+
+    /// Unwraps a removal the counter applied or replayed, failing the test on `AtCapacity`.
+    let expectRemoved description (result: GraceResult<RepositoryContentCounterRemoval>) =
+        match expectOk description result with
+        | RepositoryContentCounterRemoval.Removed decision -> decision
+        | RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount ->
+            Assert.Fail($"{description} answered AtCapacity with {pendingRemovalCount} pending removals.")
+            Unchecked.defaultof<RepositoryContentCounterDecision>
+
+    /// Runs `useCounter` against one manifest's counter grain through a real Orleans client, and returns its result.
+    let withCounterAsync
+        (state: TestHostState)
+        (repositoryId: Guid)
+        (storagePoolId: StoragePoolId)
+        (manifestAddress: ManifestAddress)
+        (useCounter: IRepositoryContentCounterActor -> Task<'T>)
+        =
+        task {
+            let result = ref Unchecked.defaultof<'T>
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                    task {
+                        let counter =
+                            client.GetGrain<IRepositoryContentCounterActor>(
+                                Grace.Actors.RepositoryContentCounter.primaryKey repositoryId storagePoolId manifestAddress
+                            )
+
+                        let! value = useCounter counter
+                        result.Value <- value
+                    }
+                    :> Task)
+
+            return result.Value
+        }
+
+    /// Reads one manifest's counter as stored.
+    let getCounterAsync state repositoryId storagePoolId manifestAddress =
+        withCounterAsync state repositoryId storagePoolId manifestAddress (fun counter -> counter.Get(generateCorrelationId ()))
+
+    /// Lists the operation ids of a counter's pending removals, in order.
+    let pendingOperationIds (counter: RepositoryContentCounterDto) =
+        counter.PendingRemovals
+        |> List.map (fun pending -> pending.OperationId)
+
+    /// Requires the counter's durable accounting fields to match `expected` exactly. Pending storage-meter changes are left
+    /// out, because the repository's storage meter releases them on its own schedule.
+    let assertSameAccounting description (expected: RepositoryContentCounterDto) (actual: RepositoryContentCounterDto) =
+        use _ = Assert.EnterMultipleScope()
+        Assert.That(actual.Count, Is.EqualTo(expected.Count), $"{description}: count")
+        Assert.That(actual.Revision, Is.EqualTo(expected.Revision), $"{description}: revision")
+        Assert.That(pendingOperationIds actual, Is.EqualTo(pendingOperationIds expected), $"{description}: pending removal ids")
+        Assert.That(actual.PendingRemovals, Is.EqualTo(expected.PendingRemovals), $"{description}: pending removal entries")
+        Assert.That(actual.LastCompletedChange, Is.EqualTo(expected.LastCompletedChange), $"{description}: last completed change")
+        Assert.That(actual.PendingTrackedAdd, Is.EqualTo(expected.PendingTrackedAdd), $"{description}: pending tracked add")
+
+    /// Fills one manifest's pending list: adds `ExpectedPendingRemovalCap + 1` synthetic holders through the counter's
+    /// ordinary add command, then releases `ExpectedPendingRemovalCap` of them through `RemoveTrackedReference` and never
+    /// calls `CompleteRelationshipChange` for them. Asserts the exact count, revision and pending list it leaves.
+    let saturateAsync (state: TestHostState) (repositoryId: Guid) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) (logicalSize: int64) =
+        withCounterAsync state repositoryId storagePoolId manifestAddress (fun counter ->
+            task {
+                Assert.That(MaximumPendingRemovals, Is.EqualTo 128, "The production cap is the decided 128.")
+                let! before = counter.Get(generateCorrelationId ())
+                let holders = Array.init (ExpectedPendingRemovalCap + 1) (fun _ -> Guid.NewGuid())
+                let mutable index = 0
+
+                while index < holders.Length do
+                    let add =
+                        RepositoryContentCounterCommand.AddReference(
+                            holderOperationId holders[index] storagePoolId manifestAddress "add",
+                            repositoryId,
+                            storagePoolId,
+                            manifestAddress,
+                            logicalSize
+                        )
+
+                    let! added = counter.Handle add (metadata ())
+                    let addDecision = expectOk $"Synthetic holder add {index}" added
+                    Assert.That(addDecision.WasIdempotentReplay, Is.False, $"Synthetic holder add {index} must be new.")
+                    index <- index + 1
+
+                let withheld = ResizeArray<RepositoryContentCounterOperationId>()
+                let mutable firstRemoval = None
+                index <- 0
+
+                while index < ExpectedPendingRemovalCap do
+                    let operationId = holderOperationId holders[index] storagePoolId manifestAddress "remove"
+                    let! removed = counter.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress (metadata ())
+                    let decision = expectRemoved $"Withheld removal {index}" removed
+                    Assert.That(decision.WasIdempotentReplay, Is.False, $"Withheld removal {index} must be new.")
+
+                    if firstRemoval.IsNone then firstRemoval <- Some decision
+
+                    withheld.Add operationId
+                    index <- index + 1
+
+                let! saturated = counter.Get(generateCorrelationId ())
+
+                use _ = Assert.EnterMultipleScope()
+                Assert.That(saturated.PendingRemovals, Has.Length.EqualTo 128, "The pending list holds exactly 128.")
+                Assert.That(pendingOperationIds saturated, Is.EqualTo(List.ofSeq withheld), "The pending list holds exactly the withheld removals.")
+                Assert.That(saturated.Count, Is.EqualTo(before.Count + 1L), "One synthetic holder stays counted.")
+
+                Assert.That(
+                    saturated.Revision,
+                    Is.EqualTo(
+                        before.Revision
+                        + int64 (holders.Length + ExpectedPendingRemovalCap)
+                    ),
+                    "Every add and every withheld removal moves the revision once."
+                )
+
+                // The last withheld removal lowered the count from the unreleased holder plus one to that holder alone.
+                let lastStagedRemoval =
+                    {
+                        OperationId = withheld[withheld.Count - 1]
+                        Operation = RepositoryContentCounterChangeOperation.Removed
+                        PreviousCount = before.Count + 2L
+                        CurrentCount = before.Count + 1L
+                        Revision =
+                            before.Revision
+                            + int64 (holders.Length + ExpectedPendingRemovalCap)
+                    }
+
+                Assert.That(saturated.LastCompletedChange, Is.EqualTo(Some lastStagedRemoval), "The last withheld removal is the last completed change.")
+                Assert.That(List.last saturated.PendingRemovals, Is.EqualTo lastStagedRemoval, "The last pending entry is the last withheld removal.")
+
+                return
+                    {
+                        RepositoryId = repositoryId
+                        StoragePoolId = storagePoolId
+                        ManifestAddress = manifestAddress
+                        Before = before
+                        WithheldRemovals = List.ofSeq withheld
+                        FirstRemoval = firstRemoval.Value
+                        LastStagedRemoval = lastStagedRemoval
+                        Saturated = saturated
+                    }
+            })
+
+/// Carries a full pending-removal list across the shared Grace.Server restart. The restart falls between persisted
+/// removals and their confirmations; it is not a lost transport acknowledgement, which the in-process ETag tests cover.
+module internal PendingRemovalRestartScenario =
+    open Grace.Types.RepositoryContentCounter
+
+    /// Identifies the saturated counter prepared before the restart.
+    type Context = { Saturation: ManifestCounterFixtures.Saturation }
+
+    /// Fills one synthetic manifest's counter in a fresh repository before the shared restart.
+    let prepareAsync () =
+        task {
+            try
+                let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-pending-removals"
+                let state = RestartDurabilityHelpers.getSharedHostState ()
+
+                let manifestAddress = ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes $"restart-pending-removals-{Guid.NewGuid():N}")
+
+                let! saturation =
+                    ManifestCounterFixtures.saturateAsync state (Guid.Parse repositoryId) (StoragePoolId Constants.DefaultStoragePoolId) manifestAddress 2765L
+
+                return { Saturation = saturation }
+            with
+            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart pending-removal preparation failed.", ex))
+        }
+
+    /// After the restart, the full pending list is still there; a new removal is refused before any change; a withheld
+    /// removal replays its original answer and confirms once without a second decrement or a revision change; and a new
+    /// removal is admitted once a confirmation frees a slot.
+    let verifyAfterRestartAsync context =
+        task {
+            let saturation = context.Saturation
+            let state = RestartDurabilityHelpers.getSharedHostState ()
+
+            let withCounter useCounter =
+                ManifestCounterFixtures.withCounterAsync state saturation.RepositoryId saturation.StoragePoolId saturation.ManifestAddress useCounter
+
+            let operation suffix = ManifestCounterFixtures.holderOperationId (Guid.NewGuid()) saturation.StoragePoolId saturation.ManifestAddress suffix
+
+            let replayedOperationId = saturation.WithheldRemovals.Head
+
+            do!
+                withCounter (fun counter ->
+                    task {
+                        let! afterRestart = counter.Get(generateCorrelationId ())
+
+                        Assert.That(
+                            afterRestart.LastCompletedChange,
+                            Is.EqualTo(Some saturation.LastStagedRemoval),
+                            "The last staged removal reloads exactly after the restart."
+                        )
+
+                        ManifestCounterFixtures.assertSameAccounting "Reloaded after restart" saturation.Saturated afterRestart
+
+                        let! refused =
+                            counter.RemoveTrackedReference
+                                (operation "remove")
+                                saturation.RepositoryId
+                                saturation.StoragePoolId
+                                saturation.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        match ManifestCounterFixtures.expectOk "New removal at capacity" refused with
+                        | RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount -> Assert.That(pendingRemovalCount, Is.EqualTo 128)
+                        | RepositoryContentCounterRemoval.Removed decision ->
+                            Assert.Fail($"A new removal against a full pending list was applied: {decision.OperationId}.")
+
+                        let! afterRefusal = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the refused removal" saturation.Saturated afterRefusal
+
+                        let! replayed =
+                            counter.RemoveTrackedReference
+                                replayedOperationId
+                                saturation.RepositoryId
+                                saturation.StoragePoolId
+                                saturation.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        let replay = ManifestCounterFixtures.expectRemoved "Replay of a withheld removal at capacity" replayed
+
+                        use _ = Assert.EnterMultipleScope()
+                        Assert.That(replay.WasIdempotentReplay, Is.True, "A withheld removal replays after the restart.")
+                        Assert.That(replay.OperationId, Is.EqualTo(saturation.FirstRemoval.OperationId))
+                        Assert.That(replay.Intents, Is.EqualTo(saturation.FirstRemoval.Intents), "The replay keeps its original crossing intent.")
+
+                        let! afterReplay = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the replay" saturation.Saturated afterReplay
+
+                        let! confirmed = counter.CompleteRelationshipChange replayedOperationId (ManifestCounterFixtures.metadata ())
+
+                        ManifestCounterFixtures.expectOk "Confirmation of the replayed removal" confirmed
+                        |> ignore
+
+                        let! afterConfirm = counter.Get(generateCorrelationId ())
+
+                        let expectedAfterConfirm =
+                            { saturation.Saturated with
+                                PendingRemovals =
+                                    saturation.Saturated.PendingRemovals
+                                    |> List.filter (fun pending -> pending.OperationId <> replayedOperationId)
+                            }
+
+                        ManifestCounterFixtures.assertSameAccounting "After one confirmation" expectedAfterConfirm afterConfirm
+
+                        let! confirmedAgain = counter.CompleteRelationshipChange replayedOperationId (ManifestCounterFixtures.metadata ())
+
+                        let repeated = ManifestCounterFixtures.expectOk "Repeated confirmation" confirmedAgain
+                        Assert.That(repeated.WasIdempotentReplay, Is.True, "A repeated confirmation changes nothing.")
+                        let! afterRepeat = counter.Get(generateCorrelationId ())
+                        ManifestCounterFixtures.assertSameAccounting "After the repeated confirmation" expectedAfterConfirm afterRepeat
+
+                        let admittedOperationId = operation "remove"
+
+                        let! admitted =
+                            counter.RemoveTrackedReference
+                                admittedOperationId
+                                saturation.RepositoryId
+                                saturation.StoragePoolId
+                                saturation.ManifestAddress
+                                (ManifestCounterFixtures.metadata ())
+
+                        let admission = ManifestCounterFixtures.expectRemoved "New removal after one slot drained" admitted
+                        Assert.That(admission.WasIdempotentReplay, Is.False, "The drained slot admits a new removal.")
+                        let! afterAdmission = counter.Get(generateCorrelationId ())
+                        Assert.That(afterAdmission.Count, Is.EqualTo(saturation.Saturated.Count - 1L))
+                        Assert.That(afterAdmission.Revision, Is.EqualTo(saturation.Saturated.Revision + 1L))
+
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds afterAdmission,
+                            Is.EqualTo(
+                                (ManifestCounterFixtures.pendingOperationIds expectedAfterConfirm)
+                                @ [ admittedOperationId ]
+                            ),
+                            "Admission appends one entry and evicts none."
+                        )
+                    })
+        }
+
+/// #1157 physical deletion delivered through the production Reminder grain, interrupted before the shared restart and
+/// retried after it by Grace.Server's own reminder service. Each scenario saves a root DirectoryVersion holding one
+/// manifest, removes its reference root through the Reference's own physical-deletion reminder, and schedules the
+/// DirectoryVersion's physical-deletion reminder a day out. Neither interruption defers that reminder, so the reminder
+/// service cannot deliver it before the stopped-server edit makes it due.
+///
+/// - `LostOk`: the whole pass completes and answers Ok; a test-only decorator withholds that Ok from the delivering
+///   caller, so the reminder stays stored, and the redelivery after the restart must change nothing.
+/// - `FailsBetweenCounterDecrementAndEdgeRemoval`: the test stages a workflow record that refuses the DirectoryVersion's
+///   own release workflow start. On a 1-to-0 crossing that start runs after the counter's durable decrement and pending
+///   write and before the edge removal (`ReleaseManifestContribution`, then `EnsureAbsent`), so the real caller's turn
+///   throws between the two. It is a fault inside that turn, not a process crash, and a release that does not cross
+///   1 to 0 starts no workflow there. While Grace.Server is stopped, the original workflow record is put back.
+module internal PhysicalDeletionRestartScenarios =
+    open Grace.Actors.Interfaces
+    open Grace.Types.ManifestContributionAccounting
+    open Grace.Types.ManifestContributionWorkflow
+    open Grace.Types.RepositoryContentCounter
+    open Microsoft.Azure.Cosmos
+    open Orleans
+    open System.Text.Json
+    open System.Threading.Tasks
+
+    /// How the first physical-deletion pass is interrupted before the shared restart.
+    type Interruption =
+        | LostOk
+        | FailsBetweenCounterDecrementAndEdgeRemoval
+
+    /// Raised by the reply-loss boundary in place of the reply it withheld from the delivering caller.
+    exception ReminderReplyLost of string
+
+    /// Test-only decorator at the reply boundary between a reminder delivery and the Reminder grain. `Remind` runs to
+    /// completion in the hosted silo; the boundary records the reply and raises `ReminderReplyLost` to the caller instead.
+    type ReminderReplyLossBoundary(inner: IReminderActor) =
+        let withheld = ResizeArray<Result<unit, GraceError>>()
+
+        /// The replies the boundary withheld, in order.
+        member _.WithheldReplies = List.ofSeq withheld
+
+        interface IReminderActor with
+            member _.Create reminder correlationId = inner.Create reminder correlationId
+            member _.GetOrAdd reminder correlationId = inner.GetOrAdd reminder correlationId
+            member _.Delete correlationId = inner.Delete correlationId
+            member _.Exists correlationId = inner.Exists correlationId
+            member _.Get correlationId = inner.Get correlationId
+
+            member _.Remind correlationId =
+                task {
+                    let! reply = inner.Remind correlationId
+                    withheld.Add reply
+                    return raise (ReminderReplyLost $"The reply to Remind {correlationId} was withheld at the test boundary.")
+                }
+
+    /// What a reminder delivery recorded, following the production reminder service: an `Ok` reply deletes the
+    /// reminder, an error keeps it, and a lost reply records nothing.
+    type DeliveryOutcome =
+        | Completed
+        | Kept of GraceError
+        | ReplyLost
+
+    /// Bounds one read or call, so no single step can hang the scenario.
+    let private bounded (work: Task<'T>) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
+
+    /// Bounds one call that returns no value.
+    let private boundedAction (work: Task) = work.WaitAsync(TimeSpan.FromSeconds(30.0))
+
+    /// Delivers one reminder the way `ReminderService` does.
+    let private deliverAsync (reminder: IReminderActor) (correlationId: CorrelationId) =
+        task {
+            try
+                match! (reminder.Remind correlationId)
+                           .WaitAsync(TimeSpan.FromMinutes(2.0))
+                    with
+                | Ok () ->
+                    do! boundedAction (reminder.Delete correlationId)
+                    return Completed
+                | Error error -> return Kept error
+            with
+            | ReminderReplyLost _ -> return ReplyLost
+        }
+
+    /// Runs `useClient` with a real Orleans client connected to the hosted silo, and returns its result.
+    let private withClusterClientAsync (state: TestHostState) (useClient: IClusterClient -> Task<'T>) =
+        task {
+            let result = ref Unchecked.defaultof<'T>
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                    task {
+                        let! value = useClient client
+                        result.Value <- value
+                    }
+                    :> Task)
+
+            return result.Value
+        }
+
+    /// Reads whether one exact relationship is stored, from the emulator's Cosmos container.
+    let private relationshipPresentAsync (state: TestHostState) relationship =
+        task {
+            let key =
+                match ExactRelationshipKey.create relationship with
+                | Ok key -> key
+                | Error error -> invalidOp error
+
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            try
+                let! _ = bounded (container.ReadItemAsync<JsonElement>(key.ItemId, PartitionKey key.PartitionKey))
+                return true
+            with
+            | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
+        }
+
+    /// Waits up to `timeout` for one exact relationship to be present or absent, and reports whether it got there.
+    let private waitForRelationshipAsync state relationship (expectedPresent: bool) (timeout: TimeSpan) =
+        task {
+            let deadline = DateTime.UtcNow + timeout
+            let! first = relationshipPresentAsync state relationship
+            let mutable present = first
+
+            while present <> expectedPresent
+                  && DateTime.UtcNow < deadline do
+                do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                let! next = relationshipPresentAsync state relationship
+                present <- next
+
+            return present = expectedPresent
+        }
+
+    /// What Cosmos holds for one DirectoryVersion grain: its stored events, or no events (cleared or never written).
+    type StoredRecord =
+        | Events of count: int
+        | NoEvents of documents: int
+
+    /// Reads one DirectoryVersion grain's persisted record from its repository's partition, where DirectoryVersion state
+    /// is stored, and counts its events.
+    let private readDirectoryVersionRecordAsync (state: TestHostState) (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let query =
+                QueryDefinition("SELECT * FROM c WHERE c.GrainType = @grainType")
+                    .WithParameter("@grainType", Grace.Actors.Constants.StateName.DirectoryVersion)
+
+            let options = QueryRequestOptions(PartitionKey = Nullable(PartitionKey(string repositoryId)))
+            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+
+            let names =
+                [
+                    $"{directoryVersionId:N}"
+                    $"{directoryVersionId:D}"
+                ]
+
+            let counts = ResizeArray<int>()
+
+            while iterator.HasMoreResults do
+                let! page = bounded (iterator.ReadNextAsync())
+
+                page
+                |> Seq.filter (fun document ->
+                    let id = document.GetProperty("id").GetString()
+
+                    names
+                    |> List.exists (fun name -> id.Contains(name, StringComparison.OrdinalIgnoreCase)))
+                |> Seq.map (fun document ->
+                    match document.TryGetProperty "State" with
+                    | true, stored when stored.ValueKind = JsonValueKind.Array -> stored.GetArrayLength()
+                    | _ -> 0)
+                |> counts.AddRange
+
+            let events = Seq.sum counts
+            return if events > 0 then Events events else NoEvents counts.Count
+        }
+
+    /// Fails preparation with a plain exception, so the shared restart fixture keeps running and the scenario's own
+    /// test reports the failure.
+    let private require condition (message: string) = if not condition then invalidOp message
+
+    /// Everything the interrupted pass left, read before the restart.
+    type Prepared =
+        {
+            Interruption: Interruption
+            RepositoryId: RepositoryId
+            DirectoryVersionId: DirectoryVersionId
+            Edge: DirectoryVersionManifestRelationship
+            /// The workflow operation id the DirectoryVersion's release uses (`StartManifestReleaseWorkflow`).
+            ReleaseWorkflowOperationId: string
+            ReminderId: ReminderId
+            ReminderTimeAsCreated: Instant
+            Outcome: DeliveryOutcome
+            WithheldReplies: Result<unit, GraceError> list
+            RecordBeforePass: StoredRecord
+            CounterBeforePass: RepositoryContentCounterDto
+            /// The manifest's workflow as the save left it; the stopped-server edit restores it in the fault scenario.
+            WorkflowBeforePass: ManifestContributionWorkflowDto
+            StagedWorkflow: ManifestContributionWorkflowDto option
+            CounterAfterPass: RepositoryContentCounterDto
+            EdgePresentAfterPass: bool
+            WorkflowAfterPass: ManifestContributionWorkflowDto
+            RecordAfterPass: StoredRecord
+            ReminderAfterPass: ReminderDto
+            InterveningAddOperationId: RepositoryContentCounterOperationId
+            CounterAfterInterveningAdd: RepositoryContentCounterDto
+        }
+
+    /// The prepared scenario or the exception that stopped it, and the outcome of its stopped-server edit.
+    type Context = { Prepared: Result<Prepared, exn>; mutable StoppedEdit: Result<unit, exn> option }
+
+    /// Saves the root, removes its reference root, runs the interrupted pass, and adds a new holder of the manifest.
+    let prepareAsync (interruption: Interruption) =
+        task {
+            try
+                let! state = AspireTestHost.startAsync testUserId
+                let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-physical-deletion"
+                let repositoryGuid = Guid.Parse repositoryId
+                let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+                let mainBranch = branches |> Seq.head
+
+                let enableSave = Parameters.Branch.EnableFeatureParameters()
+                enableSave.OwnerId <- ownerId
+                enableSave.OrganizationId <- organizationId
+                enableSave.RepositoryId <- repositoryId
+                enableSave.BranchId <- string mainBranch.BranchId
+                enableSave.Enabled <- true
+                enableSave.CorrelationId <- generateCorrelationId ()
+                let! enableResponse = Client.PostAsync("/branch/enableSave", createJsonContent enableSave)
+                let! _ = RestartDurabilityHelpers.requireOkAsync enableResponse
+
+                let! uploadCorrelationId, uploadSessionId, _, manifest =
+                    RestartDurabilityHelpers.createConfirmedUploadSessionWithFirstByteAsync repositoryId 61uy
+
+                let! _ = RestartDurabilityHelpers.finalizeManifestUploadAsync repositoryId uploadCorrelationId uploadSessionId manifest
+
+                let fileVersion =
+                    FileVersion.CreateWithHashes
+                        (RelativePath(RestartDurabilityHelpers.exactUploadScope uploadSessionId))
+                        (Sha256Hash(String.replicate 64 "c"))
+                        (Blake3Hash manifest.FileContentHash)
+                        String.Empty
+                        true
+                        manifest.Size
+
+                fileVersion.ContentReference <- FileContentReference.FileManifest manifest
+                let root = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath Constants.RootDirectoryPath) fileVersion
+                do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+
+                let referenceId = Guid.NewGuid()
+                let save = Parameters.Branch.CreateReferenceParameters()
+                save.OwnerId <- ownerId
+                save.OrganizationId <- organizationId
+                save.RepositoryId <- repositoryId
+                save.BranchId <- string mainBranch.BranchId
+                save.ReferenceId <- referenceId
+                save.DirectoryVersionId <- root.DirectoryVersionId
+                save.Sha256Hash <- root.Sha256Hash
+                save.Message <- "#1157 physical deletion restart save"
+                save.CorrelationId <- generateCorrelationId ()
+                let! saveResponse = Client.PostAsync("/branch/save", createJsonContent save)
+                let! _ = RestartDurabilityHelpers.requireOkAsync saveResponse
+
+                let edge: DirectoryVersionManifestRelationship =
+                    {
+                        RepositoryId = repositoryGuid
+                        StoragePoolId = manifest.StoragePoolId
+                        ManifestAddress = manifest.ManifestAddress
+                        DirectoryVersionId = root.DirectoryVersionId
+                    }
+
+                let referenceRoot =
+                    ExactRelationship.ReferenceRoot
+                        { RepositoryId = repositoryGuid; RootDirectoryVersionId = root.DirectoryVersionId; ReferenceId = referenceId }
+
+                let! rootWritten = waitForRelationshipAsync state referenceRoot true (TimeSpan.FromSeconds(60.0))
+                require rootWritten "The save did not write the reference-root edge within 60 seconds."
+                let! edgeWritten = waitForRelationshipAsync state (ExactRelationship.DirectoryVersionManifest edge) true (TimeSpan.FromSeconds(60.0))
+                require edgeWritten "The save did not write the manifest edge within 60 seconds."
+                let! recordBeforePass = readDirectoryVersionRecordAsync state repositoryGuid root.DirectoryVersionId
+
+                require
+                    (match recordBeforePass with
+                     | Events _ -> true
+                     | NoEvents _ -> false)
+                    $"The saved DirectoryVersion has no persisted events: {recordBeforePass}."
+
+                let releaseWorkflowOperationId = $"directory-version:{root.DirectoryVersionId:N}:{manifest.StoragePoolId}:{manifest.ManifestAddress}:release"
+
+                let farFuture = getCurrentInstant().Plus(Duration.FromDays(1.0))
+
+                return!
+                    withClusterClientAsync state (fun client ->
+                        task {
+                            let counter =
+                                client.GetGrain<IRepositoryContentCounterActor>(
+                                    Grace.Actors.RepositoryContentCounter.primaryKey repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+                                )
+
+                            let workflow =
+                                client.GetGrain<IManifestContributionWorkflowActor>(
+                                    Grace.Actors.ManifestContributionWorkflow.primaryKey repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
+                                )
+
+                            let getCounterAsync () = bounded (counter.Get(generateCorrelationId ()))
+                            let getWorkflowAsync () = bounded (workflow.Get(generateCorrelationId ()))
+
+                            // The save's own increment workflow finishes before the scenario reads or stages the record.
+                            let workflowDeadline = DateTime.UtcNow.AddSeconds(60.0)
+                            let! firstWorkflow = getWorkflowAsync ()
+                            let mutable workflowBeforePass = firstWorkflow
+
+                            while workflowBeforePass.LifecycleState
+                                  <> ManifestContributionWorkflowLifecycleState.Completed
+                                  && DateTime.UtcNow < workflowDeadline do
+                                do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                                let! nextWorkflow = getWorkflowAsync ()
+                                workflowBeforePass <- nextWorkflow
+
+                            require
+                                (workflowBeforePass.LifecycleState = ManifestContributionWorkflowLifecycleState.Completed)
+                                $"The save's manifest workflow did not complete within 60 seconds: {serialize workflowBeforePass}"
+
+                            let! counterBeforePass = getCounterAsync ()
+                            require (counterBeforePass.Count = 1L) $"The save should leave one holder; the counter has {counterBeforePass.Count}."
+
+                            // Reclaiming the reference runs through the Reference's own physical-deletion reminder, which
+                            // removes the reference-root edge, so nothing points at the root any more.
+                            let referenceReminderId = Guid.NewGuid()
+                            let referenceCorrelationId = generateCorrelationId ()
+
+                            let referenceReminder =
+                                ReminderDto.CreateWithId
+                                    referenceReminderId
+                                    Grace.Actors.Constants.ActorName.Reference
+                                    $"reference/{referenceId:N}"
+                                    (Guid.Parse ownerId)
+                                    (Guid.Parse organizationId)
+                                    repositoryGuid
+                                    ReminderTypes.PhysicalDeletion
+                                    farFuture
+                                    (ReminderState.ReferencePhysicalDeletion(
+                                        {
+                                            RepositoryId = repositoryGuid
+                                            BranchId = mainBranch.BranchId
+                                            DirectoryVersionId = root.DirectoryVersionId
+                                            Sha256Hash = root.Sha256Hash
+                                            Blake3Hash = root.Blake3Hash
+                                            DeleteReason = "restart-physical-deletion"
+                                            CorrelationId = referenceCorrelationId
+                                        }: Reference.PhysicalDeletionReminderState
+                                    ))
+                                    referenceCorrelationId
+
+                            let referenceReminderActor = client.GetGrain<IReminderActor>(referenceReminderId)
+                            do! boundedAction (referenceReminderActor.Create referenceReminder referenceCorrelationId)
+                            let! referenceOutcome = deliverAsync referenceReminderActor referenceCorrelationId
+                            require (referenceOutcome = Completed) $"The reference's physical deletion did not complete: {referenceOutcome}."
+                            let! rootGone = waitForRelationshipAsync state referenceRoot false (TimeSpan.FromSeconds(30.0))
+                            require rootGone "The reference-root edge is still present after the reference's physical deletion."
+
+                            // The fault: the DirectoryVersion's own release operation id with a different counter revision.
+                            // `Handle` writes the record without applying any range, and the real start is then refused as
+                            // the same operation id with a different payload.
+                            let! stagedWorkflow =
+                                match interruption with
+                                | LostOk -> Task.FromResult None
+                                | FailsBetweenCounterDecrementAndEdgeRemoval ->
+                                    task {
+                                        let ranges =
+                                            manifest.Blocks
+                                            |> Seq.distinctBy (fun block -> block.Address)
+                                            |> Seq.map (fun block ->
+                                                ({ StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address }: ManifestContributionWorkflowRange))
+                                            |> Seq.toArray
+
+                                        let! staged =
+                                            bounded (
+                                                workflow.Handle
+                                                    (ManifestContributionWorkflowCommand.Start(
+                                                        releaseWorkflowOperationId,
+                                                        repositoryGuid,
+                                                        manifest.StoragePoolId,
+                                                        manifest.ManifestAddress,
+                                                        ManifestContributionDirection.Decrement,
+                                                        ranges,
+                                                        counterBeforePass.Revision + 1000L
+                                                    ))
+                                                    (ManifestCounterFixtures.metadata ())
+                                            )
+
+                                        require (Result.isOk staged) $"The conflicting workflow record was not staged: {staged}."
+                                        let! stagedRecord = getWorkflowAsync ()
+                                        return Some stagedRecord
+                                    }
+
+                            // The DirectoryVersion's physical-deletion reminder, as its logical delete schedules it, due a
+                            // day out so only this test delivers it before the restart.
+                            let reminderId = Guid.NewGuid()
+                            let correlationId = generateCorrelationId ()
+
+                            let reminder =
+                                ReminderDto.CreateWithId
+                                    reminderId
+                                    Grace.Actors.Constants.ActorName.DirectoryVersion
+                                    $"directoryversion/{root.DirectoryVersionId:N}"
+                                    (Guid.Parse ownerId)
+                                    (Guid.Parse organizationId)
+                                    repositoryGuid
+                                    ReminderTypes.PhysicalDeletion
+                                    farFuture
+                                    (ReminderState.DirectoryVersionPhysicalDeletion(
+                                        { DeleteReason = "restart-physical-deletion"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                    ))
+                                    correlationId
+
+                            let reminderActor = client.GetGrain<IReminderActor>(reminderId)
+                            do! boundedAction (reminderActor.Create reminder correlationId)
+                            let! asCreated = bounded (reminderActor.Get correlationId)
+                            let boundary = ReminderReplyLossBoundary(reminderActor)
+
+                            let! outcome =
+                                match interruption with
+                                | LostOk -> deliverAsync boundary correlationId
+                                | FailsBetweenCounterDecrementAndEdgeRemoval -> deliverAsync reminderActor correlationId
+
+                            let! counterAfterPass = getCounterAsync ()
+                            let! edgePresentAfterPass = relationshipPresentAsync state (ExactRelationship.DirectoryVersionManifest edge)
+                            let! workflowAfterPass = getWorkflowAsync ()
+                            let! recordAfterPass = readDirectoryVersionRecordAsync state repositoryGuid root.DirectoryVersionId
+                            let! reminderAfterPass = bounded (reminderActor.Get correlationId)
+
+                            // A new holder reaches the same manifest between the interrupted pass and its retry.
+                            let interveningAddOperationId =
+                                ManifestCounterFixtures.holderOperationId (Guid.NewGuid()) manifest.StoragePoolId manifest.ManifestAddress "add"
+
+                            let! interveningAdd =
+                                bounded (
+                                    counter.Handle
+                                        (RepositoryContentCounterCommand.AddReference(
+                                            interveningAddOperationId,
+                                            repositoryGuid,
+                                            manifest.StoragePoolId,
+                                            manifest.ManifestAddress,
+                                            manifest.Size
+                                        ))
+                                        (ManifestCounterFixtures.metadata ())
+                                )
+
+                            require (Result.isOk interveningAdd) "The intervening add on the manifest was not applied."
+                            let! counterAfterInterveningAdd = getCounterAsync ()
+
+                            return
+                                {
+                                    Prepared =
+                                        Ok
+                                            {
+                                                Interruption = interruption
+                                                RepositoryId = repositoryGuid
+                                                DirectoryVersionId = root.DirectoryVersionId
+                                                Edge = edge
+                                                ReleaseWorkflowOperationId = releaseWorkflowOperationId
+                                                ReminderId = reminderId
+                                                ReminderTimeAsCreated = asCreated.ReminderTime
+                                                Outcome = outcome
+                                                WithheldReplies = boundary.WithheldReplies
+                                                RecordBeforePass = recordBeforePass
+                                                CounterBeforePass = counterBeforePass
+                                                WorkflowBeforePass = workflowBeforePass
+                                                StagedWorkflow = stagedWorkflow
+                                                CounterAfterPass = counterAfterPass
+                                                EdgePresentAfterPass = edgePresentAfterPass
+                                                WorkflowAfterPass = workflowAfterPass
+                                                RecordAfterPass = recordAfterPass
+                                                ReminderAfterPass = reminderAfterPass
+                                                InterveningAddOperationId = interveningAddOperationId
+                                                CounterAfterInterveningAdd = counterAfterInterveningAdd
+                                            }
+                                    StoppedEdit = None
+                                }
+                        })
+            with
+            | ex -> return { Prepared = Error ex; StoppedEdit = None }
+        }
+
+    /// While Grace.Server is stopped: in the fault scenario, puts back the workflow record the save left; in both, makes
+    /// the reminder due so the reminder service delivers it after the restart. Never raises; the outcome is kept for the
+    /// scenario's own test. `state` is captured before the restart: the restart holds the shared host lock while this
+    /// runs, so nothing here may call `AspireTestHost.startAsync` or any other lock-taking host function.
+    let prepareWhileStoppedAsync (state: TestHostState) (context: Context) =
+        task {
+            match context.Prepared with
+            | Error _ -> ()
+            | Ok prepared ->
+                try
+                    match prepared.Interruption with
+                    | LostOk -> ()
+                    | FailsBetweenCounterDecrementAndEdgeRemoval ->
+                        let! _ =
+                            LibraryActorSnapshots.rewriteFrom<ManifestContributionWorkflowDto>
+                                state
+                                state.CosmosContainerName
+                                Grace.Actors.Constants.StateName.ManifestContributionWorkflow
+                                (fun workflow ->
+                                    not (isNull (box workflow))
+                                    && workflow.RepositoryId = prepared.RepositoryId
+                                    && workflow.ManifestAddress = prepared.Edge.ManifestAddress)
+                                (fun _ -> prepared.WorkflowBeforePass)
+                                $"the staged workflow record for manifest {prepared.Edge.ManifestAddress}"
+
+                        ()
+
+                    let due =
+                        getCurrentInstant()
+                            .Minus(Duration.FromMinutes(1.0))
+
+                    let! _ =
+                        LibraryActorSnapshots.rewriteFrom<ReminderWrapper>
+                            state
+                            state.CosmosContainerName
+                            Grace.Actors.Constants.StateName.Reminder
+                            (fun wrapper ->
+                                not (isNull (box wrapper))
+                                && not (isNull (box wrapper.Reminder))
+                                && wrapper.Reminder.ReminderId = prepared.ReminderId)
+                            (fun wrapper ->
+                                let next = ReminderWrapper()
+                                next.Reminder <- { wrapper.Reminder with ReminderTime = due }
+                                next)
+                            $"the due time of reminder {prepared.ReminderId}"
+
+                    context.StoppedEdit <- Some(Ok())
+                with
+                | ex -> context.StoppedEdit <- Some(Error ex)
+        }
+
+    /// Requires the manifest's workflow to be the DirectoryVersion's release, started at the 1-to-0 crossing's revision.
+    let private assertReleaseWorkflow description (prepared: Prepared) (workflow: ManifestContributionWorkflowDto) =
+        Assert.That(
+            workflow.StartOperationId,
+            Is.EqualTo(Some prepared.ReleaseWorkflowOperationId),
+            $"{description}: the DirectoryVersion's release started the workflow."
+        )
+
+        Assert.That(workflow.Direction, Is.EqualTo ManifestContributionDirection.Decrement, $"{description}: the workflow decrements.")
+
+        Assert.That(
+            workflow.CounterRevision,
+            Is.EqualTo(prepared.CounterBeforePass.Revision + 1L),
+            $"{description}: the workflow carries the revision of the 1-to-0 crossing."
+        )
+
+    /// Reports whether a stored DirectoryVersion record holds no events.
+    let private isCleared record =
+        match record with
+        | NoEvents _ -> true
+        | Events _ -> false
+
+    /// Checks the interrupted pass, waits for Grace.Server's reminder service to retry it after the restart, and checks
+    /// that the manifest was released exactly once, the intervening add kept, and the DirectoryVersion's record cleared.
+    let verifyAfterRestartAsync (context: Context) =
+        task {
+            let prepared =
+                match context.Prepared with
+                | Ok prepared -> prepared
+                | Error ex ->
+                    Assert.Fail($"Preparing the physical-deletion restart scenario failed before the restart: {ex}")
+                    Unchecked.defaultof<Prepared>
+
+            let! state = AspireTestHost.startAsync testUserId
+            let before = prepared.CounterBeforePass
+            let releaseOperationId = Grace.Actors.DirectoryVersion.manifestReleaseOperationId prepared.Edge
+
+            let crossing =
+                {
+                    OperationId = releaseOperationId
+                    Operation = RepositoryContentCounterChangeOperation.Removed
+                    PreviousCount = 1L
+                    CurrentCount = 0L
+                    Revision = before.Revision + 1L
+                }
+
+            // The interrupted pass, observed before the restart. The outcome under test is checked first, and before the
+            // stopped-server edit's own result, so a pass that was not interrupted fails here rather than on that edit.
+            do!
+                task {
+                    use _ = Assert.EnterMultipleScope()
+
+                    match prepared.Interruption with
+                    | LostOk ->
+                        Assert.That(prepared.Outcome, Is.EqualTo ReplyLost, "The delivering caller saw a lost reply.")
+
+                        Assert.That(
+                            prepared.WithheldReplies,
+                            Is.EqualTo([ Ok() ]: Result<unit, GraceError> list),
+                            "The pass answered Ok, and the boundary withheld it."
+                        )
+
+                        Assert.That(prepared.CounterAfterPass.PendingRemovals, Is.Empty, "The pass confirmed its release.")
+                        Assert.That(prepared.EdgePresentAfterPass, Is.False, "The pass removed the manifest edge.")
+                        assertReleaseWorkflow "After the pass" prepared prepared.WorkflowAfterPass
+                        Assert.That(isCleared prepared.RecordAfterPass, Is.True, $"The pass cleared the DirectoryVersion's record: {prepared.RecordAfterPass}.")
+                    | FailsBetweenCounterDecrementAndEdgeRemoval ->
+                        match prepared.Outcome with
+                        | Kept error ->
+                            Assert.That(error.Error, Is.EqualTo "Failed to execute reminder.", "The DirectoryVersion's turn threw.")
+
+                            match error.Properties.TryGetValue "exception" with
+                            | true, details ->
+                                Assert.That(string details, Does.Contain "already used with a different payload", "The workflow refused the release's start.")
+                            | _ -> Assert.Fail("The failed delivery carries no exception details.")
+                        | other -> Assert.Fail($"Expected the pass to fail, got {other}.")
+
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds prepared.CounterAfterPass,
+                            Is.EqualTo [ releaseOperationId ],
+                            "The decrement is durable and its pending entry unconfirmed."
+                        )
+
+                        Assert.That(
+                            ManifestCounterFixtures.pendingOperationIds prepared.CounterAfterInterveningAdd,
+                            Is.EqualTo [ releaseOperationId ],
+                            "The release's pending entry is still the only one after the intervening add."
+                        )
+
+                        Assert.That(prepared.EdgePresentAfterPass, Is.True, "The pass stopped before removing the manifest edge.")
+                        Assert.That(Some prepared.WorkflowAfterPass, Is.EqualTo prepared.StagedWorkflow, "The refused start changed no workflow state.")
+                        Assert.That(isCleared prepared.RecordAfterPass, Is.False, "The DirectoryVersion's record was not cleared.")
+
+                    Assert.That(isCleared prepared.RecordBeforePass, Is.False, "The saved DirectoryVersion had persisted events before the pass.")
+                    Assert.That(prepared.CounterAfterPass.Count, Is.EqualTo 0L, "The pass released the only holder.")
+                    Assert.That(prepared.CounterAfterPass.Revision, Is.EqualTo(before.Revision + 1L), "The release moved the revision once.")
+
+                    Assert.That(
+                        prepared.CounterAfterPass.LastCompletedChange,
+                        Is.EqualTo(Some crossing),
+                        "The release is the DirectoryVersion's own 1-to-0 crossing."
+                    )
+
+                    Assert.That(prepared.ReminderAfterPass.ReminderId, Is.EqualTo prepared.ReminderId, "The reminder is still stored.")
+
+                    Assert.That(
+                        prepared.ReminderAfterPass.ReminderTime,
+                        Is.EqualTo prepared.ReminderTimeAsCreated,
+                        "The reminder was not deferred, so the reminder service could not deliver it before the stopped-server edit."
+                    )
+
+                    Assert.That(prepared.CounterAfterInterveningAdd.Count, Is.EqualTo 1L, "The intervening add holds the manifest again.")
+
+                    Assert.That(
+                        prepared.CounterAfterInterveningAdd.LastCompletedChange
+                        |> Option.map (fun change -> change.OperationId),
+                        Is.EqualTo(Some prepared.InterveningAddOperationId),
+                        "The intervening add is the counter's last change."
+                    )
+                }
+
+            match context.StoppedEdit with
+            | Some (Ok ()) -> ()
+            | Some (Error ex) -> Assert.Fail($"The stopped-server edit failed: {ex}")
+            | None -> Assert.Fail("The stopped-server edit did not run.")
+
+            // The retry is Grace.Server's own reminder service, which polls every minute and deletes a reminder only when
+            // its delivery answers Ok. Waits at most four minutes; each check is bounded by the time left, at least one
+            // second, so the wait can overrun by at most one poll delay plus one second.
+            let! retryCompleted, counterFinal, workflowFinal =
+                withClusterClientAsync state (fun client ->
+                    task {
+                        let reminderActor = client.GetGrain<IReminderActor>(prepared.ReminderId)
+                        let deadline = DateTime.UtcNow.AddMinutes(4.0)
+
+                        /// Bounds one existence check to the time left before the deadline.
+                        let existsAsync () =
+                            let remaining = (deadline - DateTime.UtcNow).TotalSeconds
+
+                            reminderActor
+                                .Exists(generateCorrelationId ())
+                                .WaitAsync(TimeSpan.FromSeconds(Math.Clamp(remaining, 1.0, 30.0)))
+
+                        let! first = existsAsync ()
+                        let mutable exists = first
+
+                        while exists && DateTime.UtcNow < deadline do
+                            do! Task.Delay(TimeSpan.FromSeconds(2.0))
+                            let! next = existsAsync ()
+                            exists <- next
+
+                        let edge = prepared.Edge
+
+                        let! counter =
+                            bounded (
+                                client
+                                    .GetGrain<IRepositoryContentCounterActor>(
+                                        Grace.Actors.RepositoryContentCounter.primaryKey prepared.RepositoryId edge.StoragePoolId edge.ManifestAddress
+                                    )
+                                    .Get(generateCorrelationId ())
+                            )
+
+                        let! workflow =
+                            bounded (
+                                client
+                                    .GetGrain<IManifestContributionWorkflowActor>(
+                                        Grace.Actors.ManifestContributionWorkflow.primaryKey prepared.RepositoryId edge.StoragePoolId edge.ManifestAddress
+                                    )
+                                    .Get(generateCorrelationId ())
+                            )
+
+                        return not exists, counter, workflow
+                    })
+
+            let! edgePresentFinal = relationshipPresentAsync state (ExactRelationship.DirectoryVersionManifest prepared.Edge)
+            let! recordFinal = readDirectoryVersionRecordAsync state prepared.RepositoryId prepared.DirectoryVersionId
+
+            // After the retry: no second decrement, the intervening add kept, the pending entry confirmed, the edge gone,
+            // the workflow the DirectoryVersion's release, the record cleared, and the reminder deleted.
+            do!
+                task {
+                    use _ = Assert.EnterMultipleScope()
+
+                    Assert.That(
+                        retryCompleted,
+                        Is.True,
+                        $"The reminder service's retry did not complete within four minutes. Counter: {serialize counterFinal}"
+                    )
+
+                    Assert.That(counterFinal.Count, Is.EqualTo 1L, "No second decrement: the intervening add still holds the manifest.")
+
+                    ManifestCounterFixtures.assertSameAccounting
+                        "After the retry"
+                        { prepared.CounterAfterInterveningAdd with PendingRemovals = [] }
+                        counterFinal
+
+                    Assert.That(edgePresentFinal, Is.False, "The manifest edge is gone.")
+                    assertReleaseWorkflow "After the retry" prepared workflowFinal
+                    Assert.That(isCleared recordFinal, Is.True, $"The DirectoryVersion's persisted record is cleared: {recordFinal}.")
+                }
+        }
+
 /// Owns durable actor state carried across the shared Grace.Server restart fixture.
 module internal RestartDurabilityScenario =
 
@@ -478,6 +1551,9 @@ type SharedGraceServerRestartScenarios() =
     let mutable libraryPending: LibraryRestartScenarios.Context option = None
     let mutable libraryAccepted: LibraryRestartScenarios.Context option = None
     let mutable libraryGap: LibraryRestartScenarios.Context option = None
+    let mutable pendingRemovalContext: PendingRemovalRestartScenario.Context option = None
+    let mutable lostOkContext: PhysicalDeletionRestartScenarios.Context option = None
+    let mutable failedPassContext: PhysicalDeletionRestartScenarios.Context option = None
 
     /// Requires preparation state produced by this fixture's one-time setup.
     let requireContext scenarioName context =
@@ -520,11 +1596,28 @@ type SharedGraceServerRestartScenarios() =
             let! pending = LibraryRestartScenarios.prepareContentAsync pendingRepository LibraryRestartScenarios.PendingRecovery
             libraryPending <- Some pending
 
-            /// Edits expiry and visibility-gap documents only after observing Grace.Server stopped.
+            let! preparedPendingRemovals = PendingRemovalRestartScenario.prepareAsync ()
+            pendingRemovalContext <- Some preparedPendingRemovals
+
+            // Never raise: a preparation or stopped-server failure is kept in the context and reported by its own test.
+            let! preparedLostOk = PhysicalDeletionRestartScenarios.prepareAsync PhysicalDeletionRestartScenarios.LostOk
+            lostOkContext <- Some preparedLostOk
+
+            let! preparedFailedPass = PhysicalDeletionRestartScenarios.prepareAsync PhysicalDeletionRestartScenarios.FailsBetweenCounterDecrementAndEdgeRemoval
+
+            failedPassContext <- Some preparedFailedPass
+
+            // Captured before the restart: the restart holds the shared host lock while the stopped-server callback runs,
+            // so the callback must not ask `AspireTestHost.startAsync` for it.
+            let! hostState = AspireTestHost.startAsync testUserId
+
+            /// Edits expiry, visibility-gap, workflow and reminder documents only after observing Grace.Server stopped.
             let prepareWhileStopped () =
                 task {
                     do! expiry.PrepareWhileStoppedAsync()
                     do! gap.PrepareWhileStoppedAsync()
+                    do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync hostState preparedLostOk
+                    do! PhysicalDeletionRestartScenarios.prepareWhileStoppedAsync hostState preparedFailedPass
                 }
 
             let! observedRestart =
@@ -611,3 +1704,32 @@ type SharedGraceServerRestartScenarios() =
     member _.LibraryVisibilityGapPreservesChangePageContinuation() =
         (requireContext "Library change-page visibility gap" libraryGap)
             .VerifyAfterRestartAsync()
+
+    /// #1157: a counter's full pending-removal list survives the restart; a new removal is refused, a withheld removal
+    /// replays and confirms once without a second decrement, and a drained slot admits a new removal.
+    [<Test>]
+    member _.ManifestCounterPendingRemovalsSurviveRestartAndReplayOnce() =
+        task {
+            do! PendingRemovalRestartScenario.verifyAfterRestartAsync (requireContext "manifest counter pending removals" pendingRemovalContext)
+            ManifestCounterFixtures.writeReceipt "ManifestCounterPendingRemovalsSurviveRestartAndReplayOnce passed"
+        }
+
+    /// #1157 lost Ok: a DirectoryVersion's whole physical-deletion pass answers Ok through the Reminder grain, the reply is
+    /// withheld from the delivering caller, and the reminder service's redelivery after the restart changes nothing.
+    [<Test>]
+    member _.PhysicalDeletionWhoseOkReplyIsLostIsRedeliveredAfterRestartAndChangesNothing() =
+        task {
+            do! PhysicalDeletionRestartScenarios.verifyAfterRestartAsync (requireContext "physical deletion lost Ok" lostOkContext)
+            ManifestCounterFixtures.writeReceipt "PhysicalDeletionWhoseOkReplyIsLostIsRedeliveredAfterRestartAndChangesNothing passed"
+        }
+
+    /// #1157 real caller interrupted between the counter's durable decrement and the edge removal, by a staged workflow
+    /// record that refuses the release's workflow start; the reminder service's retry after the restart replays the
+    /// pending removal once and finishes the deletion.
+    [<Test>]
+    member _.PhysicalDeletionThatFailsBetweenCounterDecrementAndEdgeRemovalReplaysThePendingRemovalOnceAfterRestart() =
+        task {
+            do! PhysicalDeletionRestartScenarios.verifyAfterRestartAsync (requireContext "physical deletion failed pass" failedPassContext)
+
+            ManifestCounterFixtures.writeReceipt "PhysicalDeletionThatFailsBetweenCounterDecrementAndEdgeRemovalReplaysThePendingRemovalOnceAfterRestart passed"
+        }

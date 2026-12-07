@@ -2205,13 +2205,36 @@ module Application =
                 Func<IServiceProvider, Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>> (fun serviceProvider ->
                     let evaluator = serviceProvider.GetRequiredService<IGracePermissionEvaluator>()
 
+                    let libraryAuthorizationLog =
+                        serviceProvider
+                            .GetRequiredService<ILoggerFactory>()
+                            .CreateLogger("LibraryWriteAuthorization.Server")
+
+                    // The Library actor refuses any write that is not Allowed. A check that cannot run is refused with the
+                    // unavailable message, which the Library routes answer as a retryable 503.
                     Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>> (fun repositoryId authorization _ ->
-                        evaluator.CheckAsync(
-                            authorization.Principals |> Array.toList,
-                            authorization.EffectiveClaims |> Set.ofArray,
-                            Operation.LibraryWrite,
-                            Resource.Repository(authorization.OwnerId, authorization.OrganizationId, repositoryId)
-                        )))
+                        task {
+                            match!
+                                evaluator.CheckAsync
+                                    (
+                                        authorization.Principals |> Array.toList,
+                                        authorization.EffectiveClaims |> Set.ofArray,
+                                        Operation.LibraryWrite,
+                                        Resource.Repository(authorization.OwnerId, authorization.OrganizationId, repositoryId)
+                                    )
+                                with
+                            | Decided decision -> return decision
+                            | CouldNotEvaluate ex ->
+                                libraryAuthorizationLog.LogWarning(
+                                    ex,
+                                    "{CurrentInstant}: Node: {HostName}; RepositoryId: {RepositoryId}; Library write authorization could not be evaluated.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    repositoryId
+                                )
+
+                                return Denied PermissionEvaluation.UnavailableMessage
+                        }))
             )
             |> ignore
 
@@ -2453,15 +2476,22 @@ module Application =
                                 let principals = PrincipalMapper.getPrincipals context.User
                                 let claims = PrincipalMapper.getEffectiveClaims context.User
                                 let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-                                let! permissionDecision = evaluator.CheckAsync(principals, claims, Operation.SystemAdmin, Resource.System)
-                                let finalDecision = MetricsAuthorization.decideAfterPermissionCheck includeReason permissionDecision
+                                let! permissionEvaluation = evaluator.CheckAsync(principals, claims, Operation.SystemAdmin, Resource.System)
 
-                                match finalDecision with
-                                | PassThrough -> return! next.Invoke(context)
-                                | RejectRequest (statusCode, message) ->
-                                    context.Response.StatusCode <- statusCode
-                                    do! context.Response.WriteAsync(message)
-                                | RequirePermissionCheck -> invalidOp "Metrics authorization produced an unexpected repeated permission check."
+                                match permissionEvaluation with
+                                | CouldNotEvaluate ex ->
+                                    AuthorizationMiddleware.logPermissionUnavailable context Operation.SystemAdmin "System" ex
+                                    context.Response.StatusCode <- StatusCodes.Status503ServiceUnavailable
+                                    do! context.Response.WriteAsync(PermissionEvaluation.UnavailableMessage)
+                                | Decided permissionDecision ->
+                                    let finalDecision = MetricsAuthorization.decideAfterPermissionCheck includeReason permissionDecision
+
+                                    match finalDecision with
+                                    | PassThrough -> return! next.Invoke(context)
+                                    | RejectRequest (statusCode, message) ->
+                                        context.Response.StatusCode <- statusCode
+                                        do! context.Response.WriteAsync(message)
+                                    | RequirePermissionCheck -> invalidOp "Metrics authorization produced an unexpected repeated permission check."
                             | RejectRequest (statusCode, message) ->
                                 context.Response.StatusCode <- statusCode
                                 do! context.Response.WriteAsync(message)

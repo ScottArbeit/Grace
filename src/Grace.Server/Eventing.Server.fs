@@ -259,7 +259,7 @@ module EventingPublisher =
                 |> Some
         | ReferenceEvent referenceEvent ->
             match referenceEvent.Event with
-            | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, branchId, _, _, _, referenceType, _, links) ->
+            | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, branchId, _, _, _, referenceType, _, links, _) ->
                 if referenceType = ReferenceType.Promotion
                    && metadataAllowsPublicProjection referenceEvent.Metadata then
                     match tryGetTerminalPromotionSetId links with

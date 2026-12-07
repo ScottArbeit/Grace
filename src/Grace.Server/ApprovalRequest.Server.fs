@@ -52,8 +52,9 @@ module ApprovalRequest =
                     UserId = callerUserId
                     HasRepositoryAdministration =
                         match repositoryAdminDecision with
-                        | Allowed _ -> true
-                        | Denied _ -> false
+                        | Decided (Allowed _) -> true
+                        | Decided (Denied _) -> false
+                        | CouldNotEvaluate ex -> raise ex
                 }
 
             let resource =
@@ -176,7 +177,8 @@ module ApprovalRequest =
             && assignment.Scope = scope
             && assignment.RoleId.Equals(roleId, StringComparison.OrdinalIgnoreCase))
 
-    /// Implements selector matches for the server request pipeline.
+    /// Reports whether the caller matches the stored responder selector. `Error` means the legacy responder permission
+    /// could not be checked, which the caller answers as a retryable 503 rather than a mismatch.
     let private selectorMatches (context: HttpContext) (request: ApprovalRequest) =
         let selector =
             if isNull request.RequiredResponder then
@@ -194,6 +196,7 @@ module ApprovalRequest =
             |> List.exists (fun principal ->
                 principal.PrincipalType = PrincipalType.User
                 && principal.PrincipalId.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            |> Ok
         elif selector.StartsWith("group:", StringComparison.OrdinalIgnoreCase) then
             let expected = selector.Substring("group:".Length)
 
@@ -201,6 +204,7 @@ module ApprovalRequest =
             |> List.exists (fun principal ->
                 principal.PrincipalType = PrincipalType.Group
                 && principal.PrincipalId.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            |> Ok
         else
             match tryGetApprovalResponderRoleSelector selector with
             | Some LegacyApprovalResponder ->
@@ -213,13 +217,14 @@ module ApprovalRequest =
                         .GetResult()
 
                 match decision with
-                | Allowed _ -> true
-                | Denied _ -> false
+                | Decided (Allowed _) -> Ok true
+                | Decided (Denied _) -> Ok false
+                | CouldNotEvaluate ex -> Error ex
             | Some roleSelector ->
                 match splitResponderRoleAssignment roleSelector request.Scope with
-                | Some (scope, roleId) -> hasSplitResponderRole principals scope roleId
-                | None -> false
-            | None -> false
+                | Some (scope, roleId) -> Ok(hasSplitResponderRole principals scope roleId)
+                | None -> Ok false
+            | None -> Ok false
 
     /// Handles the Grace Server respond request.
     let private respond decision approvalRequestId reason clientDecisionId fallbackScope : HttpHandler =
@@ -237,41 +242,52 @@ module ApprovalRequest =
 
                         if not canObservePromotionSet then
                             return! Services.result404NotFound context
-                        elif not (selectorMatches context request) then
-                            return!
-                                context
-                                |> Services.result400BadRequest (error context "Caller does not match the stored approval responder selector.")
                         else
-                            let responder = currentUserId context
-
-                            let normalizedClientDecisionId =
-                                if String.IsNullOrWhiteSpace clientDecisionId then
-                                    $"{requestId:N}:{decision}:{responder}"
-                                else
-                                    clientDecisionId
-
-                            let requestDecision =
-                                { ApprovalRequestDecision.Default with
-                                    Decision = decision
-                                    DecidedBy = responder
-                                    DecidedAt = getCurrentInstant ()
-                                    Reason = if String.IsNullOrWhiteSpace reason then None else Some reason
-                                    ClientDecisionId = normalizedClientDecisionId
-                                }
-
-                            match!
-                                ApprovalStore.handleRequestCommandAsync
-                                    requestId
-                                    request.Scope.RepositoryId
-                                    (ApprovalRequestCommand.RecordDecision requestDecision)
-                                    correlationId
-                                    $"{responder}"
-                                with
-                            | Ok result ->
+                            match selectorMatches context request with
+                            | Error ex ->
+                                return!
+                                    AuthorizationMiddleware.permissionUnavailable
+                                        context
+                                        Operation.ApprovalRequestRespond
+                                        (resourceFromApprovalScope request.Scope)
+                                        ex
+                                        earlyReturn
+                                        context
+                            | Ok false ->
                                 return!
                                     context
-                                    |> Services.result200Ok (GraceReturnValue.Create result.ReturnValue.Request correlationId)
-                            | Error failure -> return! context |> Services.result400BadRequest failure
+                                    |> Services.result400BadRequest (error context "Caller does not match the stored approval responder selector.")
+                            | Ok true ->
+                                let responder = currentUserId context
+
+                                let normalizedClientDecisionId =
+                                    if String.IsNullOrWhiteSpace clientDecisionId then
+                                        $"{requestId:N}:{decision}:{responder}"
+                                    else
+                                        clientDecisionId
+
+                                let requestDecision =
+                                    { ApprovalRequestDecision.Default with
+                                        Decision = decision
+                                        DecidedBy = responder
+                                        DecidedAt = getCurrentInstant ()
+                                        Reason = if String.IsNullOrWhiteSpace reason then None else Some reason
+                                        ClientDecisionId = normalizedClientDecisionId
+                                    }
+
+                                match!
+                                    ApprovalStore.handleRequestCommandAsync
+                                        requestId
+                                        request.Scope.RepositoryId
+                                        (ApprovalRequestCommand.RecordDecision requestDecision)
+                                        correlationId
+                                        $"{responder}"
+                                    with
+                                | Ok result ->
+                                    return!
+                                        context
+                                        |> Services.result200Ok (GraceReturnValue.Create result.ReturnValue.Request correlationId)
+                                | Error failure -> return! context |> Services.result400BadRequest failure
             }
 
     /// Handles the Grace Server list request.

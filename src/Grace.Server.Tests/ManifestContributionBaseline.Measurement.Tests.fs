@@ -291,7 +291,7 @@ module internal BaselineRuntime =
                                     match graceEvent with
                                     | GraceEvent.ReferenceEvent referenceEvent ->
                                         match referenceEvent.Event with
-                                        | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _) ->
+                                        | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) ->
                                             let expectedMessageId = $"Reference/{referenceId}/Created"
 
                                             if not (message.MessageId.Equals(expectedMessageId, StringComparison.Ordinal)) then

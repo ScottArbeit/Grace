@@ -59,8 +59,9 @@ module Repository =
             let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
 
             match! evaluator.CheckAsync(principals, claims, Operation.BranchAdmin, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
+            | Decided (Allowed _) -> return true
+            | Decided (Denied _) -> return false
+            | CouldNotEvaluate ex -> return raise ex
         }
 
     /// Determines whether the caller may observe a branch in repository branch list materialization.
@@ -105,7 +106,7 @@ module Repository =
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<RepositoryCommand>)
-        (postSuccess: unit -> Task<Result<unit, GraceError>>)
+        (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         =
         task {
             use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
@@ -141,7 +142,9 @@ module Repository =
 
                             match! postSuccess () with
                             | Ok () -> return! context |> result200Ok graceReturnValue
-                            | Error graceError ->
+                            | Error failure ->
+                                let graceError = failure.GraceError
+
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -151,7 +154,9 @@ module Repository =
                                     .enhance ("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return! context |> result500ServerError graceError
+                                return!
+                                    context
+                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)

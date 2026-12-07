@@ -397,6 +397,61 @@ module Branch =
                 EventCursor = referenceEventCursor candidate.EventPosition
             })
 
+    /// Reports whether Connect asked for its default root instead of naming a DirectoryVersion, Reference, or Reference type.
+    let private isDefaultMaterializationSelection (parameters: GetReferenceMaterializationBoundaryParameters) =
+        parameters.DirectoryVersionId = DirectoryVersionId.Empty
+        && String.IsNullOrWhiteSpace parameters.ReferenceId
+        && String.IsNullOrWhiteSpace parameters.ReferenceType
+
+    /// Reports whether a default request found nothing in a non-empty snapshot that carries no Reference at all, which is
+    /// where a new repository's branch stands: the Reference actor records its initial Promotion outside the Branch stream.
+    let internal isInitialPromotionRequest
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        (branchEventCount: int)
+        (candidates: ReferenceMaterializationBoundaryCandidate array)
+        =
+        isDefaultMaterializationSelection parameters
+        && Array.isEmpty candidates
+        && branchEventCount > 0
+
+    /// Pairs the Branch's Promotion with the snapshot tail, but only when it is the Promotion Repository creation recorded
+    /// and that same Branch read shows no Save, Checkpoint, or Commit. Repository creation records that Promotion before
+    /// any other Reference on the branch, so every Reference Watch replays after the tail came after it. The caller must
+    /// still confirm the Promotion's durable root is empty, as a new repository's is.
+    let internal tryCreateInitialPromotionBoundary repositoryId branchId (branchEventCount: int) (branchDto: BranchDto) =
+        let promotion = branchDto.LatestPromotion
+
+        if branchEventCount > 0
+           && branchDto.RepositoryId = repositoryId
+           && branchDto.BranchId = branchId
+           && branchDto.LatestSave.ReferenceId = ReferenceId.Empty
+           && branchDto.LatestCheckpoint.ReferenceId = ReferenceId.Empty
+           && branchDto.LatestCommit.ReferenceId = ReferenceId.Empty
+           && promotion.ReferenceId = Grace.Actors.Repository.initialPromotionReferenceId repositoryId
+           && promotion.RepositoryId = repositoryId
+           && promotion.BranchId = branchId
+           && promotion.ReferenceType = ReferenceType.Promotion
+           && promotion.DeletedAt.IsNone
+           && promotion.DirectoryId <> DirectoryVersionId.Empty then
+            Some
+                { Reference.ReferenceMaterializationBoundaryDto.Default with
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    DirectoryId = promotion.DirectoryId
+                    Sha256Hash = promotion.Sha256Hash
+                    Blake3Hash = promotion.Blake3Hash
+                    EventCursor = referenceEventCursor (int64 branchEventCount - 1L)
+                }
+        else
+            None
+
+    /// Reports whether a durable root DirectoryVersion holds no directories and no files, like a new repository's first root.
+    let internal isEmptyRootDirectoryVersion (directoryVersion: DirectoryVersion) =
+        not (isNull directoryVersion.Directories)
+        && directoryVersion.Directories.Count = 0
+        && not (isNull directoryVersion.Files)
+        && directoryVersion.Files.Count = 0
+
     /// Rebuilds a selected Reference boundary from the current durable root DirectoryVersion while retaining its event cursor.
     let internal tryCreateCanonicalReferenceMaterializationBoundary
         (selectedBoundary: Reference.ReferenceMaterializationBoundaryDto)
@@ -514,7 +569,14 @@ module Branch =
             return! directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
         }
 
-    /// Checks authorization needed for can read reference branch server behavior.
+    /// Why an annotation request failed: a request the caller must fix (400), or a branch-read check on a reference in
+    /// its history that could not run (a retryable 503). A history never comes back shortened because a check failed.
+    type internal AnnotationFailure =
+        | InvalidAnnotationRequest of GraceError
+        | AnnotationPermissionUnavailable of resource: Resource * error: exn
+
+    /// Checks BranchRead on the branch that owns one reference in an annotation history. `Error` means the check could
+    /// not run; the caller fails the request rather than treating the reference as unreadable.
     let private canReadReferenceBranch (context: HttpContext) (referenceDto: Reference.ReferenceDto) =
         task {
             let principals = PrincipalMapper.getPrincipals context.User
@@ -524,8 +586,9 @@ module Branch =
             let resource = Resource.Branch(referenceDto.OwnerId, referenceDto.OrganizationId, referenceDto.RepositoryId, referenceDto.BranchId)
 
             match! evaluator.CheckAsync(principals, claims, Operation.BranchRead, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
+            | Decided (Allowed _) -> return Ok true
+            | Decided (Denied _) -> return Ok false
+            | CouldNotEvaluate ex -> return Error(AnnotationPermissionUnavailable(resource, ex))
         }
 
     /// Checks whether RBAC grants the requested operation over an authoritative Grace resource.
@@ -536,8 +599,9 @@ module Branch =
             let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
+            | Decided (Allowed _) -> return true
+            | Decided (Denied _) -> return false
+            | CouldNotEvaluate ex -> return raise ex
         }
 
     /// Checks whether RBAC already grants the caller elevated authority over the branch.
@@ -628,11 +692,13 @@ module Branch =
             | ReferenceLinkType.PromotionSetTerminal promotionSetId -> Some promotionSetId
             | _ -> None)
 
-    /// Orders non-deleted references newest-first so public windows can refill past deleted rows before applying MaxCount.
+    /// Orders non-deleted references newest-first, breaking exact recorded-time ties by ReferenceId as Services does, so
+    /// public windows can refill past deleted rows before applying MaxCount.
     let internal activeReferencesLatestFirst (references: Reference.ReferenceDto seq) =
         references
             .Where(fun referenceDto -> referenceDto.DeletedAt.IsNone)
             .OrderByDescending(fun referenceDto -> referenceDto.CreatedAt)
+            .ThenByDescending(fun referenceDto -> referenceDto.ReferenceId)
             .ToArray()
 
     /// Applies hidden-as-missing behavior to a reference that must be observable from the already-selected branch.
@@ -675,6 +741,7 @@ module Branch =
                 return
                     visibleReferences
                         .OrderBy(fun referenceDto -> referenceDto.CreatedAt)
+                        .ThenBy(fun referenceDto -> referenceDto.ReferenceId)
                         .ToArray()
         }
 
@@ -932,7 +999,7 @@ module Branch =
             let effectiveHistoryByReferenceId = Dictionary<ReferenceId, EffectiveHistoryDocument>()
             let mutable retainedBytes = 0L
             let mutable currentReferenceId = Some targetReferenceId
-            let mutable error: GraceError option = None
+            let mutable error: AnnotationFailure option = None
             let mutable boundaryReached = false
             let visited = HashSet<ReferenceId>()
 
@@ -950,9 +1017,11 @@ module Branch =
                         | true, referenceId -> referenceId
                         | false, _ -> None
 
-                    let! isAuthorized = canReadReferenceBranch context referenceDto
+                    let! readCheck = canReadReferenceBranch context referenceDto
 
-                    if isAuthorized then
+                    match readCheck with
+                    | Error failure -> error <- Some failure
+                    | Ok true ->
                         match! materializeAnnotationDocument context repositoryDto path referenceDto with
                         | materializationResult ->
                             match effectiveHistoryFromMaterializationResult path targetReferenceId referenceDto basedOnReferenceId materializationResult with
@@ -972,8 +1041,8 @@ module Branch =
                                                                                                    (Some boundaryKind)
 
                                     boundaryReached <- true
-                            | Error materializationError -> error <- Some materializationError
-                    else
+                            | Error materializationError -> error <- Some(InvalidAnnotationRequest materializationError)
+                    | Ok false ->
                         effectiveHistoryByReferenceId[referenceDto.ReferenceId] <- effectiveHistoryDocument
                                                                                        (emptyAnnotationDocument path referenceDto)
                                                                                        basedOnReferenceId
@@ -1119,13 +1188,13 @@ module Branch =
             let correlationId = getCorrelationId context
 
             match parameters.Validate() with
-            | Error errors -> return Error(annotationError correlationId (String.Join(" ", errors)))
+            | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
             | Ok () when String.IsNullOrWhiteSpace parameters.Path ->
-                return Error(annotationError correlationId "Annotation Path must be a relative file path.")
+                return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation Path must be a relative file path."))
             | Ok () when isMalformedAnnotationPath parameters.Path ->
-                return Error(annotationError correlationId "Annotation Path must be a relative file path.")
+                return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation Path must be a relative file path."))
             | Ok () when parameters.TargetReferenceId = ReferenceId.Empty ->
-                return Error(annotationError correlationId (BranchError.getErrorMessage BranchError.InvalidReferenceId))
+                return Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.InvalidReferenceId)))
             | Ok () ->
                 let normalizedPath = normalizeAnnotationPath parameters.Path
 
@@ -1138,7 +1207,7 @@ module Branch =
                 let! isBranchObservable = canObserveBranch context branchDto
 
                 if not isBranchObservable then
-                    return Error(hiddenBranchError context (callerSuppliedBranchId context parameters))
+                    return Error(InvalidAnnotationRequest(hiddenBranchError context (callerSuppliedBranchId context parameters)))
                 else
                     let referenceActorProxy = Reference.CreateActorProxy parameters.TargetReferenceId graceIds.RepositoryId correlationId
                     let! targetReference = referenceActorProxy.Get correlationId
@@ -1147,24 +1216,31 @@ module Branch =
                        && (targetReference.RepositoryId
                            <> graceIds.RepositoryId
                            || targetReference.BranchId <> graceIds.BranchId) then
-                        return Error(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist))
+                        return Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
                     else
                         let! targetReference = getObservableReferenceInBranchOrDefault context branchDto targetReference
 
                         if targetReference.ReferenceId = ReferenceId.Empty then
-                            return Error(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist))
+                            return
+                                Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
                         elif targetReference.DeletedAt.IsSome then
-                            return Error(annotationError correlationId "Annotation target Reference has been deleted.")
+                            return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation target Reference has been deleted."))
                         elif targetReference.RepositoryId
                              <> graceIds.RepositoryId
                              || targetReference.BranchId <> graceIds.BranchId then
-                            return Error(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist))
+                            return
+                                Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
                         else
                             let! targetContents = getReferenceContents repositoryDto.RepositoryId correlationId targetReference
 
                             match tryFindFileVersion normalizedPath targetContents with
                             | None ->
-                                return Error(annotationError correlationId $"Annotation target path '{normalizedPath}' was not found in the target Reference.")
+                                return
+                                    Error(
+                                        InvalidAnnotationRequest(
+                                            annotationError correlationId $"Annotation target path '{normalizedPath}' was not found in the target Reference."
+                                        )
+                                    )
                             | Some _ ->
                                 let! branchReferences = getReferences targetReference.RepositoryId targetReference.BranchId Int32.MaxValue correlationId
                                 let! visibleBranchReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
@@ -1204,11 +1280,11 @@ module Branch =
                                                 traversal
                                             )
                                         with
-                                    | Error errors -> return Error(annotationError correlationId (String.Join(" ", errors)))
+                                    | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
                                     | Ok annotation ->
                                         match Annotation.validate annotation with
                                         | Ok () -> return Ok annotation
-                                        | Error errors -> return Error(annotationError correlationId (String.Join(" ", errors)))
+                                        | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
         }
 
     /// Coordinates process command with post success processing for Grace Server.
@@ -1216,7 +1292,7 @@ module Branch =
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<BranchCommand>)
-        (postSuccess: unit -> Task<Result<unit, GraceError>>)
+        (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         (onFailure: unit -> unit)
         =
         task {
@@ -1259,7 +1335,9 @@ module Branch =
 
                             match! postSuccess () with
                             | Ok () -> return! context |> result200Ok graceReturnValue
-                            | Error graceError ->
+                            | Error failure ->
+                                let graceError = failure.GraceError
+
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -1270,7 +1348,9 @@ module Branch =
                                     .enhance ("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return! context |> result500ServerError graceError
+                                return!
+                                    context
+                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             onFailure ()
 
@@ -1430,10 +1510,40 @@ module Branch =
     let private tryResolveDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
         task { return! Services.getDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
 
+    /// Checks every path under one resolved root against the Library catalog in a single read. A path the catalog owns
+    /// is recorded as this request's rejection, so the Branch command is never sent. Otherwise the command carries the
+    /// Library anchor from that same read. A failed read throws, and the request fails before anything is sent.
+    let internal libraryCheckedReferenceCommand
+        (context: HttpContext)
+        (readLibrary: string seq -> Task<string option * Grace.Types.Library.LibraryAnchor>)
+        (createCommand: ReferenceId * DirectoryVersionId * Sha256Hash * Blake3Hash * ReferenceText * Grace.Types.Library.LibraryAnchor option -> BranchCommand)
+        referenceId
+        (directoryVersion: DirectoryVersion)
+        candidatePaths
+        referenceText
+        correlationId
+        =
+        task {
+            let! libraryPath, libraryAnchor = readLibrary candidatePaths
+
+            libraryPath
+            |> Option.iter (fun path -> setLibraryPolicyError context path correlationId)
+
+            return
+                createCommand (
+                    referenceId,
+                    directoryVersion.DirectoryVersionId,
+                    directoryVersion.Sha256Hash,
+                    directoryVersion.Blake3Hash,
+                    referenceText,
+                    Some libraryAnchor
+                )
+        }
+
     /// Implements reference command from root for the server request pipeline.
     let private referenceCommandFromRoot
         (context: HttpContext)
-        (createCommand: ReferenceId * DirectoryVersionId * Sha256Hash * Blake3Hash * ReferenceText -> BranchCommand)
+        (createCommand: ReferenceId * DirectoryVersionId * Sha256Hash * Blake3Hash * ReferenceText * Grace.Types.Library.LibraryAnchor option -> BranchCommand)
         repositoryId
         referenceId
         directoryVersionId
@@ -1468,16 +1578,21 @@ module Branch =
                                 })
                     }
 
-                let! libraryPath = Services.tryFindLibraryPath repositoryId correlationId candidatePaths
-
-                libraryPath
-                |> Option.iter (fun path -> setLibraryPolicyError context path correlationId)
-
-                return createCommand (referenceId, directoryVersion.DirectoryVersionId, directoryVersion.Sha256Hash, directoryVersion.Blake3Hash, referenceText)
-            | Services.NoMatches -> return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
+                return!
+                    libraryCheckedReferenceCommand
+                        context
+                        (Services.tryFindLibraryPathAndAnchor repositoryId correlationId)
+                        createCommand
+                        referenceId
+                        directoryVersion
+                        candidatePaths
+                        referenceText
+                        correlationId
+            // These paths never read the Library catalog, so the Reference is left unanchored rather than inferred.
+            | Services.NoMatches -> return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
             | Services.AmbiguousMatches _ ->
                 setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
-                return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
+                return createCommand (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
         }
 
     /// Validates validate reference root locator inputs before server processing continues.
@@ -2755,13 +2870,51 @@ module Branch =
 
                     let! candidates = getReferenceMaterializationBoundaryCandidates repositoryId branchId correlationId branchEvents
 
-                    match trySelectReferenceMaterializationBoundary parameters candidates with
-                    | Some selectedBoundary ->
+                    let noOrderedBoundary () =
+                        let error =
+                            (GraceError.Create "The selected root has no ordered Reference event boundary in this branch." correlationId)
+                                .enhance(getParametersAsDictionary parameters)
+                                .enhance(nameof RepositoryId, repositoryId)
+                                .enhance(nameof BranchId, branchId)
+                                .enhance ("Path", context.Request.Path.Value)
+
+                        context |> result400BadRequest error
+
+                    // The second value says the boundary is a new repository's initial Promotion, whose root must be empty.
+                    let! selected =
+                        match trySelectReferenceMaterializationBoundary parameters candidates with
+                        | Some selectedBoundary -> Task.FromResult(Some(selectedBoundary, false))
+                        | None when isInitialPromotionRequest parameters branchEvents.Count candidates ->
+                            task {
+                                // A Branch whose projection can't be returned has no initial Promotion to offer.
+                                let! branchDto =
+                                    task {
+                                        try
+                                            let! branchDto = actorProxy.Get correlationId
+                                            return Some branchDto
+                                        with
+                                        | :? InvalidOperationException -> return None
+                                    }
+
+                                return
+                                    branchDto
+                                    |> Option.bind (tryCreateInitialPromotionBoundary repositoryId branchId branchEvents.Count)
+                                    |> Option.map (fun boundary -> boundary, true)
+                            }
+                        | None -> Task.FromResult None
+
+                    match selected with
+                    | Some (selectedBoundary, requiresEmptyRoot) ->
                         let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
 
                         let! directoryVersionDto = directoryVersionActor.Get correlationId
 
                         match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
+                        | Some _ when
+                            requiresEmptyRoot
+                            && not (isEmptyRootDirectoryVersion directoryVersionDto.DirectoryVersion)
+                            ->
+                            return! noOrderedBoundary ()
                         | Some boundary ->
                             let returnValue =
                                 (GraceReturnValue.Create boundary correlationId)
@@ -2781,15 +2934,7 @@ module Branch =
                                     .enhance ("Path", context.Request.Path.Value)
 
                             return! context |> result400BadRequest error
-                    | None ->
-                        let error =
-                            (GraceError.Create "The selected root has no ordered Reference event boundary in this branch." correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof RepositoryId, repositoryId)
-                                .enhance(nameof BranchId, branchId)
-                                .enhance ("Path", context.Request.Path.Value)
-
-                        return! context |> result400BadRequest error
+                    | None -> return! noOrderedBoundary ()
                 with
                 | ex ->
                     return!
@@ -3310,7 +3455,7 @@ module Branch =
                         )
 
                         return! context |> result200Ok graceReturnValue
-                    | Error graceError ->
+                    | Error (InvalidAnnotationRequest graceError) ->
                         graceError
                             .enhance(getParametersAsDictionary parameters)
                             .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -3321,6 +3466,8 @@ module Branch =
                         |> ignore
 
                         return! context |> result400BadRequest graceError
+                    | Error (AnnotationPermissionUnavailable (resource, ex)) ->
+                        return! AuthorizationMiddleware.permissionUnavailable context Operation.BranchRead resource ex next context
                 with
                 | ex ->
                     let duration_ms = getDurationRightAligned_ms startTime

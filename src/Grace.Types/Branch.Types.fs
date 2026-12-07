@@ -55,37 +55,43 @@ module Branch =
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
-            referenceText: ReferenceText
+            referenceText: ReferenceText *
+            libraryAnchor: Library.LibraryAnchor option
         | Commit of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
-            referenceText: ReferenceText
+            referenceText: ReferenceText *
+            libraryAnchor: Library.LibraryAnchor option
         | Checkpoint of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
-            referenceText: ReferenceText
+            referenceText: ReferenceText *
+            libraryAnchor: Library.LibraryAnchor option
         | Save of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
-            referenceText: ReferenceText
+            referenceText: ReferenceText *
+            libraryAnchor: Library.LibraryAnchor option
         | Tag of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
-            referenceText: ReferenceText
+            referenceText: ReferenceText *
+            libraryAnchor: Library.LibraryAnchor option
         | CreateExternal of
             referenceId: ReferenceId *
             directoryVersionId: DirectoryVersionId *
             sha256Hash: Sha256Hash *
             blake3Hash: Blake3Hash *
-            referenceText: ReferenceText
+            referenceText: ReferenceText *
+            libraryAnchor: Library.LibraryAnchor option
         | EnableAssign of enabled: bool
         | EnablePromotion of enabled: bool
         | EnableCommit of enabled: bool

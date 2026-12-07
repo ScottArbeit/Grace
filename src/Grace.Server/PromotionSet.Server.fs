@@ -73,8 +73,9 @@ module PromotionSet =
             let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
+            | Decided (Allowed _) -> return true
+            | Decided (Denied _) -> return false
+            | CouldNotEvaluate ex -> return raise ex
         }
 
     /// Converts the authenticated request into caller facts for PromotionSet visibility checks.

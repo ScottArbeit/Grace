@@ -239,23 +239,23 @@ type BranchDtoHashTests() =
         let commands =
             [
                 BranchCommand.Assign(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Commit(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Checkpoint(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Tag(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.CreateExternal(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
+                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Commit(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Checkpoint(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Tag(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.CreateExternal(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
             ]
 
         for command in commands do
             match command with
             | BranchCommand.Assign (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Promote (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Commit (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Checkpoint (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Save (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Tag (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.CreateExternal (commandReferenceId, directoryId, sha, blake3, text) ->
+            | BranchCommand.Promote (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Commit (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Checkpoint (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Save (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Tag (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.CreateExternal (commandReferenceId, directoryId, sha, blake3, text, _) ->
                 Assert.That(commandReferenceId, Is.EqualTo(referenceId))
                 Assert.That(directoryId, Is.EqualTo(directoryVersionId))
                 Assert.That(sha, Is.EqualTo(sha256Hash))

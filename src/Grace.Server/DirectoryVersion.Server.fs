@@ -74,8 +74,9 @@ module DirectoryVersion =
             let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
             match! evaluator.CheckAsync(principals, claims, operation, resource) with
-            | Allowed _ -> return true
-            | Denied _ -> return false
+            | Decided (Allowed _) -> return true
+            | Decided (Denied _) -> return false
+            | CouldNotEvaluate ex -> return raise ex
         }
 
     /// Checks whether RBAC already grants the caller elevated authority over the branch.

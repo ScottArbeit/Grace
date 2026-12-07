@@ -159,7 +159,7 @@ module private DeadLetterRuntime =
             | _ -> false
         | GraceEvent.ReferenceEvent referenceEvent ->
             match referenceEvent.Event with
-            | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, branchId, directoryVersionId, _, _, _, _, _) ->
+            | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, branchId, directoryVersionId, _, _, _, _, _, _) ->
                 referenceId = fixture.ReferenceId
                 && ownerId = fixture.OwnerId
                 && organizationId = fixture.OrganizationId
@@ -219,7 +219,7 @@ module private DeadLetterRuntime =
                                     match graceEvent with
                                     | GraceEvent.ReferenceEvent referenceEvent ->
                                         match referenceEvent.Event with
-                                        | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _) ->
+                                        | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) ->
                                             let bodyIdentity = $"Reference/{referenceId}/Created"
 
                                             if String.Equals(message.MessageId, bodyIdentity, StringComparison.Ordinal) then
