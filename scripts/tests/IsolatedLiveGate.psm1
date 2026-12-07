@@ -267,15 +267,20 @@ function Get-GateStreamHash {
 
 <#
   Records each of $Path's files as it is now: its length and the SHA-256 of its bytes, read through a fixed buffer. The
-  gate takes this before it launches anything, so what a file holds beyond what it held then is this run's, whatever
-  the clock or a file's write time says. A file it can't read isn't recorded, so all of it counts as this run's.
+  gate takes one snapshot per stack before it launches anything, so what a file holds beyond what it held then is this
+  run's, whatever the clock or a file's write time says. A file it can't open or read, as when another process locks a
+  byte range of it, isn't recorded, so all of it counts as this run's.
 #>
 function New-GateFileSnapshot {
   param([AllowEmptyCollection()][string[]] $Path, [int] $BufferSize = 65536)
   $snapshot = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($file in $Path) {
-    try { $stream = Open-GateFile -Path $file } catch { continue }
-    try { $snapshot[$file] = Get-GateStreamHash -Stream $stream -BufferSize $BufferSize } finally { $stream.Dispose() }
+    try {
+      $stream = Open-GateFile -Path $file
+      try { $snapshot[$file] = Get-GateStreamHash -Stream $stream -BufferSize $BufferSize } finally { $stream.Dispose() }
+    } catch {
+      continue
+    }
   }
   return , $snapshot
 }
@@ -318,72 +323,85 @@ function Test-GateStreamHoldsSecret {
   return $false
 }
 
+function Test-GateFileGone([Management.Automation.ErrorRecord] $ErrorRecord) {
+  foreach ($exception in $ErrorRecord.Exception, $ErrorRecord.Exception.InnerException) {
+    if ($exception -is [IO.FileNotFoundException] -or $exception -is [IO.DirectoryNotFoundException]) { return $true }
+  }
+  return $false
+}
+
+<#
+  Reports whether the bytes $Record describes have left $Path: the path is gone, or the file there no longer starts with
+  them. A file it can't read is taken to still hold them.
+#>
+function Test-GateRecordMoved {
+  param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)] $Record, [Parameter(Mandatory)][int] $BufferSize)
+  try {
+    $stream = Open-GateFile -Path $Path
+    try { return -not (Test-GateStreamStartsWith -Stream $stream -Record $Record -BufferSize $BufferSize) } finally { $stream.Dispose() }
+  } catch {
+    return (Test-GateFileGone $_)
+  }
+}
+
 <#
   Returns each of $Path's files that holds one of $Secrets, as UTF-8 or UTF-16 bytes, and each file it couldn't read,
   marked "(unreadable)", since the gate can't show that file holds none. It names files only, never a secret or an
   error's text. It reads each file through a buffer of $BufferSize bytes, so a large file never sits in memory whole,
   and reads files that running processes still have open for writing. A file that is gone by the time it is read holds
   nothing.
-  With -Before, a file only counts when a secret ends past the bytes the snapshot recorded for it. A file that no longer
-  starts with its recorded bytes, or is gone, may have been renamed; a path the snapshot didn't record that starts with
-  exactly such a file's bytes is that file, and only what follows them counts.
+  With -Before, one stack's snapshot, a file only counts when a secret ends past the bytes the snapshot recorded for it.
+  A path the snapshot didn't record may be a renamed log: when it starts with exactly the bytes recorded for a file of
+  the same snapshot whose path is gone, only what follows them counts. Each file's recorded bytes are checked and its
+  secrets searched through one open handle, and the recorded bytes are checked again after the search: a file truncated
+  or rewritten in place meanwhile is searched whole.
+  -BeforeSearch, for tests, runs with a file's path once its recorded bytes are checked and before its search.
 #>
 function Find-GateFilesHoldingSecrets {
-  param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets, $Before, [int] $BufferSize = 65536)
+  param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets, $Before, [int] $BufferSize = 65536, [scriptblock] $BeforeSearch)
   $wanted = @($Secrets | Where-Object { -not [string]::IsNullOrEmpty($_) })
   $found = [Collections.Generic.List[string]]::new()
   if ($wanted.Count -eq 0) { return $found.ToArray() }
   $needles = @(foreach ($secret in $wanted) { foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) { [Text.Encoding]::Latin1.GetString($encoding.GetBytes($secret)) } })
+  # A renamed log can only be one whose recorded bytes left its recorded path: the path is gone, or now holds a file that
+  # doesn't start with them, as when a rotated log's name is reused. A file still at its path vouches for nothing else.
+  $moved = [Collections.Generic.List[object]]::new()
+  if ($null -ne $Before) {
+    foreach ($pair in $Before.GetEnumerator()) {
+      if (Test-GateRecordMoved -Path $pair.Key -Record $pair.Value -BufferSize $BufferSize) { $moved.Add($pair.Value) }
+    }
+  }
 
-  # First, where each file's own recorded bytes end, when it still starts with them.
-  $entries = [Collections.Generic.List[object]]::new()
-  $claimed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($file in $Path) {
-    $entry = [pscustomobject]@{ File = $file; From = 0L; Own = $false; Unreadable = $false; Gone = $false }
-    $record = $null
-    if ($null -ne $Before) { [void] $Before.TryGetValue($file, [ref] $record) }
     try {
       $stream = Open-GateFile -Path $file
       try {
-        if ($null -ne $record -and (Test-GateStreamStartsWith -Stream $stream -Record $record -BufferSize $BufferSize)) {
-          $entry.From = $record.Length
-          $entry.Own = $true
-          [void] $claimed.Add($file)
-        }
-      } finally {
-        $stream.Dispose()
-      }
-    } catch {
-      if ($_.Exception -is [IO.FileNotFoundException] -or $_.Exception -is [IO.DirectoryNotFoundException] -or $_.Exception.InnerException -is [IO.FileNotFoundException] -or $_.Exception.InnerException -is [IO.DirectoryNotFoundException]) { $entry.Gone = $true } else { $entry.Unreadable = $true }
-    }
-    $entries.Add($entry)
-  }
-  # The recorded files no path still starts with: renamed, rewritten, or removed.
-  $moved = [Collections.Generic.List[object]]::new()
-  if ($null -ne $Before) { foreach ($pair in $Before.GetEnumerator()) { if (-not $claimed.Contains($pair.Key)) { $moved.Add($pair.Value) } } }
-
-  foreach ($entry in $entries) {
-    if ($entry.Gone) { continue }
-    if ($entry.Unreadable) { $found.Add("$($entry.File) (unreadable)"); continue }
-    try {
-      $stream = Open-GateFile -Path $entry.File
-      try {
-        if (-not $entry.Own) {
-          foreach ($record in @($moved)) {
-            if (Test-GateStreamStartsWith -Stream $stream -Record $record -BufferSize $BufferSize) {
-              $entry.From = $record.Length
-              [void] $moved.Remove($record)
+        $record = $null
+        if ($null -ne $Before) { [void] $Before.TryGetValue($file, [ref] $record) }
+        if ($null -eq $record) {
+          foreach ($candidate in @($moved)) {
+            if (Test-GateStreamStartsWith -Stream $stream -Record $candidate -BufferSize $BufferSize) {
+              $record = $candidate
+              [void] $moved.Remove($candidate)
               break
             }
           }
         }
-        if (Test-GateStreamHoldsSecret -Stream $stream -Needles $needles -From $entry.From -BufferSize $BufferSize) { $found.Add($entry.File) }
+        $from = 0L
+        if ($null -ne $record -and (Test-GateStreamStartsWith -Stream $stream -Record $record -BufferSize $BufferSize)) { $from = $record.Length }
+        if ($null -ne $BeforeSearch) { & $BeforeSearch $file }
+        $holds = Test-GateStreamHoldsSecret -Stream $stream -Needles $needles -From $from -BufferSize $BufferSize
+        # Truncated or rewritten in place since its recorded bytes were checked: none of it is known to be earlier.
+        if (-not $holds -and $from -gt 0 -and -not (Test-GateStreamStartsWith -Stream $stream -Record $record -BufferSize $BufferSize)) {
+          $holds = Test-GateStreamHoldsSecret -Stream $stream -Needles $needles -From 0 -BufferSize $BufferSize
+        }
+        if ($holds) { $found.Add($file) }
       } finally {
         $stream.Dispose()
       }
     } catch {
-      if ($_.Exception -is [IO.FileNotFoundException] -or $_.Exception -is [IO.DirectoryNotFoundException] -or $_.Exception.InnerException -is [IO.FileNotFoundException] -or $_.Exception.InnerException -is [IO.DirectoryNotFoundException]) { continue }
-      $found.Add("$($entry.File) (unreadable)")
+      if (Test-GateFileGone $_) { continue }
+      $found.Add("$file (unreadable)")
     }
   }
   return $found.ToArray()

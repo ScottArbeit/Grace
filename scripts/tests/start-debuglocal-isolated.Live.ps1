@@ -48,9 +48,17 @@ $script:launched = [Collections.Generic.HashSet[string]]::new([StringComparer]::
 # The stacks whose files had their last check, right after the gate stopped them.
 $script:scanned = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 
+<#
+  Returns $Text with each secret the gate knows redacted. If redaction fails, it returns a fixed placeholder, never the
+  raw text, and never throws, so printing a message can't stop the gate collecting or stopping its launches.
+#>
+function Get-GatePrintableText([string] $Text) {
+  try { return Hide-GateSecrets -Text $Text -Secrets $script:secrets.ToArray() } catch { return '<withheld: this text could not be redacted>' }
+}
+
 <# Reports a check. A detail can carry an error's text, so any secret the gate knows is redacted from it. #>
 function Assert-That([string] $Case, [bool] $Condition, [string] $Detail = '') {
-  $Detail = Hide-GateSecrets -Text $Detail -Secrets $script:secrets.ToArray()
+  $Detail = Get-GatePrintableText $Detail
   if ($Condition) { Write-Host "PASS: $Case" -ForegroundColor Green } else { $script:failures.Add("$Case $Detail"); Write-Host "FAIL: $Case $Detail" -ForegroundColor Red }
 }
 
@@ -147,7 +155,7 @@ function Wait-Launchers([object[]] $Jobs) {
   foreach ($result in @($results)) {
     $token = $result.PSObject.Properties['Token']
     if ($null -ne $token -and -not [string]::IsNullOrEmpty([string] $token.Value)) { $script:secrets.Add([string] $token.Value) }
-    if (-not $result.Ok) { Write-Host "Launcher failed: $(Hide-GateSecrets -Text ([string] $result.Error) -Secrets $script:secrets.ToArray())" -ForegroundColor Yellow }
+    if (-not $result.Ok) { Write-Host "Launcher failed: $(Get-GatePrintableText ([string] $result.Error))" -ForegroundColor Yellow }
   }
   return @($results)
 }
@@ -191,7 +199,7 @@ function Get-ListenerOwner([int] $Port) {
 #>
 function Assert-NoSecretInStack($Stack, [string] $When, [switch] $Last) {
   if (-not $script:launched.Contains($Stack.RunId)) { return }
-  $holding = @(Find-GateFilesHoldingSecrets -Path @(Get-GateStackFiles -Stack $Stack) -Secrets $script:secrets.ToArray() -Before $script:before)
+  $holding = @(Find-GateFilesHoldingSecrets -Path @(Get-GateStackFiles -Stack $Stack) -Secrets $script:secrets.ToArray() -Before $script:before[$Stack.RunId])
   Assert-That "no file of stack $($Stack.RunId) holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
   if ($Last) { [void] $script:scanned.Add($Stack.RunId) }
 }
@@ -219,8 +227,9 @@ $b = Get-Stack $WorktreeB
 Write-Host "Logs: $logRoot"
 Write-Host "Worktree A: $($a.Root) (run $($a.RunId))"
 Write-Host "Worktree B: $($b.Root) (run $($b.RunId))"
-# What each stack's files hold before this run launches anything; only what the run adds to them is its own.
-$script:before = New-GateFileSnapshot -Path @(foreach ($stack in $a, $b) { Get-GateStackFiles -Stack $stack })
+# What each stack's files hold before this run launches anything; only what the run adds to them is its own. Each stack
+# has its own snapshot, so a file of one stack is never matched to the other's history.
+$script:before = @{ $a.RunId = New-GateFileSnapshot -Path @(Get-GateStackFiles -Stack $a); $b.RunId = New-GateFileSnapshot -Path @(Get-GateStackFiles -Stack $b) }
 $port1234Owner = Get-ListenerOwner 1234
 $port5000Owner = Get-ListenerOwner 5000
 Write-Host "Before: port 1234 owner '$port1234Owner'; port 5000 owner '$port5000Owner'"
