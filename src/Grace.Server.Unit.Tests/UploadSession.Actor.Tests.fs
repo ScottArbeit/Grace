@@ -927,12 +927,14 @@ type UploadSessionActorTests() =
             Assert.That(decision.Session.CleanupReminderOperationId, Is.EqualTo(Some "op-finalize:cleanup"))
         | Error error -> Assert.Fail($"Expected finalize to succeed, got {error.Error}.")
 
-    /// #1145: a first finalize is stamped when its evidence is verified, not when its request arrived. Its request
-    /// arrived 16 minutes before verification ended, as a slow hydration of a large manifest leaves it. The Finalized
+    /// #1145: a first finalize is stamped when its evidence is verified, not when its request arrived. The request
+    /// arrived 16 minutes before verification ended, as a slow hydration of a large manifest leaves it, or carries an
+    /// instant 10 ms after verification, from a server whose clock runs ahead of the grain's. Either way the Finalized
     /// event, CompletedAt and the cleanup schedule all carry the verified instant, and nothing else about the decision
     /// changes. A replay later decides nothing new, so the stamp stays.
-    [<Test>]
-    member _.AFinalizeIsStampedWhenItsEvidenceIsVerifiedNotWhenItsRequestArrived() =
+    [<TestCase(960000L)>]
+    [<TestCase(-10L)>]
+    member _.AFinalizeIsStampedWhenItsEvidenceIsVerifiedNotWhenItsRequestArrived(verifiedAfterRequestMilliseconds: int64) =
         let fileBytes = Text.Encoding.UTF8.GetBytes("hello slow hydration")
         let block = encodedBlock fileBytes
         let manifest = manifestFor fileBytes [| block |]
@@ -955,7 +957,7 @@ type UploadSessionActorTests() =
 
         let verifiedAt =
             requestArrived.Timestamp
-            + Duration.FromMinutes 16L
+            + Duration.FromMilliseconds verifiedAfterRequestMilliseconds
 
         let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
 

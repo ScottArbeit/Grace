@@ -136,11 +136,12 @@ module UploadSession =
         cleanupEventsDueAt operationId (metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration)) metadata
 
     /// When a finalized upload session's cleanup is due: a fixed retention after its first durable completion, so a
-    /// retry or a restart never moves it (#1145).
-    let internal finalizeCleanupDueAt (session: UploadSessionDto) (metadata: EventMetadata) =
-        (session.CompletedAt
-         |> Option.defaultValue metadata.Timestamp)
-            .Plus(DefaultPhysicalDeletionReminderDuration)
+    /// retry or a restart never moves it, and no request's clock stands in for it (#1145). The Finalized event sets
+    /// CompletedAt, so every finalized session has one.
+    let private finalizeCleanupDueAt (session: UploadSessionDto) =
+        match session.CompletedAt with
+        | Some completedAt -> completedAt.Plus(DefaultPhysicalDeletionReminderDuration)
+        | None -> invalidOp "A finalized upload session has no CompletedAt."
 
     /// Coordinates should schedule finalize cleanup reminder logic for the UploadSession actor.
     let internal shouldScheduleFinalizeCleanupReminder (session: UploadSessionDto) (finalize: FinalizeManifest) =
@@ -1480,14 +1481,15 @@ module UploadSession =
                         Error(graceError metadata.CorrelationId "UploadSession must be started before FinalizeManifest.")
                     | _ -> Error(graceError metadata.CorrelationId $"UploadSession cannot FinalizeManifest from {session.LifecycleState}.")
 
-    /// Stamps a first FinalizeManifest decision at the instant its evidence was verified, never earlier than the
-    /// request. The Finalized event, and so UploadSessionDto.CompletedAt and the cleanup schedule, mark when the upload
-    /// finished, not when its finalize request arrived: hydrating and checking a large manifest can take many minutes
-    /// (#1145). Only the instants change, so the manifest and its bytes are validated once, by the decision itself. A
-    /// replay decides no new events, so the first stamp stays.
+    /// Stamps a first FinalizeManifest decision at the instant this grain verified its evidence. The Finalized event,
+    /// and so UploadSessionDto.CompletedAt and the cleanup schedule, mark when the upload finished, not when its
+    /// finalize request arrived: hydrating and checking a large manifest can take many minutes, and the request's
+    /// instant comes from another server's clock, which may run ahead of this one (#1145). Only the instants change,
+    /// so the manifest and its bytes are validated once, by the decision itself. A replay decides no new events, so
+    /// the first stamp stays.
     let stampFinalizeAtVerification (session: UploadSessionDto) (decision: UploadSessionDecision) (verifiedAt: Instant) =
         let stamp (uploadSessionEvent: UploadSessionEvent) =
-            let metadata = { uploadSessionEvent.Metadata with Timestamp = max uploadSessionEvent.Metadata.Timestamp verifiedAt }
+            let metadata = { uploadSessionEvent.Metadata with Timestamp = verifiedAt }
 
             match uploadSessionEvent.Event with
             | UploadSessionEventType.CleanupReminderScheduled (cleanupOperationId, _) ->
@@ -1845,7 +1847,7 @@ module UploadSession =
                 do!
                     this.CreateReminderAt
                         ReminderTypes.PhysicalDeletion
-                        (finalizeCleanupDueAt decision.Session metadata)
+                        (finalizeCleanupDueAt decision.Session)
                         (ReminderState.UploadSessionPhysicalDeletion reminderState)
                         metadata.CorrelationId
             }
@@ -1857,7 +1859,7 @@ module UploadSession =
                     do! this.ScheduleFinalizeCleanupReminder decision finalize metadata
 
                     if decision.Session.CleanupReminderOperationId.IsNone then
-                        let retentionEvents = cleanupEventsDueAt finalize.OperationId (finalizeCleanupDueAt decision.Session metadata) metadata
+                        let retentionEvents = cleanupEventsDueAt finalize.OperationId (finalizeCleanupDueAt decision.Session) metadata
 
                         if not retentionEvents.IsEmpty then do! this.ApplyEvents retentionEvents
             }

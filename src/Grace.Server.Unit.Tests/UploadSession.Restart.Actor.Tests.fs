@@ -280,6 +280,62 @@ type UploadSessionRestartActorTests() =
                 )
             })
 
+    /// A finalize request can carry an instant from a server whose clock runs an hour ahead of the grain's. The grain
+    /// stamps Finalized, CompletedAt and the cleanup reminder at its own verification instant, never the request's,
+    /// and a retry from that clock, on a fresh activation, keeps all three.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.AFinalizeRequestFromAClockAheadIsStampedWhenItsEvidenceIsVerified() =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let! first = activate ()
+                do! this.Upload first
+
+                let requestArrived =
+                    SystemClock.Instance.GetCurrentInstant()
+                    + Duration.FromHours 1
+
+                let! _ = handle first finalize (metadata "finalize" requestArrived)
+                let finished = SystemClock.Instance.GetCurrentInstant()
+                let verified = this.LastEvidenceRead
+
+                let! restarted = activate ()
+                let! replay = handle restarted finalize (metadata "retry" (requestArrived + Duration.FromHours 1))
+                let! upload = restarted.Get "after-retry"
+                let! events = restarted.GetEvents "events"
+
+                let stamp =
+                    events
+                    |> Seq.pick (fun stored ->
+                        match stored.Event with
+                        | UploadSessionEventType.Finalized _ -> Some stored.Metadata.Timestamp
+                        | _ -> None)
+
+                let due =
+                    stamp
+                    + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(stamp, Is.GreaterThanOrEqualTo verified, "Finalized is stamped at or after the last evidence read")
+                        Assert.That(stamp, Is.LessThanOrEqualTo finished, "Finalized is stamped by the grain's clock, before the request's instant")
+                        Assert.That(replay.WasIdempotentReplay, Is.True, "The retry is a replay")
+                        Assert.That(upload.CompletedAt, Is.EqualTo(Some stamp), "CompletedAt after the retry")
+                        Assert.That(upload.CleanupReminderScheduledAt, Is.EqualTo(Some due), "CleanupReminderScheduledAt")
+
+                        Assert.That(
+                            this.Reminders
+                            |> Seq.map (fun reminder -> reminder.ReminderTime)
+                            |> Seq.distinct
+                            |> Seq.toArray,
+                            Is.EqualTo [| due |],
+                            "Every cleanup reminder"
+                        ))
+                )
+            })
+
     /// A server can stop after it persists Finalized and before it creates the cleanup reminder. The retry, an hour
     /// later on a fresh activation, still schedules cleanup a fixed retention after the first completion, both in the
     /// reminder it creates and in CleanupReminderScheduledAt. Without the stop, the same holds for the first request.
