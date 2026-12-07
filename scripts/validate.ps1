@@ -240,25 +240,33 @@ function Get-FullTestHangArguments([string]$ResultsDirectory) {
 
 function Get-ReportableName([string]$Name) {
     $maxLength = 300
+    $marker = "..."
     $clean = ($Name -replace "\p{C}", "?").Trim()
     if ($clean.Length -gt $maxLength) {
-        $clean = $clean.Substring(0, $maxLength) + "..."
+        $clean = $clean.Substring(0, $maxLength - $marker.Length) + $marker
     }
 
     $clean
 }
 
 # Names, from the blame collector's sequence files, each test that started and didn't finish, with its project. Prints
-# a bounded list of names, never the files' contents.
+# a bounded list of names, never the files' contents. A folder it can't read is counted and skipped, so the tests it can
+# find are still named.
 function Write-FullTestHangReport([string]$ResultsDirectory) {
     $maxReported = 10
+    $folderErrors = @()
     $sequenceFiles = @(
         if (Test-Path -LiteralPath $ResultsDirectory) {
-            Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -Filter "Sequence_*.xml"
+            Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -Force -File -Filter "Sequence_*.xml" `
+                -ErrorAction SilentlyContinue -ErrorVariable folderErrors
         }
     )
 
     Write-Host ""
+    if ($folderErrors.Count -gt 0) {
+        Write-Host ("Hang diagnostic: {0} item(s) in the results folder could not be read." -f $folderErrors.Count)
+    }
+
     if ($sequenceFiles.Count -eq 0) {
         Write-Host "Hang diagnostic: no test was left running; the blame collector wrote no sequence file."
         Write-Host "Hang diagnostic: phase: outside any test (a failing test, or test host startup, fixture setup or teardown, or shutdown). The project summaries above show which project did not pass."
@@ -312,26 +320,55 @@ function Write-FullTestHangReport([string]$ResultsDirectory) {
     }
 }
 
+# A passing run leaves only empty folders. Removes them one at a time, deepest first, each with a delete that fails on a
+# folder that isn't empty, so no file is ever removed. Anything it can't read or remove is kept, and cleanup never changes
+# the test outcome.
+function Remove-EmptyTestResultsDirectory([string]$ResultsDirectory) {
+    try {
+        if (-not (Test-Path -LiteralPath $ResultsDirectory)) {
+            return
+        }
+
+        $readErrors = @()
+        $entries = @(Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable readErrors)
+        if ($readErrors.Count -gt 0 -or @($entries | Where-Object { -not $_.PSIsContainer }).Count -gt 0) {
+            Write-Host "Test results folder kept: it holds files or could not be fully read."
+            return
+        }
+
+        $folders = @($entries | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { $_.FullName }) + $ResultsDirectory
+        foreach ($folder in $folders) {
+            [System.IO.Directory]::Delete($folder, $false)
+        }
+    } catch {
+        Write-Host "Test results folder kept: it could not be removed."
+    }
+}
+
 function Invoke-FullSolutionTests([string]$Configuration) {
     $runName = "{0:yyyyMMdd-HHmmss}-{1}" -f (Get-Date), [guid]::NewGuid().ToString("N").Substring(0, 8)
     $resultsDirectory = Join-Path (Get-Location).Path (Join-Path "TestResults/validate-full" $runName)
     $hangArguments = Get-FullTestHangArguments $resultsDirectory
 
     Write-Host ("Running: dotnet test `"src/Grace.slnx`" -c {0} --no-build --no-restore {1}" -f $Configuration, ($hangArguments -join " "))
+    # The exit code is read here, never through an exception, whatever the caller's preference.
+    $PSNativeCommandUseErrorActionPreference = $false
     dotnet test "src/Grace.slnx" -c $Configuration --no-build --no-restore @hangArguments
     $testExitCode = $LASTEXITCODE
 
     if ($testExitCode -ne 0) {
-        Write-FullTestHangReport $resultsDirectory
         $script:nativeExitCode = $testExitCode
+        # The report is best effort: it never changes the exit code.
+        try {
+            Write-FullTestHangReport $resultsDirectory
+        } catch {
+            Write-Host "Hang diagnostic: the report could not be completed."
+        }
+
         throw "Grace solution tests failed with exit code $testExitCode."
     }
 
-    # A passing run leaves only empty run folders; keep anything else for inspection.
-    if ((Test-Path -LiteralPath $resultsDirectory) -and
-        @(Get-ChildItem -LiteralPath $resultsDirectory -Recurse -File).Count -eq 0) {
-        Remove-Item -LiteralPath $resultsDirectory -Recurse -Force
-    }
+    Remove-EmptyTestResultsDirectory $resultsDirectory
 }
 
 function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {

@@ -28,3 +28,12 @@ type InSetup() =
 
     [<Test>]
     member _.NeverStarts() = Assert.Pass()
+
+/// Waits inside a test whose full name is longer than the 300 characters the hang report keeps.
+[<TestFixture>]
+type LongName() =
+    [<Test>]
+    member _.``waits past the hang timeout with a name long enough that the hang report must shorten it, far longer than any real Grace test name, so this sentence keeps going with more and more words until it is safely past the limit, and the report has to cut it off and mark the cut with three dots at the very end of its line``
+        ()
+        =
+        Thread.Sleep Wait.milliseconds
