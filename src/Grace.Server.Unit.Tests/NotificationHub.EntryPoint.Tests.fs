@@ -142,41 +142,38 @@ type NotificationHubEntryPointTests() =
             )
         )
 
-    /// The real permission evaluator, granting `RepositoryReader` on the test repository to `readers` only.
-    let evaluatorGrantingRepositoryReaderTo (readers: string list) =
+    /// The real permission evaluator over `grants`, each a user, the scope of the assignment, and its role.
+    let evaluatorGranting (grants: (string * Scope * string) list) =
         let loadAssignments (scope: Scope, _correlationId: string) =
             Task.FromResult(
-                if scope = repositoryScope then
-                    readers
-                    |> List.map (fun reader ->
-                        {
-                            Principal = { PrincipalType = PrincipalType.User; PrincipalId = reader }
-                            Scope = scope
-                            RoleId = "RepositoryReader"
-                            Source = "test"
-                            SourceDetail = None
-                            CreatedAt = NodaTime.Instant.FromUnixTimeSeconds 0L
-                        })
-                else
-                    []
+                grants
+                |> List.filter (fun (_, grantScope, _) -> grantScope = scope)
+                |> List.map (fun (user, grantScope, roleId) ->
+                    {
+                        Principal = { PrincipalType = PrincipalType.User; PrincipalId = user }
+                        Scope = grantScope
+                        RoleId = roleId
+                        Source = "test"
+                        SourceDetail = None
+                        CreatedAt = NodaTime.Instant.FromUnixTimeSeconds 0L
+                    })
             )
 
         GracePermissionEvaluator(loadAssignments, (fun _ -> Task.FromResult [])) :> IGracePermissionEvaluator
 
-    /// An evaluator that allows only `allowed`, recording each operation it is asked about.
-    let evaluatorAllowingOnly (allowed: Operation list) (asked: ResizeArray<Operation>) =
-        { new IGracePermissionEvaluator with
-            member _.CheckAsync(_, _, operation, _) =
-                asked.Add operation
+    /// The real permission evaluator, granting `RepositoryReader` on the test repository to `readers` only.
+    let evaluatorGrantingRepositoryReaderTo (readers: string list) =
+        evaluatorGranting (
+            readers
+            |> List.map (fun reader -> reader, repositoryScope, "RepositoryReader")
+        )
 
-                Task.FromResult(
-                    Decided(
-                        if List.contains operation allowed then
-                            Allowed "test grant"
-                        else
-                            Denied "no test grant"
-                    )
-                )
+    /// Passes each check to `evaluator` and records the operation it was asked about.
+    let recordingOperations (asked: ResizeArray<Operation>) (evaluator: IGracePermissionEvaluator) =
+        { new IGracePermissionEvaluator with
+            member _.CheckAsync(principals, claims, operation, resource) =
+                asked.Add operation
+                evaluator.CheckAsync(principals, claims, operation, resource)
         }
 
     /// The grain factory the hub reaches through `Repository.CreateActorProxy` and `Branch.CreateActorProxy`, over the
@@ -309,7 +306,8 @@ type NotificationHubEntryPointTests() =
 
     /// `RegisterParentBranch` adds a connection to the parent-branch group only when that connection registered the
     /// child as its current branch and may read the parent's repository; only that connection receives the parent's
-    /// saves. A connection that may read branches but not the repository is refused after the check runs, and a reader
+    /// saves. A connection with only a branch-scoped `BranchReader` grant on its current branch is refused by the real
+    /// evaluator's repository read check, and a reader
     /// that never registered its current branch is refused without one.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RegisterParentBranchAddsOnlyAReaderOfItsOwnCurrentBranchAndOnlyItReceivesParentSaves() =
@@ -317,7 +315,11 @@ type NotificationHubEntryPointTests() =
             let server = InMemoryNotificationGroups()
             let readerEvaluator = evaluatorGrantingRepositoryReaderTo [ "repository-reader" ]
             let branchOnlyAsked = ResizeArray<Operation>()
-            let branchOnlyEvaluator = evaluatorAllowingOnly [ BranchRead ] branchOnlyAsked
+            // A real branch-scoped BranchReader grant on the current branch, which gives branch read but not repository read.
+            let branchOnlyEvaluator =
+                evaluatorGranting [ "branch-only-user", Scope.Branch(ownerId, organizationId, repositoryId, branchId), "BranchReader" ]
+                |> recordingOperations branchOnlyAsked
+
             use reader = hubFor server "reader" (signedIn "repository-reader") readerEvaluator
             use branchOnly = hubFor server "branch-only" (signedIn "branch-only-user") branchOnlyEvaluator
             use unregistered = hubFor server "unregistered" (signedIn "repository-reader") readerEvaluator

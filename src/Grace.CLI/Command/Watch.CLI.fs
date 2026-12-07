@@ -8067,9 +8067,11 @@ module Watch =
         /// The generation the latest registration sequence began, so a final failure is recorded for that generation only.
         let startedGeneration = ref None
 
-        /// Runs the whole registration sequence, repository then current branch then parent branch, on the active
-        /// connection.
-        let registerSequence () =
+        /// Runs the whole registration sequence, repository then current branch then parent branch, on the connection
+        /// `sequenceConnectionId` names. The registration completes only when that connection is still the active one,
+        /// so all three joins ran on it; a replacement connection supersedes it, and the caller runs the sequence again
+        /// on the new connection.
+        let registerSequence (sequenceConnectionId: string) =
             task {
                 let refreshAuthority = beginSignalRBranchSubscriptionRefresh ()
                 startedGeneration.Value <- Some refreshAuthority.Generation
@@ -8091,6 +8093,18 @@ module Watch =
                         $"Grace Watch ignored stale SignalR registration generation {refreshAuthority.Generation} for branch {refreshAuthority.BranchId}; {message}."
 
                     Ok(InvalidatedByBranchChange refreshAuthority.Generation)
+
+                /// Refuses to complete a registration whose joins did not all run on `sequenceConnectionId`. The client
+                /// reports a replacement connection's ID before Watch's Reconnecting handler advances the generation.
+                let requireSequenceConnection () =
+                    let activeConnectionId = connectionId ()
+
+                    if activeConnectionId <> sequenceConnectionId then
+                        raise (
+                            InvalidOperationException(
+                                $"SignalR connection changed from {sequenceConnectionId} to {activeConnectionId} before registration generation {refreshAuthority.Generation} completed."
+                            )
+                        )
 
                 if not (signalRBranchSubscriptionRefreshStillCurrent refreshAuthority) then
                     return invalidated "current branch identity changed before hub registration"
@@ -8119,6 +8133,7 @@ module Watch =
                                 // arrives while the registration is pending finds no trusted parent and starts no auto-rebase.
                                 if signalRBranchSubscriptionRefreshStillCurrent refreshAuthority then
                                     do! registerParentBranch refreshAuthority.BranchId parentBranchDto.BranchId cancellationToken
+                                    requireSequenceConnection ()
 
                                     if tryCompleteSignalRRegistration refreshAuthority (Some parentBranchDto.BranchId) then
                                         logToAnsiConsole
@@ -8131,6 +8146,8 @@ module Watch =
                                 else
                                     return invalidated "current branch identity changed before the parent registration started"
                             | Error error when error.Error = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist ->
+                                requireSequenceConnection ()
+
                                 if tryCompleteSignalRRegistration refreshAuthority None then
                                     return Ok(Registered(refreshAuthority.Generation, None))
                                 else
@@ -8153,8 +8170,8 @@ module Watch =
             Ok(DeferredUntilReconnect generation)
 
         /// Runs the sequence on an active connection. A new connection has none of the registrations the old one made,
-        /// so the server refuses a parent registration that arrives on it first: when the connection was replaced, the
-        /// whole sequence runs again on the new one. When the connection is not active, registration waits for the
+        /// so the server refuses a parent registration that arrives on it first, and a sequence whose joins split across
+        /// connections does not complete: when the connection was replaced, the whole sequence runs again on the new one. When the connection is not active, registration waits for the
         /// Reconnected handler instead of failing. A refusal on the same, active connection still fails.
         let rec registerOnActiveConnection restartsLeft =
             task {
@@ -8164,7 +8181,7 @@ module Watch =
                     let startingConnectionId = connectionId ()
 
                     try
-                        return! registerSequence ()
+                        return! registerSequence startingConnectionId
                     with
                     | _ when not (connectionActive ()) ->
                         return deferToReconnect $"(state {connectionState ()}) after connection {startingConnectionId} failed during branch registration"

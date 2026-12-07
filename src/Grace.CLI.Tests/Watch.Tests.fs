@@ -4122,6 +4122,85 @@ module WatchTests =
             finally
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
+    /// Registers on a connection that the client replaces between the repository join and the current-branch join,
+    /// before Watch's Reconnecting handler runs. Returns the registration result, the generation the split sequence
+    /// began, and whether a repository-group Promotion then reaches Watch.
+    let private registerAcrossSplitConnection root parentResult =
+        let repositoryId = Guid.NewGuid()
+        let branchId = Guid.NewGuid()
+        let parentId = Guid.NewGuid()
+        let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-split-connection-repo"
+        let connection = FakeSignalRConnection("connection-1")
+        let mutable splitGeneration = None
+
+        let getParentBranch (_: GetBranchParameters) =
+            match parentResult with
+            | Some () -> Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "split-connection-test"))
+            | None -> Task.FromResult(Error(GraceError.Create (BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist) "split-connection-test"))
+
+        // The repository join ran on connection-1; the client now reports connection-2.
+        connection.BeforeNextCurrentBranch <-
+            Some (fun () ->
+                splitGeneration <-
+                    Some
+                        (Watch.signalRRegistrationForWatchTests ())
+                            .Generation
+
+                connection.Reconnect "connection-2")
+
+        let result = registerWithoutExit connection getParentBranch
+        let processed = ResizeArray<string * bool>()
+
+        let promotionReached = connection.SendToRepositoryGroup(fun () -> deliverPromotionRecording processed parentId "after-registration" (Guid.NewGuid()))
+
+        result, splitGeneration, promotionReached, connection.RepositoryRegistrations, branchId, parentId
+
+    /// #1244: when the client replaces the connection after the repository join and before the current-branch join, the
+    /// current and parent joins land on a connection that never joined the repository group. Watch does not record that
+    /// split registration as complete; it registers all three groups again on the new connection, so Promotions reach it.
+    [<Test>]
+    let ``signalr registration split across connections is not completed and runs again on the new connection`` () =
+        withTempRepo (fun root ->
+            try
+                let result, splitGeneration, promotionReached, repositoryRegistrations, branchId, parentId = registerAcrossSplitConnection root (Some())
+
+                match result, splitGeneration with
+                | Ok (Watch.Registered (generation, Some parentBranch)), Some split ->
+                    generation |> should not' (equal split)
+                    parentBranch.BranchId |> should equal parentId
+                | other, split -> Assert.Fail($"Expected a registration after the split generation {split}, but got {other}.")
+
+                promotionReached |> should equal true
+
+                repositoryRegistrations
+                |> should equal [| "connection-1"; "connection-2" |]
+
+                let subscription = Watch.signalRBranchSubscriptionForWatchTests ()
+                subscription.BranchId |> should equal branchId
+
+                subscription.ParentBranchId
+                |> should equal parentId
+            finally
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
+
+    /// #1244: the same split on a root branch, which has no parent join, is not recorded complete either.
+    [<Test>]
+    let ``signalr root branch registration split across connections is not completed and runs again on the new connection`` () =
+        withTempRepo (fun root ->
+            try
+                let result, splitGeneration, promotionReached, repositoryRegistrations, _, _ = registerAcrossSplitConnection root None
+
+                match result, splitGeneration with
+                | Ok (Watch.Registered (generation, None)), Some split -> generation |> should not' (equal split)
+                | other, split -> Assert.Fail($"Expected a root registration after the split generation {split}, but got {other}.")
+
+                promotionReached |> should equal true
+
+                repositoryRegistrations
+                |> should equal [| "connection-1"; "connection-2" |]
+            finally
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
+
     /// #1244: against a hub that admits a parent registration only on a connection that registered that branch as its
     /// current branch, and that sends Promotions to the repository group, Watch registers through the normal sequence and
     /// receives parent promotions; after a reconnect, whose new connection is in no group until Watch joins it again, and
