@@ -161,15 +161,18 @@ module MemoryCache =
         member this.RemoveOwnerNameEntry(ownerName: string) = this.Remove($"{ownerNamePrefix}:{ownerName}")
 
 
-        /// Create a new entry in MemoryCache to link an OrganizationName with an OrganizationId.
-        member this.CreateOrganizationNameEntry (organizationName: OrganizationName) (organizationId: OrganizationId) =
-            this.CreateWithDefaultExpirationTime $"{organizationNamePrefix}:{organizationName}" organizationId
+        /// Create a new entry in MemoryCache to link an OrganizationName within an owner with an OrganizationId.
+        ///   Names are unique only within an owner, so the key holds the owner too.
+        member this.CreateOrganizationNameEntry (ownerId: OwnerId) (organizationName: OrganizationName) (organizationId: OrganizationId) =
+            this.CreateWithDefaultExpirationTime $"{organizationNamePrefix}:{ownerId}:{organizationName}" organizationId
 
-        /// Check if we have an entry in MemoryCache for an OrganizationName, and return the OrganizationId if we have it.
-        member this.GetOrganizationNameEntry(organizationName: string) = this.GetFromCache<OrganizationId> $"{organizationNamePrefix}:{organizationName}"
+        /// Check if we have an entry in MemoryCache for an OrganizationName within an owner, and return the OrganizationId if we have it.
+        member this.GetOrganizationNameEntry (ownerId: OwnerId) (organizationName: string) =
+            this.GetFromCache<OrganizationId> $"{organizationNamePrefix}:{ownerId}:{organizationName}"
 
-        /// Remove an entry in MemoryCache for an OrganizationName.
-        member this.RemoveOrganizationNameEntry(organizationName: string) = this.Remove($"{organizationNamePrefix}:{organizationName}")
+        /// Remove an entry in MemoryCache for an OrganizationName within an owner.
+        member this.RemoveOrganizationNameEntry (ownerId: OwnerId) (organizationName: string) =
+            this.Remove($"{organizationNamePrefix}:{ownerId}:{organizationName}")
 
 
         /// Create a new entry in MemoryCache to link a RepositoryName within an owner and organization with a RepositoryId.
@@ -186,6 +189,10 @@ module MemoryCache =
         ///   RepositoryId if we have it.
         member this.GetRepositoryNameEntry (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
             this.GetFromCache<RepositoryId> $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{repositoryName}"
+
+        /// Remove an entry in MemoryCache for a RepositoryName within an owner and organization.
+        member this.RemoveRepositoryNameEntry (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
+            this.Remove($"{repositoryNamePrefix}:{ownerId}:{organizationId}:{repositoryName}")
 
 
         /// Create a new entry in MemoryCache to link a BranchName with a BranchId.
@@ -229,3 +236,55 @@ module MemoryCache =
         member this.GetOrleansContextEntry(grainId: GrainId) =
             this.GetFromCache<Dictionary<string, obj>> $"{orleansContextPrefix}:{grainId}"
             |> Option.bind (fun orleansContext -> Some(orleansContext :> IReadOnlyDictionary<string, obj>))
+
+    /// Lists the organization-name entries, as (owner, name), that an organization event makes stale: the created name,
+    ///   which may be cached as missing; the old and new names on a rename; and the current name on a delete.
+    let staleOrganizationNameEntries
+        (ownerId: OwnerId)
+        (currentName: OrganizationName)
+        (eventType: Grace.Types.Organization.OrganizationEventType)
+        : (OwnerId * OrganizationName) list
+        =
+        match eventType with
+        | Grace.Types.Organization.OrganizationEventType.Created (_, organizationName, createdOwnerId) -> [ createdOwnerId, organizationName ]
+        | Grace.Types.Organization.OrganizationEventType.NameSet newName ->
+            [
+                ownerId, currentName
+                ownerId, newName
+            ]
+        | Grace.Types.Organization.OrganizationEventType.LogicalDeleted _
+        | Grace.Types.Organization.OrganizationEventType.PhysicalDeleted -> [ ownerId, currentName ]
+        | _ -> []
+
+    /// Lists the repository-name entries, as (owner, organization, name), that a repository event makes stale: the created
+    ///   name, which may be cached as missing; the old and new names on a rename; and the current name on a delete.
+    let staleRepositoryNameEntries
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (currentName: RepositoryName)
+        (eventType: Grace.Types.Repository.RepositoryEventType)
+        : (OwnerId * OrganizationId * RepositoryName) list
+        =
+        match eventType with
+        | Grace.Types.Repository.RepositoryEventType.Created (repositoryName, _, createdOwnerId, createdOrganizationId, _) ->
+            [
+                createdOwnerId, createdOrganizationId, repositoryName
+            ]
+        | Grace.Types.Repository.RepositoryEventType.NameSet newName ->
+            [
+                ownerId, organizationId, currentName
+                ownerId, organizationId, newName
+            ]
+        | Grace.Types.Repository.RepositoryEventType.LogicalDeleted _
+        | Grace.Types.Repository.RepositoryEventType.PhysicalDeleted -> [ ownerId, organizationId, currentName ]
+        | _ -> []
+
+    /// Removes the cached organization names that this organization event makes stale.
+    let forgetStaleOrganizationNames (memoryCache: IMemoryCache) ownerId currentName eventType =
+        for (entryOwnerId, organizationName) in staleOrganizationNameEntries ownerId currentName eventType do
+            memoryCache.RemoveOrganizationNameEntry entryOwnerId organizationName
+
+    /// Removes the cached repository names that this repository event makes stale.
+    let forgetStaleRepositoryNames (memoryCache: IMemoryCache) ownerId organizationId currentName eventType =
+        for (entryOwnerId, entryOrganizationId, repositoryName) in staleRepositoryNameEntries ownerId organizationId currentName eventType do
+            memoryCache.RemoveRepositoryNameEntry entryOwnerId entryOrganizationId repositoryName

@@ -73,6 +73,9 @@ module Organization =
                     if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
                         this.ForgetCachedDeletedState()
 
+                    // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
+                    forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
+
                     // Update the Dto based on the current event.
                     organizationDto <-
                         organizationDto
@@ -206,6 +209,12 @@ module Organization =
                         else
                             do! state.ClearStateAsync()
                             this.ForgetCachedDeletedState()
+
+                            forgetStaleOrganizationNames
+                                memoryCache
+                                organizationDto.OwnerId
+                                organizationDto.OrganizationName
+                                OrganizationEventType.PhysicalDeleted
 
                             log.LogInformation(
                                 "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for organization; OrganizationId: {organizationId}; OrganizationName: {organizationName}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",

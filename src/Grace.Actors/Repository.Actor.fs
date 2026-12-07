@@ -161,6 +161,14 @@ module Repository =
                         if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
                             this.ForgetCachedDeletedState()
 
+                        // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
+                        forgetStaleRepositoryNames
+                            memoryCache
+                            repositoryDto.OwnerId
+                            repositoryDto.OrganizationId
+                            repositoryDto.RepositoryName
+                            repositoryEvent.Event
+
                         // Update the repositoryDto with the new event.
                         repositoryDto <-
                             repositoryDto
@@ -466,6 +474,13 @@ module Repository =
                         else
                             do! state.ClearStateAsync()
                             this.ForgetCachedDeletedState()
+
+                            forgetStaleRepositoryNames
+                                memoryCache
+                                repositoryDto.OwnerId
+                                repositoryDto.OrganizationId
+                                repositoryDto.RepositoryName
+                                RepositoryEventType.PhysicalDeleted
 
                             log.LogInformation(
                                 "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",

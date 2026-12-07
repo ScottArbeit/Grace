@@ -1094,7 +1094,7 @@ module Services =
                 return None
             else
                 // Check if we have this organization name in MemoryCache.
-                match memoryCache.GetOrganizationNameEntry organizationName with
+                match memoryCache.GetOrganizationNameEntry ownerId organizationName with
                 | Some organizationGuid ->
                     if organizationGuid.Equals(MemoryCache.EntityDoesNotExistGuid) then
                         // We have already checked and the organization does not exist.
@@ -1109,7 +1109,7 @@ module Services =
                     match! organizationNameActorProxy.GetOrganizationId correlationId with
                     | Some organizationId ->
                         // Add this OrganizationName and OrganizationId to the MemoryCache.
-                        memoryCache.CreateOrganizationNameEntry organizationName organizationId
+                        memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationId
                         memoryCache.CreateOrganizationIdEntry organizationId MemoryCache.Exists
                         return Some $"{organizationId}"
                     | None ->
@@ -1147,12 +1147,12 @@ module Services =
 
                                 if String.IsNullOrEmpty(organizationId) then
                                     // We didn't find the OrganizationId, so add this OrganizationName to the MemoryCache and indicate that we have already checked.
-                                    memoryCache.CreateOrganizationNameEntry organizationName MemoryCache.EntityDoesNotExistGuid
+                                    memoryCache.CreateOrganizationNameEntry ownerId organizationName MemoryCache.EntityDoesNotExistGuid
                                     return None
                                 else
                                     // Add this OrganizationName and OrganizationId to the MemoryCache.
                                     organizationGuid <- Guid.Parse(organizationId)
-                                    memoryCache.CreateOrganizationNameEntry organizationName organizationGuid
+                                    memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid
                                     memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
 
                                     do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
