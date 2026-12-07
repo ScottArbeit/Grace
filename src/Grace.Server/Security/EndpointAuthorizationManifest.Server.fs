@@ -161,7 +161,7 @@ module EndpointAuthorizationManifest =
                          Authorized(BranchWrite, Branch) ])
             endpoint "POST" "/branch/updateParentBranch" Authenticated
             endpoint "GET" "/cache/artifact-grant-validation-key" AllowAnonymous
-            endpoint "POST" "/cache/prepareDirectoryVersionZip" Authenticated
+            endpoint "POST" "/cache/prepareDirectoryVersionZip" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous
             endpoint
                 "POST"
@@ -232,27 +232,27 @@ module EndpointAuthorizationManifest =
                 "/organization/create"
                 (AnyOf [ Authorized(OwnerAdmin, Owner)
                          Authorized(OwnerWrite, Owner) ])
-            endpoint "POST" "/organization/delete" Authenticated
+            endpoint "POST" "/organization/delete" (Authorized(OrganizationAdmin, Organization))
             endpoint "POST" "/organization/get" (Authorized(OrganizationRead, Organization))
             endpoint "POST" "/organization/listRepositories" Authenticated
             endpoint "POST" "/organization/setDescription" Authenticated
             endpoint "POST" "/organization/setName" (Authorized(OrganizationAdmin, Organization))
             endpoint "POST" "/organization/setSearchVisibility" Authenticated
             endpoint "POST" "/organization/setType" Authenticated
-            endpoint "POST" "/organization/undelete" Authenticated
+            endpoint "POST" "/organization/undelete" (Authorized(OrganizationAdmin, Organization))
             endpoint
                 "POST"
                 "/owner/create"
                 (AnyOf [ Authorized(SystemAdmin, System)
                          Authorized(SystemOperate, System) ])
-            endpoint "POST" "/owner/delete" Authenticated
+            endpoint "POST" "/owner/delete" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/owner/get" (Authorized(OwnerRead, Owner))
             endpoint "POST" "/owner/listOrganizations" Authenticated
             endpoint "POST" "/owner/setDescription" Authenticated
             endpoint "POST" "/owner/setName" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/owner/setSearchVisibility" Authenticated
             endpoint "POST" "/owner/setType" Authenticated
-            endpoint "POST" "/owner/undelete" Authenticated
+            endpoint "POST" "/owner/undelete" (Authorized(OwnerAdmin, Owner))
             endpoint "POST" "/policy/acknowledge" Authenticated
             endpoint "POST" "/policy/current" Authenticated
             endpoint "POST" "/policy/_seedSnapshot" Authenticated
@@ -276,7 +276,7 @@ module EndpointAuthorizationManifest =
                 "/repository/create"
                 (AnyOf [ Authorized(OrganizationAdmin, Organization)
                          Authorized(OrganizationWrite, Organization) ])
-            endpoint "POST" "/repository/delete" Authenticated
+            endpoint "POST" "/repository/delete" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/exists" Authenticated
             endpoint "POST" "/repository/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/getBranches" Authenticated
@@ -288,7 +288,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/setCheckpointDays" Authenticated
             endpoint "POST" "/repository/setConflictResolutionPolicy" Authenticated
             endpoint "POST" "/repository/setDefaultServerApiVersion" Authenticated
-            endpoint "POST" "/repository/setDescription" Authenticated
+            endpoint "POST" "/repository/setDescription" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setDiffCacheDays" Authenticated
             endpoint "POST" "/repository/setDirectoryVersionCacheDays" Authenticated
             endpoint "POST" "/repository/setLogicalDeleteDays" Authenticated

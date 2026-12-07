@@ -364,6 +364,9 @@ module Authorization =
                 | _ -> None
         | _ -> None
 
+    /// The reason a role check gives when no role assignment grants the operation.
+    let missingPermissionReason (operation: Operation) = $"Denied: missing permission {operation}."
+
     let checkPermission
         (roleCatalog: RoleDefinition list)
         (assignments: RoleAssignment list)
@@ -386,4 +389,4 @@ module Authorization =
             if effectiveOps.Contains operation then
                 Allowed $"Allowed by role assignments for {operation}."
             else
-                Denied $"Denied: missing permission {operation}."
+                Denied(missingPermissionReason operation)
