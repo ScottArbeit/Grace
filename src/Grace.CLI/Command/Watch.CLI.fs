@@ -7255,13 +7255,21 @@ module Watch =
         | _ -> false
 
     /// Replays one immutable server interval sequentially and advances only terminally acknowledged opaque cursors. A
-    /// wake that is no longer current once it holds the replay gate replays nothing.
+    /// wake that is no longer current once it holds the replay gate, or after it reads its boundary, replays nothing.
     let private replayCurrentBranchReferenceEventsWithClients
         (replayGate: SemaphoreSlim)
         (wakeStillCurrent: unit -> bool)
         (clients: CurrentBranchReferenceReplayClients)
         (cancellationToken: CancellationToken)
         =
+        let wakeNoLongerCurrent =
+            {
+                Reason = CurrentBranchReferenceReplayOutcomeReason.WakeNoLongerCurrent
+                ReceivedEventCount = 0
+                AcknowledgedEventCount = 0
+                ScannedThroughAcknowledged = false
+            }
+
         task {
             do! replayGate.WaitAsync(cancellationToken)
 
@@ -7269,13 +7277,7 @@ module Watch =
                 cancellationToken.ThrowIfCancellationRequested()
 
                 if not (wakeStillCurrent ()) then
-                    return
-                        {
-                            Reason = CurrentBranchReferenceReplayOutcomeReason.WakeNoLongerCurrent
-                            ReceivedEventCount = 0
-                            AcknowledgedEventCount = 0
-                            ScannedThroughAcknowledged = false
-                        }
+                    return wakeNoLongerCurrent
                 else
                     let! initialBoundary =
                         task {
@@ -7293,6 +7295,8 @@ module Watch =
                                 AcknowledgedEventCount = 0
                                 ScannedThroughAcknowledged = false
                             }
+                    // Reading the boundary can wait on a pending completion, and the registration can change meanwhile.
+                    | Some _ when not (wakeStillCurrent ()) -> return wakeNoLongerCurrent
                     | Some initialBoundary ->
                         match! clients.Replay initialBoundary with
                         | Error _ ->
@@ -7909,9 +7913,14 @@ module Watch =
         }
 
     /// Invokes the typed replay route from the current durable boundary and processes eligible events one at a time,
-    /// while `wakeStillCurrent` holds once the wake owns the replay gate. The repository and branch identity is read after
-    /// that check, not before the wait.
-    let private replayCurrentBranchReferenceEventsWhile (wakeStillCurrent: unit -> bool) (cancellationToken: CancellationToken) =
+    /// while `wakeStillCurrent` holds once the wake owns the replay gate and again after it reads its boundary. The replay
+    /// asks for `replayBranchId`, the branch whose registration admitted the wake, when there is one; the call is not
+    /// made when Watch's current branch is no longer that branch.
+    let private replayCurrentBranchReferenceEventsWhile
+        (replayBranchId: BranchId option)
+        (wakeStillCurrent: unit -> bool)
+        (cancellationToken: CancellationToken)
+        =
         task {
             try
                 let clients =
@@ -7922,23 +7931,38 @@ module Watch =
                             fun boundary ->
                                 let current = Current()
 
-                                let parameters =
-                                    ReplayReferenceEventsParameters(
-                                        OwnerId = $"{current.OwnerId}",
-                                        OwnerName = current.OwnerName,
-                                        OrganizationId = $"{current.OrganizationId}",
-                                        OrganizationName = current.OrganizationName,
-                                        RepositoryId = $"{current.RepositoryId}",
-                                        RepositoryName = current.RepositoryName,
-                                        BranchId = $"{current.BranchId}",
-                                        BranchName = current.BranchName,
-                                        CursorRepositoryId = $"{boundary.RepositoryId}",
-                                        CursorBranchId = $"{boundary.BranchId}",
-                                        EventCursor = boundary.EventCursor,
-                                        CorrelationId = generateCorrelationId ()
-                                    )
+                                let branchId =
+                                    replayBranchId
+                                    |> Option.defaultValue current.BranchId
 
-                                Grace.SDK.Branch.ReplayReferenceEvents parameters
+                                let correlationId = generateCorrelationId ()
+
+                                if current.BranchId <> branchId then
+                                    Task.FromResult(
+                                        Error(
+                                            GraceError.Create
+                                                "Watch's current branch changed before the replay call; the next registration replays."
+                                                correlationId
+                                        )
+                                    )
+                                else
+                                    let parameters =
+                                        ReplayReferenceEventsParameters(
+                                            OwnerId = $"{current.OwnerId}",
+                                            OwnerName = current.OwnerName,
+                                            OrganizationId = $"{current.OrganizationId}",
+                                            OrganizationName = current.OrganizationName,
+                                            RepositoryId = $"{current.RepositoryId}",
+                                            RepositoryName = current.RepositoryName,
+                                            BranchId = $"{branchId}",
+                                            BranchName = current.BranchName,
+                                            CursorRepositoryId = $"{boundary.RepositoryId}",
+                                            CursorBranchId = $"{boundary.BranchId}",
+                                            EventCursor = boundary.EventCursor,
+                                            CorrelationId = correlationId
+                                        )
+
+                                    Grace.SDK.Branch.ReplayReferenceEvents parameters
                         ProcessReference =
                             fun payload eventCursor ->
                                 runCurrentBranchMaterializationCoordinator
@@ -7979,7 +8003,7 @@ module Watch =
     /// Replays for a wake admitted by a completed SignalR registration, only while that registration is still current once
     /// the wake owns the replay gate.
     let private replayCurrentBranchReferenceEvents (wake: SignalRBranchSubscriptionRefreshAuthority) (cancellationToken: CancellationToken) =
-        replayCurrentBranchReferenceEventsWhile (fun () -> signalRReplayWakeStillCurrent wake) cancellationToken
+        replayCurrentBranchReferenceEventsWhile (Some wake.BranchId) (fun () -> signalRReplayWakeStillCurrent wake) cancellationToken
 
     /// The production transition and marker replay wake, admitted by a completed SignalR registration.
     let private requestRegisteredCurrentBranchReplay () =
@@ -8006,7 +8030,8 @@ module Watch =
         replayCurrentBranchReferenceEventsWithClients replayGate (fun () -> signalRReplayWakeStillCurrent wake) clients cancellationToken
 
     /// Runs the composed production missing-boundary, SDK replay, materialization, and cursor-acknowledgement path for hosted acceptance tests.
-    let internal replayCurrentBranchReferenceEventsForHostedTests cancellationToken = replayCurrentBranchReferenceEventsWhile (fun () -> true) cancellationToken
+    let internal replayCurrentBranchReferenceEventsForHostedTests cancellationToken =
+        replayCurrentBranchReferenceEventsWhile None (fun () -> true) cancellationToken
 
     /// Exposes same-branch Reference notification identity matching to Watch tests without opening a HubConnection.
     let internal currentBranchReferenceNotificationTargetsCurrentBranchForWatchTests payload = currentBranchReferenceNotificationTargetsCurrentBranch payload
@@ -8028,11 +8053,13 @@ module Watch =
     /// How many times one registration runs again because the hub connection changed under it.
     let private maxSignalRRegistrationRestarts = 3
 
-    /// Registers SignalR branch groups only after the local refresh still has authority for the active branch.
+    /// Registers the SignalR repository and branch groups only while the local refresh still has authority for the
+    /// active branch.
     let private registerCurrentSignalRParentBranchWithClients
         (connectionState: unit -> HubConnectionState)
         (connectionId: unit -> string)
         (getParentBranch: GetBranchParameters -> Task<Result<GraceReturnValue<Grace.Types.Branch.BranchDto>, GraceError>>)
+        (registerRepository: RepositoryId -> CancellationToken -> Task)
         (registerCurrentBranch: RepositoryId -> BranchId -> CancellationToken -> Task)
         (registerParentBranch: BranchId -> BranchId -> CancellationToken -> Task)
         (cancellationToken: CancellationToken)
@@ -8040,7 +8067,8 @@ module Watch =
         /// The generation the latest registration sequence began, so a final failure is recorded for that generation only.
         let startedGeneration = ref None
 
-        /// Runs the whole registration sequence, current branch then parent branch, on the active connection.
+        /// Runs the whole registration sequence, repository then current branch then parent branch, on the active
+        /// connection.
         let registerSequence () =
             task {
                 let refreshAuthority = beginSignalRBranchSubscriptionRefresh ()
@@ -8064,41 +8092,52 @@ module Watch =
 
                     Ok(InvalidatedByBranchChange refreshAuthority.Generation)
 
-                if signalRBranchSubscriptionRefreshStillCurrent refreshAuthority then
-                    do! registerCurrentBranch current.RepositoryId refreshAuthority.BranchId cancellationToken
-
-                    if signalRBranchSubscriptionRefreshStillCurrent refreshAuthority then
-                        match! getParentBranch branchGetParameters with
-                        | Ok returnValue ->
-                            let parentBranchDto = returnValue.ReturnValue
-
-                            // Trust the parent only after the hub admitted this connection to its group. A promotion that
-                            // arrives while the registration is pending finds no trusted parent and starts no auto-rebase.
-                            if signalRBranchSubscriptionRefreshStillCurrent refreshAuthority then
-                                do! registerParentBranch refreshAuthority.BranchId parentBranchDto.BranchId cancellationToken
-
-                                if tryCompleteSignalRRegistration refreshAuthority (Some parentBranchDto.BranchId) then
-                                    logToAnsiConsole
-                                        Colors.Highlighted
-                                        $"SignalR Hub connection state: {connectionState ()}. Listening for changes in parent branch {parentBranchDto.BranchName} ({parentBranchDto.BranchId}); connectionId: {connectionId ()}."
-
-                                    return Ok(Registered(refreshAuthority.Generation, Some parentBranchDto))
-                                else
-                                    return invalidated "current branch identity changed before the parent registration completed"
-                            else
-                                return invalidated "current branch identity changed before the parent registration started"
-                        | Error error when error.Error = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist ->
-                            if tryCompleteSignalRRegistration refreshAuthority None then
-                                return Ok(Registered(refreshAuthority.Generation, None))
-                            else
-                                return invalidated "current branch identity changed while Watch looked up the parent branch"
-                        | Error error ->
-                            completeSignalRBranchSubscriptionRefreshWithoutTrust refreshAuthority.Generation
-                            return Error error
-                    else
-                        return invalidated "current branch identity changed after current-branch registration"
-                else
+                if not (signalRBranchSubscriptionRefreshStillCurrent refreshAuthority) then
                     return invalidated "current branch identity changed before hub registration"
+                else
+                    // A replacement connection belongs to no group, and Promotions reach only the repository group, so
+                    // every registration joins the repository group again. Joining it trusts no parent branch.
+                    do! registerRepository current.RepositoryId cancellationToken
+
+                    logToAnsiConsole
+                        Colors.Highlighted
+                        $"SignalR Hub connection state: {connectionState ()}. Listening for changes in repository {current.RepositoryName} ({current.RepositoryId}); connectionId: {connectionId ()}."
+
+                    if not (signalRBranchSubscriptionRefreshStillCurrent refreshAuthority) then
+                        return invalidated "current branch identity changed after repository registration"
+                    else
+                        do! registerCurrentBranch current.RepositoryId refreshAuthority.BranchId cancellationToken
+
+                        if not (signalRBranchSubscriptionRefreshStillCurrent refreshAuthority) then
+                            return invalidated "current branch identity changed after current-branch registration"
+                        else
+                            match! getParentBranch branchGetParameters with
+                            | Ok returnValue ->
+                                let parentBranchDto = returnValue.ReturnValue
+
+                                // Trust the parent only after the hub admitted this connection to its group. A promotion that
+                                // arrives while the registration is pending finds no trusted parent and starts no auto-rebase.
+                                if signalRBranchSubscriptionRefreshStillCurrent refreshAuthority then
+                                    do! registerParentBranch refreshAuthority.BranchId parentBranchDto.BranchId cancellationToken
+
+                                    if tryCompleteSignalRRegistration refreshAuthority (Some parentBranchDto.BranchId) then
+                                        logToAnsiConsole
+                                            Colors.Highlighted
+                                            $"SignalR Hub connection state: {connectionState ()}. Listening for changes in parent branch {parentBranchDto.BranchName} ({parentBranchDto.BranchId}); connectionId: {connectionId ()}."
+
+                                        return Ok(Registered(refreshAuthority.Generation, Some parentBranchDto))
+                                    else
+                                        return invalidated "current branch identity changed before the parent registration completed"
+                                else
+                                    return invalidated "current branch identity changed before the parent registration started"
+                            | Error error when error.Error = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist ->
+                                if tryCompleteSignalRRegistration refreshAuthority None then
+                                    return Ok(Registered(refreshAuthority.Generation, None))
+                                else
+                                    return invalidated "current branch identity changed while Watch looked up the parent branch"
+                            | Error error ->
+                                completeSignalRBranchSubscriptionRefreshWithoutTrust refreshAuthority.Generation
+                                return Error error
             }
 
         /// Whether the hub connection can carry a registration now: connected, with an ID.
@@ -8162,11 +8201,19 @@ module Watch =
         connectionState
         connectionId
         getParentBranch
+        registerRepository
         registerCurrentBranch
         registerParentBranch
         cancellationToken
         =
-        registerCurrentSignalRParentBranchWithClients connectionState connectionId getParentBranch registerCurrentBranch registerParentBranch cancellationToken
+        registerCurrentSignalRParentBranchWithClients
+            connectionState
+            connectionId
+            getParentBranch
+            registerRepository
+            registerCurrentBranch
+            registerParentBranch
+            cancellationToken
 
     /// Exposes SignalR branch registration ordering to Watch tests without opening a HubConnection.
     let internal registerCurrentSignalRParentBranchWithClientsForWatchTests getParentBranch registerCurrentBranch registerParentBranch cancellationToken =
@@ -8174,6 +8221,7 @@ module Watch =
             (fun () -> HubConnectionState.Connected)
             (fun () -> "test-connection")
             getParentBranch
+            (fun _ _ -> Task.CompletedTask)
             registerCurrentBranch
             registerParentBranch
             cancellationToken
@@ -8184,6 +8232,7 @@ module Watch =
             (fun () -> signalRConnection.State)
             (fun () -> $"{signalRConnection.ConnectionId}")
             Branch.GetParentBranch
+            (fun repositoryId cancellationToken -> signalRConnection.InvokeAsync("RegisterRepository", repositoryId, cancellationToken))
             (fun repositoryId branchId cancellationToken ->
                 signalRConnection.InvokeAsync("RegisterCurrentBranchSource", repositoryId, branchId, watchProcessId.ToString("N"), cancellationToken))
             (fun branchId parentBranchId cancellationToken ->
@@ -10442,12 +10491,6 @@ module Watch =
                         })
 
                     do! signalRConnection.StartAsync(cancellationToken)
-                    // Repository-wide notifications are keyed only by RepositoryId, so same-process branch switches do not change this group.
-                    do! signalRConnection.InvokeAsync("RegisterRepository", operationalConfiguration.RepositoryId, cancellationToken)
-
-                    logToAnsiConsole
-                        Colors.Highlighted
-                        $"SignalR Hub connection state: {signalRConnection.State}. Listening for changes in repository {operationalConfiguration.RepositoryName} ({operationalConfiguration.RepositoryId}); connectionId: {signalRConnection.ConnectionId}."
 
                     match! registerCurrentSignalRParentBranch signalRConnection cancellationToken with
                     | Ok _ -> ()

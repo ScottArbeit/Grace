@@ -1401,10 +1401,10 @@ type NotificationServerTests() =
             )
         }
 
-    /// #1244: when the permission check cannot run, both registrations answer with the retryable message, not a refusal,
-    /// and join nothing.
+    /// #1244: when the permission check cannot run, both registrations join nothing and answer with the same refusal a
+    /// missing repository or parent branch gets, so an evaluator outage does not tell a hidden resource from a missing one.
     [<Test>]
-    member _.RepositoryAndParentBranchSubscriptionsAreUnavailableWhenTheCheckCannotRun() =
+    member _.RepositoryAndParentBranchSubscriptionsGiveTheMissingResourceRefusalWhenTheCheckCannotRun() =
         task {
             let operations = ResizeArray<string * string>()
             let groups = recordingGroupManager operations
@@ -1434,12 +1434,36 @@ type NotificationServerTests() =
                         subscriberParentBranchId
                         (fun _ -> Task.FromResult storedParent))
 
+            let! missingRepository =
+                refusalOf (fun () ->
+                    registerRepositorySubscription
+                        evaluator
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        subscriberRepositoryId
+                        Grace.Types.Repository.RepositoryDto.Default)
+
+            let! missingParent =
+                refusalOf (fun () ->
+                    registerParentBranchSubscription
+                        evaluator
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        items
+                        subscriberBranchId
+                        subscriberParentBranchId
+                        (fun _ -> Task.FromResult Grace.Types.Branch.BranchDto.Default))
+
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(repositoryPermission.IsPermissionUnavailable, Is.True, $"{repositoryPermission}")
                     Assert.That(parentPermission.IsPermissionUnavailable, Is.True, $"{parentPermission}")
-                    Assert.That(repository, Is.EqualTo(Some subscriptionPermissionUnavailableMessage))
-                    Assert.That(parent, Is.EqualTo(Some subscriptionPermissionUnavailableMessage))
+                    Assert.That(repository, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
+                    Assert.That(parent, Is.EqualTo(Some parentBranchSubscriptionRefusedMessage))
+                    Assert.That(repository, Is.EqualTo(missingRepository), "An unavailable check reads like a missing repository.")
+                    Assert.That(parent, Is.EqualTo(missingParent), "An unavailable check reads like a missing parent branch.")
                     Assert.That(operations, Is.Empty))
             )
         }

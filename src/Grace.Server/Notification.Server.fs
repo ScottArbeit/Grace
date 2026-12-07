@@ -251,8 +251,9 @@ module Notification =
                 | _ -> None
             | _ -> None
 
-    /// Joins a notification group when the subscription is permitted; otherwise raises the hub refusal, or the retryable
-    /// message when the permission could not be checked.
+    /// Joins a notification group when the subscription is permitted; otherwise raises the hub refusal. A check that
+    /// could not run raises the same refusal, so a caller cannot tell a stored resource it may not see from a missing one
+    /// by when the evaluator is down; the server log keeps the cause.
     let private joinPermittedGroup (groups: IGroupManager) connectionId groupName refusedMessage subscription permission =
         task {
             match permission with
@@ -277,7 +278,7 @@ module Notification =
                     subscription
                 )
 
-                raise (HubException(subscriptionPermissionUnavailableMessage))
+                raise (HubException(refusedMessage))
         }
 
     /// Adds a connection to a repository's notification group after checking repository read on the stored repository.
