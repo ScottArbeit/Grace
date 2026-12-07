@@ -789,6 +789,56 @@ type DedupeIndexServerTests() =
         Assert.That(result.CandidateContentBlocks, Is.Empty)
         Assert.That(stale, Is.Empty)
 
+    /// A block-window record read as missing, or at an older metadata version than a posting's reference, is older than
+    /// that posting, so discovery skips the reference instead of pruning it. A record at the reference's version or later
+    /// that lacks the window still proves it stale.
+    [<Test>]
+    member _.AnOlderBlockWindowReadNeverPrunesANewerPosting() =
+        let block = encodedBlock "older-read" 4
+        let manifest = manifestFor block
+        let current = windowsFor block manifest (metadataFor 1 20L block)
+        let postings = postingsFor [| current |]
+        let requested = [| (decodedChunkAddresses block)[0] |]
+
+        let older = windowsFor block manifest (metadataFor 0 19L block)
+        Assert.That(older.Windows, Is.Empty)
+
+        let missing = DedupeIndex.DedupeBlockWindowsState.Empty
+
+        for stored, label in
+            [
+                older, "older record"
+                missing, "missing record"
+            ] do
+            let result, stale =
+                discoverThroughIndex
+                    storagePoolId
+                    postings
+                    [|
+                        { stored with ContentBlockAddress = block.Address }
+                    |]
+                    requested
+
+            Assert.That(result.CandidateContentBlocks, Is.Empty, label)
+            Assert.That(stale, Is.Empty, $"An {label} must not prune the posting.")
+
+        let missingByAddress =
+            DedupeIndex.discoverFromIndex
+                storagePoolId
+                requested
+                timestamp
+                (postings
+                 |> Seq.map (fun pair -> pair.Key, pair.Value.References)
+                 |> Seq.toArray)
+                [| block.Address, missing |]
+            |> snd
+
+        Assert.That(missingByAddress, Is.Empty, "A record read as missing must not prune the posting.")
+
+        let retired = DedupeIndex.applyMetadata current (metadataFor 0 21L block)
+        let _, stale = discoverThroughIndex storagePoolId postings [| retired |] requested
+        Assert.That(stale, Has.Length.EqualTo(1), "A newer record without the window still proves it stale.")
+
     /// Identical blocks in two pools get different tokens; one pool's postings and windows never answer the other's.
     [<Test>]
     member _.IdenticalBlocksAreDiscoverableOnlyInsideTheirOwnPool() =

@@ -789,7 +789,10 @@ module DedupeIndex =
 
     /// Assembles discovery from the postings read for the request's tokens and the block-window records they name, as
     /// (block address, record) pairs. A reference whose window its block-window record no longer has comes back as
-    /// stale, for its posting to drop; a reference to a block whose record could not be read is skipped, not stale.
+    /// stale, for its posting to drop. A reference is skipped, not stale, when its block's record could not be read or
+    /// reads at an older metadata version than the reference, as a record read as missing does (version 0): a block-window
+    /// record is stored before any posting names its window, so such a read is older than the posting (as Session
+    /// consistency allows on another silo) and cannot prove the window gone.
     let discoverFromIndex
         (storagePoolId: StoragePoolId)
         (keyChunkAddresses: ChunkAddress array)
@@ -823,6 +826,7 @@ module DedupeIndex =
                             |> Array.find (fun window -> postingReference block window = reference)
 
                         records[key] <- candidateRecord block window
+                | true, block when block.MetadataVersion < reference.MetadataVersion -> ()
                 | true, _ -> staleForToken.Add reference
 
             if staleForToken.Count > 0 then stale.Add((token, staleForToken.ToArray()))
