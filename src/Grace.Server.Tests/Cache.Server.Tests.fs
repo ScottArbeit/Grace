@@ -759,7 +759,8 @@ type CacheServerIntegrationTests() =
                         ]
                     )
 
-                // Progress shows the table live, Out keeps it in the TRX, and the job summary keeps it on the CI run.
+                // Progress shows the table live, Out keeps it in the test output (and in a TRX file when a run enables TRX logging),
+                // and the job summary keeps it on the CI run.
                 TestContext.Progress.WriteLine(baseline)
                 TestContext.Out.WriteLine(baseline)
                 CacheConnectTracerSummary.appendToStepSummary Environment.GetEnvironmentVariable baseline
