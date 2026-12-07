@@ -223,6 +223,99 @@ module LibraryConflictCopyMoveTests =
             Is.EqualTo(Some create.OperationId)
         )
 
+    /// Review P3 (round 4): a name no legal original can produce isn't a conflict copy of the operation, though it carries
+    /// its suffix. Forty x's, a dot and 195 b's would keep their extension and lose the stem, not be cut whole; "CON" can't
+    /// be a Library name at all.
+    [<Test>]
+    let ``a name no legal original produces doesn't name its operation`` () =
+        let create = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
+
+        let suffix =
+            ".conflict-"
+            + create.OperationId.ToString("N").Substring(0, 9)
+
+        let neverMade = String('x', 40) + "." + String('b', 195) + suffix
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Text.Encoding.UTF8.GetByteCount neverMade, Is.EqualTo 255)
+                Assert.That(conflictCopyNameOf create.OperationId neverMade, Is.False, "No legal original is cut to that.")
+                Assert.That(conflictCopyNameOf create.OperationId ("CON" + suffix), Is.False, "CON isn't a legal original.")
+                Assert.That(operationOfConflictCopyName [| create |] neverMade, Is.EqualTo None))
+        )
+
+    /// Review P3 (round 4): an original whose kept extension would leave only a device name of its stem gets the whole-name
+    /// form, cut to fit, and the name alone still names its operation.
+    [<Test>]
+    let ``a cut conflict-copy name made instead of a device name still names its operation`` () =
+        let original = "Console." + String('a', 232)
+        let create = captured $"Library/{original}" "b0" (SavedBase.NewFile(placement original)) 1L
+        let copy = conflictName original create.OperationId 0
+
+        Assert.That(copy.StartsWith("Console.aaa", StringComparison.Ordinal), Is.True, "The whole-name form, cut to fit.")
+        Assert.That(conflictCopyNameOf create.OperationId copy, Is.True)
+
+    /// Every name the shared rule makes from a legal original names its operation: a fixed-seed sweep of long legal
+    /// names. A short head (sometimes the start of a device name) and, often, a dot, then a long body of runes of every
+    /// UTF-8 length, so extensions are often too long to keep and stems are cut on and off rune boundaries.
+    [<Test>]
+    let ``every conflict-copy name made from a legal original names its operation`` () =
+        let random = Random(1148)
+
+        let heads =
+            [|
+                "a"
+                "."
+                "Con"
+                "sole"
+                "LPT1"
+                "é"
+                "x"
+            |]
+
+        let body = [| "a"; "b"; "é"; "€"; "😀" |]
+        let operationId = Guid.NewGuid()
+        let mutable checkedNames = 0
+        let mutable cutNames = 0
+
+        for _ in 1..3000 do
+            let builder = Text.StringBuilder()
+
+            for _ in 1 .. random.Next(1, 5) do
+                builder.Append(heads[random.Next(heads.Length)])
+                |> ignore
+
+            if random.Next(3) > 0 then builder.Append('.') |> ignore
+
+            let budget = random.Next(200, 256)
+
+            while Text.Encoding.UTF8.GetByteCount(builder.ToString()) < budget do
+                builder.Append(body[random.Next(body.Length)])
+                |> ignore
+
+            let mutable original = builder.ToString()
+
+            while Text.Encoding.UTF8.GetByteCount original > MaximumSegmentBytes do
+                original <-
+                    original.Substring(
+                        0,
+                        original.Length
+                        - (if Char.IsLowSurrogate(original[original.Length - 1]) then 2 else 1)
+                    )
+
+            if normalizeName original = Ok original then
+                for attempt in [ 0; 1; 12 ] do
+                    let copy = conflictName original operationId attempt
+                    checkedNames <- checkedNames + 1
+
+                    if not (copy.Contains(Path.GetFileNameWithoutExtension original, StringComparison.Ordinal)) then
+                        cutNames <- cutNames + 1
+
+                    Assert.That(conflictCopyNameOf operationId copy, Is.True, $"{original} ({attempt})")
+
+        Assert.That(checkedNames, Is.GreaterThan 3000)
+        Assert.That(cutNames, Is.GreaterThan 1000, "Most names are cut.")
+
     /// The name finds its operation among this copy's operations, and only when exactly one carries it.
     [<Test>]
     let ``a conflict-copy name finds the one operation whose id it carries`` () =

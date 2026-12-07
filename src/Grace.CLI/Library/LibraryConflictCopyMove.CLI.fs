@@ -88,14 +88,44 @@ module internal LibraryConflictCopyMove =
                 index <- name.IndexOf(Marker, index + 1, StringComparison.Ordinal)
         ]
 
-    /// A name that starts with `stem` and goes on past any byte budget: one more rune of four UTF-8 bytes, the most a
-    /// rune takes, then an extension too long to keep beside the suffix. conflictName makes the whole-name form from it
-    /// and cuts it just after `stem` when `stem` fills that form's budget, as it cut the name a stem was read from.
-    let private beyondBudget (stem: string) = stem + "😀." + String('a', MaximumSegmentBytes)
+    /// Whether a Library item can have this name: one portable segment, stored as normalized.
+    let private legalName (name: string) =
+        match normalizeName name with
+        | Ok normalized -> String.Equals(normalized, name, StringComparison.Ordinal)
+        | Error _ -> false
 
-    /// Whether `name` is exactly the conflict-copy name this operation's id gives some original name, by the one shared
-    /// rule the server and sync use. A reading's original name is the name in full unless the rule cut it to fit; a cut
-    /// name's original is unknown, so beyondBudget stands in for one that the rule cuts at the same place.
+    /// The legal originals the shared rule may have cut to `stem` for this attempt, enough that every name it makes by
+    /// cutting regenerates from one of them. The rule cuts only the whole-name form, at the last rune that fits the
+    /// bytes the suffix leaves, so a cut stem falls short of that budget by k bytes, 0 to 3, and the next rune took
+    /// more than k. An original that starts with the stem, goes on with a rune of exactly k + 1 bytes, then some number
+    /// of plain letters, has the same extension rule outcome as any legal original cut there: as long an extension
+    /// when the extension was too long to keep, and the same kept-extension name when that spelled a device name.
+    let private cutOriginals (stem: string) attempt =
+        let suffixBytes =
+            Marker.Length
+            + PrefixLength
+            + (if attempt = 0 then 0 else 1 + (string attempt).Length)
+
+        let stemBytes = Text.Encoding.UTF8.GetByteCount stem
+        let short = MaximumSegmentBytes - suffixBytes - stemBytes
+
+        if short < 0 || short > 3 then
+            []
+        else
+            let next = [| "a"; "é"; "€"; "😀" |][short]
+
+            let room =
+                MaximumSegmentBytes
+                - stemBytes
+                - Text.Encoding.UTF8.GetByteCount next
+
+            [
+                for letters in 0..room -> stem + next + String('a', letters)
+            ]
+
+    /// Whether `name` is exactly the conflict-copy name this operation's id gives some legal original name, by the one
+    /// shared rule the server and sync use. A reading's original name is the name in full unless the rule cut it to fit;
+    /// a cut name is accepted only when a legal original cut at the same place regenerates it.
     let conflictCopyNameOf (operationId: Guid) (name: string) =
         carriesOperationId operationId name
         && conflictCopyNameReadings name
@@ -103,11 +133,11 @@ module internal LibraryConflictCopyMove =
                operationId
                    .ToString("N")
                    .StartsWith(reading.OperationIdPrefix, StringComparison.Ordinal)
-               && [
-                   reading.OriginalName
-                   beyondBudget reading.OriginalName
-                  ]
-                  |> List.exists (fun original -> conflictName original operationId reading.Attempt = name))
+               && reading.OriginalName
+                  :: cutOriginals reading.OriginalName reading.Attempt
+                  |> List.exists (fun original ->
+                      conflictName original operationId reading.Attempt = name
+                      && legalName original))
 
     /// The one operation among these whose id a conflict-copy name carries, or None when no operation or more than one
     /// does.
