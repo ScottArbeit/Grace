@@ -1387,6 +1387,29 @@ module MissingDirectoryVersionRecoveryTests =
         fixture.Counters.AppliedStatuses
         |> should be Empty
 
+    /// A file event while the Reference step's rebuilt directory upload is in flight costs Watch its confidence. The
+    /// upload then succeeds, and recovery must not send the replacement Reference after that.
+    [<Test>]
+    let ``a watch background save sends no replacement Reference when confidence is lost during the rebuilt directory upload`` () =
+        let fixture, _ = siblingChangeFixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        // The first directory upload is the save's own; the second is the Reference step's rebuilt one.
+        let saved = watchBackgroundSave fixture (fun () -> fixture.Server.SaveRequests.Count < 2)
+
+        fixture.Server.SaveRequests.Count
+        |> should equal 2
+
+        fixture.Server.ReferenceRequests.Count
+        |> should equal 1
+
+        saved.Result |> should equal None
+
+        fixture.Counters.AppliedStatuses
+        |> should be Empty
+
     /// A file event while the first directory upload is in flight costs Watch its confidence. The upload answers that a
     /// DirectoryVersion is missing, and recovery must not resend its file content, upload rebuilt DirectoryVersions, or
     /// create a Reference after that.
