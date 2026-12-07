@@ -350,7 +350,8 @@ module BranchReferenceListHandlerChild =
                         "0000000000000000000000000000000000000000000000000000000000001237",
                         ReferenceType.Save,
                         "Issue 1237 handler witness",
-                        Seq.empty
+                        Seq.empty,
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata =
                     {
