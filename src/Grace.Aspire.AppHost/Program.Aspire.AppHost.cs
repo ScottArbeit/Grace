@@ -380,11 +380,14 @@ public partial class Program
                 {
                     // An isolated stack shares no telemetry sink with another stack: no dashboard collects its traces,
                     // it sends none to Azure Monitor, and it writes its request logs under its own TEMP folder.
+                    // Grace.Server falls back to its configuration, user secrets included, for an unset Application
+                    // Insights connection string; the Azure Monitor off switch is read from the process environment only.
                     var runTemp = GetIsolatedRunTempDirectory(isolatedRunId);
                     Directory.CreateDirectory(runTemp);
                     graceServer
                         .WithEnvironment("OTLP_ENDPOINT_URL", UnsetValue)
                         .WithEnvironment(EnvironmentVariables.ApplicationInsightsConnectionString, UnsetValue)
+                        .WithEnvironment(EnvironmentVariables.AzureMonitorDisabled, "true")
                         .WithEnvironment("TEMP", runTemp)
                         .WithEnvironment("TMP", runTemp);
                     otlpEndpoint = "none: an isolated stack exports no traces";

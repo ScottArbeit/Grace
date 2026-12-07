@@ -4,6 +4,7 @@ open Aspire.Hosting.ApplicationModel
 open Aspire.Hosting.Testing
 open Grace.Server.Tests
 open Grace.Shared
+open Microsoft.Extensions.Configuration
 open NUnit.Framework
 open System
 open System.Collections.Generic
@@ -1767,6 +1768,87 @@ type TestRunIsolationTests() =
                             |> List.filter (fun value -> value.Contains("SharedAccessKey", StringComparison.OrdinalIgnoreCase)),
                             Is.Empty,
                             "No parameter carries the Service Bus connection string."
+                        ))
+                )
+            finally
+                removeRunFolders runId
+        }
+
+    /// Grace.Server, launched as an isolated stack's Grace.Server, sends nothing to Azure Monitor even when its
+    /// configuration, user secrets included, holds a connection string and tries to turn the off switch back off. A
+    /// default DebugLocal launch keeps its configuration fallback. Every value here is synthetic.
+    [<Test>]
+    member _.IsolatedGraceServerSendsNothingToAzureMonitorWhateverItsConfigurationSays() =
+        task {
+            let runId = "wt-000000001259"
+            let marker = Program.IsolatedRunArgumentPrefix + runId
+
+            let syntheticConnectionString = "InstrumentationKey=00000000-0000-0000-0000-000000001258;IngestionEndpoint=https://grace-1258-synthetic.invalid/"
+
+            let isolatedLaunch =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    Constants.EnvironmentVariables.ApplicationInsightsConnectionString, syntheticConnectionString
+                ]
+
+            /// Grace.Server's configuration: its environment, then user secrets, which win. Both carry the synthetic
+            /// connection string, and the user secrets also say Azure Monitor is not disabled.
+            let configuration =
+                ConfigurationBuilder()
+                    .AddInMemoryCollection(
+                        [
+                            KeyValuePair<string, string>("Grace:ApplicationInsightsConnectionString", syntheticConnectionString)
+                        ]
+                    )
+                    .AddInMemoryCollection(
+                        [
+                            KeyValuePair<string, string>("Grace:ApplicationInsightsConnectionString", syntheticConnectionString)
+                            KeyValuePair<string, string>(Constants.EnvironmentVariables.AzureMonitorDisabled, "false")
+                            KeyValuePair<string, string>("grace:azure_monitor:disabled", "false")
+                        ]
+                    )
+                    .Build()
+
+            let processEnvironment (launch: Map<string, string option>) name =
+                match launch.TryFind name with
+                | Some (Some value) -> value
+                | _ -> null
+
+            try
+                let! isolated =
+                    graceServerLaunchEnvironmentWithArgsAsync
+                        [| marker |]
+                        isolatedLaunch
+                        [
+                            Constants.EnvironmentVariables.ApplicationInsightsConnectionString
+                            Constants.EnvironmentVariables.AzureMonitorDisabled
+                        ]
+
+                // The default launch's own Application Insights value is never read here; its process has none.
+                let! debugLocal =
+                    graceServerLaunchEnvironmentAsync
+                        debugLocalProfile
+                        [
+                            Constants.EnvironmentVariables.AzureMonitorDisabled
+                        ]
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(
+                            Grace.Server.Application.resolveAzureMonitorConnectionString (processEnvironment isolated) configuration,
+                            Is.Empty,
+                            "An isolated Grace.Server sends nothing to Azure Monitor, whatever its configuration says."
+                        )
+
+                        Assert.That(debugLocal[Constants.EnvironmentVariables.AzureMonitorDisabled], Is.EqualTo(None: string option))
+
+                        Assert.That(
+                            Grace.Server.Application.resolveAzureMonitorConnectionString (processEnvironment debugLocal) configuration,
+                            Is.EqualTo syntheticConnectionString,
+                            "A default DebugLocal Grace.Server still falls back to its configuration."
                         ))
                 )
             finally

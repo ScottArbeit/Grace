@@ -4,8 +4,9 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
 # Checks `start-debuglocal.ps1 -Isolated` without Docker, a network call to Service Bus, or any real credential: run
-# identity, the AppHost environment and command line, which processes, containers, and topic a stop may touch and what
-# it reports, the launcher lock, which endpoint gets a PAT, and that no file the launcher writes holds the PAT.
+# identity, the AppHost environment and command line, the AppHost build that gets no Service Bus connection string,
+# which processes, containers, and topic a stop may touch and what it reports, when a new launch must wait for a stop,
+# the launcher lock, which endpoint gets a PAT, and that no file the launcher writes holds the PAT.
 
 Import-Module (Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1') -Force
 $startScript = Join-Path $PSScriptRoot '../start-debuglocal.ps1'
@@ -67,6 +68,42 @@ foreach ($name in 'ASPNETCORE_URLS', 'DOTNET_DASHBOARD_OTLP_ENDPOINT_URL', 'DOTN
 }
 Assert-That 'the plan keeps the DebugLocal profile''s other settings' ($environmentA['ASPNETCORE_ENVIRONMENT'] -eq 'Development')
 Assert-That 'the AppHost starts without a launch profile and carries the run marker' (($planA.DotnetArgs -contains '--no-launch-profile') -and ($planA.DotnetArgs -notcontains '--launch-profile') -and $planA.DotnetArgs[-1] -ceq "--grace-isolated-run-id=$idA")
+
+# ----- The AppHost is built first, without the Service Bus connection string, then run without a build -----
+
+$projectA = Join-Path $rootA 'src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj'
+$planNoBuild = New-IsolatedDebugLocalPlan -RepoRoot $rootA -LaunchSettingsPath $launchSettings -UserProfile $scratch -NoBuild
+Assert-That 'the AppHost''s run never builds, with or without -NoBuild' ($planA.DotnetArgs -contains '--no-build' -and $planNoBuild.DotnetArgs -contains '--no-build' -and $planA.DotnetArgs.IndexOf('--no-build') -lt $planA.DotnetArgs.IndexOf('--')) "args: $($planA.DotnetCommandLine)"
+Assert-That 'the launch builds the AppHost first, with build servers off' ((($planA.BuildArgs | Select-Object -First 2) -join '|') -ceq "build|$projectA" -and $planA.BuildArgs -contains '--disable-build-servers') "build: $($planA.BuildCommandLine)"
+Assert-That 'with -NoBuild the launch builds nothing' ($null -eq $planNoBuild.BuildArgs -and $null -eq $planNoBuild.BuildCommandLine)
+Assert-That 'the build gets neither Service Bus connection string name' ((@($planA.BuildEnvironment.Keys | Sort-Object) -join ',') -ceq 'grace__azure_service_bus__connectionstring,GRACE_TEST_SERVICEBUS_CONNECTION_STRING' -and @($planA.BuildEnvironment.Values | Where-Object { $null -ne $_ }).Count -eq 0) "build environment: $(@($planA.BuildEnvironment.Keys) -join ',')"
+
+# The build runs as a real child process of a session that has both connection string names set to synthetic values.
+# A recorder stands in for dotnet and writes down which of them it inherited, never their values.
+New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+$recorder = Join-Path $scratch 'build-recorder.ps1'
+$recorded = Join-Path $scratch 'build-recorder.out'
+Set-Content -LiteralPath $recorder -Encoding utf8NoBOM -Value @(
+  'param([int] $ExitCode)'
+  "`$seen = @(foreach (`$name in 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring') { if ([Environment]::GetEnvironmentVariable(`$name)) { `$name } })"
+  "Set-Content -LiteralPath '$recorded' -Value ('ran; inherited: ' + (`$seen -join ','))"
+  'exit $ExitCode'
+)
+$connectionNames = @('GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring')
+$savedConnections = @{}
+foreach ($name in $connectionNames) { $savedConnections[$name] = [Environment]::GetEnvironmentVariable($name) }
+try {
+  foreach ($name in $connectionNames) { [Environment]::SetEnvironmentVariable($name, 'grace-1258-synthetic-connection') }
+  $recordingPlan = [pscustomobject]@{ RepoRoot = $scratch; BuildEnvironment = $planA.BuildEnvironment; BuildCommandLine = (Join-CommandLine -Arguments @('-NoProfile', '-NonInteractive', '-File', $recorder, '0')) }
+  Invoke-IsolatedAppHostBuild -Plan $recordingPlan -LogPath (Join-Path $scratch 'build.log') -FilePath (Get-Process -Id $PID).Path
+  $buildSaw = (Get-Content -Raw -LiteralPath $recorded).Trim()
+  Assert-That 'the AppHost build inherits neither Service Bus connection string the launcher has' ($buildSaw -ceq 'ran; inherited:') "recorder: $buildSaw"
+  Assert-That 'the launcher keeps its own connection strings for the run' (@($connectionNames | Where-Object { [Environment]::GetEnvironmentVariable($_) -cne 'grace-1258-synthetic-connection' }).Count -eq 0)
+  $failingPlan = [pscustomobject]@{ RepoRoot = $scratch; BuildEnvironment = $planA.BuildEnvironment; BuildCommandLine = (Join-CommandLine -Arguments @('-NoProfile', '-NonInteractive', '-File', $recorder, '3')) }
+  Assert-Throws 'a failed AppHost build stops the launch and names its log' { Invoke-IsolatedAppHostBuild -Plan $failingPlan -LogPath (Join-Path $scratch 'failed-build.log') -FilePath (Get-Process -Id $PID).Path } 'failed with exit code 3\. See .*failed-build\.log'
+} finally {
+  foreach ($name in $savedConnections.Keys) { [Environment]::SetEnvironmentVariable($name, $savedConnections[$name]) }
+}
 
 # ----- Command lines keep paths with spaces whole -----
 
@@ -138,12 +175,13 @@ Assert-That 'MSBuild nodes and compiler servers are shared build servers; Aspire
 <#
   Runs a stop against a fake machine. $Script picks how the machine behaves: 'orchestrator' (Aspire stops the rest when
   the AppHost goes), 'stubborn' (only explicit stops end a process), 'late-child' (Grace.Server starts a child after the
-  first look), 'kill-ignored' (one process survives every stop), 'kill-refused' (the OS refuses one stop), and
-  'container-stays' (docker rm leaves a container).
+  first look), 'kill-ignored' (one process survives every stop), 'kill-refused' (the OS refuses one stop),
+  'container-stays' (docker rm leaves a container), and 'late-container' (the stack's redis container comes back once
+  after the stop removes it).
 #>
 function Invoke-FakeStop([string] $Script, [scriptblock] $DeleteTopic, $State = $stateA, [scriptblock] $ListContainers = $null) {
   $table = New-ProcessTable
-  $context = [pscustomobject]@{ Stopped = [Collections.Generic.List[int]]::new(); Removed = [Collections.Generic.List[string]]::new(); Waits = 0; Looks = 0 }
+  $context = [pscustomobject]@{ Stopped = [Collections.Generic.List[int]]::new(); Removed = [Collections.Generic.List[string]]::new(); Waits = 0; Looks = 0; Recreated = $false }
   $containers = [Collections.Generic.List[string]]::new([string[]] @("cosmosdb-emulator-$idA", "azurite-$idA", "redis-$idA", "redis-$idB", "azurite-$idB", 'redis-0123456789abcdef0123456789abcdef', 'azurite', 'lmstudio-helper', "redis-${idA}x"))
   $getTable = {
     $context.Looks++
@@ -160,7 +198,12 @@ function Invoke-FakeStop([string] $Script, [scriptblock] $DeleteTopic, $State = 
     'killed'
   }.GetNewClosure()
   if ($null -eq $ListContainers) { $ListContainers = { , $containers.ToArray() }.GetNewClosure() }
-  $removeContainer = { param($Name) $context.Removed.Add($Name); if ($Script -ne 'container-stays') { [void] $containers.Remove($Name) } }.GetNewClosure()
+  $removeContainer = {
+    param($Name)
+    $context.Removed.Add($Name)
+    if ($Script -ne 'container-stays') { [void] $containers.Remove($Name) }
+    if ($Script -eq 'late-container' -and -not $context.Recreated -and $Name -ceq "redis-$idA") { $context.Recreated = $true; $containers.Add($Name) }
+  }.GetNewClosure()
   $result = Stop-IsolatedDebugLocal -RunId $idA -State $State `
     -GetProcessTable $getTable -StopProcess $stopProcess -ListContainers $ListContainers -RemoveContainer $removeContainer `
     -DeleteTopic $DeleteTopic -Wait { $context.Waits++ }.GetNewClosure() -ExitWaitSeconds 3 -KillWaitSeconds 3
@@ -175,6 +218,7 @@ Assert-That 'a stop reports only the processes it stopped as stopped' (($clean.R
 Assert-That 'a stop removes exactly its own three containers' ((($clean.Removed | Sort-Object) -join ',') -ceq ((@("azurite-$idA", "cosmosdb-emulator-$idA", "redis-$idA") | Sort-Object) -join ',')) "removed: $($clean.Removed -join ',')"
 Assert-That 'a stop deletes its own topic from the namespace it was created in' (($deleted -join ',') -eq "$($planA.ServiceBusTopic)@$fakeNamespace")
 Assert-That 'a clean stop is complete and leaves nothing to retry' ($clean.Result.Complete -and $clean.Result.TopicCleared -and @($clean.Result.RemainingProcesses).Count -eq 0)
+Assert-That 'a clean stop saw none of its containers left' ($clean.Result.ContainersVerified -eq $true)
 
 $stubborn = Invoke-FakeStop -Script 'stubborn' -DeleteTopic $null
 Assert-That 'a stop stops its own processes that outlive the AppHost, and nothing else' ((($stubborn.Stopped | Sort-Object -Unique) -join ',') -eq '100,102,103,104,105,106' -and $stubborn.Waits -ge 3) "stopped: $($stubborn.Stopped -join ','); waits: $($stubborn.Waits)"
@@ -192,8 +236,28 @@ Assert-That 'a refused stop reports the OS''s reason' (-not $refused.Result.Comp
 
 $containerStays = Invoke-FakeStop -Script 'container-stays' -DeleteTopic $deleteTopic
 Assert-That 'a container docker didn''t remove is reported, not claimed' (-not $containerStays.Result.Complete -and @($containerStays.Result.Actions | Where-Object { $_ -match '^could not remove container' }).Count -eq 3 -and @($containerStays.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq 0)
+Assert-That 'a stop tries a container that stays a bounded number of times and doesn''t verify it gone' ($containerStays.Result.ContainersVerified -eq $false -and $containerStays.Removed.Count -eq 9) "removals: $($containerStays.Removed.Count); verified: $($containerStays.Result.ContainersVerified)"
 $noDocker = Invoke-FakeStop -Script 'orchestrator' -DeleteTopic $deleteTopic -ListContainers { throw 'docker ps exited with code 1.' }
 Assert-That 'a stop that can''t list containers says so and isn''t complete' (-not $noDocker.Result.Complete -and @($noDocker.Result.Actions | Where-Object { $_ -match '^could not check this stack''s containers: docker ps exited' }).Count -eq 1)
+Assert-That 'a stop that can''t list containers doesn''t verify them gone' ($noDocker.Result.ContainersVerified -eq $false)
+$lateContainer = Invoke-FakeStop -Script 'late-container' -DeleteTopic $deleteTopic
+Assert-That 'a container that comes back during a stop is removed again, and the stop is complete only once none is left' ($lateContainer.Result.Complete -and $lateContainer.Result.ContainersVerified -eq $true -and @($lateContainer.Removed | Where-Object { $_ -ceq "redis-$idA" }).Count -eq 2 -and @($lateContainer.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq 3) "removed: $($lateContainer.Removed -join ','); actions: $($lateContainer.Result.Actions -join '|')"
+
+# ----- A new launch waits for a stop that didn't finish -----
+
+$finishedStop = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $null; ContainersVerified = $true }
+Assert-That 'a worktree with no launcher state may start' ($null -eq (Get-IsolatedStartBlocker -State $null))
+Assert-That 'a stack whose last stop finished may start again' ($null -eq (Get-IsolatedStartBlocker -State $finishedStop))
+$unfinished = [ordered]@{
+  'a process left'                   = [pscustomobject]@{ RunId = $idA; Processes = @([pscustomobject]@{ ProcessId = 104 }); ServiceBusTopic = $null; ContainersVerified = $true }
+  'a topic left'                     = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $planA.ServiceBusTopic; ContainersVerified = $true }
+  'containers not verified gone'     = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $null; ContainersVerified = $false }
+  'no record of verifying containers' = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $null }
+}
+foreach ($case in $unfinished.GetEnumerator()) {
+  $blocker = Get-IsolatedStartBlocker -State $case.Value
+  Assert-That "a new launch waits for a stop when its state has $($case.Key)" ($null -ne $blocker -and $blocker -match 'didn''t finish' -and $blocker -match '-Isolated -Stop') "blocker: $blocker"
+}
 
 $mismatch = Invoke-FakeStop -Script 'orchestrator' -DeleteTopic { param($Topic, $Namespace) throw "Topic $Topic was created in $Namespace, but GRACE_TEST_SERVICEBUS_CONNECTION_STRING names other.servicebus.windows.net; nothing was deleted." }
 Assert-That 'a topic a stop couldn''t delete stays recorded, with the reason' (-not $mismatch.Result.Complete -and -not $mismatch.Result.TopicCleared -and @($mismatch.Result.Actions | Where-Object { $_ -match '^could not delete Service Bus topic .*nothing was deleted' }).Count -eq 1)
@@ -267,14 +331,33 @@ try {
   Assert-That 'the launching session gets this stack''s endpoint and PAT' ($env:GRACE_SERVER_URI -eq 'http://127.0.0.1:50080' -and $env:GRACE_TOKEN -eq $fakePat)
   $holding = @(Get-ChildItem -LiteralPath $scratch -Recurse -File | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -match [regex]::Escape($fakePat) } | ForEach-Object FullName)
   Assert-That 'no file the launcher writes holds the PAT' ($holding.Count -eq 0) "found in: $($holding -join ', ')"
-  $tokenSettings = @(Get-ChildItem -LiteralPath $paths.StateRoot -Recurse -File | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -match 'GRACE_TOKEN' } | ForEach-Object FullName)
+  # The endpoint files may name GRACE_TOKEN only to drop another stack's; none gives it a value.
+  $tokenSettings = @(Get-ChildItem -LiteralPath $paths.StateRoot -Recurse -File | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -match '\$env:GRACE_TOKEN\s*=|export\s+GRACE_TOKEN|GRACE_TOKEN\s*=' } | ForEach-Object FullName)
   Assert-That 'no file the launcher writes sets GRACE_TOKEN' ($tokenSettings.Count -eq 0) "found in: $($tokenSettings -join ', ')"
 
-  $cliEnvironment = & pwsh -NoProfile -NonInteractive -Command "`$env:GRACE_SERVER_URI = `$null; . '$($paths.CliEnvironment)'; `$env:GRACE_SERVER_URI"
-  Assert-That 'the PowerShell endpoint file points a shell at this stack' ($cliEnvironment -eq 'http://127.0.0.1:50080') "got: $cliEnvironment"
-  Assert-That 'the bash / zsh endpoint file does the same' ((Get-Content -Raw -LiteralPath $paths.CliEnvironmentSh).Trim() -ceq "export GRACE_SERVER_URI='http://127.0.0.1:50080'")
+  # A shell that loads the PowerShell endpoint file while it points at another stack drops that stack's PAT; one that
+  # already points at this stack keeps its PAT.
+  $fromOther = & pwsh -NoProfile -NonInteractive -Command "`$env:GRACE_SERVER_URI = 'http://127.0.0.1:60080'; `$env:GRACE_TOKEN = 'grace-pat-1258-other-synthetic'; . '$($paths.CliEnvironment)'; `"`$env:GRACE_SERVER_URI|`$([string]::IsNullOrEmpty(`$env:GRACE_TOKEN))`""
+  Assert-That 'the PowerShell endpoint file points a shell at this stack and drops another stack''s PAT' ($fromOther -ceq 'http://127.0.0.1:50080|True') "got: $fromOther"
+  $fromSame = & pwsh -NoProfile -NonInteractive -Command "`$env:GRACE_SERVER_URI = 'http://127.0.0.1:50080'; `$env:GRACE_TOKEN = 'grace-pat-1258-same-synthetic'; . '$($paths.CliEnvironment)'; `"`$env:GRACE_SERVER_URI|`$env:GRACE_TOKEN`""
+  Assert-That 'a shell already on this stack keeps its PAT' ($fromSame -ceq 'http://127.0.0.1:50080|grace-pat-1258-same-synthetic') "got: $fromSame"
+  $shLines = @(Get-Content -LiteralPath $paths.CliEnvironmentSh)
+  Assert-That 'the bash / zsh endpoint file does the same' ($shLines.Count -eq 2 -and $shLines[0] -ceq "[ `"`${GRACE_SERVER_URI:-}`" = 'http://127.0.0.1:50080' ] || unset GRACE_TOKEN" -and $shLines[1] -ceq "export GRACE_SERVER_URI='http://127.0.0.1:50080'") "lines: $($shLines -join ' / ')"
   Assert-That 'the endpoint files live under the run''s own folder' ($paths.CliEnvironment.StartsWith($paths.StateRoot) -and $paths.CliEnvironment -ne (Get-IsolatedRunPaths -RunId $idB -UserProfile $scratch).CliEnvironment)
-  Assert-Throws 'a PAT request that returns no token stops the launch' { Publish-IsolatedCliAccess -Paths $paths -GraceServerUri 'http://127.0.0.1:50080' -CreateToken { '' } } 'no token was returned'
+
+  # A PAT request that fails changes neither the session nor the endpoint files.
+  $pathsB = Get-IsolatedRunPaths -RunId $idB -UserProfile $scratch
+  $env:GRACE_SERVER_URI = 'http://127.0.0.1:60080'
+  $env:GRACE_TOKEN = 'grace-pat-1258-other-synthetic'
+  Assert-Throws 'a PAT request that returns no token stops the launch' { Publish-IsolatedCliAccess -Paths $pathsB -GraceServerUri 'http://127.0.0.1:50090' -CreateToken { '' } } 'no token was returned'
+  Assert-That 'a failed PAT request leaves the session on its old stack and writes no endpoint file' ($env:GRACE_SERVER_URI -ceq 'http://127.0.0.1:60080' -and $env:GRACE_TOKEN -ceq 'grace-pat-1258-other-synthetic' -and -not (Test-Path -LiteralPath $pathsB.CliEnvironment) -and -not (Test-Path -LiteralPath $pathsB.CliEnvironmentSh))
+
+  # Without a PAT request, a session that moves to this stack drops the other stack's PAT, and one already on it keeps it.
+  Publish-IsolatedCliAccess -Paths $pathsB -GraceServerUri 'http://127.0.0.1:50090'
+  Assert-That 'a session moved to a stack without a new PAT drops the other stack''s PAT' ($env:GRACE_SERVER_URI -ceq 'http://127.0.0.1:50090' -and [string]::IsNullOrEmpty($env:GRACE_TOKEN))
+  $env:GRACE_TOKEN = 'grace-pat-1258-same-synthetic'
+  Publish-IsolatedCliAccess -Paths $pathsB -GraceServerUri 'http://127.0.0.1:50090'
+  Assert-That 'a session already on that stack keeps its PAT' ($env:GRACE_SERVER_URI -ceq 'http://127.0.0.1:50090' -and $env:GRACE_TOKEN -ceq 'grace-pat-1258-same-synthetic')
 } finally {
   $env:GRACE_SERVER_URI = $savedUri
   $env:GRACE_TOKEN = $savedToken
@@ -321,11 +404,17 @@ Assert-That 'the helper creates only grace-test topics' ($badTopic.ExitCode -eq 
 
 # ----- Dry runs of the script itself -----
 
+<#
+  Runs the script with $Arguments as typed on its command line, its run folders defaulted to the scratch profile, never
+  the real one.
+#>
 function Invoke-StartScript([string[]] $Arguments, [string] $Connection = $null) {
   $saved = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING
   try {
     $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $Connection
-    $output = & pwsh -NoProfile -NonInteractive -File $startScript @Arguments 2>&1 | Out-String
+    $tokens = @(foreach ($argument in $Arguments) { if ($argument.StartsWith('-')) { $argument } else { "'$($argument.Replace("'", "''"))'" } })
+    $command = "`$global:PSDefaultParameterValues['Get-IsolatedRunPaths:UserProfile'] = '$scratch'; & '$startScript' $($tokens -join ' ')"
+    $output = & pwsh -NoProfile -NonInteractive -Command $command 2>&1 | Out-String
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
   } finally {
     $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $saved
@@ -343,9 +432,9 @@ Assert-That '-Isolated without the test namespace stops before starting anything
 $emulatorKey = Invoke-StartScript @('-Isolated', '-NoBuild') "$fakeConnection;UseDevelopmentEmulator=true"
 Assert-That '-Isolated with an emulator connection string stops before starting anything, without printing the key' ($emulatorKey.ExitCode -ne 0 -and $emulatorKey.Output -match 'must identify an Azure Service Bus namespace' -and $emulatorKey.Output -notmatch 'Starting this worktree' -and -not $emulatorKey.Output.Contains($fakeKey)) "output: $($emulatorKey.Output)"
 
-# A start or stop of this worktree's stack waits while another holds its lock. The held lock belongs to this checkout's
-# own run, which no isolated stack uses while these checks run.
-$ownPaths = Get-IsolatedRunPaths -RunId (Get-IsolatedRunId -RepoRoot $repoRoot)
+# A start or stop of this worktree's stack waits while another holds its lock. The held lock is this checkout's run's
+# lock under the scratch profile, where the wrapper points the script.
+$ownPaths = Get-IsolatedRunPaths -RunId (Get-IsolatedRunId -RepoRoot $repoRoot) -UserProfile $scratch
 $heldLock = Enter-IsolatedRunLock -Paths $ownPaths
 try {
   $blockedStop = Invoke-StartScript @('-Isolated', '-Stop')

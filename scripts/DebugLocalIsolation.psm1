@@ -29,6 +29,13 @@ $script:ClearedSettings = @(
   'ASPIRE_DASHBOARD_URL', 'ASPIRE_ALLOW_UNSECURED_TRANSPORT', 'OTLP_ENDPOINT_URL', 'OTEL_EXPORTER_OTLP_ENDPOINT', 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING'
 )
 
+# The names a Service Bus connection string can have in the launcher's environment: the test namespace's, and the one
+# Grace.Server reads. A build never gets either.
+$script:ServiceBusConnectionSettings = @('GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring')
+
+# Settings that keep the MSBuild work a `dotnet fsi` package restore starts from leaving a shared build server behind.
+$script:NoBuildServerSettings = [ordered]@{ MSBUILDDISABLENODEREUSE = '1'; DOTNET_CLI_USE_MSBUILD_SERVER = '0'; UseSharedCompilation = 'false' }
+
 # Two creation times name the same process when they differ by less than this. Win32_Process reports microseconds.
 $script:CreationTolerance = [TimeSpan]::FromMilliseconds(10).Ticks
 
@@ -201,9 +208,13 @@ function New-IsolatedDebugLocalPlan {
   $environment['GRACE_SERVER_URI'] = $null
   $environment['GRACE_TOKEN'] = $null
 
-  $dotnetArgs = @('run', '--project', $project, '--no-launch-profile')
-  if ($NoBuild) { $dotnetArgs += '--no-build' }
-  $dotnetArgs += @('--', (Get-IsolatedRunMarker -RunId $runId))
+  # The AppHost is built first, without the Service Bus connection string or build servers, and then run without a
+  # build, so the string reaches only the AppHost's own processes and never a build process that outlives the launch.
+  $buildArgs = $null
+  if (-not $NoBuild) { $buildArgs = @('build', $project, '--disable-build-servers', '-nologo') }
+  $buildEnvironment = @{}
+  foreach ($name in $script:ServiceBusConnectionSettings) { $buildEnvironment[$name] = $null }
+  $dotnetArgs = @('run', '--project', $project, '--no-launch-profile', '--no-build', '--', (Get-IsolatedRunMarker -RunId $runId))
 
   return [pscustomobject]@{
     RunId                  = $runId
@@ -212,10 +223,26 @@ function New-IsolatedDebugLocalPlan {
     ContainerNames         = Get-IsolatedContainerNames -RunId $runId
     ServiceBusTopic        = $topic
     ServiceBusSubscription = $script:ServiceBusSubscription
+    BuildArgs              = $buildArgs
+    BuildCommandLine       = if ($null -eq $buildArgs) { $null } else { Join-CommandLine -Arguments $buildArgs }
+    BuildEnvironment       = $buildEnvironment
     DotnetArgs             = $dotnetArgs
     DotnetCommandLine      = Join-CommandLine -Arguments $dotnetArgs
     Environment            = $environment
   }
+}
+
+<#
+  Builds a plan's AppHost, with the plan's build environment, which removes every Service Bus connection string from
+  what the build inherits, and writes all of the build's output to $LogPath. Throws when the build fails. $FilePath
+  replaces `dotnet` in tests.
+#>
+function Invoke-IsolatedAppHostBuild {
+  param([Parameter(Mandatory)] $Plan, [Parameter(Mandatory)][string] $LogPath, [string] $FilePath = 'dotnet')
+
+  $build = Start-Process -FilePath $FilePath -ArgumentList $Plan.BuildCommandLine -WorkingDirectory $Plan.RepoRoot -Environment $Plan.BuildEnvironment `
+    -RedirectStandardOutput $LogPath -RedirectStandardError "$LogPath.err" -NoNewWindow -Wait -PassThru
+  if ($build.ExitCode -ne 0) { throw "Building this worktree's AppHost failed with exit code $($build.ExitCode). See $LogPath and $LogPath.err." }
 }
 
 # ----- The stack's endpoint -----
@@ -281,7 +308,8 @@ function Test-IsolatedEndpointOwned {
 
 <#
   Runs the Service Bus helper with the Azure SDK, the same operations and options as the hosted test harness. The helper
-  reads GRACE_TEST_SERVICEBUS_CONNECTION_STRING from the inherited environment; no argument or output carries it.
+  reads GRACE_TEST_SERVICEBUS_CONNECTION_STRING from the inherited environment; no argument or output carries it. The
+  helper's package restore runs with build servers off, so no MSBuild node it starts outlives it holding the string.
   $Runner replaces the `dotnet fsi` call in tests.
 #>
 function Invoke-IsolatedServiceBus {
@@ -290,10 +318,16 @@ function Invoke-IsolatedServiceBus {
     [scriptblock] $Runner = {
       param($ScriptPath, $Arguments)
       $errorFile = [IO.Path]::GetTempFileName()
+      $saved = @{}
       try {
+        foreach ($setting in $script:NoBuildServerSettings.GetEnumerator()) {
+          $saved[$setting.Key] = [Environment]::GetEnvironmentVariable($setting.Key)
+          [Environment]::SetEnvironmentVariable($setting.Key, $setting.Value)
+        }
         $output = @(& dotnet fsi --quiet $ScriptPath @Arguments 2> $errorFile)
         [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Error = (Get-Content -Raw -LiteralPath $errorFile) }
       } finally {
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
         Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
       }
     }
@@ -519,7 +553,8 @@ function Stop-IsolatedDebugLocal {
     [scriptblock] $DeleteTopic = $null,
     [scriptblock] $Wait = { param($Seconds) Start-Sleep -Seconds $Seconds },
     [int] $ExitWaitSeconds = 30,
-    [int] $KillWaitSeconds = 10
+    [int] $KillWaitSeconds = 10,
+    [int] $ContainerRounds = 3
   )
 
   $actions = [Collections.Generic.List[string]]::new()
@@ -580,15 +615,25 @@ function Stop-IsolatedDebugLocal {
     }
   }
 
+  # The run's containers are gone only when a listing taken after the last removal shows none of them. A container that
+  # appears in a later listing is removed in the next round, and the final listing decides what is left.
+  $containersVerified = $false
   try {
+    $seen = [Collections.Generic.List[string]]::new()
     $listed = & $ListContainers
-    $own = Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed)
-    foreach ($name in $own) { & $RemoveContainer $name }
-    $listed = & $ListContainers
-    $left = Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed)
-    foreach ($name in $own) {
-      if ($left -ccontains $name) { $actions.Add("could not remove container $name"); $complete = $false } else { $actions.Add("removed container $name") }
+    $left = @(Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed))
+    foreach ($name in $left) { if (-not $seen.Contains($name)) { $seen.Add($name) } }
+    for ($round = 0; $left.Count -gt 0 -and $round -lt $ContainerRounds; $round++) {
+      foreach ($name in $left) { & $RemoveContainer $name }
+      $listed = & $ListContainers
+      $left = @(Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed))
+      foreach ($name in $left) { if (-not $seen.Contains($name)) { $seen.Add($name) } }
     }
+    foreach ($name in $seen) {
+      if ($left -ccontains $name) { $actions.Add("could not remove container $name") } else { $actions.Add("removed container $name") }
+    }
+    $containersVerified = $left.Count -eq 0
+    if (-not $containersVerified) { $complete = $false }
   } catch {
     $actions.Add("could not check this stack's containers: $($_.Exception.Message)")
     $complete = $false
@@ -616,39 +661,75 @@ function Stop-IsolatedDebugLocal {
     Actions            = $actions.ToArray()
     Complete           = $complete
     TopicCleared       = $topicCleared
+    ContainersVerified = $containersVerified
     RemainingProcesses = @($stillRunning | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
   }
+}
+
+<#
+  Returns why a new launch of this worktree's stack must wait for a stop, or $null when it may start. A launch records
+  ContainersVerified = false, and only a stop that saw none of the run's containers left sets it to true, so a stop
+  that couldn't list containers, or a stack that was never stopped, blocks the next launch.
+#>
+function Get-IsolatedStartBlocker {
+  param($State)
+
+  if ($null -eq $State) { return $null }
+  $left = [Collections.Generic.List[string]]::new()
+  $processes = $State.PSObject.Properties['Processes']
+  if ($null -ne $processes -and @($processes.Value).Count -gt 0) { $left.Add("$(@($processes.Value).Count) process(es)") }
+  $topic = $State.PSObject.Properties['ServiceBusTopic']
+  if ($null -ne $topic -and -not [string]::IsNullOrWhiteSpace([string] $topic.Value)) { $left.Add("Service Bus topic $($topic.Value)") }
+  $containers = $State.PSObject.Properties['ContainersVerified']
+  if ($null -eq $containers -or $containers.Value -ne $true) { $left.Add('containers not verified gone') }
+  if ($left.Count -eq 0) { return $null }
+  return "The last stop of this worktree's isolated stack didn't finish ($($left -join '; ')). Run it again first: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop"
 }
 
 # ----- What the CLI uses -----
 
 <#
   Writes this stack's endpoint for other shells, under the run's own folder. The PAT isn't in these files: it stays in
-  the launching session's GRACE_TOKEN.
+  the launching session's GRACE_TOKEN. A shell that moves to this endpoint from another one drops its GRACE_TOKEN, which
+  belongs to the other stack.
 #>
 function Write-IsolatedCliEnvironment {
   param([Parameter(Mandatory)] $Paths, [Parameter(Mandatory)][string] $GraceServerUri)
 
   New-Item -ItemType Directory -Path $Paths.StateRoot -Force | Out-Null
-  Set-Content -LiteralPath $Paths.CliEnvironment -Value "`$env:GRACE_SERVER_URI = '$GraceServerUri'" -Encoding utf8NoBOM
-  Set-Content -LiteralPath $Paths.CliEnvironmentSh -Value "export GRACE_SERVER_URI='$GraceServerUri'" -Encoding utf8NoBOM
+  Set-Content -LiteralPath $Paths.CliEnvironment -Encoding utf8NoBOM -Value @(
+    "if (`$env:GRACE_SERVER_URI -ne '$GraceServerUri') { Remove-Item Env:GRACE_TOKEN -ErrorAction SilentlyContinue }"
+    "`$env:GRACE_SERVER_URI = '$GraceServerUri'"
+  )
+  Set-Content -LiteralPath $Paths.CliEnvironmentSh -Encoding utf8NoBOM -Value @(
+    "[ `"`${GRACE_SERVER_URI:-}`" = '$GraceServerUri' ] || unset GRACE_TOKEN"
+    "export GRACE_SERVER_URI='$GraceServerUri'"
+  )
 }
 
 <#
-  Hands a started stack to the CLI: writes the endpoint files, then asks $CreateToken for a PAT and puts the endpoint
-  and the PAT in this process's GRACE_SERVER_URI and GRACE_TOKEN, where the session that ran the launcher and its child
-  processes find them. The PAT is never written anywhere.
+  Hands a started stack to the CLI. It asks $CreateToken for a PAT first; only once that PAT exists does it write the
+  endpoint files and put the endpoint and the PAT in this process's GRACE_SERVER_URI and GRACE_TOKEN, where the session
+  that ran the launcher and its child processes find them. A failed PAT request changes neither. Without $CreateToken,
+  a session that moves to this endpoint from another drops its GRACE_TOKEN, which belongs to the other stack. The PAT
+  is never written anywhere.
 #>
 function Publish-IsolatedCliAccess {
   param([Parameter(Mandatory)] $Paths, [Parameter(Mandatory)][string] $GraceServerUri, [scriptblock] $CreateToken)
 
-  Write-IsolatedCliEnvironment -Paths $Paths -GraceServerUri $GraceServerUri
-  $env:GRACE_SERVER_URI = $GraceServerUri
+  $token = $null
   if ($null -ne $CreateToken) {
     $token = & $CreateToken
     if ([string]::IsNullOrWhiteSpace($token)) { throw 'Token creation succeeded but no token was returned.' }
-    $env:GRACE_TOKEN = $token
   }
+
+  Write-IsolatedCliEnvironment -Paths $Paths -GraceServerUri $GraceServerUri
+  if ($null -ne $token) {
+    $env:GRACE_TOKEN = $token
+  } elseif ($env:GRACE_SERVER_URI -ne $GraceServerUri) {
+    Remove-Item Env:GRACE_TOKEN -ErrorAction SilentlyContinue
+  }
+  $env:GRACE_SERVER_URI = $GraceServerUri
 }
 
 Export-ModuleMember -Function *

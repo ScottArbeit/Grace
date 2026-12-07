@@ -520,7 +520,7 @@ Assert-That 'the last scan names the files and never prints the PAT or the key' 
 $relaunch = Invoke-GateEndScanCheck -Relaunch
 $checkedAfterStop = $relaunch.Output.Contains('PASS: no file of stack wt-endscanb holds a PAT or the Service Bus key once the gate stopped it', [StringComparison]::Ordinal)
 $relaunchFailures = Get-Occurrences $relaunch.Output 'FAIL: '
-Assert-That 'a stack launched again after its last check doesn''t fail the gate''s checks' ($checkedAfterStop -and $relaunchFailures -eq 0 -and $relaunch.ExitCode -eq 0) "checked after its stop: $checkedAfterStop; failures: $relaunchFailures; exit $($relaunch.ExitCode)"
+Assert-That 'a launcher that holds a stopped stack''s lock file after its last check doesn''t fail the gate''s checks' ($checkedAfterStop -and $relaunchFailures -eq 0 -and $relaunch.ExitCode -eq 0) "checked after its stop: $checkedAfterStop; failures: $relaunchFailures; exit $($relaunch.ExitCode)"
 
 # Each stack is checked against its own snapshot only, so A's new log that starts with B's earlier log, key and all,
 # fails even once B's log is renamed, while B's renamed log passes.
@@ -825,14 +825,27 @@ Set-Content -LiteralPath (Get-IsolatedRunPaths -RunId $runId).LauncherState -Val
 
   # The CLI build fails before the gate launches anything, and writes the key to its error output. All of the build's
   # output goes to the gate's build log, never to the gate's own output, and the gate's own files are all this run's,
-  # so its last scan still checks them.
+  # so its last scan still checks them. The fake build also records its arguments, and which Service Bus connection
+  # string names it inherited: the gate hands it neither, though the gate's own environment has both.
   $fakeBin = Join-Path $scratch 'fake-dotnet'
   New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
-  Set-Content -LiteralPath (Join-Path $fakeBin 'dotnet.cmd') -Value @('@echo off', 'echo restore failed: key ZmFrZQ== 1>&2', 'exit /b 1') -Encoding ascii
-  $built = Invoke-StubGate 'build-fails' (New-StubLauncher 'ok' 'ok') (New-StubLauncher 'ok' 'ok') -Build -Environment @{ Path = "$fakeBin;$env:Path" }
+  $buildArgsFile = Join-Path $scratch 'fake-dotnet.args'
+  $buildSawFile = Join-Path $scratch 'fake-dotnet.saw'
+  Set-Content -LiteralPath (Join-Path $fakeBin 'dotnet.cmd') -Encoding ascii -Value @(
+    '@echo off'
+    "echo %* >> ""$buildArgsFile"""
+    "if defined GRACE_TEST_SERVICEBUS_CONNECTION_STRING echo test namespace >> ""$buildSawFile"""
+    "if defined grace__azure_service_bus__connectionstring echo grace-server >> ""$buildSawFile"""
+    'echo restore failed: key ZmFrZQ== 1>&2'
+    'exit /b 1'
+  )
+  $built = Invoke-StubGate 'build-fails' (New-StubLauncher 'ok' 'ok') (New-StubLauncher 'ok' 'ok') -Build -Environment @{ Path = "$fakeBin;$env:Path"; grace__azure_service_bus__connectionstring = 'grace-1258-synthetic-connection' }
   $buildNamed = $built.Output -match 'FAIL: no file of this gate holds a PAT or the Service Bus key at the end of the run found in: \S*build-cli-wt-[0-9a-f]+\.log'
   $keysPrinted = Get-Occurrences $built.Output 'ZmFrZQ=='
   Assert-That 'the key in the gate''s own build log fails its last scan, even when the build failed before any launch' ($built.CallsA -eq '' -and $built.CallsB -eq '' -and $buildNamed -and $keysPrinted -eq 0 -and $built.ExitCode -ne 0) "calls: '$($built.CallsA)' '$($built.CallsB)'; file named: $buildNamed; keys in output: $keysPrinted; exit $($built.ExitCode)"
+  $buildArgsSeen = if (Test-Path -LiteralPath $buildArgsFile) { [string] (Get-Content -Raw -LiteralPath $buildArgsFile) } else { '' }
+  $buildSaw = if (Test-Path -LiteralPath $buildSawFile) { (Get-Content -LiteralPath $buildSawFile | ForEach-Object Trim) -join ', ' } else { '' }
+  Assert-That 'the gate''s CLI build gets no Service Bus connection string and starts no build server' ($buildArgsSeen.Contains('--disable-build-servers', [StringComparison]::Ordinal) -and $buildSaw -eq '') "build ran with --disable-build-servers: $($buildArgsSeen.Contains('--disable-build-servers', [StringComparison]::Ordinal)); inherited: '$buildSaw'"
 } finally {
   if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 }

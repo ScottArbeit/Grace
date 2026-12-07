@@ -243,10 +243,20 @@ try {
   }
 
   if (-not $NoBuild) {
-    foreach ($stack in $a, $b) {
-      # All of the build's output, its errors too, goes to a log the gate checks, never to the gate's own output.
-      & dotnet build (Join-Path $stack.Root 'src/Grace.CLI/Grace.CLI.fsproj') -c Debug -v q -nologo *> (Join-Path $logRoot "build-cli-$($stack.RunId).log")
-      if ($LASTEXITCODE -ne 0) { throw "Grace CLI build failed in $($stack.Root)." }
+    # The builds get no Service Bus connection string and start no build server, so the string reaches no build process.
+    $connectionSettings = @{}
+    foreach ($name in 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring') {
+      $connectionSettings[$name] = [Environment]::GetEnvironmentVariable($name)
+      [Environment]::SetEnvironmentVariable($name, $null)
+    }
+    try {
+      foreach ($stack in $a, $b) {
+        # All of the build's output, its errors too, goes to a log the gate checks, never to the gate's own output.
+        & dotnet build (Join-Path $stack.Root 'src/Grace.CLI/Grace.CLI.fsproj') -c Debug -v q -nologo --disable-build-servers *> (Join-Path $logRoot "build-cli-$($stack.RunId).log")
+        if ($LASTEXITCODE -ne 0) { throw "Grace CLI build failed in $($stack.Root)." }
+      }
+    } finally {
+      foreach ($name in $connectionSettings.Keys) { [Environment]::SetEnvironmentVariable($name, $connectionSettings[$name]) }
     }
   }
 

@@ -352,7 +352,8 @@ function Test-GateRecordMoved {
   nothing.
   With -Before, one stack's snapshot, a file only counts when a secret ends past the bytes the snapshot recorded for it.
   A path the snapshot didn't record may be a renamed log: when it starts with exactly the bytes recorded for a file of
-  the same snapshot whose path is gone, only what follows them counts. Each file's recorded bytes are checked and its
+  the same snapshot whose bytes have left its path (the path is gone, or the file there no longer starts with them),
+  only what follows them counts. Each file's recorded bytes are checked and its
   secrets searched through one open handle, and the recorded bytes are checked again after the search: a file truncated
   or rewritten in place meanwhile is searched whole.
   -BeforeSearch, for tests, runs with a file's path once its recorded bytes are checked and before its search.

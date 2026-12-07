@@ -702,6 +702,7 @@ if ($Isolated) {
       }
       $stoppedAt = if ($result.Complete) { (Get-Date).ToUniversalTime().ToString("o") } else { $null }
       $currentState | Add-Member -NotePropertyName StoppedAtUtc -NotePropertyValue $stoppedAt -Force
+      $currentState | Add-Member -NotePropertyName ContainersVerified -NotePropertyValue $result.ContainersVerified -Force
       Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $currentState
     }
     Write-Detail "Kept this stack's data under $($isolatedPaths.StateRoot)."
@@ -796,9 +797,8 @@ if ($Isolated) {
 
       Write-Step "This worktree's isolated stack is already healthy at $isolatedServerUri; reusing it." "Green"
     } else {
-      if ($null -ne $isolatedState -and (@($isolatedState.Processes).Count -gt 0 -or -not [string]::IsNullOrWhiteSpace([string] $isolatedState.ServiceBusTopic))) {
-        throw "The last stop of this worktree's isolated stack didn't finish. Run it again first: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop"
-      }
+      $startBlocker = Get-IsolatedStartBlocker -State $isolatedState
+      if ($null -ne $startBlocker) { throw $startBlocker }
 
       $recordedAddress = Read-IsolatedServerAddress -AddressFile $isolatedPaths.AddressFile
       if ($null -ne $recordedAddress) {
@@ -818,6 +818,16 @@ if ($Isolated) {
         -BootstrapUsers $bootstrap.EffectiveUsers `
         -NoBuild:$NoBuild
 
+      # The AppHost is built before anything of the stack exists, without the Service Bus connection string or build
+      # servers; the launch below then runs it without a build.
+      if ($null -ne $plan.BuildArgs) {
+        $isolatedBuildLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.build.log"
+        Write-Step "Building this worktree's AppHost, without the Service Bus connection string or build servers."
+        Write-Detail "Command: dotnet $($plan.BuildCommandLine)"
+        Write-Detail "Build log: $isolatedBuildLog"
+        Invoke-IsolatedAppHostBuild -Plan $plan -LogPath $isolatedBuildLog
+      }
+
       # Record the topic before creating it, so a stop deletes it even if this launch fails partway.
       $launchedAtUtc = (Get-Date).ToUniversalTime()
       $newState = [pscustomobject]@{
@@ -830,6 +840,7 @@ if ($Isolated) {
         StdoutLog           = $isolatedStdoutLog
         StderrLog           = $isolatedStderrLog
         Processes           = @()
+        ContainersVerified  = $false
       }
       Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $newState
       $isolatedNeedsCleanup = $true
