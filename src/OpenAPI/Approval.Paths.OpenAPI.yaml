@@ -33,6 +33,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/policy/list':
@@ -52,6 +54,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/policy/show':
@@ -71,6 +75,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/policy/update':
@@ -90,6 +96,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/policy/enable':
@@ -109,6 +117,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/policy/disable':
@@ -128,6 +138,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/policy/delete':
@@ -147,6 +159,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/policy/evaluate':
@@ -166,6 +180,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/request/list':
@@ -185,6 +201,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/request/show':
@@ -204,6 +222,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/request/approve':
@@ -236,6 +256,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/request/reject':
@@ -255,6 +277,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/approval/request/history':
@@ -274,5 +298,7 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'

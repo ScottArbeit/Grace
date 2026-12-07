@@ -40,6 +40,8 @@
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -71,6 +73,8 @@
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryVersionResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -96,6 +100,8 @@
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryVersionListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -124,6 +130,8 @@
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryVersionListResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -151,6 +159,8 @@
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryVersionSha256HashLookupResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -178,6 +188,8 @@
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryVersionHashLookupResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -218,5 +230,7 @@
           $ref: './Directory.Components.OpenAPI.yaml#/DirectoryCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'

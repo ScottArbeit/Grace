@@ -35,6 +35,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/list':
@@ -54,6 +56,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/show':
@@ -73,6 +77,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/update':
@@ -92,6 +98,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/enable':
@@ -111,6 +119,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/disable':
@@ -130,6 +140,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/delete':
@@ -149,6 +161,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/test':
@@ -180,6 +194,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookDeliveryResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/delivery/list':
@@ -199,6 +215,8 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookDeliveryListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/delivery/show':
@@ -218,5 +236,7 @@
         $ref: './Webhook.Components.OpenAPI.yaml#/WebhookDeliveryResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'

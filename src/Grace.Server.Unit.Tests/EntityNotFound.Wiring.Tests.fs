@@ -1,8 +1,11 @@
 namespace Grace.Server.Tests
 
+open Grace.Server.Middleware
 open NUnit.Framework
 open System
 open System.IO
+open System.Reflection
+open System.Text.RegularExpressions
 
 /// Source checks for #1117: every place that answers a missing or hidden Organization, Repository or Branch goes through
 /// the one not-found answer, `EntityNotFound.respond`, and decides a denial through `DenialAnswer.decide`. They read the
@@ -37,6 +40,183 @@ type EntityNotFoundWiringTests() =
                 index)
             -1
         |> ignore
+
+    /// Startup's routes that carry a request body type, as (path, type name). A `routef` path's placeholders become `{}`.
+    let routesWithBodyTypes () =
+        let lines =
+            (serverSource "Startup.Server.fs")
+                .Replace("\r\n", "\n")
+                .Split('\n')
+
+        let start =
+            lines
+            |> Array.findIndex (fun line -> line = "        let endpoints =")
+
+        let finish =
+            seq { start + 1 .. lines.Length - 1 }
+            |> Seq.find (fun index ->
+                lines[index]
+                    .StartsWith("        member ", StringComparison.Ordinal))
+
+        // Enclosing subRoute prefixes, innermost first, each with the indentation of its `subRoute`.
+        let mutable prefixes: (int * string) list = []
+        let routes = ResizeArray<string * string option>()
+
+        for index in start + 1 .. finish - 1 do
+            let line = lines[index]
+            let trimmed = line.Trim()
+            let indentation = line.Length - line.TrimStart().Length
+
+            if
+                trimmed <> ""
+                && not (trimmed.StartsWith("]", StringComparison.Ordinal))
+                && not (trimmed.StartsWith("\"", StringComparison.Ordinal))
+            then
+                prefixes <-
+                    prefixes
+                    |> List.skipWhile (fun (outer, _) -> indentation <= outer)
+
+            let prefix =
+                prefixes
+                |> List.rev
+                |> List.map snd
+                |> String.concat ""
+
+            if trimmed.StartsWith("subRoute", StringComparison.Ordinal) then
+                let inline' = Regex.Match(trimmed, "^subRoute\\s+\"([^\"]*)\"")
+
+                let path =
+                    if inline'.Success then
+                        inline'.Groups[1].Value
+                    else
+                        Regex
+                            .Match(
+                                lines[ index + 1 ].Trim(),
+                                "^\"([^\"]*)\""
+                            )
+                            .Groups[1]
+                            .Value
+
+                prefixes <- (indentation, path) :: prefixes
+            else
+                for route in Regex.Matches(trimmed, "\\broutef?\\s+\"([^\"]*)\"") do
+                    let path = Regex.Replace(route.Groups[1].Value, "%[A-Za-z]", "{}")
+                    routes.Add(prefix + path, None)
+
+                if Regex.IsMatch(trimmed, "\\broute\\s*$") then
+                    routes.Add(
+                        prefix
+                        + Regex
+                            .Match(
+                                lines[ index + 1 ].Trim(),
+                                "^\"([^\"]*)\""
+                            )
+                            .Groups[1]
+                            .Value,
+                        None
+                    )
+
+                let bodyType = Regex.Match(trimmed, "addMetadata typeof<([^>]+)>")
+
+                if bodyType.Success then
+                    let path, _ = routes[routes.Count - 1]
+                    routes[routes.Count - 1] <- (path, Some bodyType.Groups[1].Value)
+
+        routes
+        |> Seq.choose (fun (path, bodyType) ->
+            bodyType
+            |> Option.map (fun bodyType -> path, bodyType))
+        |> Seq.toList
+
+    /// Finds a request body type by the name Startup gives it, among Grace.Server and the Grace assemblies it references.
+    let findBodyType =
+        let serverAssembly = typeof<EntityProperties>.Assembly
+
+        let types =
+            serverAssembly
+            :: (serverAssembly.GetReferencedAssemblies()
+                |> Array.filter (fun (name: AssemblyName) -> name.Name.StartsWith("Grace.", StringComparison.Ordinal))
+                |> Array.map (fun (name: AssemblyName) -> Assembly.Load name)
+                |> Array.toList)
+            |> List.collect (fun (assembly: Assembly) -> assembly.GetTypes() |> Array.toList)
+
+        fun (name: string) ->
+            let candidates =
+                types
+                |> List.filter (fun (candidate: Type) ->
+                    let fullName = candidate.FullName.Replace("+", ".")
+
+                    fullName = name
+                    || fullName.EndsWith("." + name, StringComparison.Ordinal))
+
+            Assert.That(candidates, Has.Length.EqualTo 1, $"Expected one request body type named '{name}'.")
+            candidates.Head
+
+    /// Whether ValidateIds resolves, rather than creates, an Organization, Repository or Branch from this route's body,
+    /// so an unresolved one is refused with EntityNotFound.
+    let resolvesAnEntity (path: string) (bodyType: Type) =
+        let properties = ValidateIdsDecisions.discoverEntityProperties bodyType
+
+        [
+            ValidateIdsDecisions.EntityKind.Organization, properties.OrganizationId, properties.OrganizationName
+            ValidateIdsDecisions.EntityKind.Repository, properties.RepositoryId, properties.RepositoryName
+            ValidateIdsDecisions.EntityKind.Branch, properties.BranchId, properties.BranchName
+        ]
+        |> List.exists (fun (kind, idProperty, nameProperty) ->
+            ValidateIdsDecisions.shouldValidateEntity None idProperty nameProperty
+            && ValidateIdsDecisions.validationModeForPath kind path = ValidateIdsDecisions.EntityValidationMode.Existing)
+
+    /// The response codes each documented operation lists, keyed by (method, path) with path parameters as `{}`.
+    let documentedResponses () =
+        let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI"))
+        let operations = Collections.Generic.Dictionary<string * string, Collections.Generic.Dictionary<string, string>>()
+
+        for file in Directory.GetFiles(directory, "*.Paths.OpenAPI.yaml") do
+            let lines =
+                File
+                    .ReadAllText(file)
+                    .Replace("\r\n", "\n")
+                    .Split('\n')
+
+            let mutable path = ""
+            let mutable pathIndentation = -1
+            let mutable operation: Collections.Generic.Dictionary<string, string> = null
+            let mutable inResponses = false
+
+            for index in 0 .. lines.Length - 1 do
+                let line = lines[index]
+                let indentation = line.Length - line.TrimStart().Length
+                let pathKey = Regex.Match(line, "^(\\s*)'?(/[^\\s':]*)'?:\\s*$")
+                let methodKey = Regex.Match(line, "^\\s*(get|post|put|delete|patch):\\s*$")
+                let responseKey = Regex.Match(line, "^\\s*'(\\d{3})':(.*)$")
+
+                if pathKey.Success then
+                    path <- Regex.Replace(pathKey.Groups[2].Value, "\\{[^}]*\\}", "{}")
+                    pathIndentation <- pathKey.Groups[1].Length
+                    operation <- null
+                elif methodKey.Success
+                     && pathIndentation >= 0
+                     && indentation = pathIndentation + 2 then
+                    operation <- Collections.Generic.Dictionary<string, string>()
+                    operations[(methodKey.Groups[ 1 ].Value.ToUpperInvariant(), path.ToLowerInvariant())] <- operation
+                    inResponses <- false
+                elif not (isNull operation)
+                     && line.Trim() = "responses:"
+                     && indentation = pathIndentation + 4 then
+                    inResponses <- true
+                elif not (isNull operation)
+                     && inResponses
+                     && responseKey.Success
+                     && indentation = pathIndentation + 6 then
+                    let reference =
+                        if String.IsNullOrWhiteSpace responseKey.Groups[2].Value then
+                            lines[ index + 1 ].Trim()
+                        else
+                            responseKey.Groups[ 2 ].Value.Trim()
+
+                    operation[responseKey.Groups[1].Value] <- reference
+
+        operations
 
     /// `POST /cache/prepareDirectoryVersionZip` reads the Repository, then checks RepositoryRead, and only then reads the
     /// DirectoryVersion. A missing repository and a hidden one both get `EntityNotFound`.
@@ -162,3 +342,35 @@ type EntityNotFoundWiringTests() =
         let decisions = serverSource "Middleware/ValidateIds.Decisions.fs"
         let respond = declaration decisions "    let respondToRefusal "
         Assert.That(respond, Does.Contain "ValidateIdsRefusal.NotFound -> EntityNotFound.respond context")
+
+    /// Every documented operation that can now answer EntityNotFound lists a 404: the routes whose body names an
+    /// Organization, Repository or Branch that ValidateIds resolves, which includes every route a guard checks on one,
+    /// plus cache preparation. `/repository/get` and cache preparation reference the shared EntityNotFound response.
+    [<Test>]
+    member _.``every documented route that can answer the shared not-found lists its 404``() =
+        let operations = documentedResponses ()
+
+        let changed =
+            [
+                for path, bodyTypeName in routesWithBodyTypes () do
+                    if resolvesAnEntity path (findBodyType bodyTypeName) then
+                        "POST", path.ToLowerInvariant()
+                "POST", "/cache/preparedirectoryversionzip"
+            ]
+            |> List.distinct
+
+        let documented = changed |> List.filter operations.ContainsKey
+        Assert.That(documented.Length, Is.GreaterThan 100, "Expected the repository, branch and organization routes to be documented.")
+
+        let missing =
+            documented
+            |> List.filter (fun key -> not (operations[ key ].ContainsKey "404"))
+
+        Assert.That(missing, Is.Empty, "These operations can answer EntityNotFound but list no 404.")
+
+        for key in
+            [
+                "POST", "/repository/get"
+                "POST", "/cache/preparedirectoryversionzip"
+            ] do
+            Assert.That(operations[key]["404"], Does.Contain "#/EntityNotFound", $"{key} must reference the shared EntityNotFound response.")
