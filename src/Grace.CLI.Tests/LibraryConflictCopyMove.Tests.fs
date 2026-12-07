@@ -183,3 +183,464 @@ module LibraryConflictCopyMoveTests =
         )
 
         Assert.That(operationOfConflictCopyName [| other |] name, Is.EqualTo None)
+
+    /// What's on the in-memory disk: each repository-relative path's kind and, for a file, its bytes.
+    type private Disk = Map<string, Grace.Types.Common.ItemKind * string>
+
+    let private observe (disk: Disk) path = disk |> Map.tryFind path |> Option.map fst
+
+    let private under (top: string) (path: string) = path = top || path.StartsWith(top + "/")
+
+    /// Moves an entry and everything inside it, as a rename does.
+    let private moveTree (source: string) (destination: string) (disk: Disk) : Disk =
+        disk
+        |> Map.toList
+        |> List.map (fun (path, entry) -> (if under source path then destination + path.Substring(source.Length) else path), entry)
+        |> Map.ofList
+
+    /// Writes a move record the way the LibraryLocalState writer will: every row as read is still current, and only
+    /// SourcePath changes, all together.
+    let private record (operations: Operation array) (rows: (Operation * Operation) array) =
+        rows
+        |> Array.fold
+            (fun (current: Operation array) (expected, updated) ->
+                Assert.That(onlySourcePathChanged expected updated, Is.True, "A move record changes only SourcePath.")
+
+                let index =
+                    current
+                    |> Array.findIndex (fun value -> value.OperationId = expected.OperationId)
+
+                Assert.That(current[index], Is.EqualTo expected, "A move record rewrites only rows still as read.")
+                current |> Array.updateAt index updated)
+            operations
+
+    /// The durable effects one pass made, in order.
+    type private Effect =
+        | Moved of string * string
+        | Recorded of Guid * int
+
+    /// Takes the move steps until none is left, as sync will at run start and in apply: the move, then its record. With
+    /// `crashBefore = Some n`, the pass stops just before its nth durable effect (from 0), keeping what came before.
+    let private finishMoves (crashBefore: int option) ((disk: Disk), (operations: Operation array)) =
+        let mutable disk = disk
+        let mutable operations = operations
+        let effects = ResizeArray<Effect>()
+        let mutable crashed = false
+        let mutable guard = 0
+
+        let durable effect =
+            if crashBefore = Some effects.Count then
+                crashed <- true
+                false
+            else
+                effects.Add effect
+                true
+
+        let recordMove (operation: Operation) =
+            match sourcePathRewrite operations operation with
+            | Ok rows ->
+                if durable (Recorded(operation.OperationId, rows.Length)) then
+                    operations <- record operations rows
+            | Error reason -> Assert.Fail reason
+
+        let mutable step = nextStep (observe disk) operations
+
+        while not crashed && step.IsSome do
+            guard <- guard + 1
+            Assert.That(guard, Is.LessThan 10, "The move steps finish.")
+
+            match step.Value with
+            | MoveStep.Move (operation, source, destination) ->
+                Assert.That(observe disk destination, Is.EqualTo None, "A move never goes over an entry.")
+
+                if durable (Moved(source, destination)) then
+                    disk <- moveTree source destination disk
+                    recordMove operation
+            | MoveStep.Record (operation, _) -> recordMove operation
+
+            step <- if crashed then None else nextStep (observe disk) operations
+
+        (disk, operations), List.ofSeq effects
+
+    /// One witness scenario as copy B holds it after recording its conflict-copy receipt, before its move: B's disk,
+    /// its operations, the clashing path and the conflict-copy path, and the operations a move record rewrites.
+    type private Scenario = { Disk: Disk; Operations: Operation array; Original: string; ConflictCopy: string; Chain: Guid list }
+
+    /// S1, file first: A's file Photos is accepted first; B's folder Photos, holding a.txt, comes back as a conflict copy.
+    /// S3 adds b.txt, saved inside B's folder after its create was accepted.
+    let private fileFirst withSaveInside =
+        let photos = item ItemKind.File "Photos" (Some "A")
+        let create = folderCreate "Photos" photos 1L
+        let copy = conflictName "Photos" create.OperationId 0
+
+        let disk =
+            [
+                "Library/Photos", (folderKind, "")
+                "Library/Photos/a.txt", (fileKind, "a")
+                if withSaveInside then "Library/Photos/b.txt", (fileKind, "b")
+            ]
+            |> Map.ofList
+
+        { Disk = disk; Operations = [| create |]; Original = "Library/Photos"; ConflictCopy = $"Library/{copy}"; Chain = [ create.OperationId ] }
+
+    /// S2, folder first: A's folder Photos is accepted first; B's file Photos comes back as a conflict copy, and B saved it
+    /// again before that create applied, so a second save chains on the create.
+    let private folderFirst () =
+        let photos = item ItemKind.Directory "Photos" None
+        let create = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
+        let copy = conflictName "Photos" create.OperationId 0
+
+        let create =
+            create
+            |> withReceipt ChangeKind.CreateFile (item ItemKind.File copy (Some "b0")) (Some photos.ItemId)
+
+        let again = captured "Library/Photos" "b1" (SavedBase.PendingCreate(create.OperationId, placement "Photos")) 2L
+
+        {
+            Disk = Map.ofList [ "Library/Photos", (fileKind, "b1") ]
+            Operations = [| create; again |]
+            Original = "Library/Photos"
+            ConflictCopy = $"Library/{copy}"
+            Chain =
+                [
+                    create.OperationId
+                    again.OperationId
+                ]
+        }
+
+    /// S4, a folder replaces an edited file: A deletes notes.txt and creates the folder notes.txt while B edits the file
+    /// twice. Main's server brings B's first edit back as the deleted item itself at the conflict-copy name (#1143);
+    /// the second edit chains on it.
+    let private folderReplacesEdited () =
+        let notes = item ItemKind.File "notes.txt" (Some "n0")
+        let folder = item ItemKind.Directory "notes.txt" None
+        let edit = captured "Library/notes.txt" "e1" (SavedBase.MaterializedItem notes) 1L
+        let copy = conflictName "notes.txt" edit.OperationId 0
+
+        let restored = { (named copy notes) with Content = Some(contentVersion "e1"); ContentRevision = Some "cursor-4" }
+
+        let edit =
+            edit
+            |> withReceipt ChangeKind.UpdateContent restored (Some folder.ItemId)
+
+        let again = captured "Library/notes.txt" "e2" (SavedBase.PendingSave(edit.OperationId, notes)) 2L
+
+        {
+            Disk = Map.ofList [ "Library/notes.txt", (fileKind, "e2") ]
+            Operations = [| edit; again |]
+            Original = "Library/notes.txt"
+            ConflictCopy = $"Library/{copy}"
+            Chain = [ edit.OperationId; again.OperationId ]
+        }
+
+    let private scenario name =
+        match name with
+        | "S1" -> fileFirst false
+        | "S2" -> folderFirst ()
+        | "S3" -> fileFirst true
+        | "S4" -> folderReplacesEdited ()
+        | _ -> invalidOp name
+
+    /// Every entry at or under one path, re-rooted at another, so a moved tree can be compared with the original.
+    let private treeAt (top: string) (disk: Disk) =
+        disk
+        |> Map.toList
+        |> List.filter (fun (path, _) -> under top path)
+        |> List.map (fun (path, entry) -> path.Substring(top.Length), entry)
+
+    /// The ending every crash point must reach: the original entry, with everything in it and its newest bytes, sits at
+    /// the conflict-copy name; nothing is at the original name; the moved operation and its chain all have the
+    /// conflict-copy path as SourcePath; and no step is left, so the next capture can't see the move half done.
+    let private assertMovedEnding (start: Scenario) ((disk: Disk), (operations: Operation array)) =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(
+                    treeAt start.ConflictCopy disk,
+                    Is.EqualTo(treeAt start.Original start.Disk),
+                    "The entry and its bytes are at the conflict-copy name."
+                )
+
+                Assert.That(treeAt start.Original disk, Is.Empty, "Nothing is left at the original name.")
+
+                for operation in operations do
+                    let expected =
+                        if start.Chain |> List.contains operation.OperationId then
+                            start.ConflictCopy
+                        else
+                            operation.SourcePath
+
+                    Assert.That(operation.SourcePath, Is.EqualTo expected, $"SourcePath of {operation.OperationId}.")
+
+                Assert.That(nextStep (observe disk) operations, Is.EqualTo None, "No move step is left."))
+        )
+
+    /// The move points the witness crashes at: before the move, between the move and its record, and after both. The
+    /// restart takes what's left, and every crash point ends exactly where an uninterrupted pass does.
+    [<Test>]
+    let ``a move interrupted at any point ends the same after the next run start``
+        ([<Values("S1", "S2", "S3", "S4")>] name: string)
+        ([<Values(-1, 0, 1, 2)>] crashBefore: int)
+        =
+        let start = scenario name
+        let uninterrupted, effects = finishMoves None (start.Disk, start.Operations)
+
+        Assert.That(
+            effects,
+            Is.EqualTo [ Moved(start.Original, start.ConflictCopy)
+                         Recorded(start.Chain.Head, start.Chain.Length) ],
+            "One move and one record of 1 + k rows."
+        )
+
+        assertMovedEnding start uninterrupted
+
+        let crashed, before = finishMoves (if crashBefore < 0 then None else Some crashBefore) (start.Disk, start.Operations)
+        let restarted, after = finishMoves None crashed
+
+        assertMovedEnding start restarted
+        Assert.That(fst restarted, Is.EqualTo(fst uninterrupted))
+        Assert.That(snd restarted = snd uninterrupted, Is.True, "The same rows.")
+        Assert.That(before @ after, Is.EqualTo effects, "Each durable effect happens once across the crash.")
+
+    /// A crash between the move and its record: the next run start records the move from the stored receipt and doesn't
+    /// move anything again.
+    [<Test>]
+    let ``the next run start records a move an earlier run made and didn't record`` ([<Values("S1", "S2", "S3", "S4")>] name: string) =
+        let start = scenario name
+        let crashed, _ = finishMoves (Some 1) (start.Disk, start.Operations)
+
+        match nextStep (observe (fst crashed)) (snd crashed) with
+        | Some (MoveStep.Record (operation, destination)) ->
+            Assert.That(operation.OperationId, Is.EqualTo start.Chain.Head)
+            Assert.That(destination, Is.EqualTo start.ConflictCopy)
+        | other -> Assert.Fail $"Expected the move to be recorded, got {other}."
+
+    /// A save at the original name after the move and before its record is a new file there. The restart records the
+    /// move, leaves that file for capture, and never moves it onto the conflict copy.
+    [<Test>]
+    let ``a save at the original name before the record stays there for capture`` ([<Values("S2", "S4")>] name: string) =
+        let start = scenario name
+        let (disk, operations), _ = finishMoves (Some 1) (start.Disk, start.Operations)
+
+        let disk =
+            disk
+            |> Map.add start.Original (fileKind, "saved after the move")
+
+        let (disk, operations), effects = finishMoves None (disk, operations)
+
+        Assert.That(effects, Is.EqualTo [ Recorded(start.Chain.Head, start.Chain.Length) ])
+        Assert.That(disk[start.Original], Is.EqualTo((fileKind, "saved after the move")))
+        Assert.That(disk[start.ConflictCopy], Is.EqualTo(start.Disk[start.Original]))
+        Assert.That(nextStep (observe disk) operations, Is.EqualTo None)
+
+    /// A save before the move changes the bytes the move carries: the newest bytes end up at the conflict-copy name.
+    [<Test>]
+    let ``the move carries the newest local bytes`` () =
+        let start = scenario "S2"
+
+        let disk =
+            start.Disk
+            |> Map.add start.Original (fileKind, "b2")
+
+        let (disk, _), _ = finishMoves None (disk, start.Operations)
+
+        Assert.That(disk[start.ConflictCopy], Is.EqualTo((fileKind, "b2")))
+
+    /// Only an operation whose stored receipt is a conflict copy moves: not before the receipt is recorded (a crash
+    /// between the server's commit and the receipt; the resubmit brings the same receipt back), not after its own change
+    /// applied, and not when the receipt kept it at its own name.
+    [<Test>]
+    let ``only a pending operation with a conflict-copy receipt moves`` () =
+        let disk = Map.ofList [ "Library/Photos", (fileKind, "b0") ]
+        let unsent = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
+        let start = folderFirst ()
+
+        let plain =
+            unsent
+            |> withReceipt ChangeKind.CreateFile (item ItemKind.File "Photos" (Some "b0")) None
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(nextStep (observe disk) [| unsent |], Is.EqualTo None, "No receipt yet.")
+                Assert.That(nextStep (observe disk) [| plain |], Is.EqualTo None, "Accepted at its own name.")
+
+                Assert.That(
+                    nextStep
+                        (observe start.Disk)
+                        (start.Operations
+                         |> Array.map (fun operation ->
+                             if operation.OperationId = start.Chain.Head then
+                                 applied operation
+                             else
+                                 operation)),
+                    Is.EqualTo None,
+                    "Terminal."
+                )
+
+                Assert.That(conflictCopyPath plain, Is.EqualTo None))
+        )
+
+    /// The rule leaves what it can't decide alone: nothing to move when the entry is gone or is the other kind, and no
+    /// move into a name that something else already holds, which apply's own checks then stop on.
+    [<Test>]
+    let ``nothing moves onto another entry or from a missing one`` () =
+        let start = folderFirst ()
+        let create = start.Operations[0]
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(nextStep (observe Map.empty) start.Operations, Is.EqualTo None, "The entry is gone.")
+
+                Assert.That(
+                    nextStep (observe (Map.ofList [ start.Original, (folderKind, "") ])) start.Operations,
+                    Is.EqualTo None,
+                    "The other kind sits at the original name."
+                )
+
+                Assert.That(
+                    nextStep
+                        (observe (
+                            start.Disk
+                            |> Map.add start.ConflictCopy (folderKind, "")
+                        ))
+                        start.Operations,
+                    Is.EqualTo None,
+                    "A folder holds the conflict-copy name of a file."
+                )
+
+                Assert.That(
+                    stepFor
+                        (observe (
+                            start.Disk
+                            |> Map.add start.ConflictCopy (fileKind, "b0")
+                        ))
+                        create,
+                    Is.EqualTo(Some(MoveStep.Record(create, start.ConflictCopy))),
+                    "A file at the conflict-copy name of a pending file is the moved one."
+                ))
+        )
+
+    /// The receipt decides the destination only when it names a sibling that carries this operation's id: a conflict copy
+    /// under another parent, or under a name made for another operation, isn't moved into.
+    [<Test>]
+    let ``a conflict copy elsewhere or under another operation's name isn't moved into`` () =
+        let photos = item ItemKind.Directory "Photos" None
+        let create = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
+        let folder = { Kind = "item"; LibraryPath = None; ItemId = Some photos.ItemId }
+
+        let elsewhere =
+            { (item ItemKind.File (conflictName "Photos" create.OperationId 0) (Some "b0")) with
+                Namespace = Some { Parent = folder; Name = conflictName "Photos" create.OperationId 0; NamespaceVersion = Guid.NewGuid() }
+            }
+
+        let otherName = item ItemKind.File (conflictName "Photos" (Guid.NewGuid()) 0) (Some "b0")
+        let mineName = conflictName "Photos" create.OperationId 0
+        let mine = item ItemKind.File mineName (Some "b0")
+
+        let receipt value =
+            create
+            |> withReceipt ChangeKind.CreateFile value (Some photos.ItemId)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(conflictCopyPath (receipt elsewhere), Is.EqualTo None)
+                Assert.That(conflictCopyPath (receipt otherName), Is.EqualTo None)
+                Assert.That(conflictCopyPath (receipt mine), Is.EqualTo(Some $"Library/{mineName}")))
+        )
+
+    /// The record is 1 + k rows: the moved operation, then each pending save chained on it, directly or through another,
+    /// that was captured at the same path, in capture order. A save at another path, an unrelated save at the same path
+    /// and a save already applied keep their rows.
+    [<Test>]
+    let ``a move record rewrites the moved operation and its pending chained saves in order`` () =
+        let start = folderFirst ()
+        let create, again = start.Operations[0], start.Operations[1]
+        let third = captured "Library/Photos" "b2" (SavedBase.PendingCreate(again.OperationId, placement "Photos")) 3L
+        let elsewhere = captured "Library/Other" "o" (SavedBase.PendingCreate(create.OperationId, placement "Other")) 4L
+        let unrelated = captured "Library/Photos" "u" (SavedBase.NewFile(placement "Photos")) 5L
+
+        let finished =
+            captured "Library/Photos" "d" (SavedBase.PendingCreate(create.OperationId, placement "Photos")) 0L
+            |> withReceipt ChangeKind.UpdateContent (item ItemKind.File "x" (Some "d")) None
+            |> applied
+
+        let operations =
+            [|
+                finished
+                create
+                again
+                third
+                elsewhere
+                unrelated
+            |]
+
+        match sourcePathRewrite operations create with
+        | Ok rows ->
+            Assert.That(
+                rows
+                |> Array.map (fun (row, _) -> row.OperationId),
+                Is.EqualTo [| create.OperationId
+                              again.OperationId
+                              third.OperationId |]
+            )
+
+            for expected, updated in rows do
+                Assert.That(updated.SourcePath, Is.EqualTo start.ConflictCopy)
+                Assert.That(onlySourcePathChanged expected updated, Is.True)
+                Assert.That(updated.OperationId, Is.EqualTo expected.OperationId)
+                Assert.That(updated.Receipt, Is.EqualTo expected.Receipt)
+                Assert.That(updated.Placement, Is.EqualTo expected.Placement, "A PendingCreate placement isn't rewritten.")
+        | Error reason -> Assert.Fail reason
+
+    /// The writer refuses a stale read, a terminal operation and a move already recorded, and accepts no other change.
+    [<Test>]
+    let ``a move record is refused for stale, terminal or recorded operations`` () =
+        let start = folderFirst ()
+        let create = start.Operations[0]
+        let recorded, _ = finishMoves None (start.Disk, start.Operations)
+        let stale = withSourcePath "Library/Elsewhere" create
+        let recordedCreate = (snd recorded)[0]
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(sourcePathRewrite [||] create |> Result.isError, Is.True, "Not stored.")
+
+                Assert.That(
+                    sourcePathRewrite [| stale |] create
+                    |> Result.isError,
+                    Is.True,
+                    "Changed since read."
+                )
+
+                Assert.That(
+                    sourcePathRewrite [| applied create |] (applied create)
+                    |> Result.isError,
+                    Is.True,
+                    "Terminal."
+                )
+
+                Assert.That(
+                    sourcePathRewrite (snd recorded) recordedCreate
+                    |> Result.isError,
+                    Is.True,
+                    "Already recorded."
+                )
+
+                Assert.That(onlySourcePathChanged create (applied create), Is.False, "Progress isn't a SourcePath change.")
+                Assert.That(onlySourcePathChanged create (withSourcePath "Library/x" create), Is.True))
+        )
+
+    /// "Moved" is derived from rows alone: the moved operation and anything chained on it, once the record is written.
+    [<Test>]
+    let ``moved is derived from SourcePath and the chain`` ([<Values("S2", "S4")>] name: string) =
+        let start = scenario name
+        let crashed, _ = finishMoves (Some 1) (start.Disk, start.Operations)
+        let recorded, _ = finishMoves None crashed
+
+        Assert.Multiple(
+            Action (fun () ->
+                for operation in snd crashed do
+                    Assert.That(inMovedChain (snd crashed) operation, Is.False, "Moved on disk, not recorded.")
+
+                for operation in snd recorded do
+                    Assert.That(inMovedChain (snd recorded) operation, Is.True, "Recorded."))
+        )
