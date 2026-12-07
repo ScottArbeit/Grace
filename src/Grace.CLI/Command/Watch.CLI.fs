@@ -8185,7 +8185,7 @@ module Watch =
     let private defaultWatchSaveClients correlationId =
         {
             BuildUpdatedGraceStatus = fun graceStatus differences -> getNewGraceStatusAndDirectoryVersions graceStatus differences
-            Recovery = defaultMissingDirectoryVersionRecoveryOperations correlationId
+            Recovery = defaultMissingDirectoryVersionRecoveryOperations (fun () -> statusSideEffectStillAllowed "file-content upload") correlationId
             ReadSavedTree = fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId
             CreateSaveReference = fun rootDirectoryVersion message -> createSaveReference rootDirectoryVersion message correlationId
             UpdateObjectCache = updateObjectCacheFile

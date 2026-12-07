@@ -2133,64 +2133,83 @@ module Services =
     /// Coordinates local file version identity behavior for this CLI command path.
     let internal localFileVersionIdentity (fileVersion: LocalFileVersion) = fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash
 
-    /// Reads upload whole files to object storage data needed by the command workflow without changing remote state.
-    let private uploadWholeFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
-        task {
-            match Current().ObjectStorageProvider with
-            | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
-            | AzureBlobStorage ->
-                //logToAnsiConsole Colors.Verbose $"Uploading {fileVersions.Count()} files to object storage."
-                if parameters.FileVersions.Count() > 0 then
-                    match! Storage.GetUploadMetadataForFiles parameters with
-                    | Ok graceReturnValue ->
-                        let filesToUpload = graceReturnValue.ReturnValue
-                        //logToAnsiConsole Colors.Verbose $"In Services.uploadFilesToObjectStorage(): filesToUpload: {serialize filesToUpload}."
-                        let errors = ConcurrentQueue<GraceError>()
+    /// The error an upload returns when the caller stopped trusting it before a write.
+    let private uploadConfidenceLostError correlationId = GraceError.Create "Watch confidence lost before file-content upload." correlationId
 
-                        do!
-                            Parallel.ForEachAsync(
-                                filesToUpload,
-                                Constants.ParallelOptions,
-                                (fun uploadMetadata ct ->
-                                    ValueTask(
-                                        task {
-                                            let fileVersion = findFileVersionForUploadMetadata parameters.FileVersions uploadMetadata
-                                            //logToAnsiConsole Colors.Verbose $"In Services.uploadFilesToObjectStorage(): Uploading {fileVersion.GetObjectFileName} to object storage."
+    /// Uploads whole files to Azure Blob Storage through `getUploadMetadata` and `saveFile`. `stillAllowed` is asked
+    /// immediately before each blob write; a refusal skips that write and fails the upload.
+    let internal uploadWholeFilesToAzureBlobStorageWithClients
+        (stillAllowed: unit -> bool)
+        (getUploadMetadata: GetUploadMetadataForFilesParameters -> Task<GraceResult<List<UploadMetadata>>>)
+        (saveFile: RepositoryId -> FileVersion -> Uri -> CorrelationId -> Task<GraceResult<string>>)
+        (parameters: GetUploadMetadataForFilesParameters)
+        =
+        task {
+            //logToAnsiConsole Colors.Verbose $"Uploading {fileVersions.Count()} files to object storage."
+            if parameters.FileVersions.Count() > 0 then
+                match! getUploadMetadata parameters with
+                | Ok graceReturnValue ->
+                    let filesToUpload = graceReturnValue.ReturnValue
+                    let errors = ConcurrentQueue<GraceError>()
+
+                    do!
+                        Parallel.ForEachAsync(
+                            filesToUpload,
+                            Constants.ParallelOptions,
+                            (fun uploadMetadata ct ->
+                                ValueTask(
+                                    task {
+                                        let fileVersion = findFileVersionForUploadMetadata parameters.FileVersions uploadMetadata
+
+                                        if not (stillAllowed ()) then
+                                            errors.Enqueue(uploadConfidenceLostError parameters.CorrelationId)
+                                        else
                                             match!
-                                                Storage.SaveFileToObjectStorage
+                                                saveFile
                                                     (RepositoryId.Parse(parameters.RepositoryId))
                                                     fileVersion
                                                     (uploadMetadata.BlobUriWithSasToken)
                                                     parameters.CorrelationId
                                                 with
-                                            | Ok result -> () //logToAnsiConsole Colors.Verbose $"In Services.uploadFilesToObjectStorage(): Uploaded {fileVersion.GetObjectFileName} to object storage."
+                                            | Ok _ -> ()
                                             | Error error ->
                                                 logToAnsiConsole
                                                     Colors.Error
                                                     $"Error uploading {fileVersion.GetObjectFileName} to object storage: {error.Error}"
 
                                                 errors.Enqueue(error)
-                                        }
-                                    ))
-                            )
+                                    }
+                                ))
+                        )
 
-                        if errors |> Seq.isEmpty then
-                            return Ok(GraceReturnValue.Create parameters.FileVersions parameters.CorrelationId)
-                        else
-                            // use Seq.fold to create a single error message from the ConcurrentQueue<GraceError>
-                            let errorMessage =
-                                errors
-                                |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
+                    if errors |> Seq.isEmpty then
+                        return Ok(GraceReturnValue.Create parameters.FileVersions parameters.CorrelationId)
+                    else
+                        // use Seq.fold to create a single error message from the ConcurrentQueue<GraceError>
+                        let errorMessage =
+                            errors
+                            |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
 
-                            let graceError = GraceError.Create (getErrorMessage StorageError.FailedUploadingFilesToObjectStorage) parameters.CorrelationId
+                        let graceError = GraceError.Create (getErrorMessage StorageError.FailedUploadingFilesToObjectStorage) parameters.CorrelationId
 
-                            return Error graceError |> enhance "Errors" errorMessage
-                    | Error error -> return Error error
-                else
-                    return Ok(GraceReturnValue.Create parameters.FileVersions parameters.CorrelationId)
-            | AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
-            | GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
+                        return Error graceError |> enhance "Errors" errorMessage
+                | Error error -> return Error error
+            else
+                return Ok(GraceReturnValue.Create parameters.FileVersions parameters.CorrelationId)
         }
+
+    /// Uploads whole files to the configured object storage, asking `stillAllowed` before each blob write.
+    let private uploadWholeFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
+        match Current().ObjectStorageProvider with
+        | ObjectStorageProvider.Unknown -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
+        | AzureBlobStorage ->
+            uploadWholeFilesToAzureBlobStorageWithClients stillAllowed Storage.GetUploadMetadataForFiles Storage.SaveFileToObjectStorage parameters
+        | AWSS3 -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
+        | GoogleCloudStorage -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
+
+    /// Reads upload whole files to object storage data needed by the command workflow without changing remote state.
+    let private uploadWholeFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
+        uploadWholeFilesToObjectStorageWhile (fun () -> true) parameters
 
     /// Carries the parsed values consumed by the copy storage command handler.
     let private copyStorageParameters (source: GetUploadMetadataForFilesParameters) (fileVersions: FileVersion array) =
@@ -2230,8 +2249,11 @@ module Services =
 
         request
 
-    /// Reads upload files to object storage with clients data needed by the command workflow without changing remote state.
-    let internal uploadFilesToObjectStorageWithClients
+    /// Uploads each file through `manifestUpload`, then sends the files it did not take to `wholeFileUpload`.
+    /// `stillAllowed` is asked before each file's manifest upload and before the whole-file fallback; a refusal starts
+    /// no further upload and fails the call.
+    let internal uploadFilesToObjectStorageWithClientsWhile
+        (stillAllowed: unit -> bool)
         (manifestUpload: FileVersion -> Task<GraceResult<ManifestUpload.ManifestUploadResult>>)
         (wholeFileUpload: GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>)
         (parameters: GetUploadMetadataForFilesParameters)
@@ -2248,12 +2270,16 @@ module Services =
                 while fileVersionIndex < parameters.FileVersions.Length do
                     let fileVersion = parameters.FileVersions[fileVersionIndex]
 
-                    match! manifestUpload fileVersion with
-                    | Ok result when not result.ReturnValue.UsedManifestUpload -> fallbackFileVersions.Enqueue(fileVersion)
-                    | Ok result -> uploadedFileVersions.Enqueue(result.ReturnValue.FileVersion)
-                    | Error error -> errors.Enqueue(error)
+                    if not (stillAllowed ()) then
+                        errors.Enqueue(uploadConfidenceLostError parameters.CorrelationId)
+                        fileVersionIndex <- parameters.FileVersions.Length
+                    else
+                        match! manifestUpload fileVersion with
+                        | Ok result when not result.ReturnValue.UsedManifestUpload -> fallbackFileVersions.Enqueue(fileVersion)
+                        | Ok result -> uploadedFileVersions.Enqueue(result.ReturnValue.FileVersion)
+                        | Error error -> errors.Enqueue(error)
 
-                    fileVersionIndex <- fileVersionIndex + 1
+                        fileVersionIndex <- fileVersionIndex + 1
 
                 if errors |> Seq.isEmpty |> not then
                     let errorMessage =
@@ -2267,6 +2293,8 @@ module Services =
 
                     if fallback.Length = 0 then
                         return Ok(GraceReturnValue.Create (uploadedFileVersions.ToArray()) parameters.CorrelationId)
+                    elif not (stillAllowed ()) then
+                        return Error(uploadConfidenceLostError parameters.CorrelationId)
                     else
                         match! wholeFileUpload (copyStorageParameters parameters fallback) with
                         | Error error -> return Error error
@@ -2276,6 +2304,51 @@ module Services =
 
                             return Ok(GraceReturnValue.Create (uploadedFileVersions.ToArray()) parameters.CorrelationId)
         }
+
+    /// Uploads each file through `manifestUpload`, then sends the files it did not take to `wholeFileUpload`.
+    let internal uploadFilesToObjectStorageWithClients manifestUpload wholeFileUpload parameters =
+        uploadFilesToObjectStorageWithClientsWhile (fun () -> true) manifestUpload wholeFileUpload parameters
+
+    /// Wraps the write calls of a manifest upload client so each asks `stillAllowed` first and fails without writing
+    /// on a refusal. ContentBlock discovery is a read and is left alone.
+    let internal guardManifestUploadClient (stillAllowed: unit -> bool) (client: ManifestUpload.ManifestUploadClient) : ManifestUpload.ManifestUploadClient =
+        let guarded (correlationId: CorrelationId) (write: unit -> Task<GraceResult<'T>>) =
+            if stillAllowed () then
+                write ()
+            else
+                Task.FromResult(Error(uploadConfidenceLostError correlationId))
+
+        {
+            StartSession = fun parameters -> guarded parameters.CorrelationId (fun () -> client.StartSession parameters)
+            DiscoverContentBlocks = client.DiscoverContentBlocks
+            IssueDedupeDiscovery = fun parameters -> guarded parameters.CorrelationId (fun () -> client.IssueDedupeDiscovery parameters)
+            ClaimReuseRanges = fun parameters -> guarded parameters.CorrelationId (fun () -> client.ClaimReuseRanges parameters)
+            RegisterBlockUpload = fun parameters -> guarded parameters.CorrelationId (fun () -> client.RegisterBlockUpload parameters)
+            UploadContentBlock = fun parameters payload -> guarded parameters.CorrelationId (fun () -> client.UploadContentBlock parameters payload)
+            ConfirmBlockUploaded = fun parameters -> guarded parameters.CorrelationId (fun () -> client.ConfirmBlockUploaded parameters)
+            FinalizeManifest = fun parameters -> guarded parameters.CorrelationId (fun () -> client.FinalizeManifest parameters)
+        }
+
+    /// Uploads files through the given storage clients, asking `stillAllowed` immediately before each file's upload,
+    /// each manifest write, and each whole-file blob write.
+    let internal uploadFilesToObjectStorageWithStorageClientsWhile
+        (stillAllowed: unit -> bool)
+        (manifestClient: ManifestUpload.ManifestUploadClient)
+        (wholeFileUpload: (unit -> bool) -> GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>)
+        (parameters: GetUploadMetadataForFilesParameters)
+        =
+        let manifestClient = guardManifestUploadClient stillAllowed manifestClient
+
+        uploadFilesToObjectStorageWithClientsWhile
+            stillAllowed
+            (fun fileVersion -> ManifestUpload.uploadFileWithClient manifestClient (createManifestUploadRequest parameters fileVersion))
+            (wholeFileUpload stillAllowed)
+            parameters
+
+    /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it immediately before each
+    /// file upload and each blob write.
+    let internal uploadFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
+        uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
 
     /// Uploads all new or changed files from a directory to object storage.
     let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
@@ -5088,6 +5161,35 @@ module Services =
     /// Coordinates copy updated files to object cache without progress behavior for this CLI command path.
     let copyUpdatedFilesToObjectCacheWithoutProgress (differences: List<FileSystemDifference>) = copyUpdatedFilesToObjectCacheCore None differences
 
+    /// Uploads local file versions for the current repository through `upload`.
+    let private uploadLocalFileVersionsWith
+        (upload: GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>)
+        (correlationId: CorrelationId)
+        (fileVersions: seq<LocalFileVersion>)
+        =
+        task {
+            let current = Current()
+
+            let parameters =
+                GetUploadMetadataForFilesParameters(
+                    OwnerId = $"{current.OwnerId}",
+                    OwnerName = current.OwnerName,
+                    OrganizationId = $"{current.OrganizationId}",
+                    OrganizationName = current.OrganizationName,
+                    RepositoryId = $"{current.RepositoryId}",
+                    RepositoryName = current.RepositoryName,
+                    CorrelationId = correlationId,
+                    FileVersions =
+                        (fileVersions
+                         |> Seq.map (fun localFileVersion -> localFileVersion.ToFileVersion)
+                         |> Seq.toArray)
+                )
+
+            match! upload parameters with
+            | Ok returnValue -> return Ok returnValue.ReturnValue
+            | Error error -> return Error error
+        }
+
     /// Coordinates default cli current state capture operations behavior for this CLI command path.
     let defaultCliCurrentStateCaptureOperations (correlationId: CorrelationId) =
         /// Reads branch from ParseResult, local configuration, or Grace ids.
@@ -5109,30 +5211,6 @@ module Services =
 
             Grace.SDK.Branch.Get parameters
 
-        /// Reads upload file versions data needed by the command workflow without changing remote state.
-        let uploadFileVersions (fileVersions: seq<LocalFileVersion>) =
-            task {
-                let current = Current()
-
-                let parameters =
-                    GetUploadMetadataForFilesParameters(
-                        OwnerId = $"{current.OwnerId}",
-                        OwnerName = current.OwnerName,
-                        OrganizationId = $"{current.OrganizationId}",
-                        OrganizationName = current.OrganizationName,
-                        RepositoryId = $"{current.RepositoryId}",
-                        RepositoryName = current.RepositoryName,
-                        CorrelationId = correlationId,
-                        FileVersions =
-                            (fileVersions
-                             |> Seq.map (fun localFileVersion -> localFileVersion.ToFileVersion)
-                             |> Seq.toArray)
-                    )
-
-                match! uploadFilesToObjectStorage parameters with
-                | Ok returnValue -> return Ok returnValue.ReturnValue
-                | Error error -> return Error error
-            }
 
         /// Reads upload directory versions for capture data needed by the command workflow without changing remote state.
         let uploadDirectoryVersionsForCapture directoryVersions =
@@ -5162,7 +5240,7 @@ module Services =
                         return copied :> seq<LocalFileVersion>
                     }
             BuildUpdatedGraceStatus = getNewGraceStatusAndDirectoryVersions
-            UploadFileVersions = uploadFileVersions
+            UploadFileVersions = uploadLocalFileVersionsWith uploadFilesToObjectStorage correlationId
             GetSavedDirectoryVersions = fun previousGraceStatus -> getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId correlationId
             UploadDirectoryVersions = uploadDirectoryVersionsForCapture
             ApplyGraceStatusIncremental = applyGraceStatusIncremental
@@ -5175,9 +5253,12 @@ module Services =
         }
 
     /// Builds the server calls a save outside the capture path, such as `grace watch`'s, uses to recover from
-    /// DirectoryVersions the server no longer has, scoped to the current repository configuration.
-    let defaultMissingDirectoryVersionRecoveryOperations (correlationId: CorrelationId) =
-        captureRecoveryOperations (defaultCliCurrentStateCaptureOperations correlationId)
+    /// DirectoryVersions the server no longer has, scoped to the current repository configuration. File-content
+    /// uploads ask `stillAllowed` immediately before each file upload and each blob write.
+    let defaultMissingDirectoryVersionRecoveryOperations (stillAllowed: unit -> bool) (correlationId: CorrelationId) =
+        { captureRecoveryOperations (defaultCliCurrentStateCaptureOperations correlationId) with
+            UploadFileVersions = uploadLocalFileVersionsWith (uploadFilesToObjectStorageWhile stillAllowed) correlationId
+        }
 
     let branchAnnotateImplicitSaveMessage = "Created during `grace branch annotate` operation."
 
