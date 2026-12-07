@@ -933,8 +933,8 @@ type TestRunIsolationTests() =
             )
         }
 
-    /// A DebugLocal run with no Cache settings gives Grace.Cache its two required paths under the user's local
-    /// application data, so it starts instead of exiting; a configured path wins over the default.
+    /// A DebugLocal run with no Cache settings gives Grace.Cache its two required paths in DebugLocal's own folder under
+    /// the user's local application data, so it starts instead of exiting; two configured paths are used as given.
     [<Test>]
     member _.DebugLocalGivesGraceCacheItsRequiredPaths() =
         task {
@@ -954,7 +954,8 @@ type TestRunIsolationTests() =
                 System.IO.Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
                     "Grace",
-                    "Cache"
+                    "Cache",
+                    "DebugLocal"
                 )
 
             // The AppHost also reads its user secrets, which may set the Cache paths on a developer's machine. An empty
@@ -976,7 +977,9 @@ type TestRunIsolationTests() =
                          ])
                         names
 
-                let configuredDatabase = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured", "cache.db")
+                let configuredRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured")
+                let configuredDatabase = System.IO.Path.Combine(configuredRoot, "cache.db")
+                let configuredManagedRoot = System.IO.Path.Combine(configuredRoot, "managed")
 
                 let! configured =
                     resourceLaunchEnvironmentAsync
@@ -985,7 +988,7 @@ type TestRunIsolationTests() =
                          @ [
                              "APPDATA", emptyAppData
                              "Cache__DatabasePath", configuredDatabase
-                             "Cache__ManagedRoot", null
+                             "Cache__ManagedRoot", configuredManagedRoot
                          ])
                         names
 
@@ -1001,9 +1004,12 @@ type TestRunIsolationTests() =
                         )
 
                         Assert.That(
-                            configured["Cache__DatabasePath"],
-                            Is.EqualTo(Some configuredDatabase),
-                            "A configured Cache__DatabasePath wins over the default."
+                            configured,
+                            Is.EqualTo(
+                                Map.ofList [ "Cache__DatabasePath", Some configuredDatabase
+                                             "Cache__ManagedRoot", Some configuredManagedRoot ]
+                            ),
+                            "Both configured Cache paths are used as given."
                         ))
                 )
             finally
@@ -1059,6 +1065,48 @@ type TestRunIsolationTests() =
                 |> ignore)
 
         Assert.That(failure.Message, Does.Contain("local application data folder is unavailable"))
+
+    /// DebugLocal's default Cache folder is its own, apart from the one a standalone `dotnet run` of Grace.Cache uses, so
+    /// both can run as one user at once without one owning the other's database.
+    [<Test>]
+    member _.DebugLocalAndStandaloneCacheDefaultsDiffer() =
+        let localApplicationData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-lad-{Guid.NewGuid():N}")
+        let debugLocal = Program.GetGraceCacheStoragePaths(null, null, null, localApplicationData)
+        let debugLocalDatabase, debugLocalManagedRoot = debugLocal.ToTuple()
+
+        match Grace.Cache.Host.resolveStoragePaths (fun _ -> null) Grace.Cache.Host.LocalLaunchProfile localApplicationData with
+        | Ok (standaloneDatabase, standaloneManagedRoot) ->
+            let debugLocalRoot = System.IO.Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        debugLocal.ToTuple(),
+                        Is.EqualTo((System.IO.Path.Combine(debugLocalRoot, "cache.db"), System.IO.Path.Combine(debugLocalRoot, "managed")))
+                    )
+
+                    Assert.That(standaloneDatabase, Is.Not.EqualTo(debugLocalDatabase), "The two defaults use different databases.")
+
+                    Assert.That(standaloneManagedRoot, Is.Not.EqualTo(debugLocalManagedRoot), "The two defaults use different managed roots."))
+            )
+        | Error message -> Assert.Fail(message)
+
+    /// DebugLocal refuses one Cache path without the other, because the database records which ZIPs its managed root
+    /// holds; a new database beside an old managed root would see files it has no record of.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.DebugLocalRefusesHalfAConfiguredCachePair(databasePathOnly: bool) =
+        let localApplicationData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-lad-{Guid.NewGuid():N}")
+
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                (if databasePathOnly then
+                     Program.GetGraceCacheStoragePaths(null, "db-path", null, localApplicationData)
+                 else
+                     Program.GetGraceCacheStoragePaths(null, null, "managed-path", localApplicationData))
+                |> ignore)
+
+        Assert.That(failure.Message, Does.Contain("Set both Cache__DatabasePath and Cache__ManagedRoot, or neither"))
 
     /// Configured DebugLocal Cache paths are used as given, without needing local application data.
     [<Test>]

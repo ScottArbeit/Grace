@@ -497,13 +497,15 @@ type CacheServerIntegrationTests() =
         |> Seq.map (fun (relative, path) -> relative, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))))
         |> Map.ofSeq
 
-    /// Counts the ZIP downloads a process started through an object-storage proxy, and the ZIP bytes it read. A
-    /// download is a GET that starts at byte 0; later ranged GETs continue the same download.
+    /// Counts the ZIP downloads a process started through an object-storage proxy, and the ZIP bytes it read. Only a
+    /// successful GET (200 or 206) reads ZIP bytes; a failed GET's body is an error, not part of the ZIP. A download is
+    /// a successful GET that starts at byte 0; later ranged GETs continue the same download.
     let zipReads (proxy: CountingProxy) =
         let zipGets =
             proxy.Requests
             |> Array.filter (fun request ->
                 request.Method = "GET"
+                && (request.Status = 200 || request.Status = 206)
                 && request.Path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
 
         let downloads =
@@ -764,6 +766,7 @@ type CacheServerIntegrationTests() =
 
                         Assert.That(cold.CliCacheRequests, Is.GreaterThan(0), "Cold: the CLI gets the ZIP from the Cache.")
                         Assert.That(cold.CacheZipBytes, Is.EqualTo(direct.CliZipBytes), "Cold: the Cache reads the whole ZIP once.")
+                        Assert.That(cold.CliZipBytes, Is.EqualTo(0L), "Cold: the CLI reads no ZIP bytes from object storage.")
 
                         Assert.That(
                             (warm.CliZipDownloads, warm.CacheZipDownloads, warm.ObjectStorageRequests),

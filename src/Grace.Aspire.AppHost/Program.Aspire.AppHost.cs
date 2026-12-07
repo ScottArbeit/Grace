@@ -74,8 +74,10 @@ public partial class Program
     }
 
     /// <summary>Chooses the hosted Grace.Cache's database path and managed root. A test run keeps them in its own state
-    /// folder, so it never shares a cache with DebugLocal or another run. DebugLocal uses the configured paths, or a
-    /// Grace/Cache folder under local application data, which must be an absolute path.</summary>
+    /// folder, so it never shares a cache with DebugLocal or another run. DebugLocal uses both configured paths, or with
+    /// neither a Grace/Cache/DebugLocal folder under local application data, which must be an absolute path. That
+    /// folder is apart from a standalone `dotnet run`'s, so both can run at once. One path without the other is refused,
+    /// because the database records which ZIPs the managed root holds.</summary>
     internal static (string DatabasePath, string ManagedRoot) GetGraceCacheStoragePaths(
         string? testRunId,
         string? configuredDatabasePath,
@@ -88,19 +90,29 @@ public partial class Program
             return (Path.Combine(runCacheRoot, "cache.db"), Path.Combine(runCacheRoot, "managed"));
         }
 
-        string LocalDefault(string leafName)
-        {
-            if (string.IsNullOrWhiteSpace(localApplicationData) || !Path.IsPathFullyQualified(localApplicationData))
-            {
-                throw new InvalidOperationException(
-                    "Grace.Cache needs Cache__DatabasePath and Cache__ManagedRoot: the local application data folder is "
-                    + "unavailable, so there is no default.");
-            }
+        var hasDatabasePath = !string.IsNullOrWhiteSpace(configuredDatabasePath);
+        var hasManagedRoot = !string.IsNullOrWhiteSpace(configuredManagedRoot);
 
-            return Path.Combine(localApplicationData, "Grace", "Cache", leafName);
+        if (hasDatabasePath && hasManagedRoot)
+        {
+            return (configuredDatabasePath!, configuredManagedRoot!);
         }
 
-        return (configuredDatabasePath ?? LocalDefault("cache.db"), configuredManagedRoot ?? LocalDefault("managed"));
+        if (hasDatabasePath || hasManagedRoot)
+        {
+            throw new InvalidOperationException(
+                "Set both Cache__DatabasePath and Cache__ManagedRoot, or neither: the database and its managed root stay paired.");
+        }
+
+        if (string.IsNullOrWhiteSpace(localApplicationData) || !Path.IsPathFullyQualified(localApplicationData))
+        {
+            throw new InvalidOperationException(
+                "Grace.Cache needs Cache__DatabasePath and Cache__ManagedRoot: the local application data folder is "
+                + "unavailable, so there is no default.");
+        }
+
+        var localRoot = Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal");
+        return (Path.Combine(localRoot, "cache.db"), Path.Combine(localRoot, "managed"));
     }
 
     /// <summary>A range of Orleans silo and gateway port pairs: pair i is silo port SiloPortBase + i and gateway port

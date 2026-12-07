@@ -42,33 +42,28 @@ module Host =
     [<Literal>]
     let LocalLaunchProfile = "Grace.Cache"
 
-    /// Resolves the Cache database path and managed root. A configured value wins. A launch from Grace.Cache's own
-    /// launch profile defaults a missing one to a Grace/Cache folder under local application data, so
-    /// `dotnet run --project src/Grace.Cache` starts with no settings; every other launch must configure both.
+    /// Resolves the Cache database path and managed root as one pair, because the database records which ZIPs the
+    /// managed root holds. Both configured wins; one without the other is refused. With neither, a launch from
+    /// Grace.Cache's own launch profile uses a Grace/Cache/Standalone folder under local application data, apart from
+    /// DebugLocal's, so `dotnet run --project src/Grace.Cache` starts with no settings; every other launch must set both.
     let resolveStoragePaths (configured: string -> string) (launchProfile: string) (localApplicationData: string) =
         let isLocalLaunch = String.Equals(launchProfile, LocalLaunchProfile, StringComparison.Ordinal)
+        let databasePath = configured "Cache:DatabasePath"
+        let managedRoot = configured "Cache:ManagedRoot"
 
-        let defaultRoot =
-            if isLocalLaunch
-               && not (String.IsNullOrWhiteSpace localApplicationData)
-               && IO.Path.IsPathFullyQualified localApplicationData then
-                Some(IO.Path.Combine(localApplicationData, "Grace", "Cache"))
-            else
-                None
-
-        let resolve key settingName leafName =
-            match configured key with
-            | value when not (String.IsNullOrWhiteSpace value) -> Ok value
-            | _ ->
-                match defaultRoot with
-                | Some root -> Ok(IO.Path.Combine(root, leafName))
-                | None when isLocalLaunch -> Error $"{settingName} is required: the local application data folder is unavailable, so there is no default."
-                | None -> Error $"{settingName} is required."
-
-        match resolve "Cache:DatabasePath" "Cache__DatabasePath" "cache.db", resolve "Cache:ManagedRoot" "Cache__ManagedRoot" "managed" with
-        | Ok databasePath, Ok managedRoot -> Ok(databasePath, managedRoot)
-        | Error message, _
-        | _, Error message -> Error message
+        match String.IsNullOrWhiteSpace databasePath, String.IsNullOrWhiteSpace managedRoot with
+        | false, false -> Ok(databasePath, managedRoot)
+        | false, true
+        | true, false -> Error "Set both Cache__DatabasePath and Cache__ManagedRoot, or neither: the database and its managed root stay paired."
+        | true, true when not isLocalLaunch -> Error "Cache__DatabasePath is required."
+        | true, true when
+            String.IsNullOrWhiteSpace localApplicationData
+            || not (IO.Path.IsPathFullyQualified localApplicationData)
+            ->
+            Error "Cache__DatabasePath is required: the local application data folder is unavailable, so there is no default."
+        | true, true ->
+            let root = IO.Path.Combine(localApplicationData, "Grace", "Cache", "Standalone")
+            Ok(IO.Path.Combine(root, "cache.db"), IO.Path.Combine(root, "managed"))
 
     /// Starts the localhost-only HTTP boundary for verified Grace Cache artifacts.
     [<EntryPoint>]
