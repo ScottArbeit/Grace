@@ -360,7 +360,7 @@ module Reference =
         blake3Hash
         (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
         =
-        if Grace.Types.DirectoryVersion.MissingDirectoryVersions.isMissingOrCondemned directoryVersionDto then
+        if MissingDirectoryVersionChecks.isMissingOrCondemned directoryVersionDto then
             let missingIds = if directoryId = DirectoryVersionId.Empty then [] else [ directoryId ]
 
             (GraceError.Create "Reference root DirectoryVersion does not exist." correlationId)

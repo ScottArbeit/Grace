@@ -340,7 +340,8 @@ module DirectoryVersion =
             for childDirectoryId in directoryVersion.Directories do
                 match! tryGetChild childDirectoryId with
                 | None -> missingChildDirectoryIds.Add childDirectoryId
-                | Some childDirectoryDto when MissingDirectoryVersions.isMissingOrCondemned childDirectoryDto -> missingChildDirectoryIds.Add childDirectoryId
+                | Some childDirectoryDto when MissingDirectoryVersionChecks.isMissingOrCondemned childDirectoryDto ->
+                    missingChildDirectoryIds.Add childDirectoryId
                 | Some childDirectoryDto ->
                     let childDirectoryVersion = normalizeDirectoryVersionForSaveBoundary childDirectoryDto.DirectoryVersion
 

@@ -1240,7 +1240,7 @@ module Branch =
                 let! descendants = directoryVersionActor.GetRecursiveDirectoryVersions false correlationId
 
                 // The traversal is already read for the Library check; checking it in memory adds no reads.
-                let missingDirectoryVersionIds = Grace.Types.DirectoryVersion.MissingDirectoryVersions.inTraversal directoryVersion descendants
+                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants
 
                 let candidatePaths =
                     seq {
