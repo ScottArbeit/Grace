@@ -768,17 +768,25 @@ module internal LibraryFilesystem =
         else
             if kind = Grace.Types.Common.ItemKind.File then beforeDisplace source
 
-            if not (present ()) then
-                invalidOp "The Library entry changed just before its conflict-copy move."
-
-            afterConflictCopyCheck source
-
-            // Delete access with full sharing, as File.Move opens the source: an editor holding the file without delete
-            // sharing still makes this a sharing violation.
-            match openRelative folder name LibraryWin32.DeleteAccess LibraryWin32.ShareAll with
-            | None -> false
+            // The final check reads the entry through the handle the rename uses, opened with delete access but without
+            // delete sharing, so nobody can rename the checked entry aside or replace it before the rename. An editor
+            // holding the file open without delete sharing still makes this a sharing violation, as it does for File.Move.
+            match
+                openRelative
+                    folder
+                    name
+                    (LibraryWin32.DeleteAccess
+                     ||| LibraryWin32.ReadAttributes)
+                    LibraryWin32.ShareReadWrite
+                with
+            | None -> invalidOp "The Library entry changed just before its conflict-copy move."
             | Some entry ->
                 use entry = entry
+
+                if kindOf entry <> kind then
+                    invalidOp "The Library entry changed just before its conflict-copy move."
+
+                afterConflictCopyCheck source
 
                 match renameIn entry folder (Path.GetFileName destination) with
                 | Ok () -> true

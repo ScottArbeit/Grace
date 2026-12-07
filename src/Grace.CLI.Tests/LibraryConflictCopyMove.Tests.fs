@@ -1155,6 +1155,69 @@ module LibraryConflictCopyMoveTests =
             LibraryFilesystem.afterConflictCopyCheck <- previous
             removeFolder folder
 
+    /// Review P1 (round 4): the entry itself, renamed aside after its final check and replaced by a junction at its name,
+    /// can't be swapped for the junction. The rename uses the handle the final check read the entry through, held without
+    /// delete sharing, so the swap is refused and B's own folder moves with everything inside.
+    [<Test>]
+    [<NonParallelizable>]
+    let ``an entry replaced after its final check can't be swapped into the move`` () =
+        let folder = windowsFolder ()
+        let outside = Path.Combine(rootOf folder, "outside")
+        let previous = LibraryFilesystem.afterConflictCopyCheck
+
+        try
+            Directory.CreateDirectory(outside) |> ignore
+            File.WriteAllText(Path.Combine(outside, "outside.txt"), "outside the Library")
+
+            let photos =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(folder, "Photos")
+                    )
+                    .FullName
+
+            File.WriteAllText(Path.Combine(photos, "a.txt"), "a")
+            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            let mutable swapped = None
+            LibraryFilesystem.afterConflictCopyCheck <- fun _ -> swapped <- Some(trySwapForJunction photos outside)
+
+            let moved =
+                try
+                    Some(LibraryFilesystem.moveToConflictCopy (rootOf folder) folderKind photos destination)
+                with
+                | :? IOException
+                | :? InvalidOperationException -> None
+
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(swapped, Is.EqualTo(Some false), "The checked entry can't be renamed aside.")
+                    Assert.That(moved, Is.EqualTo(Some true))
+
+                    Assert.That(
+                        Directory.Exists(destination)
+                        && not (
+                            File
+                                .GetAttributes(destination)
+                                .HasFlag(FileAttributes.ReparsePoint)
+                        ),
+                        Is.True,
+                        "B's own folder moved, not a junction."
+                    )
+
+                    Assert.That(File.Exists(Path.Combine(destination, "a.txt")), Is.True)
+
+                    Assert.That(
+                        Directory.GetFileSystemEntries(outside)
+                        |> Array.map Path.GetFileName,
+                        Is.EqualTo [| "outside.txt" |]
+                    ))
+            )
+        finally
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            removeFolder folder
+
     /// A working root reached through a junction above it: `link` leads to `first`, which holds root/Library. `second`
     /// holds another root/Library a swap can lead to instead. Returns the base folder, the link, the two Library folders
     /// and the root as the caller names it, through the link.
