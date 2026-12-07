@@ -42,6 +42,7 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
     let postingGrains = Dictionary<string, IDedupeTokenPostingActor>()
     let proxies = Dictionary<Type * string, obj>()
     let retries = ResizeArray<string>()
+    let deactivations = ResizeArray<string>()
     let mutable factory = Unchecked.defaultof<IGrainFactory>
 
     let count name =
@@ -101,6 +102,23 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
 
     /// The block-window keys whose grain asked for a retry.
     member _.Retries = retries
+
+    /// The manifest record keys whose grain deactivated itself.
+    member _.ManifestDeactivations = deactivations
+
+    /// A manifest record's stored document.
+    member this.ManifestDocument(key: string) : StoredGrainDocument<DedupeIndex.DedupeManifestRecord> =
+        this.Resolve typeof<IDedupeManifestActor> key
+        |> ignore
+
+        unbox<StoredGrainDocument<DedupeIndex.DedupeManifestRecord>> documents[(Manifest, key)]
+
+    /// The manifest record grain activation that the next call reaches.
+    member this.ManifestGrain(key: string) : IDedupeManifestActor =
+        this.Resolve typeof<IDedupeManifestActor> key
+        |> ignore
+
+        manifestGrains[key]
 
     /// How many one-way calls are waiting.
     member _.PendingHints = hints.Count
@@ -240,9 +258,23 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                     box (this.CountedProxy<IContentBlockMetadataActor> "Metadata" (fun () -> box metadataGrains[key]))
                 elif grainInterface = typeof<IDedupeManifestActor> then
                     let document = storedDocument Manifest key (fun () -> Unchecked.defaultof<DedupeIndex.DedupeManifestRecord>)
-                    let grain = DedupeIndexActor.DedupeManifestActor(document.Activate())
-                    activate grain "dedupemanifest" key
-                    manifestGrains[key] <- grain :> IDedupeManifestActor
+
+                    // A deactivated manifest grain is replaced by a fresh activation over its stored record, which is
+                    // what the next call reaches, as Orleans does after `DeactivateOnIdle`.
+                    let rec start () =
+                        let grain = DedupeIndexActor.DedupeManifestActor(document.Activate())
+
+                        ActorTestHarness.attachGrain grain (GrainId.Create("dedupemanifest", key)) factory (fun () ->
+                            deactivations.Add key
+                            start ())
+
+                        (grain.OnActivateAsync CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
+
+                        manifestGrains[key] <- grain :> IDedupeManifestActor
+
+                    start ()
                     box (this.CountedProxy<IDedupeManifestActor> "Manifest" (fun () -> box manifestGrains[key]))
                 elif grainInterface = typeof<IDedupeBlockWindowsActor> then
                     let document = storedDocument BlockWindows key (fun () -> DedupeIndex.DedupeBlockWindowsState.Empty)
@@ -716,6 +748,118 @@ type DedupeIndexActorTests() =
                 let! stillOtherRepository = lookups otherRepositoryId "/src/other.bin" file
                 Assert.That(stillParent |> Array.forall Option.isNone, Is.True, "A parent scope is still refused")
                 Assert.That(stillOtherRepository |> Array.forall Option.isNone, Is.True, "Another repository is still refused")
+            })
+
+    /// A manifest record write that never reaches storage fails that Finalize: the grain drops the unconfirmed scope,
+    /// deactivates, and rethrows, so the scope is not authorized. A replay of the same Finalize then lists the scope.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AManifestWriteThatNeverCommitsIsWrittenByTheReplay() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let file = distinctFile "manifest write never commits" 2
+                let otherScope = "/src/other.bin"
+                let! first = upload cluster file
+                let! _ = handle first (finalizeCommand file) "finalize"
+
+                let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId file.Manifest.ManifestAddress
+                let document = cluster.ManifestDocument key
+                document.EnforceEtag <- true
+                let committed = document.Writes
+                let failingActivation = cluster.ManifestGrain key
+                let failed = ref false
+
+                document.BeforeCommit <-
+                    fun _ ->
+                        if not failed.Value then
+                            failed.Value <- true
+                            failwith "The manifest record write did not reach storage."
+
+                let other = { file with SessionId = Guid.NewGuid() }
+                let! second = uploadAs cluster repositoryId otherScope other
+                let! error = tryHandle second (finalizeCommand other) "finalize-other-scope"
+
+                Assert.That(error, Is.EqualTo(Some "The manifest record write did not reach storage."), "Finalize fails with the write")
+                Assert.That(document.Writes, Is.EqualTo committed, "Nothing committed")
+                Assert.That(cluster.ManifestDeactivations |> Seq.toArray, Is.EqualTo [| key |], "The grain deactivates")
+
+                let! keptInMemory = failingActivation.Get "test-read"
+                Assert.That(keptInMemory.Value.AuthorizedScopes, Is.EqualTo [| RelativePath authorizedScope |], "The failed activation drops the scope")
+
+                let! refused = lookups repositoryId otherScope file
+                Assert.That(refused |> Array.forall Option.isNone, Is.True, "The unwritten scope is not authorized")
+
+                let! replay = tryHandle second (finalizeCommand other) "finalize-other-scope-replay"
+                Assert.That(replay, Is.EqualTo None)
+                Assert.That(document.Writes, Is.EqualTo(committed + 1), "The replay writes the scope")
+                Assert.That(document.RejectedWrites, Is.Zero)
+
+                let! stored = (cluster.ManifestGrain key).Get "test-read"
+
+                Assert.That(
+                    stored.Value.AuthorizedScopes,
+                    Is.EqualTo [| RelativePath authorizedScope
+                                  RelativePath otherScope |]
+                )
+
+                let! found = lookups repositoryId otherScope file
+                Assert.That(found |> Array.forall Option.isSome, Is.True)
+            })
+
+    /// A manifest record write that commits but whose reply is lost fails that Finalize; the grain deactivates, so the
+    /// replay reaches a new activation that reloads the scope and writes nothing.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AManifestWriteWhoseReplyIsLostIsNotWrittenAgain() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let file = distinctFile "manifest write reply lost" 2
+                let otherScope = "/src/other.bin"
+                let! first = upload cluster file
+                let! _ = handle first (finalizeCommand file) "finalize"
+
+                let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId file.Manifest.ManifestAddress
+                let document = cluster.ManifestDocument key
+                document.EnforceEtag <- true
+                let committed = document.Writes
+                let lost = ref false
+
+                document.AfterCommit <-
+                    fun _ ->
+                        if not lost.Value then
+                            lost.Value <- true
+                            failwith "The manifest record write's reply was lost."
+
+                let other = { file with SessionId = Guid.NewGuid() }
+                let! second = uploadAs cluster repositoryId otherScope other
+                let! error = tryHandle second (finalizeCommand other) "finalize-other-scope"
+
+                Assert.That(error, Is.EqualTo(Some "The manifest record write's reply was lost."), "Finalize fails with the lost reply")
+                Assert.That(document.Writes, Is.EqualTo(committed + 1), "The write committed")
+                Assert.That(cluster.ManifestDeactivations |> Seq.toArray, Is.EqualTo [| key |], "The grain deactivates")
+
+                let committedRecord = ActorTestHarness.fromCosmosGrainDocument<DedupeIndex.DedupeManifestRecord> (unbox<string> document.Document.Value)
+
+                Assert.That(
+                    committedRecord.AuthorizedScopes,
+                    Is.EqualTo [| RelativePath authorizedScope
+                                  RelativePath otherScope |]
+                )
+
+                let! replay = tryHandle second (finalizeCommand other) "finalize-other-scope-replay"
+                Assert.That(replay, Is.EqualTo None, "The replay succeeds")
+                Assert.That(document.Writes, Is.EqualTo(committed + 1), "The replay writes nothing")
+                Assert.That(document.RejectedWrites, Is.Zero, "The replay never writes from a stale ETag")
+
+                let! stored = (cluster.ManifestGrain key).Get "test-read"
+                Assert.That(stored.Value, Is.EqualTo committedRecord)
+
+                let! found = lookups repositoryId otherScope file
+                Assert.That(found |> Array.forall Option.isSome, Is.True)
             })
 
     /// No dedupe record grows with the number of finalized manifests: a block every manifest shares keeps one

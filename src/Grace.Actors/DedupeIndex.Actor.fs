@@ -330,8 +330,9 @@ module DedupeIndexActor =
                             do! state.WriteStateAsync()
                         with
                         | ex ->
-                            // Keep the scope unlisted and reload the record on the next call, so a retried Finalize
-                            // writes again even when this write's outcome is unknown.
+                            // The write's outcome is unknown, so drop the unconfirmed scope and reload the stored record
+                            // on the next call. A retried Finalize then writes the scope when this write never committed,
+                            // and writes nothing when it committed but its reply was lost.
                             state.State <- previous
                             this.DeactivateActorOnIdle()
                             ExceptionDispatchInfo.Capture(ex).Throw()
