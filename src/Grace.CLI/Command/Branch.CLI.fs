@@ -1463,6 +1463,21 @@ module Branch =
             NewDirectoryVersionId = fun () -> DirectoryVersionId.NewGuid()
         }
 
+    /// Stops a save with a GraceError rather than prose, so the error's properties, such as the missing
+    /// DirectoryVersionIds, reach the renderer through the progress display.
+    exception internal SaveStopped of GraceError
+
+    /// Prefixes a failed step's error with what the save was doing, keeping its missing DirectoryVersionIds.
+    let private saveStoppedError (step: string) (error: GraceError) =
+        GraceError.Create $"{step}: {error.Error}" error.CorrelationId
+        |> withMissingDirectoryVersionIdsFrom error
+
+    /// Converts a failure that ended a save into the GraceError the command renders.
+    let internal saveFailureError (ex: exn) correlationId =
+        match ex with
+        | SaveStopped error -> error
+        | ex -> GraceError.Create $"{ExceptionResponse.Create ex}" correlationId
+
     /// Uploads a save's new DirectoryVersions, reading the previous tree through `readSavedTree`. A previous root the
     /// server no longer has is read as the typed missing answer, so the save proceeds from local status and its own
     /// answer names what to rebuild.
@@ -1488,7 +1503,7 @@ module Branch =
             let savedDirectoryVersions, uploadedFileVersions =
                 match savedTreeResult with
                 | Ok resolved -> resolved
-                | Error error -> raise (InvalidOperationException($"Error retrieving saved directory versions: {error.Error}"))
+                | Error error -> raise (SaveStopped(saveStoppedError "Error retrieving saved directory versions" error))
 
             let directoryVersionsToSave =
                 applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
@@ -1505,7 +1520,7 @@ module Branch =
                     savedDirectoryVersions
                 with
             | Ok outcome -> return { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
-            | Error error -> return raise (InvalidOperationException($"Error uploading directory versions: {error.Error}"))
+            | Error error -> return raise (SaveStopped(saveStoppedError "Error uploading directory versions" error))
         }
 
     /// Uploads a save's new DirectoryVersions, reading the previous tree from Grace Server.
@@ -1842,7 +1857,7 @@ module Branch =
                 | Error error, _ -> return Error error
                 | _, Error error -> return Error error
             with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
+            | ex -> return Error(saveFailureError ex (parseResult |> getCorrelationId))
         }
 
     /// Routes the promotion command from parsed options through validation, the SDK call, and result rendering.

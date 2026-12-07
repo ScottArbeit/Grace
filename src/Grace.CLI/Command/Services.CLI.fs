@@ -3035,6 +3035,15 @@ module Services =
     /// Returns the DirectoryVersionIds a failed server call reported as missing, or an empty array for any other failure.
     let missingDirectoryVersionIds (error: GraceError) = Grace.SDK.DirectoryVersion.GetMissingDirectoryVersionIds error
 
+    /// Copies the missing DirectoryVersionIds `source` reports onto `error` as its typed property, so an error that
+    /// wraps the server's answer in more text still carries them to the renderer.
+    let withMissingDirectoryVersionIdsFrom (source: GraceError) (error: GraceError) =
+        match missingDirectoryVersionIds source with
+        | [||] -> error
+        | missingIds ->
+            error
+            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
+
     /// A save's DirectoryVersions after a rebuild of the ones the server no longer has.
     type private RebuiltDirectoryVersions =
         {
@@ -3524,11 +3533,11 @@ module Services =
                             }
                 | Error error ->
                     return
-                        Error(
-                            GraceError.Create
-                                $"Saving DirectoryVersions failed again after rebuilding the ones the server no longer has; the save was not retried further. {error.Error}"
-                                error.CorrelationId
-                        )
+                        GraceError.Create
+                            $"Saving DirectoryVersions failed again after rebuilding the ones the server no longer has; the save was not retried further. {error.Error}"
+                            error.CorrelationId
+                        |> withMissingDirectoryVersionIdsFrom error
+                        |> Error
         }
 
     /// Uploads a save's DirectoryVersions. When the server answers that DirectoryVersions are missing, rebuilds them
@@ -3617,8 +3626,9 @@ module Services =
     /// missing answer, and a typed missing answer from the upload or the Reference rebuilds what is missing from local
     /// status with fresh ids and retries that step once. A healthy save makes the same calls as before.
     ///
-    /// `stillAllowed` is asked before each server write and a refusal stops the save with an error naming the step.
-    /// `afterUpload` runs once the upload succeeds; false stops the save there and returns None.
+    /// `stillAllowed` is asked before every server write the save or its recovery makes: each file-content upload, each
+    /// DirectoryVersion upload, and each Reference request, including the retries. A refusal stops the save with an error
+    /// naming the step. `afterUpload` runs once the upload succeeds; false stops the save there and returns None.
     let saveWatchChangesWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
         (readSavedTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
@@ -3632,6 +3642,20 @@ module Services =
         correlationId
         : Task<Result<(DirectoryVersionUploadOutcome * 'T option) option, GraceError>>
         =
+        /// Runs one server write only while Watch still trusts this save.
+        let guarded step (write: unit -> Task<Result<'R, GraceError>>) =
+            if stillAllowed step then
+                write ()
+            else
+                Task.FromResult(Error(GraceError.Create $"Watch confidence lost before {step}." correlationId))
+
+        let operations =
+            { operations with
+                UploadFileVersions = fun fileVersions -> guarded "file-content upload" (fun () -> operations.UploadFileVersions fileVersions)
+                SaveDirectoryVersions =
+                    fun directoryVersions -> guarded "directory-version upload" (fun () -> operations.SaveDirectoryVersions directoryVersions)
+            }
+
         task {
             let! savedTreeRead = readSavedTree previousGraceStatus.RootDirectoryId
 
@@ -3644,18 +3668,14 @@ module Services =
                         (withPreviousStatusDirectoryVersions previousGraceStatus savedDirectoryVersions)
                         newDirectoryVersions
 
-                let! uploaded =
-                    if stillAllowed "directory-version upload" then
-                        uploadDirectoryVersionsWithRecovery
-                            operations
-                            (syncGraceStatusRootDirectoryHash newGraceStatus)
-                            newDirectoryVersions
-                            directoryVersionsToSave
-                            savedDirectoryVersions
-                    else
-                        Task.FromResult(Error(GraceError.Create "Watch confidence lost before directory-version upload." correlationId))
-
-                match uploaded with
+                match!
+                    uploadDirectoryVersionsWithRecovery
+                        operations
+                        (syncGraceStatusRootDirectoryHash newGraceStatus)
+                        newDirectoryVersions
+                        directoryVersionsToSave
+                        savedDirectoryVersions
+                    with
                 | Error error -> return Error error
                 | Ok outcome ->
                     let outcome = { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
@@ -3665,10 +3685,10 @@ module Services =
                     | true ->
                         match createReference with
                         | None -> return Ok(Some(outcome, None))
-                        | Some _ when not (stillAllowed "save reference creation") ->
-                            return Error(GraceError.Create "Watch confidence lost before save reference creation." correlationId)
                         | Some createReference ->
-                            match! createReferenceWithRecovery operations createReference outcome with
+                            let guardedCreateReference root = guarded "save reference creation" (fun () -> createReference root)
+
+                            match! createReferenceWithRecovery operations guardedCreateReference outcome with
                             | Error error -> return Error error
                             | Ok (created, finalOutcome) ->
                                 return Ok(Some({ finalOutcome with GraceStatus = syncGraceStatusRootDirectoryHash finalOutcome.GraceStatus }, Some created))

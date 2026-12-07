@@ -8169,13 +8169,37 @@ module Watch =
     /// Update the Grace Object Cache file with the new DirectoryVersions.
     let updateObjectCacheFile (newDirectoryVersions: List<LocalDirectoryVersion>) = task { do! upsertObjectCache newDirectoryVersions }
 
-    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
-    let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =
+    /// The calls one of Watch's automatic saves makes outside Watch's own state: building the new status, the server
+    /// calls, and the local writes. Injected so tests can drive the background save path.
+    type internal WatchSaveClients =
+        {
+            BuildUpdatedGraceStatus: GraceStatus -> List<FileSystemDifference> -> Task<GraceStatus * List<LocalDirectoryVersion>>
+            Recovery: MissingDirectoryVersionRecoveryOperations
+            ReadSavedTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>
+            CreateSaveReference: LocalDirectoryVersion -> string -> Task<GraceResult<string>>
+            UpdateObjectCache: List<LocalDirectoryVersion> -> Task<unit>
+            ApplyGraceStatusIncremental: GraceStatus -> List<LocalDirectoryVersion> -> List<FileSystemDifference> -> Task<unit>
+        }
+
+    /// The production calls for one of Watch's automatic saves.
+    let private defaultWatchSaveClients correlationId =
+        {
+            BuildUpdatedGraceStatus = fun graceStatus differences -> getNewGraceStatusAndDirectoryVersions graceStatus differences
+            Recovery = defaultMissingDirectoryVersionRecoveryOperations correlationId
+            ReadSavedTree = fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId
+            CreateSaveReference = fun rootDirectoryVersion message -> createSaveReference rootDirectoryVersion message correlationId
+            UpdateObjectCache = updateObjectCacheFile
+            ApplyGraceStatusIncremental =
+                fun graceStatus directoryVersions differences -> applyGraceStatusIncrementalAndRecordRevision graceStatus directoryVersions differences
+        }
+
+    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history through `clients`.
+    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
         task {
             printDifferences differences
 
             // Get an updated Grace Index, and any new DirectoryVersions that were needed to build it.
-            let! (newGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions graceStatus differences
+            let! (newGraceStatus, newDirectoryVersions) = clients.BuildUpdatedGraceStatus graceStatus differences
 
             // Log the changes.
             for dv in newDirectoryVersions do
@@ -8276,14 +8300,19 @@ module Watch =
                 let createReferenceForRoot (rootDirectoryVersion: LocalDirectoryVersion) =
                     failLocalReferenceIntent ()
                     localReferenceIntent.Value <- Some(beginLocalCurrentBranchReferenceIntent rootDirectoryVersion correlationId)
-                    createSaveReference rootDirectoryVersion message correlationId
+                    clients.CreateSaveReference rootDirectoryVersion message
+
+                // The DirectoryVersions written to the object cache after the upload, so only a Reference-step
+                // recovery that rebuilt them writes the cache again.
+                let cachedDirectoryVersions = ref None
 
                 let updateObjectCacheAfterUpload (outcome: DirectoryVersionUploadOutcome) =
                     task {
                         if not (statusSideEffectStillAllowed "object-cache update") then
                             return false
                         else
-                            do! updateObjectCacheFile outcome.NewDirectoryVersions
+                            do! clients.UpdateObjectCache outcome.NewDirectoryVersions
+                            cachedDirectoryVersions.Value <- Some outcome.NewDirectoryVersions
                             return true
                     }
 
@@ -8293,8 +8322,8 @@ module Watch =
                         try
                             return!
                                 saveWatchChangesWithRecovery
-                                    (defaultMissingDirectoryVersionRecoveryOperations correlationId)
-                                    (fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId)
+                                    clients.Recovery
+                                    clients.ReadSavedTree
                                     statusSideEffectStillAllowed
                                     updateObjectCacheAfterUpload
                                     (if differences.Count > 0 then Some createReferenceForRoot else None)
@@ -8329,11 +8358,12 @@ module Watch =
                     if statusSideEffectStillAllowed "local status application" then
                         try
                             // A Reference-step recovery rebuilt DirectoryVersions after the object cache was updated.
-                            if finalOutcome.Recovered then
-                                do! updateObjectCacheFile finalOutcome.NewDirectoryVersions
+                            match cachedDirectoryVersions.Value with
+                            | Some cached when Object.ReferenceEquals(cached, finalOutcome.NewDirectoryVersions) -> ()
+                            | _ -> do! clients.UpdateObjectCache finalOutcome.NewDirectoryVersions
 
                             // Apply incremental changes to the Grace Status DB.
-                            do! applyGraceStatusIncrementalAndRecordRevision newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions differences
+                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions differences
 
                             match localReferenceIntent.Value, completedLocalReferenceId with
                             | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)
@@ -8356,6 +8386,15 @@ module Watch =
                         failLocalReferenceIntent ()
                         return None
         }
+
+    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
+    let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =
+        updateGraceStatusFromDifferencesWith (defaultWatchSaveClients correlationId) graceStatus differences correlationId
+
+    /// Runs one automatic save through Watch's background status update with injected clients, while Watch's confidence
+    /// in the update follows `trustPredicate`.
+    let internal updateGraceStatusFromDifferencesWithClientsForWatchTests trustPredicate clients graceStatus differences correlationId =
+        runWithStatusSideEffectTrustPredicate trustPredicate (fun () -> updateGraceStatusFromDifferencesWith clients graceStatus differences correlationId)
 
     /// Updates the Grace Status file's Index with updates detected from the file system.
     let updateGraceStatus graceStatus correlationId =

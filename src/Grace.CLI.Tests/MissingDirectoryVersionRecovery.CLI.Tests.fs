@@ -1292,6 +1292,278 @@ module MissingDirectoryVersionRecoveryTests =
             |> Seq.map (fun ldv -> ldv.DirectoryVersionId)
             |> should contain (atPath reached path).DirectoryVersionId
 
+    /// What one save through Watch's background status update did locally.
+    type private WatchBackgroundSave = { Result: GraceStatus option; ObjectCacheWrites: List<LocalDirectoryVersion list> }
+
+    /// Runs one save through Watch's background status update, the caller `grace watch` uses, against the fake server.
+    /// Watch's confidence in the update follows `trusted`.
+    let private watchBackgroundSave (fixture: Fixture) (trusted: unit -> bool) =
+        let objectCacheWrites = List<LocalDirectoryVersion list>()
+
+        let recoveryOperations =
+            {
+                SaveDirectoryVersions = fixture.Server.SaveDirectoryVersions
+                EnsureLocalFileContent =
+                    fun fileVersion ->
+                        fixture.Counters.EnsureCalls.Add fileVersion.RelativePath
+                        Task.FromResult(not (fixture.UnavailableLocally.Contains fileVersion.RelativePath))
+                UploadFileVersions = fixture.Server.UploadFileVersions fixture.LocalBytes
+                NewDirectoryVersionId =
+                    fun () ->
+                        let id = Guid.NewGuid()
+                        fixture.Counters.FreshIds.Add id
+                        id
+                GetDirectoryVersion = fixture.Server.GetDirectoryVersion
+            }
+
+        let clients: Grace.CLI.Command.Watch.WatchSaveClients =
+            {
+                BuildUpdatedGraceStatus = fun _ _ -> Task.FromResult((fixture.UpdatedStatus, fixture.NewDirectoryVersions))
+                Recovery = recoveryOperations
+                ReadSavedTree = fixture.Server.GetSavedDirectoryVersions
+                CreateSaveReference =
+                    fun root _ ->
+                        task {
+                            match! fixture.Server.CreateReference root with
+                            | Ok referenceId -> return Ok(GraceReturnValue.Create (string referenceId) correlationId)
+                            | Error error -> return Error error
+                        }
+                UpdateObjectCache =
+                    fun directoryVersions ->
+                        objectCacheWrites.Add(directoryVersions |> Seq.toList)
+                        Task.FromResult(())
+                ApplyGraceStatusIncremental =
+                    fun status directoryVersions _ ->
+                        fixture.Counters.AppliedStatuses.Add((status, directoryVersions |> Seq.toList))
+                        Task.FromResult(())
+            }
+
+        withTemporaryConfiguration (fun () ->
+            // Watch uploads changed files before its status update runs, and records what it uploaded.
+            match (fixture.Server.UploadFileVersions fixture.LocalBytes fixture.ChangedFiles)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Ok fileVersions ->
+                for fileVersion in fileVersions do
+                    Grace.CLI.Command.Watch.recordUploadedFileVersionForWatchTests fileVersion
+            | Error error -> failwith error.Error
+
+            try
+                let result =
+                    (Grace.CLI.Command.Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests
+                        trusted
+                        clients
+                        fixture.PreviousStatus
+                        fixture.Differences
+                        correlationId)
+                        .GetAwaiter()
+                        .GetResult()
+
+                { Result = result; ObjectCacheWrites = objectCacheWrites }
+            finally
+                Grace.CLI.Command.Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
+
+    /// A file event while the first Reference request is in flight costs Watch its confidence in the save. The Reference
+    /// answers that a DirectoryVersion is missing, and recovery must not upload the rebuilt DirectoryVersions or send the
+    /// replacement Reference after that.
+    [<Test>]
+    let ``a watch background save stops recovery when confidence is lost during the first Reference request`` () =
+        let fixture, _ = siblingChangeFixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        let saved = watchBackgroundSave fixture (fun () -> fixture.Server.ReferenceRequests.Count = 0)
+
+        saved.Result |> should equal None
+
+        fixture.Server.ReferenceRequests.Count
+        |> should equal 1
+
+        fixture.Server.SaveRequests.Count
+        |> should equal 1
+
+        fixture.Counters.AppliedStatuses
+        |> should be Empty
+
+    /// A file event while the first directory upload is in flight costs Watch its confidence. The upload answers that a
+    /// DirectoryVersion is missing, and recovery must not resend its file content, upload rebuilt DirectoryVersions, or
+    /// create a Reference after that.
+    [<Test>]
+    let ``a watch background save stops recovery when confidence is lost during the first directory upload`` () =
+        let fixture = fixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        fixture.Server.Content.Remove fixture.GrandchildFile.Version.Blake3Hash
+        |> ignore
+
+        let uploadsBeforeLoss = ref 0
+
+        let trusted () =
+            if fixture.Server.SaveRequests.Count = 0 then
+                uploadsBeforeLoss.Value <- fixture.Server.UploadRequests.Count
+                true
+            else
+                false
+
+        let saved = watchBackgroundSave fixture trusted
+
+        // Recovery would resend the grandchild's bytes; no file upload follows the loss of confidence.
+        fixture.Server.UploadRequests.Count
+        |> should equal uploadsBeforeLoss.Value
+
+        saved.Result |> should equal None
+
+        fixture.Server.SaveRequests.Count
+        |> should equal 1
+
+        fixture.Server.ReferenceRequests
+        |> should be Empty
+
+        fixture.Counters.AppliedStatuses
+        |> should be Empty
+
+    /// When Watch no longer trusts the update, a save whose previous root is gone must not resend unchanged files for its
+    /// incomplete previous tree before its first directory upload.
+    [<Test>]
+    let ``a watch background save without confidence resends no files for an incomplete previous tree`` () =
+        let fixture = fixture ()
+
+        for id in
+            [
+                fixture.PreviousRootId
+                fixture.ChildId
+                fixture.GrandchildId
+            ] do
+            fixture.Server.Store.Remove id |> ignore
+
+        let saved = watchBackgroundSave fixture (fun () -> false)
+
+        saved.Result |> should equal None
+
+        fixture.Server.UploadRequests.Count
+        |> should equal 1
+
+        fixture.Server.SaveRequests |> should be Empty
+
+        fixture.Server.ReferenceRequests
+        |> should be Empty
+
+    /// An upload-step recovery leaves the Reference step's DirectoryVersions unchanged, so Watch writes them to the
+    /// object cache once.
+    [<Test>]
+    let ``a watch background save writes the object cache once after an upload-only recovery`` () =
+        let fixture = fixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        let saved = watchBackgroundSave fixture (fun () -> true)
+
+        saved.Result |> should not' (equal None)
+
+        fixture.Server.SaveRequests.Count
+        |> should equal 2
+
+        fixture.Server.ReferenceRequests.Count
+        |> should equal 1
+
+        saved.ObjectCacheWrites.Count |> should equal 1
+
+        let _, appliedDirectories = fixture.Counters.AppliedStatuses |> Seq.exactlyOne
+
+        saved.ObjectCacheWrites[0]
+        |> List.map (fun ldv -> ldv.DirectoryVersionId)
+        |> should
+            equal
+            (appliedDirectories
+             |> List.map (fun ldv -> ldv.DirectoryVersionId))
+
+    /// A Reference-step recovery rebuilds DirectoryVersions after the object cache was written, so Watch writes the
+    /// rebuilt ones too.
+    [<Test>]
+    let ``a watch background save writes the object cache again after a Reference-step recovery`` () =
+        let fixture, _ = siblingChangeFixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        let saved = watchBackgroundSave fixture (fun () -> true)
+
+        saved.Result |> should not' (equal None)
+        saved.ObjectCacheWrites.Count |> should equal 2
+
+    /// `branch save`'s upload step can end on the recovery's retry still answering that DirectoryVersions are missing.
+    /// The error it renders keeps their ids as `Properties.MissingDirectoryVersionIds`.
+    [<Test>]
+    let ``branch save upload error keeps the missing DirectoryVersionIds as a property`` () =
+        let fixture = fixture ()
+
+        fixture.Server.Store.Remove fixture.GrandchildId
+        |> ignore
+
+        fixture.Server.AlwaysMissing <- Some fixture.GrandchildId
+
+        let recoveryOperations =
+            {
+                SaveDirectoryVersions = fixture.Server.SaveDirectoryVersions
+                EnsureLocalFileContent = fun _ -> Task.FromResult true
+                UploadFileVersions = fixture.Server.UploadFileVersions fixture.LocalBytes
+                NewDirectoryVersionId = fun () -> Guid.NewGuid()
+                GetDirectoryVersion = fixture.Server.GetDirectoryVersion
+            }
+
+        let failure =
+            try
+                (Grace.CLI.Command.Branch.uploadSaveDirectoryVersionsWith
+                    recoveryOperations
+                    fixture.Server.GetSavedDirectoryVersions
+                    fixture.PreviousStatus
+                    fixture.UpdatedStatus
+                    fixture.NewDirectoryVersions
+                    Array.empty)
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore
+
+                None
+            with
+            | ex -> Some ex
+
+        let error =
+            match failure with
+            | Some ex -> Grace.CLI.Command.Branch.saveFailureError ex correlationId
+            | None -> failwith "Expected the upload to fail."
+
+        let parseResult =
+            Grace.CLI.GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "branch"
+                    "save"
+                    "--output"
+                    "Json"
+                |]
+            )
+
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+
+        try
+            Console.SetOut(writer)
+
+            Grace.CLI.Common.renderOutput parseResult (Error error: GraceResult<string>)
+            |> ignore
+        finally
+            Console.SetOut(originalOut)
+
+        let printed = Grace.Shared.Utilities.deserialize<GraceError> (writer.ToString())
+
+        MissingDirectoryVersions.get printed
+        |> should equal [| fixture.GrandchildId |]
+
     /// A save that ends on the server's typed missing answer prints `--output Json` with the ids as
     /// `Properties.MissingDirectoryVersionIds`, not only inside the server's JSON embedded in the `Error` text.
     [<Test>]
