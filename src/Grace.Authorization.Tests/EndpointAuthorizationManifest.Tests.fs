@@ -238,7 +238,8 @@ type EndpointAuthorizationManifestTests() =
                    || (dollars > 0 && not interpolation) then
                     None
                 else
-                    let triple = at start "\"\"\""
+                    // In a verbatim string `""` is an escaped quote, so `@"""` opens a verbatim string, not a triple one.
+                    let triple = not verbatim && at start "\"\"\""
                     let mutable position = if triple then start + 3 else start + 1
                     let mutable finish = None
 
@@ -435,10 +436,79 @@ type EndpointAuthorizationManifestTests() =
             |> List.map (fun operation -> Authorized(operation, ResourceKind.Branch))
             |> AnyOf
 
+    /// The value the compiler gives the content of a regular `"..."` string literal: the simple escapes, `\DDD`
+    /// trigraphs, `\xHH`, `\u` with four hex digits, `\U` with eight, and a backslash-newline continuation, which also
+    /// drops the next line's leading blanks. Any other backslash stays as written.
+    let decodeStringContent (content: string) =
+        let value = Text.StringBuilder(content.Length)
+
+        let digitsAt (start: int) (count: int) (isDigit: char -> bool) =
+            start + count <= content.Length
+            && Seq.forall isDigit (content.Substring(start, count))
+
+        let mutable index = 0
+
+        while index < content.Length do
+            if content[index] <> '\\'
+               || index + 1 >= content.Length then
+                value.Append(content[index]) |> ignore
+                index <- index + 1
+            else
+                let escaped (character: char) (length: int) =
+                    value.Append(character) |> ignore
+                    index <- index + length
+
+                match content[index + 1] with
+                | digit when
+                    Char.IsAsciiDigit digit
+                    && digitsAt (index + 1) 3 Char.IsAsciiDigit
+                    ->
+                    escaped (char (int (content.Substring(index + 1, 3)))) 4
+                | 'n' -> escaped '\n' 2
+                | 't' -> escaped '\t' 2
+                | 'b' -> escaped '\b' 2
+                | 'r' -> escaped '\r' 2
+                | 'a' -> escaped '\a' 2
+                | 'f' -> escaped '\f' 2
+                | 'v' -> escaped '\v' 2
+                | '\\' -> escaped '\\' 2
+                | '"' -> escaped '"' 2
+                | '\'' -> escaped '\'' 2
+                | '0' -> escaped (char 0) 2
+                | 'x' when digitsAt (index + 2) 2 Char.IsAsciiHexDigit -> escaped (char (Convert.ToInt32(content.Substring(index + 2, 2), 16))) 4
+                | 'u' when digitsAt (index + 2) 4 Char.IsAsciiHexDigit -> escaped (char (Convert.ToInt32(content.Substring(index + 2, 4), 16))) 6
+                | 'U' when digitsAt (index + 2) 8 Char.IsAsciiHexDigit ->
+                    value.Append(Char.ConvertFromUtf32(Convert.ToInt32(content.Substring(index + 2, 8), 16)))
+                    |> ignore
+
+                    index <- index + 10
+                | '\r'
+                | '\n' ->
+                    index <-
+                        index
+                        + (if content[index + 1] = '\r'
+                              && index + 2 < content.Length
+                              && content[index + 2] = '\n' then
+                               3
+                           else
+                               2)
+
+                    while index < content.Length
+                          && (content[index] = ' ' || content[index] = '\t') do
+                        index <- index + 1
+                | _ ->
+                    value.Append('\\') |> ignore
+                    index <- index + 1
+
+        value.ToString()
+
     /// Every active `/branch` registration in `source`, by path. Each `route "<path>"` in code counts, whatever handler
-    /// follows it; text inside a literal or a comment never counts. Each registration reads as Ok (Some guard) for
-    /// `(composeHandlers guard Branch.X)`, Ok None for a bare `Branch.X` or `(Branch.X)`, or Error with the handler text
-    /// when it has another form. A path registered twice keeps both entries.
+    /// follows it; text inside a literal or a comment never counts, and the path is the string's compiled value. Each
+    /// registration reads as Ok (Some guard) for `(composeHandlers guard Branch.X)`, Ok None for a bare `Branch.X` or
+    /// `(Branch.X)`, or Error with the handler text when it has another form. A path registered twice keeps both entries.
+    /// Limits: this reads source text, not the compiled program. `#if` branches aren't evaluated, so code in every
+    /// branch counts, and a path must be a plain `"..."` string literal; any other path expression isn't read as a
+    /// registration, so a checked route written that way fails as unregistered.
     let parseBranchRouteGuardsIn (source: string) =
         let active, code, stringSpans = tokenizeSource source
 
@@ -453,14 +523,14 @@ type EndpointAuthorizationManifestTests() =
                     literal.StartsWith("\"", StringComparison.Ordinal)
                     && not (literal.StartsWith("\"\"\"", StringComparison.Ordinal))
                 then
-                    Some(finish, literal.Substring(1, literal.Length - 2))
+                    Some(finish, decodeStringContent (literal.Substring(1, literal.Length - 2)))
                 else
                     None)
 
         /// Code positions where `keyword` is followed by a plain string literal: the keyword's index, the literal's end,
         /// and its content.
         let keywordWithString (keyword: string) =
-            Regex.Matches(code, $"\\b{keyword}\\s+(?=\u0002)")
+            Regex.Matches(code, $"(?<![\\w']){keyword}\\s*(?=\u0002)")
             |> Seq.choose (fun candidate ->
                 plainStringAt (candidate.Index + candidate.Length)
                 |> Option.map (fun (finish, content) -> candidate.Index, finish, content))
@@ -851,7 +921,8 @@ type EndpointAuthorizationManifestTests() =
     member _.BranchRebaseRequiresOneBranchWriteCheck() = assertRouteSecurity "POST" "/branch/rebase" (Authorized(Operation.BranchWrite, ResourceKind.Branch))
 
     /// Verifies that each of the eleven Branch command routes registers, in Startup.Server.fs, a guard that enforces
-    /// exactly its manifest entry. Removing or swapping a guard fails here even while the manifest stays right.
+    /// exactly its manifest entry. Removing or swapping a guard fails here even while the manifest stays right. It reads
+    /// source text, so `#if` branches aren't evaluated and each path must be a plain `"..."` string literal.
     [<Test>]
     member _.BranchCommandRoutesRegisterTheGuardTheirManifestEntryNames() =
         let guards = parseBranchGuards ()
@@ -1034,6 +1105,22 @@ type EndpointAuthorizationManifestTests() =
                               realRoute ]
                 + "\n// \"\"\""
                 "a registration after a `//` comment ended by a bare CR", branchBlock [ "                // note\r" + realRoute ]
+                "a verbatim string that opens with an escaped quote, before an empty triple-quoted string",
+                branchBlock [ "                let quoted = @\"\"\"quoted\""
+                              realRoute
+                              "                let empty = \"\"\"\"\"\""
+                              "                POST [ empty ]" ]
+                "the same verbatim string inside an interpolation hole",
+                branchBlock [ "                let held = $\"\"\"{ @\"\"\"q\" }\"\"\""
+                              realRoute ]
+                "a registration with no space before its path",
+                branchBlock [ "                POST [ route\"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]" ]
+                "an identifier ending in `'route` before the registration",
+                branchBlock [ "                let x'route (path: string) (handler: string) = path"
+                              "                POST [ x'route \"/real\" (Branch.Real) ]"
+                              realRoute ]
+                "a path written with escapes that compile to `/real`",
+                branchBlock [ "                POST [ route \"/r\\101\\x61l\" (composeHandlers requireBranchAdmin Branch.Real) ]" ]
             ]
 
         Assert.Multiple(
