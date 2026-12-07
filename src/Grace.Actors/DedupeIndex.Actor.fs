@@ -331,8 +331,10 @@ module DedupeIndexActor =
                         with
                         | ex ->
                             // The write's outcome is unknown, so drop the unconfirmed scope and reload the stored record
-                            // on the next call. A retried Finalize then writes the scope when this write never committed,
-                            // and writes nothing when it committed but its reply was lost.
+                            // on the next call. A retried Finalize then decides from what that activation reads: it writes
+                            // nothing when the reloaded record already lists the scope, and writes the scope otherwise. A
+                            // read that misses a committed write, as Session consistency allows on another silo, makes
+                            // that write fail its ETag check, and the retry fails the same way until a read sees it.
                             state.State <- previous
                             this.DeactivateActorOnIdle()
                             ExceptionDispatchInfo.Capture(ex).Throw()
