@@ -3958,7 +3958,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
         '404':
-          $ref: '#/components/responses/404'
+          $ref: '#/components/responses/LibraryContentDownloadNotFound'
         '410':
           $ref: '#/components/responses/410'
         '500':
@@ -9825,12 +9825,6 @@ components:
             forbidden:
               summary: Framework authorization failure
               value: Forbidden.
-    '404':
-      description: Not Found
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/GraceError'
     '409':
       description: Conflict
       content:
@@ -10499,6 +10493,16 @@ components:
           examples:
             contentNotFound:
               summary: No accepted content revision or content location for the request
+              value: 'Status Code: 404; Not Found'
+    LibraryContentDownloadNotFound:
+      description: The read token is invalid or expired, the content revision no longer matches the item and content version the token was signed for, the content version has no content location, or its bytes can't be materialized. The handler sets 404 with no body and ASP.NET Core's status code page writes a text/plain body. This route takes no request body, so ValidateIds never answers it.
+      content:
+        text/plain:
+          schema:
+            type: string
+          examples:
+            contentNotFound:
+              summary: Invalid, expired or unmatched read token
               value: 'Status Code: 404; Not Found'
     LibraryStatusResponse:
       description: Content-free Library repository status.

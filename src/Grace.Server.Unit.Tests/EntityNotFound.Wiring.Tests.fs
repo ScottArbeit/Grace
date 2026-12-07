@@ -412,3 +412,18 @@ type EntityNotFoundWiringTests() =
         Assert.That(contentReadNotFound, Does.Contain Grace.Server.Security.EntityNotFound.Message)
         Assert.That(contentReadNotFound, Does.Contain "text/plain:")
         Assert.That(contentReadNotFound, Does.Contain statusCodePage)
+
+        // The signed-token download takes no request body, so ValidateIds never answers it, and its own 404s are the
+        // status code page only.
+        Assert.That(
+            routesWithBodyTypes ()
+            |> List.exists (fun (path, _) -> path.StartsWith("/libraries/content/{", StringComparison.Ordinal)),
+            Is.False,
+            "The signed-token download must have no request body type."
+        )
+
+        Assert.That(operations[("GET", "/libraries/content/{}")]["404"], Does.Contain "#/LibraryContentDownloadNotFound")
+        let downloadNotFound = responseDefinition "LibraryContentDownloadNotFound"
+        Assert.That(downloadNotFound, Does.Contain "text/plain:")
+        Assert.That(downloadNotFound, Does.Contain statusCodePage)
+        Assert.That(downloadNotFound, Does.Not.Contain "GraceError", "The download's 404 is never a Grace error.")
