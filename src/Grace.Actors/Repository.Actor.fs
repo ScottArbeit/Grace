@@ -126,18 +126,26 @@ module Repository =
         /// instead of a cached answer from before this repository was deleted, undeleted or erased (#1162).
         member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedRepositoryIdEntry(this.GetPrimaryKey())
 
-        /// After this repository's record is erased, drops this process's cached names for it and clears the
-        /// RepositoryName actors that hold its ID, so neither can hand the erased ID back. `createdName` is read from the
-        /// stored events before they're cleared, because the storage lookup matches the created name.
-        member private this.ReleaseNamesAfterPhysicalDeletion (createdName: RepositoryName option) correlationId =
-            task {
-                for repositoryName in namesReleasedByPhysicalDeletion createdName repositoryDto.RepositoryName do
-                    memoryCache.RemoveRepositoryNameEntry repositoryDto.OwnerId repositoryDto.OrganizationId repositoryName
+        /// Erases this repository's stored record, after dropping this process's cached names for it and clearing the
+        /// RepositoryName actors that hold its ID, so neither can hand the erased ID back. Its created name (which the
+        /// storage lookup matches) and its current name are both released, under their name gates, so no by-name lookup
+        /// can publish the ID between the clears and the erase. If a clear fails, the record stays for a retry.
+        member private this.ReleaseNamesThenErase correlationId =
+            let ownerId = repositoryDto.OwnerId
+            let organizationId = repositoryDto.OrganizationId
+            let names = namesReleasedByPhysicalDeletion (createdRepositoryName state.State) repositoryDto.RepositoryName
 
-                    let repositoryNameActor = RepositoryName.CreateActorProxy repositoryDto.OwnerId repositoryDto.OrganizationId repositoryName correlationId
-
-                    do! repositoryNameActor.ClearRepositoryId correlationId
-            }
+            releaseNamesThenErase
+                nameLookupGate
+                names
+                (repositoryNameKey ownerId organizationId)
+                (fun repositoryName ->
+                    task {
+                        memoryCache.RemoveRepositoryNameEntry ownerId organizationId repositoryName
+                        let repositoryNameActor = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId
+                        do! repositoryNameActor.ClearRepositoryId correlationId
+                    })
+                (fun () -> state.ClearStateAsync())
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -485,10 +493,8 @@ module Repository =
 
                             return Ok()
                         else
-                            let createdName = createdRepositoryName state.State
-                            do! state.ClearStateAsync()
+                            do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId
                             this.ForgetCachedDeletedState()
-                            do! this.ReleaseNamesAfterPhysicalDeletion createdName physicalDeletionReminderState.CorrelationId
 
                             log.LogInformation(
                                 "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
@@ -747,10 +753,8 @@ module Repository =
                                             return LogicalDeleted(force, deleteReason)
                                     | DeletePhysical ->
                                         // Delete the state from storage, and deactivate the actor.
-                                        let createdName = createdRepositoryName state.State
-                                        do! state.ClearStateAsync()
+                                        do! this.ReleaseNamesThenErase metadata.CorrelationId
                                         this.ForgetCachedDeletedState()
-                                        do! this.ReleaseNamesAfterPhysicalDeletion createdName metadata.CorrelationId
                                         this.DeactivateActorOnIdle()
                                         return PhysicalDeleted
                                     | RepositoryCommand.Undelete -> return Undeleted

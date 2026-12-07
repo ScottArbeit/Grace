@@ -6,6 +6,8 @@ open Orleans.Runtime
 open Microsoft.Extensions.Caching.Memory
 open System
 open System.Collections.Generic
+open System.Threading
+open System.Threading.Tasks
 open Grace.Shared
 open Grace.Shared.Validation
 
@@ -325,3 +327,95 @@ module MemoryCache =
             match repositoryEvent.Event with
             | Grace.Types.Repository.RepositoryEventType.Created (repositoryName, _, _, _, _) -> Some repositoryName
             | _ -> None)
+
+    /// One key's semaphore in a NameGate, with the number of callers holding or waiting for it.
+    [<AllowNullLiteral>]
+    type NameGateEntry() =
+        member val Semaphore = new SemaphoreSlim(1, 1)
+        member val Users = 0 with get, set
+
+    /// Serializes, within this process, a by-name lookup (from its storage read through publishing what it found) with
+    ///   a physical deletion's release of that name. Keys are normalized scoped name keys. An entry lives only while a
+    ///   caller holds or waits for it, so the gate holds no entry for an idle name.
+    type NameGate() =
+        let sync = obj ()
+        let entries = Dictionary<string, NameGateEntry>(StringComparer.Ordinal)
+
+        /// Counts this key's caller, creating its entry if it has none.
+        let enter key =
+            lock sync (fun () ->
+                let entry =
+                    match entries.TryGetValue key with
+                    | true, entry -> entry
+                    | _ ->
+                        let entry = NameGateEntry()
+                        entries[key] <- entry
+                        entry
+
+                entry.Users <- entry.Users + 1
+                entry)
+
+        /// Releases this key's semaphore and drops its entry once no caller holds or waits for it.
+        let leave key (entry: NameGateEntry) =
+            entry.Semaphore.Release() |> ignore
+
+            lock sync (fun () ->
+                entry.Users <- entry.Users - 1
+
+                if entry.Users = 0 then
+                    entries.Remove key |> ignore
+                    entry.Semaphore.Dispose())
+
+        /// The number of keys held or waited for.
+        member _.Count = lock sync (fun () -> entries.Count)
+
+        /// Waits for every key, in ordinal order so two callers that need overlapping keys can't deadlock, and returns
+        ///   a handle that releases them all.
+        member _.AcquireAsync(keys: string seq) : Task<IDisposable> =
+            task {
+                let ordered =
+                    keys
+                    |> Seq.distinct
+                    |> Seq.sortWith (fun first second -> String.CompareOrdinal(first, second))
+                    |> Seq.toList
+
+                let held = List<string * NameGateEntry>()
+
+                for key in ordered do
+                    let entry = enter key
+                    do! entry.Semaphore.WaitAsync()
+                    held.Add((key, entry))
+
+                let released = ref 0
+
+                return
+                    { new IDisposable with
+                        member _.Dispose() =
+                            if Interlocked.Exchange(&released.contents, 1) = 0 then
+                                for index in held.Count - 1 .. -1 .. 0 do
+                                    let key, entry = held[index]
+                                    leave key entry
+                    }
+            }
+
+    /// The process-wide gate for organization and repository names.
+    let nameLookupGate = NameGate()
+
+    /// Runs a by-name lookup, from its storage read through publishing what it found, while holding the name's gate.
+    let lookupUnderNameGate (gate: NameGate) (keys: string list) (lookup: unit -> Task<'T>) =
+        task {
+            use! _held = gate.AcquireAsync keys
+            return! lookup ()
+        }
+
+    /// Physically erases a named resource: while holding every name's gate, clears each name's mappings, then erases
+    ///   storage. If a clear fails, storage is left as it was, so a retry still finds the history it needs.
+    let releaseNamesThenErase (gate: NameGate) (names: 'Name list) (keyOf: 'Name -> string) (clear: 'Name -> Task) (erase: unit -> Task) =
+        task {
+            use! _held = gate.AcquireAsync(names |> List.map keyOf)
+
+            for name in names do
+                do! clear name
+
+            do! erase ()
+        }

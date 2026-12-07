@@ -6,6 +6,7 @@ open Grace.Shared.Utilities
 open Grace.Types.Common
 open NUnit.Framework
 open System
+open System.Threading.Tasks
 
 /// Covers the server's in-memory organization- and repository-name entries (#1176): a name is cached within its owner
 /// (and organization), under one key for every spelling storage treats as the same name, and create, rename and delete
@@ -292,3 +293,162 @@ type NameCacheScopeTests() =
         Assert.That(createdOrganizationName organizationEvents, Is.EqualTo(Some "Before"))
         Assert.That(createdRepositoryName repositoryEvents, Is.EqualTo(Some "Before"))
         Assert.That(createdOrganizationName [], Is.EqualTo(None: string option))
+
+/// Covers the order of a physical deletion's name release and its serialization with by-name lookups (#1176). Each
+/// test uses its own NameGate and controls every step with tasks it completes, so the order never depends on timing.
+[<Parallelizable(ParallelScope.All)>]
+type NameLifecycleTests() =
+
+    let noOrganization: OrganizationId option = None
+
+    /// Builds a fresh owner and organization name.
+    let freshScope () = Guid.NewGuid(), $"Sandbox-{Guid.NewGuid():N}"
+
+    /// Publishes an organization name's ID, as a lookup does when it finds one.
+    let publish ownerId organizationName (organizationId: OrganizationId) = memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationId
+
+    [<Test>]
+    member _.``a name gate takes its keys in one order for every caller and keeps no idle entries``() =
+        task {
+            let gate = NameGate()
+            let firstKey = $"a-{Guid.NewGuid():N}"
+            let secondKey = $"b-{Guid.NewGuid():N}"
+
+            let! holdsSecond = gate.AcquireAsync [ secondKey ]
+
+            // Named second-then-first, this caller still takes the first key, then waits for the second.
+            let wantsBoth =
+                gate.AcquireAsync [ secondKey
+                                    firstKey ]
+
+            let wantsFirst = gate.AcquireAsync [ firstKey ]
+
+            Assert.That(wantsBoth.IsCompleted, Is.False)
+            Assert.That(wantsFirst.IsCompleted, Is.False, "The first key is held by the caller waiting for both.")
+
+            holdsSecond.Dispose()
+            let! holdsBoth = wantsBoth
+            Assert.That(wantsFirst.IsCompleted, Is.False)
+
+            holdsBoth.Dispose()
+            let! holdsFirst = wantsFirst
+            holdsFirst.Dispose()
+
+            Assert.That(gate.Count, Is.EqualTo 0)
+        }
+
+    [<Test>]
+    member _.``a physical deletion whose name clear fails keeps the stored history for a retry``() =
+        task {
+            let gate = NameGate()
+            let ownerId, currentName = freshScope ()
+            let createdName = $"Created-{Guid.NewGuid():N}"
+            let names = [ createdName; currentName ]
+            let historyStored = ref true
+            let failClears = ref true
+
+            for name in names do
+                publish ownerId name (Guid.NewGuid())
+
+            let clear (name: string) =
+                task {
+                    memoryCache.RemoveOrganizationNameEntry ownerId name
+
+                    if failClears.Value && name = currentName then
+                        invalidOp "The name actor could not be cleared."
+                }
+                :> Task
+
+            let erase () =
+                historyStored.Value <- false
+                Task.CompletedTask
+
+            let deletion () = releaseNamesThenErase gate names (organizationNameKey ownerId) clear erase
+
+            let! failed =
+                task {
+                    try
+                        do! deletion ()
+                        return false
+                    with
+                    | :? InvalidOperationException -> return true
+                }
+
+            Assert.That(failed, Is.True)
+            Assert.That(historyStored.Value, Is.True, "A failed clear must leave the history for the retry.")
+            Assert.That(gate.Count, Is.EqualTo 0, "A failed release must not keep its gates.")
+
+            failClears.Value <- false
+            do! deletion ()
+
+            Assert.That(historyStored.Value, Is.False)
+
+            for name in names do
+                Assert.That(memoryCache.GetOrganizationNameEntry ownerId name, Is.EqualTo noOrganization, name)
+        }
+
+    [<Test>]
+    member _.``a lookup that read a name before its physical deletion cannot publish it after the deletion's cleanup``() =
+        task {
+            let gate = NameGate()
+            let ownerId, organizationName = freshScope ()
+            let key = organizationNameKey ownerId organizationName
+            let organizationId = Guid.NewGuid()
+            let recordStored = ref true
+            let lookupHasRead = TaskCompletionSource()
+            let allowPublish = TaskCompletionSource()
+
+            // A lookup that reads storage, then waits before publishing what it read.
+            let lookupThatPauses () =
+                task {
+                    let found = if recordStored.Value then Some organizationId else None
+                    lookupHasRead.SetResult()
+                    do! allowPublish.Task
+
+                    found
+                    |> Option.iter (publish ownerId organizationName)
+
+                    return found
+                }
+
+            let lookupTask = lookupUnderNameGate gate [ key ] lookupThatPauses
+            do! lookupHasRead.Task
+
+            let deletionTask =
+                releaseNamesThenErase
+                    gate
+                    [ organizationName ]
+                    (organizationNameKey ownerId)
+                    (fun name ->
+                        memoryCache.RemoveOrganizationNameEntry ownerId name
+                        Task.CompletedTask)
+                    (fun () ->
+                        recordStored.Value <- false
+                        Task.CompletedTask)
+
+            Assert.That(deletionTask.IsCompleted, Is.False, "The deletion waits for the lookup that holds the name.")
+            Assert.That(recordStored.Value, Is.True)
+
+            allowPublish.SetResult()
+            let! _ = lookupTask
+            do! deletionTask
+
+            Assert.That(recordStored.Value, Is.False)
+            Assert.That(memoryCache.GetOrganizationNameEntry ownerId organizationName, Is.EqualTo noOrganization)
+
+            // A lookup after the deletion reads nothing and publishes nothing.
+            let! afterDeletion =
+                lookupUnderNameGate gate [ key ] (fun () ->
+                    task {
+                        let found = if recordStored.Value then Some organizationId else None
+
+                        found
+                        |> Option.iter (publish ownerId organizationName)
+
+                        return found
+                    })
+
+            Assert.That(afterDeletion, Is.EqualTo noOrganization)
+            Assert.That(memoryCache.GetOrganizationNameEntry ownerId organizationName, Is.EqualTo noOrganization)
+            Assert.That(gate.Count, Is.EqualTo 0)
+        }
