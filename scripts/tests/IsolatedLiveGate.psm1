@@ -59,25 +59,26 @@ function Register-GateLaunch {
 }
 
 <#
-  Returns why the gate must not stop its launch now, or $null when the launcher state still records that launch. A
-  state the gate can't read, or one that is gone, leaves the launch unverifiable; a state with another start time means
-  someone relaunched the stack while the gate ran. Either way the gate leaves the stack running.
+  Returns why the gate must not stop its launch now, or $null when the launcher state still records that launch. Only a
+  state the gate fully reads, that names the same run, and that has another valid start time is a relaunch. A state it
+  can't read, one that is gone, or one without the same run or a valid start time leaves the launch unverifiable.
+  Either way the gate leaves the stack running.
 #>
 function Get-GateStopRefusal {
   param([Parameter(Mandatory)] $Identity, [Parameter(Mandatory)][string] $LauncherStatePath)
 
+  $unverifiable = "stack $($Identity.RunId)'s launch can't be verified, so the gate leaves it running"
   try {
     $state = Read-IsolatedLauncherState -Path $LauncherStatePath
     $startedTicks = Get-LaunchStartedTicks -State $state
   } catch {
-    return "stack $($Identity.RunId)'s launcher state couldn't be read, so the gate can't verify its launch and leaves it running: $($_.Exception.Message)"
+    return "${unverifiable}: its launcher state couldn't be read: $($_.Exception.Message)"
   }
-  if ($null -eq $state) {
-    return "stack $($Identity.RunId) has no launcher state, so the gate can't verify its launch and leaves it running"
-  }
-  if ([string] $state.RunId -ne $Identity.RunId -or $startedTicks -ne $Identity.StartedTicks) {
-    return "stack $($Identity.RunId) was relaunched outside the gate, so the gate leaves it running"
-  }
+  if ($null -eq $state) { return "${unverifiable}: it has no launcher state" }
+  $runId = $state.PSObject.Properties['RunId']
+  if ($null -eq $runId -or [string] $runId.Value -cne $Identity.RunId) { return "${unverifiable}: its launcher state doesn't name run $($Identity.RunId)" }
+  if ($null -eq $startedTicks) { return "${unverifiable}: its launcher state has no start time" }
+  if ($startedTicks -ne $Identity.StartedTicks) { return "stack $($Identity.RunId) was relaunched outside the gate, so the gate leaves it running" }
   return $null
 }
 

@@ -47,8 +47,9 @@ foreach ($case in $notOwned.GetEnumerator()) {
 
 $identity = Get-LaunchIdentity -RunId $runA -State (New-State) -ProcessTable (New-Table) -JobProcessId $jobId -JobStartedTicks $t0.Ticks
 Assert-That 'a launch whose marked process the job started, and which the state records, is the gate''s' ($null -ne $identity -and $identity.StartedTicks -eq $t0.AddMinutes(1).Ticks -and $identity.LauncherProcessId -eq 4200)
-# Before a stop, the gate reads the launcher state from disk. A state it can't read or that is gone leaves the launch
-# unverifiable, and a new start time means a relaunch; either way the gate refuses that stop.
+# Before a stop, the gate reads the launcher state from disk. Only a state it fully reads, that names the same run, and
+# that has another valid start time is a relaunch. Anything else leaves the launch unverifiable. Either way the gate
+# refuses that stop.
 $stateFiles = Join-Path $scratch 'state-files'
 New-Item -ItemType Directory -Path $stateFiles -Force | Out-Null
 $sameState = Join-Path $stateFiles 'same.json'
@@ -57,11 +58,32 @@ $relaunchedState = Join-Path $stateFiles 'relaunched.json'
 Write-IsolatedLauncherState -Path $relaunchedState -State (New-State -StartedAtUtc $t0.AddMinutes(30).ToString('o'))
 $tornState = Join-Path $stateFiles 'torn.json'
 Set-Content -LiteralPath $tornState -Value '{ "RunId": "' -Encoding utf8NoBOM
-Assert-That 'the gate may stop a launch its launcher state still records, read back from disk' ($null -eq (Get-GateStopRefusal -Identity $identity -LauncherStatePath $sameState))
-Assert-That 'the gate refuses to stop a stack relaunched from the same worktree' ((Get-GateStopRefusal -Identity $identity -LauncherStatePath $relaunchedState) -match 'was relaunched outside the gate')
-Assert-That 'the gate refuses to stop a launch with no launcher state left, and says it can''t verify it' ((Get-GateStopRefusal -Identity $identity -LauncherStatePath (Join-Path $stateFiles 'missing.json')) -match 'has no launcher state, so the gate can''t verify its launch')
-$tornRefusal = try { Get-GateStopRefusal -Identity $identity -LauncherStatePath $tornState } catch { "threw: $($_.Exception.Message)" }
-Assert-That 'a launcher state the gate can''t read is a refusal, not an error' ($tornRefusal -match 'couldn''t be read, so the gate can''t verify its launch') "got: $tornRefusal"
+$otherRunState = Join-Path $stateFiles 'other-run.json'
+Write-IsolatedLauncherState -Path $otherRunState -State (New-State -RunId 'wt-000000000000')
+$noStartState = Join-Path $stateFiles 'no-start.json'
+Set-Content -LiteralPath $noStartState -Value (@{ RunId = $runA; Processes = @() } | ConvertTo-Json) -Encoding utf8NoBOM
+$noRunState = Join-Path $stateFiles 'no-run.json'
+Set-Content -LiteralPath $noRunState -Value (@{ StartedAtUtc = $t0.AddMinutes(1).ToString('o'); Processes = @() } | ConvertTo-Json) -Encoding utf8NoBOM
+
+<# Returns the gate's refusal for the state at $Path, or what it threw, so a check reports instead of crashing. #>
+function Get-RefusalOrError([string] $Path) {
+  try { return Get-GateStopRefusal -Identity $identity -LauncherStatePath $Path } catch { return "threw: $($_.Exception.Message)" }
+}
+
+$unverifiable = "^stack $runA's launch can't be verified, so the gate leaves it running: "
+Assert-That 'the gate may stop a launch its launcher state still records, read back from disk' ($null -eq (Get-RefusalOrError $sameState))
+$refusal = Get-RefusalOrError $relaunchedState
+Assert-That 'the gate refuses to stop a stack relaunched from the same worktree' ($refusal -eq "stack $runA was relaunched outside the gate, so the gate leaves it running") "got: $refusal"
+$refusal = Get-RefusalOrError (Join-Path $stateFiles 'missing.json')
+Assert-That 'a launch with no launcher state left is unverifiable' ($refusal -match "${unverifiable}it has no launcher state$") "got: $refusal"
+$refusal = Get-RefusalOrError $tornState
+Assert-That 'a launcher state the gate can''t read is unverifiable, not an error' ($refusal -match "${unverifiable}its launcher state couldn't be read: ") "got: $refusal"
+$refusal = Get-RefusalOrError $otherRunState
+Assert-That 'a launcher state naming another run with the same start time is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
+$refusal = Get-RefusalOrError $noStartState
+Assert-That 'a launcher state with no start time is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state has no start time$") "got: $refusal"
+$refusal = Get-RefusalOrError $noRunState
+Assert-That 'a launcher state with no run id is unverifiable, not an error' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
 
 # The final stops run one launch at a time; one that throws becomes that launch's failed result, and the next still stops.
 $finalLedger = New-GateLedger
