@@ -73,6 +73,12 @@ module LibraryConflictCopyMoveTests =
 
     let private placement name = { Parent = root; Name = name }
 
+    /// Resolves the Library root, as sync resolves parents through materialized items; these fixtures have no folders.
+    let private rootPath (parent: LibraryParentDto) =
+        match parent.Kind, parent.LibraryPath with
+        | "root", Some path -> Some path
+        | _ -> None
+
     /// A local folder create whose stored receipt is a conflict copy of the item that took its name.
     let private folderCreate name (holder: LibraryItemDto) ticks =
         let operationId = Guid.NewGuid()
@@ -193,7 +199,7 @@ module LibraryConflictCopyMoveTests =
             copy
         )
 
-        Assert.That(conflictCopyPath received, Is.EqualTo(Some $"Library/{copy}"), copy)
+        Assert.That(conflictCopyPath rootPath received, Is.EqualTo(Some $"Library/{copy}"), copy)
 
     /// The name finds its operation among this copy's operations, and only when exactly one carries it.
     [<Test>]
@@ -263,13 +269,13 @@ module LibraryConflictCopyMoveTests =
                 true
 
         let recordMove (operation: Operation) =
-            match sourcePathRewrite operations operation with
+            match sourcePathRewrite rootPath operations operation with
             | Ok rows ->
                 if durable (Recorded(operation.OperationId, rows.Length)) then
                     operations <- record operations rows
             | Error reason -> Assert.Fail reason
 
-        let mutable step = nextStep (observe disk) operations
+        let mutable step = nextStep rootPath (observe disk) operations
 
         while not crashed && step.IsSome do
             guard <- guard + 1
@@ -284,7 +290,7 @@ module LibraryConflictCopyMoveTests =
                     recordMove operation
             | MoveStep.Record (operation, _) -> recordMove operation
 
-            step <- if crashed then None else nextStep (observe disk) operations
+            step <- if crashed then None else nextStep rootPath (observe disk) operations
 
         (disk, operations), List.ofSeq effects
 
@@ -397,7 +403,7 @@ module LibraryConflictCopyMoveTests =
 
                     Assert.That(operation.SourcePath, Is.EqualTo expected, $"SourcePath of {operation.OperationId}.")
 
-                Assert.That(nextStep (observe disk) operations, Is.EqualTo None, "No move step is left."))
+                Assert.That(nextStep rootPath (observe disk) operations, Is.EqualTo None, "No move step is left."))
         )
 
     /// The move points the witness crashes at: before the move, between the move and its record, and after both. The
@@ -434,7 +440,7 @@ module LibraryConflictCopyMoveTests =
         let start = scenario name
         let crashed, _ = finishMoves (Some 1) (start.Disk, start.Operations)
 
-        match nextStep (observe (fst crashed)) (snd crashed) with
+        match nextStep rootPath (observe (fst crashed)) (snd crashed) with
         | Some (MoveStep.Record (operation, destination)) ->
             Assert.That(operation.OperationId, Is.EqualTo start.Chain.Head)
             Assert.That(destination, Is.EqualTo start.ConflictCopy)
@@ -456,7 +462,7 @@ module LibraryConflictCopyMoveTests =
         Assert.That(effects, Is.EqualTo [ Recorded(start.Chain.Head, start.Chain.Length) ])
         Assert.That(disk[start.Original], Is.EqualTo((fileKind, "saved after the move")))
         Assert.That(disk[start.ConflictCopy], Is.EqualTo(start.Disk[start.Original]))
-        Assert.That(nextStep (observe disk) operations, Is.EqualTo None)
+        Assert.That(nextStep rootPath (observe disk) operations, Is.EqualTo None)
 
     /// A save before the move changes the bytes the move carries: the newest bytes end up at the conflict-copy name.
     [<Test>]
@@ -486,11 +492,12 @@ module LibraryConflictCopyMoveTests =
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(nextStep (observe disk) [| unsent |], Is.EqualTo None, "No receipt yet.")
-                Assert.That(nextStep (observe disk) [| plain |], Is.EqualTo None, "Accepted at its own name.")
+                Assert.That(nextStep rootPath (observe disk) [| unsent |], Is.EqualTo None, "No receipt yet.")
+                Assert.That(nextStep rootPath (observe disk) [| plain |], Is.EqualTo None, "Accepted at its own name.")
 
                 Assert.That(
                     nextStep
+                        rootPath
                         (observe start.Disk)
                         (start.Operations
                          |> Array.map (fun operation ->
@@ -502,7 +509,7 @@ module LibraryConflictCopyMoveTests =
                     "Terminal."
                 )
 
-                Assert.That(conflictCopyPath plain, Is.EqualTo None))
+                Assert.That(conflictCopyPath rootPath plain, Is.EqualTo None))
         )
 
     /// The rule leaves what it can't decide alone: nothing to move when the entry is gone or is the other kind, and no
@@ -514,16 +521,17 @@ module LibraryConflictCopyMoveTests =
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(nextStep (observe Map.empty) start.Operations, Is.EqualTo None, "The entry is gone.")
+                Assert.That(nextStep rootPath (observe Map.empty) start.Operations, Is.EqualTo None, "The entry is gone.")
 
                 Assert.That(
-                    nextStep (observe (Map.ofList [ start.Original, (folderKind, "") ])) start.Operations,
+                    nextStep rootPath (observe (Map.ofList [ start.Original, (folderKind, "") ])) start.Operations,
                     Is.EqualTo None,
                     "The other kind sits at the original name."
                 )
 
                 Assert.That(
                     nextStep
+                        rootPath
                         (observe (
                             start.Disk
                             |> Map.add start.ConflictCopy (folderKind, "")
@@ -535,6 +543,7 @@ module LibraryConflictCopyMoveTests =
 
                 Assert.That(
                     stepFor
+                        rootPath
                         (observe (
                             start.Disk
                             |> Map.add start.ConflictCopy (fileKind, "b0")
@@ -568,9 +577,44 @@ module LibraryConflictCopyMoveTests =
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(conflictCopyPath (receipt elsewhere), Is.EqualTo None)
-                Assert.That(conflictCopyPath (receipt otherName), Is.EqualTo None)
-                Assert.That(conflictCopyPath (receipt mine), Is.EqualTo(Some $"Library/{mineName}")))
+                Assert.That(conflictCopyPath rootPath (receipt elsewhere), Is.EqualTo None)
+                Assert.That(conflictCopyPath rootPath (receipt otherName), Is.EqualTo None)
+                Assert.That(conflictCopyPath rootPath (receipt mine), Is.EqualTo(Some $"Library/{mineName}")))
+        )
+
+    /// Review P4: the receipt names the parent folder by item. The copy goes beside the entry only when that folder, as
+    /// this copy resolves it now, is the folder the entry is in. A folder brought back or renamed under another name
+    /// with its id kept, or one this copy can't resolve, sends the move nowhere.
+    [<Test>]
+    let ``the copy goes beside the entry only in the folder the entry is in`` () =
+        let albums = item ItemKind.Directory "Albums" None
+        let inAlbums = { Kind = "item"; LibraryPath = None; ItemId = Some albums.ItemId }
+        let create = captured "Library/Albums/Photos" "b0" (SavedBase.NewFile { Parent = inAlbums; Name = "Photos" }) 1L
+        let copy = conflictName "Photos" create.OperationId 0
+
+        let copyItem = { (item ItemKind.File copy (Some "b0")) with Namespace = Some { Parent = inAlbums; Name = copy; NamespaceVersion = Guid.NewGuid() } }
+
+        let received =
+            create
+            |> withReceipt ChangeKind.CreateFile copyItem (Some(Guid.NewGuid()))
+
+        let albumsAt (path: string option) (parent: LibraryParentDto) = if parent.ItemId = Some albums.ItemId then path else rootPath parent
+
+        let disk =
+            Map.ofList [ "Library/Albums", (folderKind, "")
+                         "Library/Albums/Photos", (fileKind, "b0") ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(conflictCopyPath (albumsAt (Some "Library/Albums")) received, Is.EqualTo(Some $"Library/Albums/{copy}"))
+                Assert.That(conflictCopyPath (albumsAt (Some "Library/Albums.conflict-0123456789")) received, Is.EqualTo None, "Restored elsewhere.")
+                Assert.That(conflictCopyPath (albumsAt None) received, Is.EqualTo None, "Not resolvable here.")
+                Assert.That(nextStep (albumsAt (Some "Library/Renamed")) (observe disk) [| received |], Is.EqualTo None, "No move.")
+
+                Assert.That(
+                    nextStep (albumsAt (Some "Library/Albums")) (observe disk) [| received |],
+                    Is.EqualTo(Some(MoveStep.Move(received, "Library/Albums/Photos", $"Library/Albums/{copy}")))
+                ))
         )
 
     /// The record is 1 + k rows: the moved operation, then each pending save chained on it, directly or through another,
@@ -599,7 +643,7 @@ module LibraryConflictCopyMoveTests =
                 unrelated
             |]
 
-        match sourcePathRewrite operations create with
+        match sourcePathRewrite rootPath operations create with
         | Ok rows ->
             Assert.That(
                 rows
@@ -628,24 +672,29 @@ module LibraryConflictCopyMoveTests =
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(sourcePathRewrite [||] create |> Result.isError, Is.True, "Not stored.")
+                Assert.That(
+                    sourcePathRewrite rootPath [||] create
+                    |> Result.isError,
+                    Is.True,
+                    "Not stored."
+                )
 
                 Assert.That(
-                    sourcePathRewrite [| stale |] create
+                    sourcePathRewrite rootPath [| stale |] create
                     |> Result.isError,
                     Is.True,
                     "Changed since read."
                 )
 
                 Assert.That(
-                    sourcePathRewrite [| applied create |] (applied create)
+                    sourcePathRewrite rootPath [| applied create |] (applied create)
                     |> Result.isError,
                     Is.True,
                     "Terminal."
                 )
 
                 Assert.That(
-                    sourcePathRewrite (snd recorded) recordedCreate
+                    sourcePathRewrite rootPath (snd recorded) recordedCreate
                     |> Result.isError,
                     Is.True,
                     "Already recorded."

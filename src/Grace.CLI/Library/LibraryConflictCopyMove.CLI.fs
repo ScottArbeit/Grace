@@ -113,10 +113,12 @@ module internal LibraryConflictCopyMove =
         let slash = path.LastIndexOf('/')
         if slash <= 0 then None else Some(path.Substring(0, slash + 1))
 
-    /// Where a local save or folder's own entry belongs when its stored receipt is a conflict copy: beside its
-    /// SourcePath, under the receipt's exact conflict-copy name. None when there's no such receipt, or when the receipt
-    /// puts the copy under another parent or under a name without this operation's suffix; those aren't moved.
-    let conflictCopyPath (operation: Operation) =
+    /// The last segment of a repository-relative path.
+    let private nameOf (path: string) = path.Substring(path.LastIndexOf('/') + 1)
+
+    /// The parent and exact name a local save's or folder's stored receipt gives its conflict copy, when the receipt is
+    /// a conflict copy of this operation under the same parent item, with this operation's suffix.
+    let private receiptConflictCopy (operation: Operation) =
         match operation.Work, acceptance operation with
         | (OperationWork.SavedFile _
           | OperationWork.DirectoryCreate _),
@@ -129,15 +131,28 @@ module internal LibraryConflictCopyMove =
                 ns.Parent = operation.Placement.Parent
                 && carriesOperationId operation.OperationId ns.Name
                 ->
-                folderOf operation.SourcePath
-                |> Option.map (fun folder -> folder + ns.Name)
+                Some(ns.Parent, ns.Name)
             | _ -> None
         | _ -> None
 
-    /// Whether this operation's move is recorded: its SourcePath is already its conflict-copy path.
+    /// Where a local save or folder's own entry belongs when its stored receipt is a conflict copy: beside its
+    /// SourcePath, under the receipt's exact conflict-copy name. `parentPath` resolves a parent to that folder's
+    /// repository-relative path on this copy now, or None (sync's tryParentPath over materialized items). The copy goes
+    /// there only when that's the folder SourcePath is in, so a folder renamed or brought back under another name with
+    /// its id kept can't send the move anywhere else. None when there's no such receipt, or the receipt puts the copy
+    /// under another parent or under a name without this operation's suffix; those aren't moved.
+    let conflictCopyPath (parentPath: LibraryParentDto -> string option) (operation: Operation) =
+        receiptConflictCopy operation
+        |> Option.bind (fun (parent, name) ->
+            match parentPath parent, folderOf operation.SourcePath with
+            | Some path, Some folder when pathsEqual (path + "/") folder -> Some(folder + name)
+            | _ -> None)
+
+    /// Whether this operation's move is recorded: its SourcePath already ends in the receipt's conflict-copy name. It
+    /// needs no parent path, so a later rename of a folder above doesn't change it.
     let moveRecorded (operation: Operation) =
-        conflictCopyPath operation
-        |> Option.exists (pathsEqual operation.SourcePath)
+        receiptConflictCopy operation
+        |> Option.exists (fun (_, name) -> pathsEqual (nameOf operation.SourcePath) name)
 
     /// Finds an operation by id among these.
     let private find (operations: Operation array) id =
@@ -164,13 +179,14 @@ module internal LibraryConflictCopyMove =
     /// Decides what's left of one operation's move from what's on disk at its two paths (`observe` gives the kind of
     /// entry at a repository-relative path, or None). An entry of the operation's kind at the conflict-copy path means
     /// the move happened; whatever else is at the original path then is a later save, which capture finds there.
-    let stepFor (observe: string -> Common.ItemKind option) (operation: Operation) =
+    let stepFor (parentPath: LibraryParentDto -> string option) (observe: string -> Common.ItemKind option) (operation: Operation) =
         if operation.Terminal
-           || operation.Direction <> "local" then
+           || operation.Direction <> "local"
+           || moveRecorded operation then
             None
         else
-            match conflictCopyPath operation with
-            | Some destination when not (pathsEqual destination operation.SourcePath) ->
+            match conflictCopyPath parentPath operation with
+            | Some destination ->
                 match observe destination with
                 | Some kind when kind = operation.Kind -> Some(MoveStep.Record(operation, destination))
                 // Something else holds the name; apply's own checks stop on it rather than this rule guessing.
@@ -182,7 +198,9 @@ module internal LibraryConflictCopyMove =
             | _ -> None
 
     /// The first operation in capture order with a move step left, and that step.
-    let nextStep (observe: string -> Common.ItemKind option) (operations: Operation array) = operations |> Array.tryPick (stepFor observe)
+    let nextStep (parentPath: LibraryParentDto -> string option) (observe: string -> Common.ItemKind option) (operations: Operation array) =
+        operations
+        |> Array.tryPick (stepFor parentPath observe)
 
     /// Replaces only SourcePath in a saved file's or folder's intent.
     let withSourcePath (path: string) (operation: Operation) =
@@ -202,13 +220,13 @@ module internal LibraryConflictCopyMove =
     /// The rows one move record rewrites, in order, each as read and as it will be written: the moved operation, then
     /// every pending Save chained on it, directly or through another, that was captured at the same path, in capture
     /// order. That's 1 + k rows in one transaction. Error when the operation isn't one whose move is left to record.
-    let sourcePathRewrite (operations: Operation array) (moved: Operation) =
-        match find operations moved.OperationId, conflictCopyPath moved with
+    let sourcePathRewrite (parentPath: LibraryParentDto -> string option) (operations: Operation array) (moved: Operation) =
+        match find operations moved.OperationId, conflictCopyPath parentPath moved with
         | None, _ -> Error "The operation isn't among the stored operations."
         | Some current, _ when current <> moved -> Error "The operation changed after it was read."
         | _ when moved.Terminal -> Error "A terminal operation's move isn't recorded."
+        | _ when moveRecorded moved -> Error "The move is already recorded."
         | _, None -> Error "The operation has no conflict-copy receipt beside its SourcePath."
-        | _, Some destination when pathsEqual destination moved.SourcePath -> Error "The move is already recorded."
         | _, Some destination ->
             let original = moved.SourcePath
 
