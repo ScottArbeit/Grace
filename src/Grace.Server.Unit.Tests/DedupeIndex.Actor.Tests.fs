@@ -1283,8 +1283,8 @@ type DedupeIndexActorTests() =
                 Assert.That(refused |> Array.forall Option.isNone, Is.True, "Another repository is still refused")
             })
 
-    /// Measures what one Finalize and one discovery at 256 key chunks cost in index calls, writes, and stored bytes.
-    /// Bytes stand in for RU until a hosted run measures RU; see #1175.
+    /// Measures what one Finalize and one discovery at 256 key chunks cost in index calls, writes, and stored bytes. These
+    /// are offline in-process point-operation counts and bytes, not Cosmos RU; see #1175.
     [<TestCase(4)>]
     [<TestCase(256)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -1325,13 +1325,13 @@ type DedupeIndexActorTests() =
                 let (manifestWrites, blockWritesOnPath, postingWritesOnPath) = onPath
 
                 TestContext.Out.WriteLine(
-                    $"MEASURE Finalize N={blockCount}: before return {manifestWrites} manifest write ({manifestBytes} B), {blockWritesOnPath} block-window, {postingWritesOnPath} posting writes; "
+                    $"MEASURE (offline in-process point-operation counts, not Cosmos RU) Finalize N={blockCount}: before return {manifestWrites} manifest write ({manifestBytes} B), {blockWritesOnPath} block-window, {postingWritesOnPath} posting writes; "
                     + $"after return (finalize + save) {cluster.Writes BlockWindows} block-window writes, {cluster.Writes Posting} posting writes; "
                     + $"block-window record {Array.max blockBytes} B max, posting {Array.max postingBytes} B max"
                 )
 
                 TestContext.Out.WriteLine(
-                    $"MEASURE Discovery at {result.AcceptedKeyChunkCount} key chunks: {postingReads} posting point reads ({Array.sum postingBytes} B), "
+                    $"MEASURE (offline in-process point-operation counts, not Cosmos RU) Discovery at {result.AcceptedKeyChunkCount} key chunks: {postingReads} posting point reads ({Array.sum postingBytes} B), "
                     + $"{blockReads} block-window point reads ({Array.sum blockBytes} B); {result.CandidateContentBlocks.Length} candidates"
                 )
 
@@ -1341,7 +1341,8 @@ type DedupeIndexActorTests() =
             })
 
     /// Counts the dedupe index's application-level I/O for one upload at each size, operation by operation: point reads
-    /// and writes of index records, one-way hints, and index grain calls (#1175). Before discovery every index grain is
+    /// and writes of index records, one-way hints, and index grain calls (#1175). The table it prints is offline in-process
+    /// point-operation counts, not Cosmos RU. Before discovery every index grain is
     /// deactivated, so each grain call discovery makes also pays its record's point read, the cold worst case.
     ///
     /// The harness has no Cosmos client, so it can't count queries or request units. Queries are covered by
@@ -1357,6 +1358,9 @@ type DedupeIndexActorTests() =
             let printRow (row: string) =
                 rows.Add row
                 TestContext.Out.WriteLine row
+
+            printRow "Offline in-process point-operation counts, not Cosmos RU, by upload size:"
+            printRow ""
 
             printRow
                 "| N blocks | Finalize: awaited index writes M/B/P | Finalize: index reads M/B/P | Finalize: hints queued | After Finalize: writes B/P | After Finalize: reads B/P | After Finalize: Metadata.Get | After Save: writes B/P | After Save: reads B/P | Discovery: key chunks / tokens / blocks named | Discovery: posting reads | Discovery: block-window reads | Discovery: writes | Largest item bytes M/B/P |"
@@ -1476,11 +1480,12 @@ type DedupeIndexActorTests() =
                             Assert.That(largest Posting, Is.LessThan 4096L)
                         })
 
-            Assert.That(rows, Has.Count.EqualTo 6)
+            Assert.That(rows, Has.Count.EqualTo 8)
         }
 
     /// A chunk that many blocks share keeps one posting with at most MaxPostingReferences references, so the posting
     /// stops growing once it is full. Discovery of that chunk reads one posting and at most that many block-window records.
+    /// The table it prints is offline in-process point-operation counts and bytes, not Cosmos RU.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.MeasurePostingFanOut() =
@@ -1516,6 +1521,8 @@ type DedupeIndexActorTests() =
                     measured.Add((index, references, (cluster.StoredBytes Posting)[postingKey]))
                     Assert.That(references, Is.LessThanOrEqualTo DedupeIndex.MaxPostingReferences)
 
+                TestContext.Out.WriteLine "Offline in-process point-operation counts and bytes, not Cosmos RU, for posting fan-out:"
+                TestContext.Out.WriteLine ""
                 TestContext.Out.WriteLine "| Blocks sharing the chunk | References in its posting | Posting bytes |"
                 TestContext.Out.WriteLine "|---|---|---|"
 
@@ -1541,7 +1548,7 @@ type DedupeIndexActorTests() =
                 let (postingReadsBefore, blockReadsBefore) = readsBefore
 
                 TestContext.Out.WriteLine(
-                    $"Discovery of the shared chunk: {postingGets} posting reads ({cluster.Reads Posting - postingReadsBefore} point), "
+                    $"Offline in-process point-operation counts, not Cosmos RU. Discovery of the shared chunk: {postingGets} posting reads ({cluster.Reads Posting - postingReadsBefore} point), "
                     + $"{blockGets} block-window reads ({cluster.Reads BlockWindows - blockReadsBefore} point), {result.CandidateContentBlocks.Length} candidates"
                 )
 
@@ -1551,6 +1558,107 @@ type DedupeIndexActorTests() =
                 Assert.That(cluster.Reads BlockWindows - blockReadsBefore, Is.EqualTo blockGets)
                 Assert.That(result.CandidateContentBlocks, Is.Not.Empty)
             })
+
+    /// The hosted measurement reads a stored posting's references only at `State.References` of its Cosmos grain
+    /// document. A stray `References` array elsewhere doesn't count, and a missing or mistyped array fails instead of
+    /// reading as zero. Every posting must hold 1 to MaxPostingReferences references, and exactly the expected count when
+    /// the input fixes it.
+    [<Test>]
+    member _.PostingReferenceCountReadsOnlyStateReferences() =
+        let reference index : DedupeIndex.DedupePostingReference =
+            {
+                ContentBlockAddress = ContentAddress.computeBlake3Hex (BitConverter.GetBytes(index: int))
+                OrdinalStart = 0
+                OrdinalCount = 1
+                MetadataVersion = 1L
+            }
+
+        let stored count =
+            ActorTestHarness.toCosmosGrainDocument ({ References = Array.init count reference }: DedupeIndex.DedupeTokenPostingState)
+            |> Text.Json.Nodes.JsonNode.Parse
+
+        let parse (json: string) = Text.Json.Nodes.JsonNode.Parse json
+        let count = Measurement.DedupeIndexMeasurement.postingReferenceCount
+        let check = Measurement.DedupeIndexMeasurement.checkPostingReferences DedupeIndex.MaxPostingReferences (Some 1)
+
+        Assert.That(count (stored 3), Is.EqualTo(Ok 3: Result<int, string>), "A stored posting's references are read from State.References")
+        Assert.That(count (stored 0), Is.EqualTo(Ok 0: Result<int, string>))
+
+        let stray = parse """{"id":"posting","References":[1,2,3],"State":{"Other":{"References":[1]}}}"""
+        Assert.That(Result.isError (count stray), Is.True, "A References array outside State.References is not counted")
+        Assert.That(Result.isError (count (parse """{"State":{"References":{"Count":1}}}""")), Is.True, "A mistyped State.References fails")
+        Assert.That(Result.isError (count (parse """{"References":[1]}""")), Is.True, "An item with no State fails")
+
+        Assert.That(
+            check [| "one", stored 1
+                     "another", stored 1 |],
+            Is.EqualTo(Ok 1: Result<int, string list>)
+        )
+
+        Assert.That(
+            Result.isError (
+                check [| "one", stored 1
+                         "stray", stray |]
+            ),
+            Is.True,
+            "One unreadable posting fails the check"
+        )
+
+        Assert.That(Result.isError (check [| "empty", stored 0 |]), Is.True, "A posting with no references fails")
+        Assert.That(Result.isError (check [| "three", stored 3 |]), Is.True, "Distinct-token input expects exactly one reference")
+        Assert.That(Result.isError (check Array.empty), Is.True, "No postings read fails")
+
+        Assert.That(
+            Result.isError (Measurement.DedupeIndexMeasurement.checkPostingReferences DedupeIndex.MaxPostingReferences None [| "full", stored 9 |]),
+            Is.True,
+            "More than MaxPostingReferences fails"
+        )
+
+        Assert.That(
+            Measurement.DedupeIndexMeasurement.checkPostingReferences DedupeIndex.MaxPostingReferences None [| "full", stored 8 |],
+            Is.EqualTo(Ok 8: Result<int, string list>)
+        )
+
+    /// The hosted measurement's polls stop at their deadline even while one check would run past it: the deadline's
+    /// token reaches every check and every delay between checks, so the stated bound holds.
+    [<Test>]
+    member _.PollingStopsAtItsDeadlineEvenDuringASlowCheck() =
+        task {
+            let poll = Measurement.DedupeIndexMeasurement.pollUntilAsync
+            let stopwatch = Diagnostics.Stopwatch.StartNew()
+
+            let! slowCheckHeld =
+                poll (TimeSpan.FromMilliseconds(300.0)) (fun cancellationToken ->
+                    task {
+                        do! Task.Delay(TimeSpan.FromSeconds(20.0), cancellationToken)
+                        return true
+                    })
+
+            Assert.That(slowCheckHeld, Is.False, "A check cut off by the deadline does not count as done")
+            Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5.0)), "A 20 s check stops at a 300 ms deadline")
+
+            let checks = ref 0
+            stopwatch.Restart()
+
+            let! neverHeld =
+                poll (TimeSpan.FromMilliseconds(600.0)) (fun _ ->
+                    checks.Value <- checks.Value + 1
+                    Task.FromResult false)
+
+            Assert.That(neverHeld, Is.False)
+            Assert.That(checks.Value, Is.GreaterThanOrEqualTo 2, "It polls more than once before the deadline")
+            Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5.0)))
+
+            let soonChecks = ref 0
+
+            let! soonHeld =
+                poll (TimeSpan.FromSeconds(10.0)) (fun _ ->
+                    soonChecks.Value <- soonChecks.Value + 1
+                    Task.FromResult(soonChecks.Value >= 3))
+
+            Assert.That(soonHeld, Is.True)
+            Assert.That(soonChecks.Value, Is.EqualTo 3)
+        }
 
     /// Measures the stored size of one manifest record as its block list and scope list grow, as the Cosmos grain
     /// document grain storage writes. The block list is stored once, so only scopes add per-scope bytes.

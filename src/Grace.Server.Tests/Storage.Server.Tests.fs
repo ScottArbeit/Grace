@@ -1346,8 +1346,8 @@ module private StorageManifestUploadHelpers =
         }
 
     /// The stored size of every Cosmos item in one partition. Each dedupe index record is its own partition, so this is a
-    /// single-partition read.
-    let partitionItemSizesAsync (state: TestHostState) (partitionKey: string) =
+    /// single-partition read. `cancellationToken` cancels the query, so a caller's deadline bounds it.
+    let partitionItemSizesAsync (state: TestHostState) (partitionKey: string) (cancellationToken: Threading.CancellationToken) =
         task {
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
@@ -1361,7 +1361,7 @@ module private StorageManifestUploadHelpers =
             let sizes = ResizeArray<int>()
 
             while iterator.HasMoreResults do
-                let! page = iterator.ReadNextAsync()
+                let! page = iterator.ReadNextAsync(cancellationToken)
 
                 for document in page do
                     sizes.Add(Encoding.UTF8.GetByteCount(document.GetRawText()))
@@ -1369,20 +1369,22 @@ module private StorageManifestUploadHelpers =
             return sizes.ToArray()
         }
 
-    /// Waits until one partition holds exactly one item, written after the request returned, and returns its size.
+    /// Waits up to 30 seconds until one partition holds exactly one item, written after the request returned, and returns
+    /// its size.
     let waitForPartitionItemSizeAsync state partitionKey (description: string) =
         task {
-            let timeoutAt = DateTime.UtcNow.AddSeconds(30.0)
-            let! first = partitionItemSizesAsync state partitionKey
-            let mutable sizes = first
+            let sizes = ref Array.empty<int>
 
-            while sizes.Length = 0 && DateTime.UtcNow < timeoutAt do
-                do! Threading.Tasks.Task.Delay(TimeSpan.FromMilliseconds(250.0))
-                let! next = partitionItemSizesAsync state partitionKey
-                sizes <- next
+            let! _ =
+                Measurement.DedupeIndexMeasurement.pollUntilAsync (TimeSpan.FromSeconds(30.0)) (fun cancellationToken ->
+                    task {
+                        let! next = partitionItemSizesAsync state partitionKey cancellationToken
+                        sizes.Value <- next
+                        return next.Length > 0
+                    })
 
-            Assert.That(sizes, Has.Length.EqualTo(1), $"Expected one stored {description} in partition {partitionKey}.")
-            return sizes[0]
+            Assert.That(sizes.Value, Has.Length.EqualTo(1), $"Expected one stored {description} in partition {partitionKey} within 30 seconds.")
+            return sizes.Value[0]
         }
 
     /// Defines query parameter behavior for the surrounding tests used by the server integration storage scenario.
@@ -1749,21 +1751,6 @@ module private StorageManifestUploadHelpers =
             assertRawStringContent response
             return Uri body
         }
-
-    /// The number of entries in the first array property named References, wherever it sits in the item.
-    let rec referenceCount (node: Nodes.JsonNode) =
-        match node with
-        | :? Nodes.JsonObject as item ->
-            item
-            |> Seq.tryPick (fun property ->
-                match property.Value with
-                | :? Nodes.JsonArray as references when property.Key.Equals("References", StringComparison.OrdinalIgnoreCase) -> Some references.Count
-                | null -> None
-                | value -> referenceCount value)
-        | :? Nodes.JsonArray as items ->
-            items
-            |> Seq.tryPick (fun value -> if isNull value then None else referenceCount value)
-        | _ -> None
 
     /// Downloads file with SAS through storage test infrastructure.
     let downloadFileWithSas (downloadUri: Uri) =
@@ -3265,9 +3252,8 @@ type StorageManifestUploadSessionRoutes() =
     /// indexing policy), deleted at once. The lookups that find each item's id are test-only queries and are not counted.
     ///
     /// RUN PROCEDURE. Nothing runs this test today: it is Explicit, and `Validate` runs `validate.ps1 -Full` with no
-    /// filter. A real run needs Docker, `GRACE_TEST_SERVICEBUS_CONNECTION_STRING` for a Standard Service Bus namespace with
-    /// a namespace-scoped Manage, Send, and Listen policy (src/docs/ENVIRONMENT.md), and Scott's approval of a credentialed
-    /// run: a maintainer's local run, or a change that makes `Validate` select this test. From the repository root:
+    /// filter. It runs under the same Aspire test host as the rest of this class. Which sanctioned path may run it is
+    /// still being decided for #1175. Once one is, the selection is, from the repository root:
     ///
     ///     dotnet build src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release
     ///     dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build --filter "FullyQualifiedName=Grace.Server.Tests.StorageManifestUploadSessionRoutes.MeasureDedupeIndexRequestUnits" --logger "console;verbosity=detailed"
@@ -3281,18 +3267,21 @@ type StorageManifestUploadSessionRoutes() =
     /// - Requests: how many requests of that kind the operation makes.
     /// - Total RU, Max RU: the sum and the largest of their request charges.
     /// - Largest item: the largest stored item they touch, in bytes.
-    /// - Hard limit: the Cosmos limit the row is checked against.
+    /// - Asserted thresholds: the checks the row must pass.
     /// - Proposed budget: an advisory figure Scott has not confirmed.
-    /// - Verdict: PASS or FAIL against the hard limit, and "within" or "over" the budget.
+    /// - Verdict: PASS or FAIL against the asserted thresholds, and "within" or "over" the budget.
     /// The table ends with the Finalize, upkeep, and discovery totals and the posting fan-out.
     ///
-    /// Thresholds. The test fails only on a hard limit; budgets are printed, never asserted.
-    /// - Item size: every index item must be under 2,097,152 B, the Cosmos item limit.
-    /// - Posting fan-out: no posting may hold more than DedupeIndex.MaxPostingReferences (8) references.
-    /// - RU per operation: every request must cost under 10,000 RU. That is one logical partition's throughput per
-    ///   second, so a request above it could never finish within a second.
-    /// - Proposed budgets: at most 10 RU per point read, at most 20 RU per block-window or posting write, and at most
-    ///   200 RU for the one manifest write that Finalize awaits.
+    /// Thresholds. The test fails only on an asserted threshold; budgets are printed, never asserted.
+    /// - Item size: every index item must be under 2,097,152 B, the Cosmos item size limit.
+    /// - Posting fan-out: every stored posting is read at `State.References` of its grain document. A missing or
+    ///   mistyped array fails. Each posting must hold 1 to DedupeIndex.MaxPostingReferences (8) references, and exactly
+    ///   one here, because each distinct token comes from one block.
+    /// - RU per request: under 10,000 RU. This is a test threshold, not a Cosmos per-request limit. Cosmos documents
+    ///   10,000 RU/s as a physical partition's throughput, and the test borrows that figure as a ceiling no single
+    ///   request should approach.
+    /// - Proposed budgets, print-only ("within" or "over"): at most 10 RU per point read, at most 20 RU per
+    ///   block-window or posting write, and at most 200 RU for the one manifest write that Finalize awaits.
     ///
     /// Caveats:
     /// - Aspire runs the Cosmos emulator, so these are emulator charges, which approximate the service's.
@@ -3381,19 +3370,20 @@ type StorageManifestUploadSessionRoutes() =
 
             let! _ = waitForPartitionItemSizeAsync state manifestKey "manifest record"
 
-            // Upkeep runs after Save returns. Wait for every posting, under one deadline for all of them.
-            let postingDeadline = DateTime.UtcNow.AddSeconds(120.0)
+            // Upkeep runs after Save returns. Wait for every posting under one 120 s deadline, whose token cancels the
+            // queries and delays themselves.
             let missingPostings = HashSet<string>(postingKeys)
 
-            while missingPostings.Count > 0
-                  && DateTime.UtcNow < postingDeadline do
-                for postingKey in Seq.toArray missingPostings do
-                    let! sizes = partitionItemSizesAsync state postingKey
+            let! _ =
+                Measurement.DedupeIndexMeasurement.pollUntilAsync (TimeSpan.FromSeconds(120.0)) (fun cancellationToken ->
+                    task {
+                        for postingKey in Seq.toArray missingPostings do
+                            let! sizes = partitionItemSizesAsync state postingKey cancellationToken
 
-                    if sizes.Length = 1 then missingPostings.Remove postingKey |> ignore
+                            if sizes.Length = 1 then missingPostings.Remove postingKey |> ignore
 
-                if missingPostings.Count > 0 then
-                    do! Threading.Tasks.Task.Delay(TimeSpan.FromMilliseconds(500.0))
+                        return missingPostings.Count = 0
+                    })
 
             Assert.That(missingPostings, Is.Empty, "Every block's posting is written within 120 seconds of Save.")
 
@@ -3495,7 +3485,7 @@ type StorageManifestUploadSessionRoutes() =
 
             let itemLimit = 2L * 1024L * 1024L
             let requestLimit = 10000.0
-            let hardLimit = "item < 2,097,152 B; request < 10,000 RU"
+            let hardLimit = "item < 2,097,152 B (Cosmos item limit); request < 10,000 RU (test threshold)"
             let failures = ResizeArray<string>()
 
             let row (operation: string) (multiplier: int) (charges: float array) (largest: int64) (budget: float) =
@@ -3510,22 +3500,25 @@ type StorageManifestUploadSessionRoutes() =
 
             let total (charges: float array) multiplier = float multiplier * Array.sum charges
 
-            let postingReferences =
-                postings
-                |> Array.map (fun posting -> referenceCount posting |> Option.defaultValue 0)
+            // Each distinct token comes from one block, so every posting must hold exactly one reference, read at
+            // State.References. A posting that can't be read that way fails rather than counting as zero.
+            let postingCheck =
+                Measurement.DedupeIndexMeasurement.checkPostingReferences DedupeIndex.MaxPostingReferences (Some 1) (Array.zip postingKeys postings)
 
-            let maxReferences = Array.max postingReferences
-            let fanOutPasses = maxReferences <= DedupeIndex.MaxPostingReferences
-            let fanOutVerdict = if fanOutPasses then "PASS" else "FAIL"
-
-            if not fanOutPasses then failures.Add "Posting fan-out"
+            let fanOutVerdict =
+                match postingCheck with
+                | Ok largest -> $"PASS, {largest} max"
+                | Error problems ->
+                    failures.Add "Posting fan-out"
+                    let firstProblems = problems |> List.truncate 3 |> String.concat "; "
+                    $"FAIL, {problems.Length} postings: {firstProblems}"
 
             let rows =
                 [
                     "MEASURE-TABLE-BEGIN"
                     $"Dedupe index request units: one manifest of {blockCount} one-chunk blocks; discovery of {keyChunkAddresses.Length} key chunks from another repository; {discovery.ReturnValue.CandidateContentBlocks.Length} candidates."
                     ""
-                    "| Operation | Requests | Total RU | Max RU per request | Largest item (B) | Hard limit | Proposed budget | Verdict |"
+                    "| Operation | Requests | Total RU | Max RU per request | Largest item (B) | Asserted thresholds | Proposed budget (print-only) | Verdict |"
                     "|---|---|---|---|---|---|---|---|"
                     row "Finalize: manifest record activation read (awaited)" 1 manifestRead manifestBytes 10.0
                     row "Finalize: manifest record write (awaited)" 1 manifestWrite manifestBytes 200.0
@@ -3536,7 +3529,7 @@ type StorageManifestUploadSessionRoutes() =
                     $"| Total: Finalize, awaited | 2 | {total manifestRead 1 + total manifestWrite 1:F2} | | | | | |"
                     $"| Total: upkeep, after Finalize and Save return | {3 * blockWindowWrite.Length + postingWrite.Length} | {total blockWindowWrite 3 + total postingWrite 1:F2} | | | | | |"
                     $"| Total: one discovery | {postingRead.Length + blockWindowRead.Length} | {total postingRead 1 + total blockWindowRead 1:F2} | | | | | |"
-                    $"| Posting fan-out: references per posting | {postings.Length} postings | | | | at most {DedupeIndex.MaxPostingReferences} references | | {fanOutVerdict}, {maxReferences} max |"
+                    $"| Posting fan-out: references per posting | {postings.Length} postings | | | | 1 to {DedupeIndex.MaxPostingReferences} references at State.References; exactly 1 here | | {fanOutVerdict} |"
                     "MEASURE-TABLE-END"
                 ]
 
@@ -3544,7 +3537,11 @@ type StorageManifestUploadSessionRoutes() =
                 TestContext.Out.WriteLine line
 
             Assert.That(discovery.ReturnValue.CandidateContentBlocks, Is.Not.Empty, "Discovery finds the saved manifest's blocks.")
-            Assert.That(failures, Is.Empty, "Every dedupe index request stays inside the Cosmos limits in the table.")
+            Assert.That(failures, Is.Empty, "Every dedupe index request passes the asserted thresholds in the table.")
+
+            match postingCheck with
+            | Ok _ -> ()
+            | Error problems -> Assert.Fail(String.concat Environment.NewLine problems)
         }
 
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.
