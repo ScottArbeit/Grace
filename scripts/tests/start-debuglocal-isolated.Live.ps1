@@ -5,7 +5,8 @@
   reads it back only from its own stack, restarts the first stack, and stops the second while the first stays healthy.
   Throughout, it checks that whatever listens on port 1234 or 5000 keeps the same process.
 
-  It needs Docker and GRACE_TEST_SERVICEBUS_CONNECTION_STRING in the environment. It refuses to start while either
+  It needs Docker and GRACE_TEST_SERVICEBUS_CONNECTION_STRING in the environment, and takes both Service Bus connection
+  string names out of its own process's environment, so run it with pwsh as shown below. It refuses to start while either
   worktree's isolated stack is already running. It owns a stack only once its own launcher job started it, stops only
   the stacks it owns, and fails when a final stop doesn't finish. Each PAT stays in
   memory: a launch runs in a background job, which hands back the endpoint and PAT it set, and the gate passes them to
@@ -43,6 +44,10 @@ $script:failures = [Collections.Generic.List[string]]::new()
 $script:owned = New-GateLedger
 # What no file may hold: every PAT a launch hands back, and the test namespace's key. They stay in memory.
 $script:secrets = [Collections.Generic.List[string]]::new([string[]] @(Get-GateServiceBusSecrets -ConnectionString $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING))
+# The test namespace's connection string stays in this process's memory, not its environment: only the launcher jobs
+# get it, so the builds, Grace CLI runs, and Docker commands the gate starts inherit neither connection string name.
+$script:serviceBusConnection = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING
+$null = Remove-IsolatedServiceBusSettings
 # The stacks this run launched; the gate checks only their files.
 $script:launched = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 # The stacks whose files had their last check, right after the gate stopped them.
@@ -76,8 +81,11 @@ function Get-Stack([string] $Root) {
 function Start-Launcher($Stack, [string[]] $Arguments, [string] $Label) {
   $log = Join-Path $logRoot "$Label.log"
   $gateModule = Join-Path $PSScriptRoot 'IsolatedLiveGate.psm1'
-  Start-Job -WorkingDirectory $Stack.Root -ArgumentList (Join-Path $Stack.Root 'scripts/start-debuglocal.ps1'), $Arguments, $StartupTimeoutSeconds, $log, $gateModule, $Stack.RunId, $Stack.Paths.LauncherState -ScriptBlock {
-    param($Script, $Arguments, $Timeout, $Log, $GateModule, $RunId, $LauncherState)
+  Start-Job -WorkingDirectory $Stack.Root -ArgumentList (Join-Path $Stack.Root 'scripts/start-debuglocal.ps1'), $Arguments, $StartupTimeoutSeconds, $log, $gateModule, $Stack.RunId, $Stack.Paths.LauncherState, $script:serviceBusConnection -ScriptBlock {
+    param($Script, $Arguments, $Timeout, $Log, $GateModule, $RunId, $LauncherState, $ServiceBusConnection)
+    # The launcher reads the test namespace's connection string from its environment and takes it out before it starts
+    # anything.
+    $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $ServiceBusConnection
     $parameters = @{ StartupTimeoutSeconds = $Timeout }
     foreach ($argument in $Arguments) { $parameters[$argument.TrimStart('-')] = $true }
     $jobStartedTicks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
@@ -243,20 +251,11 @@ try {
   }
 
   if (-not $NoBuild) {
-    # The builds get no Service Bus connection string and start no build server, so the string reaches no build process.
-    $connectionSettings = @{}
-    foreach ($name in 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring') {
-      $connectionSettings[$name] = [Environment]::GetEnvironmentVariable($name)
-      [Environment]::SetEnvironmentVariable($name, $null)
-    }
-    try {
-      foreach ($stack in $a, $b) {
-        # All of the build's output, its errors too, goes to a log the gate checks, never to the gate's own output.
-        & dotnet build (Join-Path $stack.Root 'src/Grace.CLI/Grace.CLI.fsproj') -c Debug -v q -nologo --disable-build-servers *> (Join-Path $logRoot "build-cli-$($stack.RunId).log")
-        if ($LASTEXITCODE -ne 0) { throw "Grace CLI build failed in $($stack.Root)." }
-      }
-    } finally {
-      foreach ($name in $connectionSettings.Keys) { [Environment]::SetEnvironmentVariable($name, $connectionSettings[$name]) }
+    # The builds start no build server, and the gate's environment holds no Service Bus connection string for them.
+    foreach ($stack in $a, $b) {
+      # All of the build's output, its errors too, goes to a log the gate checks, never to the gate's own output.
+      & dotnet build (Join-Path $stack.Root 'src/Grace.CLI/Grace.CLI.fsproj') -c Debug -v q -nologo --disable-build-servers *> (Join-Path $logRoot "build-cli-$($stack.RunId).log")
+      if ($LASTEXITCODE -ne 0) { throw "Grace CLI build failed in $($stack.Root)." }
     }
   }
 

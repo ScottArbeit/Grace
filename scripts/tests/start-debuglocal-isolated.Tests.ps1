@@ -101,6 +101,29 @@ try {
   Assert-That 'the launcher keeps its own connection strings for the run' (@($connectionNames | Where-Object { [Environment]::GetEnvironmentVariable($_) -cne 'grace-1258-synthetic-connection' }).Count -eq 0)
   $failingPlan = [pscustomobject]@{ RepoRoot = $scratch; BuildEnvironment = $planA.BuildEnvironment; BuildCommandLine = (Join-CommandLine -Arguments @('-NoProfile', '-NonInteractive', '-File', $recorder, '3')) }
   Assert-Throws 'a failed AppHost build stops the launch and names its log' { Invoke-IsolatedAppHostBuild -Plan $failingPlan -LogPath (Join-Path $scratch 'failed-build.log') -FilePath (Get-Process -Id $PID).Path } 'failed with exit code 3\. See .*failed-build\.log'
+
+  # With -NoBuild, MSBuild says where the AppHost's build goes, and the launch stops unless that file exists. A fake
+  # MSBuild answers, and records which connection string names it inherited.
+  $builtAppHost = Join-Path $scratch 'Grace.Aspire.AppHost.dll'
+  Set-Content -LiteralPath $builtAppHost -Value 'stand-in for a built AppHost'
+  $msbuildSaw = Join-Path $scratch 'fake-msbuild.saw'
+  $fakeMsbuild = @{}
+  foreach ($case in @(@('built', "echo $builtAppHost"), @('unbuilt', "echo $(Join-Path $scratch 'missing\Grace.Aspire.AppHost.dll')"), @('failing', 'exit /b 1'))) {
+    $fakeMsbuild[$case[0]] = Join-Path $scratch "fake-msbuild-$($case[0]).cmd"
+    Set-Content -LiteralPath $fakeMsbuild[$case[0]] -Encoding ascii -Value @(
+      '@echo off'
+      "if defined GRACE_TEST_SERVICEBUS_CONNECTION_STRING echo test namespace>> ""$msbuildSaw"""
+      "if defined grace__azure_service_bus__connectionstring echo grace-server>> ""$msbuildSaw"""
+      $case[1]
+    )
+  }
+  $noBuildMessage = $null
+  try { Assert-IsolatedAppHostBuilt -Plan $planNoBuild -FilePath $fakeMsbuild['built'] } catch { $noBuildMessage = $_.Exception.Message }
+  Assert-That 'a -NoBuild launch goes on when the AppHost is built' ($null -eq $noBuildMessage) "message: $noBuildMessage"
+  Assert-Throws 'a -NoBuild launch stops when the AppHost isn''t built' { Assert-IsolatedAppHostBuilt -Plan $planNoBuild -FilePath $fakeMsbuild['unbuilt'] } '-NoBuild needs this worktree''s AppHost already built, but .*missing.*Grace\.Aspire\.AppHost\.dll doesn''t exist'
+  Assert-Throws 'a -NoBuild launch stops when MSBuild can''t say where the AppHost builds to' { Assert-IsolatedAppHostBuilt -Plan $planNoBuild -FilePath $fakeMsbuild['failing'] } 'MSBuild couldn''t say where'
+  $msbuildInherited = if (Test-Path -LiteralPath $msbuildSaw) { (Get-Content -LiteralPath $msbuildSaw) -join ', ' } else { '' }
+  Assert-That 'the MSBuild that checks the AppHost inherits neither connection string name' ($msbuildInherited -eq '') "inherited: $msbuildInherited"
 } finally {
   foreach ($name in $savedConnections.Keys) { [Environment]::SetEnvironmentVariable($name, $savedConnections[$name]) }
 }
@@ -245,19 +268,23 @@ Assert-That 'a container that comes back during a stop is removed again, and the
 
 # ----- A new launch waits for a stop that didn't finish -----
 
-$finishedStop = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $null; ContainersVerified = $true }
-Assert-That 'a worktree with no launcher state may start' ($null -eq (Get-IsolatedStartBlocker -State $null))
-Assert-That 'a stack whose last stop finished may start again' ($null -eq (Get-IsolatedStartBlocker -State $finishedStop))
+# A launch lists the containers itself: what an earlier stop listed may have come from another Docker context.
+$othersOnly = { , @("redis-$idB", 'azurite', "redis-${idA}x") }
+$finishedStop = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $null }
+Assert-That 'a worktree with no launcher state and no container may start' ($null -eq (Get-IsolatedStartBlocker -RunId $idA -State $null -ListContainers $othersOnly))
+Assert-That 'a stack whose last stop finished may start again' ($null -eq (Get-IsolatedStartBlocker -RunId $idA -State $finishedStop -ListContainers $othersOnly))
 $unfinished = [ordered]@{
-  'a process left'                   = [pscustomobject]@{ RunId = $idA; Processes = @([pscustomobject]@{ ProcessId = 104 }); ServiceBusTopic = $null; ContainersVerified = $true }
-  'a topic left'                     = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $planA.ServiceBusTopic; ContainersVerified = $true }
-  'containers not verified gone'     = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $null; ContainersVerified = $false }
-  'no record of verifying containers' = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $null }
+  'its state records a process'                 = @{ State = [pscustomobject]@{ RunId = $idA; Processes = @([pscustomobject]@{ ProcessId = 104 }); ServiceBusTopic = $null }; List = $othersOnly }
+  'its state records a topic'                   = @{ State = [pscustomobject]@{ RunId = $idA; Processes = @(); ServiceBusTopic = $planA.ServiceBusTopic }; List = $othersOnly }
+  'Docker lists one of its containers now'      = @{ State = $finishedStop; List = { , @("redis-$idB", "azurite-$idA") } }
+  'it has no state but Docker lists a container' = @{ State = $null; List = { , @("cosmosdb-emulator-$idA") } }
+  'Docker can''t list containers'               = @{ State = $finishedStop; List = { throw 'docker ps exited with code 1.' } }
 }
 foreach ($case in $unfinished.GetEnumerator()) {
-  $blocker = Get-IsolatedStartBlocker -State $case.Value
-  Assert-That "a new launch waits for a stop when its state has $($case.Key)" ($null -ne $blocker -and $blocker -match 'didn''t finish' -and $blocker -match '-Isolated -Stop') "blocker: $blocker"
+  $blocker = Get-IsolatedStartBlocker -RunId $idA -State $case.Value.State -ListContainers $case.Value.List
+  Assert-That "a new launch waits for a stop when $($case.Key)" ($null -ne $blocker -and $blocker -match 'didn''t finish' -and $blocker -match '-Isolated -Stop') "blocker: $blocker"
 }
+Assert-That 'a blocked launch names the container Docker lists' ((Get-IsolatedStartBlocker -RunId $idA -State $finishedStop -ListContainers $unfinished['Docker lists one of its containers now'].List) -match "container\(s\) azurite-$idA\)")
 
 $mismatch = Invoke-FakeStop -Script 'orchestrator' -DeleteTopic { param($Topic, $Namespace) throw "Topic $Topic was created in $Namespace, but GRACE_TEST_SERVICEBUS_CONNECTION_STRING names other.servicebus.windows.net; nothing was deleted." }
 Assert-That 'a topic a stop couldn''t delete stays recorded, with the reason' (-not $mismatch.Result.Complete -and -not $mismatch.Result.TopicCleared -and @($mismatch.Result.Actions | Where-Object { $_ -match '^could not delete Service Bus topic .*nothing was deleted' }).Count -eq 1)
@@ -335,14 +362,14 @@ try {
   $tokenSettings = @(Get-ChildItem -LiteralPath $paths.StateRoot -Recurse -File | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -match '\$env:GRACE_TOKEN\s*=|export\s+GRACE_TOKEN|GRACE_TOKEN\s*=' } | ForEach-Object FullName)
   Assert-That 'no file the launcher writes sets GRACE_TOKEN' ($tokenSettings.Count -eq 0) "found in: $($tokenSettings -join ', ')"
 
-  # A shell that loads the PowerShell endpoint file while it points at another stack drops that stack's PAT; one that
-  # already points at this stack keeps its PAT.
+  # A shell that loads the PowerShell endpoint file drops any PAT it had, whichever stack it pointed at: a shell already
+  # on this endpoint may hold the PAT of another stack that had the same port before.
   $fromOther = & pwsh -NoProfile -NonInteractive -Command "`$env:GRACE_SERVER_URI = 'http://127.0.0.1:60080'; `$env:GRACE_TOKEN = 'grace-pat-1258-other-synthetic'; . '$($paths.CliEnvironment)'; `"`$env:GRACE_SERVER_URI|`$([string]::IsNullOrEmpty(`$env:GRACE_TOKEN))`""
   Assert-That 'the PowerShell endpoint file points a shell at this stack and drops another stack''s PAT' ($fromOther -ceq 'http://127.0.0.1:50080|True') "got: $fromOther"
-  $fromSame = & pwsh -NoProfile -NonInteractive -Command "`$env:GRACE_SERVER_URI = 'http://127.0.0.1:50080'; `$env:GRACE_TOKEN = 'grace-pat-1258-same-synthetic'; . '$($paths.CliEnvironment)'; `"`$env:GRACE_SERVER_URI|`$env:GRACE_TOKEN`""
-  Assert-That 'a shell already on this stack keeps its PAT' ($fromSame -ceq 'http://127.0.0.1:50080|grace-pat-1258-same-synthetic') "got: $fromSame"
+  $fromSamePort = & pwsh -NoProfile -NonInteractive -Command "`$env:GRACE_SERVER_URI = 'http://127.0.0.1:50080'; `$env:GRACE_TOKEN = 'grace-pat-1258-same-port-synthetic'; . '$($paths.CliEnvironment)'; `"`$env:GRACE_SERVER_URI|`$([string]::IsNullOrEmpty(`$env:GRACE_TOKEN))`""
+  Assert-That 'a shell already on this endpoint drops a PAT another stack on the same port could have issued' ($fromSamePort -ceq 'http://127.0.0.1:50080|True') "got: $fromSamePort"
   $shLines = @(Get-Content -LiteralPath $paths.CliEnvironmentSh)
-  Assert-That 'the bash / zsh endpoint file does the same' ($shLines.Count -eq 2 -and $shLines[0] -ceq "[ `"`${GRACE_SERVER_URI:-}`" = 'http://127.0.0.1:50080' ] || unset GRACE_TOKEN" -and $shLines[1] -ceq "export GRACE_SERVER_URI='http://127.0.0.1:50080'") "lines: $($shLines -join ' / ')"
+  Assert-That 'the bash / zsh endpoint file does the same' ($shLines.Count -eq 2 -and $shLines[0] -ceq 'unset GRACE_TOKEN' -and $shLines[1] -ceq "export GRACE_SERVER_URI='http://127.0.0.1:50080'") "lines: $($shLines -join ' / ')"
   Assert-That 'the endpoint files live under the run''s own folder' ($paths.CliEnvironment.StartsWith($paths.StateRoot) -and $paths.CliEnvironment -ne (Get-IsolatedRunPaths -RunId $idB -UserProfile $scratch).CliEnvironment)
 
   # A PAT request that fails changes neither the session nor the endpoint files.
@@ -352,12 +379,12 @@ try {
   Assert-Throws 'a PAT request that returns no token stops the launch' { Publish-IsolatedCliAccess -Paths $pathsB -GraceServerUri 'http://127.0.0.1:50090' -CreateToken { '' } } 'no token was returned'
   Assert-That 'a failed PAT request leaves the session on its old stack and writes no endpoint file' ($env:GRACE_SERVER_URI -ceq 'http://127.0.0.1:60080' -and $env:GRACE_TOKEN -ceq 'grace-pat-1258-other-synthetic' -and -not (Test-Path -LiteralPath $pathsB.CliEnvironment) -and -not (Test-Path -LiteralPath $pathsB.CliEnvironmentSh))
 
-  # Without a PAT request, a session that moves to this stack drops the other stack's PAT, and one already on it keeps it.
+  # Without a PAT request, the session keeps no PAT: this launch didn't issue the one it had, whatever endpoint it was on.
   Publish-IsolatedCliAccess -Paths $pathsB -GraceServerUri 'http://127.0.0.1:50090'
   Assert-That 'a session moved to a stack without a new PAT drops the other stack''s PAT' ($env:GRACE_SERVER_URI -ceq 'http://127.0.0.1:50090' -and [string]::IsNullOrEmpty($env:GRACE_TOKEN))
-  $env:GRACE_TOKEN = 'grace-pat-1258-same-synthetic'
+  $env:GRACE_TOKEN = 'grace-pat-1258-same-port-synthetic'
   Publish-IsolatedCliAccess -Paths $pathsB -GraceServerUri 'http://127.0.0.1:50090'
-  Assert-That 'a session already on that stack keeps its PAT' ($env:GRACE_SERVER_URI -ceq 'http://127.0.0.1:50090' -and $env:GRACE_TOKEN -ceq 'grace-pat-1258-same-synthetic')
+  Assert-That 'a session already on that endpoint drops a PAT another stack on the same port could have issued' ($env:GRACE_SERVER_URI -ceq 'http://127.0.0.1:50090' -and [string]::IsNullOrEmpty($env:GRACE_TOKEN))
 } finally {
   $env:GRACE_SERVER_URI = $savedUri
   $env:GRACE_TOKEN = $savedToken
@@ -366,24 +393,51 @@ try {
 # ----- Service Bus helper -----
 
 function New-FakeServiceBusRunner([int] $ExitCode, [string[]] $Output, [string] $ErrorText = '') {
-  return { param($ScriptPath, $Arguments) [pscustomobject]@{ ExitCode = $ExitCode; Output = $Output; Error = $ErrorText } }.GetNewClosure()
+  return { param($ScriptPath, $Arguments, $ConnectionString) [pscustomobject]@{ ExitCode = $ExitCode; Output = $Output; Error = $ErrorText } }.GetNewClosure()
 }
 
 Assert-That 'the launcher reads the namespace the helper names' ((Get-IsolatedServiceBusNamespace -Runner (New-FakeServiceBusRunner 0 @("namespace=$fakeNamespace", 'topic.AutoDeleteOnIdle=01:00:00'))) -eq $fakeNamespace)
+$handed = [Collections.Generic.List[string]]::new()
+$handingRunner = { param($ScriptPath, $Arguments, $ConnectionString) $handed.Add("$($Arguments[0]):$($ConnectionString -ceq $fakeConnection)"); [pscustomobject]@{ ExitCode = 0; Output = @("namespace=$fakeNamespace", 'deleted'); Error = '' } }.GetNewClosure()
+$null = Get-IsolatedServiceBusNamespace -ConnectionString $fakeConnection -Runner $handingRunner
+$null = New-IsolatedServiceBusTopic -Topic $planA.ServiceBusTopic -ConnectionString $fakeConnection -Runner $handingRunner
+$null = Remove-IsolatedServiceBusTopic -Topic $planA.ServiceBusTopic -Namespace $fakeNamespace -ConnectionString $fakeConnection -Runner $handingRunner
+Assert-That 'each helper call hands the helper the connection string it was given' (($handed -join ',') -ceq 'describe:True,create:True,delete:True') "handed: $($handed -join ',')"
 Assert-That 'creating a topic returns the namespace it was created in' ((New-IsolatedServiceBusTopic -Topic $planA.ServiceBusTopic -Runner (New-FakeServiceBusRunner 0 @("namespace=$fakeNamespace"))) -eq $fakeNamespace)
 Assert-That 'deleting a topic that is already gone counts as done' ((Remove-IsolatedServiceBusTopic -Topic $planA.ServiceBusTopic -Namespace $fakeNamespace -Runner (New-FakeServiceBusRunner 0 @('absent'))) -eq 'absent')
 Assert-Throws 'a failed helper run stops with its reason' { New-IsolatedServiceBusTopic -Topic $planA.ServiceBusTopic -Runner (New-FakeServiceBusRunner 4 @() 'Creating topic x in y failed: ServiceBusException (MessagingEntityAlreadyExists).') } 'MessagingEntityAlreadyExists'
 Assert-Throws 'a helper run that reports nothing isn''t taken as a delete' { Remove-IsolatedServiceBusTopic -Topic $planA.ServiceBusTopic -Namespace $fakeNamespace -Runner (New-FakeServiceBusRunner 0 @()) } "didn't report what happened"
 
+# The helper process gets the connection string on its standard input and neither connection string name in its
+# environment, though the launcher's environment has both, and it runs with build servers off. A recorder stands in for
+# `dotnet fsi` and prints only what it saw, never a value.
+$helperRecorder = Join-Path $scratch 'helper-recorder.ps1'
+Set-Content -LiteralPath $helperRecorder -Encoding utf8NoBOM -Value @(
+  "`$handed = [Console]::In.ReadLine()"
+  "`$seen = @(foreach (`$name in 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring') { if ([Environment]::GetEnvironmentVariable(`$name)) { `$name } })"
+  "'stdin: ' + (`$handed -ceq '$fakeConnection')"
+  "'inherited: ' + (`$seen -join ',')"
+  "'node reuse: ' + `$env:MSBUILDDISABLENODEREUSE + '; msbuild server: ' + `$env:DOTNET_CLI_USE_MSBUILD_SERVER + '; shared compilation: ' + `$env:UseSharedCompilation"
+  "'arguments: ' + (`$args -join ' ')"
+)
+$savedConnections = @{}
+foreach ($name in $connectionNames) { $savedConnections[$name] = [Environment]::GetEnvironmentVariable($name) }
+try {
+  foreach ($name in $connectionNames) { [Environment]::SetEnvironmentVariable($name, 'grace-1258-synthetic-connection') }
+  $helperRun = Invoke-IsolatedServiceBusProcess -ScriptPath $helperRecorder -Arguments @('create', $planA.ServiceBusTopic) -ConnectionString $fakeConnection -FilePath (Get-Process -Id $PID).Path -Prefix @('-NoProfile', '-NonInteractive', '-File')
+  $helperSaw = @($helperRun.Output) -join ' | '
+  Assert-That 'the helper gets the connection string on its standard input' ($helperRun.ExitCode -eq 0 -and $helperSaw.Contains('stdin: True')) "recorder: $helperSaw"
+  Assert-That 'the helper, and so its package restore, inherits neither connection string name' (@($helperRun.Output) -ccontains 'inherited: ') "recorder: $helperSaw"
+  Assert-That 'the helper runs with build servers off' ($helperSaw.Contains('node reuse: 1; msbuild server: 0; shared compilation: false')) "recorder: $helperSaw"
+  Assert-That 'the helper gets its arguments, and no argument carries the connection string' ($helperSaw.Contains("arguments: create $($planA.ServiceBusTopic)") -and -not $helperSaw.Contains($fakeKey)) "recorder: $helperSaw"
+  Assert-That 'the launcher keeps its own connection strings after the helper runs' (@($connectionNames | Where-Object { [Environment]::GetEnvironmentVariable($_) -cne 'grace-1258-synthetic-connection' }).Count -eq 0)
+} finally {
+  foreach ($name in $savedConnections.Keys) { [Environment]::SetEnvironmentVariable($name, $savedConnections[$name]) }
+}
+
 function Invoke-ServiceBusScript([string] $Connection, [string[]] $Arguments) {
-  $saved = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING
-  try {
-    $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $Connection
-    $output = & dotnet fsi --quiet $serviceBusScript @Arguments 2>&1 | Out-String
-    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
-  } finally {
-    $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $saved
-  }
+  $result = Invoke-IsolatedServiceBusProcess -ScriptPath $serviceBusScript -Arguments $Arguments -ConnectionString $Connection
+  return [pscustomobject]@{ ExitCode = $result.ExitCode; Output = ((@($result.Output) -join "`n") + "`n" + $result.Error) }
 }
 
 $described = Invoke-ServiceBusScript $fakeConnection @('describe')
@@ -405,19 +459,21 @@ Assert-That 'the helper creates only grace-test topics' ($badTopic.ExitCode -eq 
 # ----- Dry runs of the script itself -----
 
 <#
-  Runs the script with $Arguments as typed on its command line, its run folders defaulted to the scratch profile, never
-  the real one.
+  Runs $Script, this checkout's launcher unless named, with $Arguments as typed on its command line, its run folders
+  defaulted to the scratch profile, never the real one. $Environment adds to the environment it starts with.
 #>
-function Invoke-StartScript([string[]] $Arguments, [string] $Connection = $null) {
-  $saved = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING
+function Invoke-StartScript([string[]] $Arguments, [string] $Connection = $null, [string] $Script = $startScript, [hashtable] $Environment = @{}) {
+  $saved = @{ GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING }
+  foreach ($name in $Environment.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
   try {
     $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $Connection
+    foreach ($name in $Environment.Keys) { [Environment]::SetEnvironmentVariable($name, $Environment[$name]) }
     $tokens = @(foreach ($argument in $Arguments) { if ($argument.StartsWith('-')) { $argument } else { "'$($argument.Replace("'", "''"))'" } })
-    $command = "`$global:PSDefaultParameterValues['Get-IsolatedRunPaths:UserProfile'] = '$scratch'; & '$startScript' $($tokens -join ' ')"
+    $command = "`$global:PSDefaultParameterValues['Get-IsolatedRunPaths:UserProfile'] = '$scratch'; & '$Script' $($tokens -join ' ')"
     $output = & pwsh -NoProfile -NonInteractive -Command $command 2>&1 | Out-String
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
   } finally {
-    $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $saved
+    foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
   }
 }
 
@@ -442,6 +498,51 @@ try {
 } finally {
   Exit-IsolatedRunLock -Lock $heldLock
 }
+
+# A fake docker stands in for Docker: it records each call and which connection string names it inherited, never their
+# values, and lists the names in GRACE_1258_FAKE_CONTAINERS.
+$fakeDockerBin = Join-Path $scratch 'fake-docker'
+New-Item -ItemType Directory -Path $fakeDockerBin -Force | Out-Null
+$dockerSaw = Join-Path $scratch 'fake-docker.saw'
+Set-Content -LiteralPath (Join-Path $fakeDockerBin 'docker.cmd') -Encoding ascii -Value @(
+  '@echo off'
+  "echo call: %1 %2>> ""$dockerSaw"""
+  "if defined GRACE_TEST_SERVICEBUS_CONNECTION_STRING echo inherited test namespace>> ""$dockerSaw"""
+  "if defined grace__azure_service_bus__connectionstring echo inherited grace-server>> ""$dockerSaw"""
+  'if defined GRACE_1258_FAKE_CONTAINERS echo %GRACE_1258_FAKE_CONTAINERS%'
+  'exit /b 0'
+)
+$withFakeDocker = @{ Path = "$fakeDockerBin;$env:Path"; grace__azure_service_bus__connectionstring = 'grace-1258-synthetic-connection' }
+
+# A stop's Docker commands inherit neither connection string name, though the launcher started with both.
+$stopWithKey = Invoke-StartScript @('-Isolated', '-Stop') $fakeConnection -Environment $withFakeDocker
+$dockerLines = @(Get-Content -LiteralPath $dockerSaw -ErrorAction SilentlyContinue)
+Assert-That 'a stop lists containers through Docker' ($stopWithKey.ExitCode -eq 0 -and @($dockerLines | Where-Object { $_ -like 'call: ps *' }).Count -gt 0) "exit $($stopWithKey.ExitCode); docker saw: $($dockerLines -join ' / '); output: $($stopWithKey.Output)"
+Assert-That 'a stop''s Docker commands inherit neither connection string name the launcher started with' (@($dockerLines | Where-Object { $_ -like 'inherited*' }).Count -eq 0) "docker saw: $($dockerLines -join ' / ')"
+
+# Dry launches from a scratch worktree with the launcher scripts, the launch settings, and an AppHost project that
+# builds nothing and says its build goes to a file that doesn't exist: each launch must stop before it creates a topic.
+$dryRoot = Join-Path $scratch 'dry worktree'
+New-Item -ItemType Directory -Path (Join-Path $dryRoot 'scripts'), (Join-Path $dryRoot 'src/Grace.Aspire.AppHost/Properties') -Force | Out-Null
+Copy-Item -LiteralPath $startScript, (Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1'), $serviceBusScript -Destination (Join-Path $dryRoot 'scripts')
+Copy-Item -LiteralPath $launchSettings -Destination (Join-Path $dryRoot 'src/Grace.Aspire.AppHost/Properties')
+Set-Content -LiteralPath (Join-Path $dryRoot 'src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj') -Encoding utf8NoBOM -Value @(
+  '<Project>'
+  '  <PropertyGroup><TargetPath>$(MSBuildProjectDirectory)\bin\Debug\Grace.Aspire.AppHost.dll</TargetPath></PropertyGroup>'
+  '</Project>'
+)
+$dryScript = Join-Path $dryRoot 'scripts/start-debuglocal.ps1'
+$dryRunId = Get-IsolatedRunId -RepoRoot $dryRoot
+
+# A launch lists Docker's containers itself, whatever an earlier stop recorded, and waits while one of its own is there.
+$listed = Invoke-StartScript @('-Isolated', '-NoBuild') $fakeConnection -Script $dryScript -Environment ($withFakeDocker + @{ GRACE_1258_FAKE_CONTAINERS = "redis-$dryRunId" })
+Assert-That 'a launch waits while Docker lists one of its containers now' ($listed.ExitCode -ne 0 -and $listed.Output -match "didn't finish \(container\(s\) redis-$dryRunId\)" -and $listed.Output -notmatch 'Creating this stack') "exit $($listed.ExitCode); output: $($listed.Output)"
+Assert-That 'the launch''s own Docker listing inherits neither connection string name' (@(Get-Content -LiteralPath $dockerSaw | Where-Object { $_ -like 'inherited*' }).Count -eq 0)
+
+# With -NoBuild and no built AppHost, the launch stops before it records or creates anything.
+$unbuilt = Invoke-StartScript @('-Isolated', '-NoBuild') $fakeConnection -Script $dryScript -Environment $withFakeDocker
+$dryPaths = Get-IsolatedRunPaths -RunId $dryRunId -UserProfile $scratch
+Assert-That 'a -NoBuild launch without a built AppHost stops before it creates a topic' ($unbuilt.ExitCode -ne 0 -and ($unbuilt.Output -replace '[\s|]', '') -match '-NoBuildneedsthisworktree''sAppHostalreadybuilt,but\S*bin\\Debug\\Grace\.Aspire\.AppHost\.dlldoesn''texist' -and $unbuilt.Output -notmatch 'Creating this stack' -and -not (Test-Path -LiteralPath $dryPaths.LauncherState)) "exit $($unbuilt.ExitCode); output: $($unbuilt.Output)"
 
 # ----- The live gate leaves stacks it didn't start -----
 

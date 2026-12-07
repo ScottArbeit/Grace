@@ -1682,8 +1682,8 @@ type TestRunIsolationTests() =
 
                         Assert.That(
                             setting Constants.EnvironmentVariables.AzureServiceBusConnectionString launchA,
-                            Is.EqualTo(None: string option),
-                            "Grace.Server inherits the connection string from the AppHost process; the model never carries it."
+                            Is.EqualTo(Some fakeServiceBusConnectionString),
+                            "Grace.Server gets, as its own setting, the connection string the launcher handed the AppHost."
                         )
 
                         // Grace.Server writes its W3C request logs under TEMP, sends traces to OTLP_ENDPOINT_URL, and sends
@@ -1705,11 +1705,13 @@ type TestRunIsolationTests() =
                 removeRunFolders planB.RunId
         }
 
-    /// An isolated stack's Service Bus connection string never becomes a setting of the AppHost's model: no resource's
-    /// environment, argument, or parameter carries it, so nothing that shows the model can show it. The AppHost runs
-    /// without the Aspire dashboard, which would otherwise list the environment Grace.Server inherits.
+    /// An isolated stack's Service Bus connection string is a setting of its Grace.Server alone: no other resource's
+    /// environment or arguments, and no parameter, carries it. Once the AppHost has read it, neither name the launcher
+    /// could use is left in the AppHost's environment, which Aspire's orchestrator copies to every process it starts,
+    /// the build it coordinates for Grace.Server included. The AppHost runs without the Aspire dashboard, which would
+    /// otherwise list Grace.Server's settings.
     [<Test>]
-    member _.IsolatedStackKeepsTheServiceBusKeyOutOfItsModel() =
+    member _.IsolatedStackGivesTheServiceBusKeyToGraceServerAlone() =
         task {
             let runId = "wt-000000001258"
             let marker = Program.IsolatedRunArgumentPrefix + runId
@@ -1733,6 +1735,14 @@ type TestRunIsolationTests() =
                         builder.Resources.OfType<ParameterResource>()
                         |> Seq.map (fun parameter -> describeSettingValue (box parameter))
                         |> Seq.toList)
+
+                let! namesLeftInAppHost =
+                    readAppHostModelWithArgsAsync [| marker |] isolatedLaunch (fun _ ->
+                        [
+                            Constants.EnvironmentVariables.AzureServiceBusConnectionString
+                            "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
+                        ]
+                        |> List.filter (fun name -> not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable name))))
 
                 let carriers =
                     settings
@@ -1761,7 +1771,13 @@ type TestRunIsolationTests() =
                             "Every Grace.Server callback ran, so every Grace.Server setting was read."
                         )
 
-                        Assert.That(carriers, Is.Empty, "No resource setting carries the Service Bus connection string.")
+                        Assert.That(
+                            carriers,
+                            Is.EqualTo([ "grace-server" ]),
+                            "One Grace.Server setting carries the Service Bus connection string, and no other resource's does."
+                        )
+
+                        Assert.That(namesLeftInAppHost, Is.Empty, "The AppHost's environment keeps neither Service Bus connection string name.")
 
                         Assert.That(
                             parameters
@@ -1968,7 +1984,8 @@ type TestRunIsolationTests() =
 
     /// A run with its own run id hands Grace.Server only the Service Bus settings its launcher supplied, and never the
     /// developer's namespace or the default topic, so two stacks can't receive each other's events. Its model never
-    /// carries a connection string: the hosted harness adds its own, and an isolated stack's Grace.Server inherits it.
+    /// takes a connection string from the developer's settings: the hosted harness adds its own, and an isolated stack's
+    /// Grace.Server gets only the one its launcher hands the AppHost.
     /// The DebugLocal profile keeps resolving the developer's own settings.
     [<Test>]
     member _.RunScopedServiceBusNeverFallsBackToTheDevelopersSettings() =

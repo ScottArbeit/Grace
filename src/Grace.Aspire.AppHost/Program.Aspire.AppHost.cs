@@ -76,10 +76,31 @@ public partial class Program
             : null;
 
     /// <summary>Builds the AppHost's options. An isolated DebugLocal stack runs without the Aspire dashboard: Grace.Server
-    /// inherits the test namespace's Service Bus connection string from this process, and the dashboard would show it
-    /// among Grace.Server's environment variables.</summary>
+    /// gets the test namespace's Service Bus connection string, and the dashboard would show it among Grace.Server's
+    /// environment variables.</summary>
     internal static DistributedApplicationOptions CreateBuilderOptions(string[] args) =>
         new() { Args = args, DisableDashboard = GetIsolatedRunId(args) is not null };
+
+    /// <summary>The names under which an isolated stack's launcher can hand this process the test namespace's Service
+    /// Bus connection string.</summary>
+    private static readonly string[] IsolatedServiceBusConnectionStringSettings =
+        [EnvironmentVariables.AzureServiceBusConnectionString, "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"];
+
+    /// <summary>Returns the Service Bus connection string an isolated stack's launcher handed this process, and removes
+    /// every name it could have used from this process's environment. Aspire's orchestrator copies that environment to
+    /// every process it starts, the build it coordinates for Grace.Server and the container runtime's commands included,
+    /// so the string reaches Grace.Server only as Grace.Server's own setting.</summary>
+    internal static string? TakeIsolatedServiceBusConnectionString()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusConnectionString);
+
+        foreach (var name in IsolatedServiceBusConnectionStringSettings)
+        {
+            Environment.SetEnvironmentVariable(name, null);
+        }
+
+        return connectionString;
+    }
 
     /// <summary>Holds an isolated DebugLocal stack's TEMP folder, where its Grace.Server writes its request logs.</summary>
     internal static string GetIsolatedRunTempDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "temp");
@@ -245,6 +266,7 @@ public partial class Program
                 .Build();
 
             var isolatedRunId = GetIsolatedRunId(args);
+            var isolatedServiceBusConnectionString = isolatedRunId is null ? null : TakeIsolatedServiceBusConnectionString();
             IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(CreateBuilderOptions(args));
 
             // Run-mode switch:
@@ -558,10 +580,11 @@ public partial class Program
                         // A run with its own run id, a hosted test run or an isolated DebugLocal stack, takes Service
                         // Bus only from its launcher: a topic only that run uses, and the test namespace's connection
                         // string. It never falls back to user secrets, a default topic, or the developer's namespace,
-                        // so two stacks on one machine can't receive each other's events. The connection string is
-                        // never a setting of this model: the hosted harness adds it to Grace.Server itself, and an
-                        // isolated stack's Grace.Server inherits it from this process.
+                        // so two stacks on one machine can't receive each other's events. The connection string is a
+                        // setting of Grace.Server alone: the hosted harness adds it to Grace.Server itself, and an
+                        // isolated stack's Grace.Server gets the one its launcher handed this process.
                         graceServer.WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, string.Empty);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusConnectionString, isolatedServiceBusConnectionString, null);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusTopic, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic), null);
                         AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusSubscription, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusSubscription), null);
                     }

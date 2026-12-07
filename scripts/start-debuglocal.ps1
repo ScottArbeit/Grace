@@ -678,11 +678,14 @@ if ($Isolated) {
   $isolatedRunId = Get-IsolatedRunId -RepoRoot $repoRoot
   $isolatedPaths = Get-IsolatedRunPaths -RunId $isolatedRunId
 
-  # The test namespace's connection string stays in memory: the Service Bus helper and the AppHost get it through their
-  # process environment, and no file or log the launcher writes holds it.
+  # The test namespace's connection string stays in memory, and no file or log the launcher writes holds it. While the
+  # launcher holds its lock, neither connection string name is in its environment, so the processes it starts, Docker
+  # commands included, get the string only when it hands it over: on the Service Bus helper's standard input, and in
+  # the AppHost's environment.
+  $serviceBusConnection = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING
   $deleteTopic = $null
-  if (-not [string]::IsNullOrWhiteSpace($env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING)) {
-    $deleteTopic = { param($Topic, $Namespace) Remove-IsolatedServiceBusTopic -Topic $Topic -Namespace $Namespace }
+  if (-not [string]::IsNullOrWhiteSpace($serviceBusConnection)) {
+    $deleteTopic = { param($Topic, $Namespace) Remove-IsolatedServiceBusTopic -Topic $Topic -Namespace $Namespace -ConnectionString $serviceBusConnection }
   }
 
   # Stops this worktree's stack, keeps its data, and keeps in the launcher state whatever it couldn't clean up, so the
@@ -702,7 +705,6 @@ if ($Isolated) {
       }
       $stoppedAt = if ($result.Complete) { (Get-Date).ToUniversalTime().ToString("o") } else { $null }
       $currentState | Add-Member -NotePropertyName StoppedAtUtc -NotePropertyValue $stoppedAt -Force
-      $currentState | Add-Member -NotePropertyName ContainersVerified -NotePropertyValue $result.ContainersVerified -Force
       Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $currentState
     }
     Write-Detail "Kept this stack's data under $($isolatedPaths.StateRoot)."
@@ -711,9 +713,11 @@ if ($Isolated) {
 
   if ($Stop) {
     $isolatedLock = Enter-IsolatedRunLock -Paths $isolatedPaths
+    $savedServiceBusSettings = Remove-IsolatedServiceBusSettings
     try {
       $stopComplete = & $stopIsolatedStack "requested with -Stop"
     } finally {
+      Restore-IsolatedServiceBusSettings -Saved $savedServiceBusSettings
       Exit-IsolatedRunLock -Lock $isolatedLock
     }
 
@@ -729,6 +733,7 @@ if ($Isolated) {
   $isolatedStderrLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stderr.log"
   $isolatedNeedsCleanup = $false
   $isolatedLock = Enter-IsolatedRunLock -Paths $isolatedPaths
+  $savedServiceBusSettings = Remove-IsolatedServiceBusSettings
 
   try {
     Write-Step "Preparing isolated DebugLocal stack for this worktree."
@@ -744,7 +749,7 @@ if ($Isolated) {
       throw "Isolated DebugLocal needs GRACE_TEST_SERVICEBUS_CONNECTION_STRING: a Manage connection string for the Azure Service Bus test namespace, the one the hosted tests use."
     }
 
-    $serviceBusNamespace = Get-IsolatedServiceBusNamespace
+    $serviceBusNamespace = Get-IsolatedServiceBusNamespace -ConnectionString $serviceBusConnection
     $bootstrap = Resolve-BootstrapUser `
       -BootstrapUserId $BootstrapUserId `
       -BootstrapUserIdFallback $BootstrapUserIdFallback `
@@ -797,7 +802,7 @@ if ($Isolated) {
 
       Write-Step "This worktree's isolated stack is already healthy at $isolatedServerUri; reusing it." "Green"
     } else {
-      $startBlocker = Get-IsolatedStartBlocker -State $isolatedState
+      $startBlocker = Get-IsolatedStartBlocker -RunId $isolatedRunId -State $isolatedState
       if ($null -ne $startBlocker) { throw $startBlocker }
 
       $recordedAddress = Read-IsolatedServerAddress -AddressFile $isolatedPaths.AddressFile
@@ -826,6 +831,8 @@ if ($Isolated) {
         Write-Detail "Command: dotnet $($plan.BuildCommandLine)"
         Write-Detail "Build log: $isolatedBuildLog"
         Invoke-IsolatedAppHostBuild -Plan $plan -LogPath $isolatedBuildLog
+      } else {
+        Assert-IsolatedAppHostBuilt -Plan $plan
       }
 
       # Record the topic before creating it, so a stop deletes it even if this launch fails partway.
@@ -840,13 +847,12 @@ if ($Isolated) {
         StdoutLog           = $isolatedStdoutLog
         StderrLog           = $isolatedStderrLog
         Processes           = @()
-        ContainersVerified  = $false
       }
       Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $newState
       $isolatedNeedsCleanup = $true
 
       Write-Step "Creating this stack's Service Bus topic in the test namespace $serviceBusNamespace."
-      $createdNamespace = New-IsolatedServiceBusTopic -Topic $plan.ServiceBusTopic
+      $createdNamespace = New-IsolatedServiceBusTopic -Topic $plan.ServiceBusTopic -ConnectionString $serviceBusConnection
       if ($createdNamespace -ne $serviceBusNamespace) {
         throw "The Service Bus helper created topic $($plan.ServiceBusTopic) in $createdNamespace, not $serviceBusNamespace."
       }
@@ -855,8 +861,8 @@ if ($Isolated) {
       Write-Step "Starting this worktree's Grace.Aspire.AppHost in the background." "Green"
       $appHostEnvironment = @{}
       foreach ($key in $plan.Environment.Keys) { $appHostEnvironment[$key] = $plan.Environment[$key] }
-      # Grace.Server inherits this from the AppHost process; it is never a setting of the AppHost's model.
-      $appHostEnvironment["grace__azure_service_bus__connectionstring"] = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING
+      # The AppHost takes this out of its own environment before Aspire starts anything, and gives it to Grace.Server alone.
+      $appHostEnvironment["grace__azure_service_bus__connectionstring"] = $serviceBusConnection
       Write-Detail "Command: dotnet $($plan.DotnetCommandLine)"
       Write-Detail "AppHost stdout log: $isolatedStdoutLog"
       Write-Detail "AppHost stderr log: $isolatedStderrLog"
@@ -929,7 +935,7 @@ if ($Isolated) {
 
     Write-Step "Isolated DebugLocal stack $isolatedRunId is ready." "Green"
     Write-Detail "Grace server URI: $isolatedServerUri"
-    Write-Detail "No Aspire dashboard: Grace.Server inherits the test namespace's connection string, which the dashboard would show."
+    Write-Detail "No Aspire dashboard: Grace.Server has the test namespace's connection string, which the dashboard would show."
     if ($null -ne $createToken) {
       Write-Detail "Set GRACE_SERVER_URI and GRACE_TOKEN in this PowerShell session, if you ran this script with '&'. The PAT isn't saved anywhere." "Green"
     }
@@ -948,6 +954,7 @@ if ($Isolated) {
     }
     throw $isolatedError
   } finally {
+    Restore-IsolatedServiceBusSettings -Saved $savedServiceBusSettings
     Exit-IsolatedRunLock -Lock $isolatedLock
   }
 

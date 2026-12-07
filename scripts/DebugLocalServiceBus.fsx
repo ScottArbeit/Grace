@@ -1,10 +1,11 @@
 // Creates and deletes an isolated DebugLocal stack's Service Bus topic with the Azure SDK, the same operations and
 // options the hosted test harness uses (src/Grace.Server.Tests/AspireTestHost.fs). It reads the test namespace's
-// connection string from GRACE_TEST_SERVICEBUS_CONNECTION_STRING and never prints it or anything derived from its key.
+// connection string, the launcher's GRACE_TEST_SERVICEBUS_CONNECTION_STRING, from the first line of its standard input,
+// so no process it starts inherits it, and never prints it or anything derived from its key.
 //
-//   dotnet fsi scripts/DebugLocalServiceBus.fsx describe
-//   dotnet fsi scripts/DebugLocalServiceBus.fsx create <topic>
-//   dotnet fsi scripts/DebugLocalServiceBus.fsx delete <topic> <namespace the topic was created in>
+//   <connection string> | dotnet fsi scripts/DebugLocalServiceBus.fsx describe
+//   <connection string> | dotnet fsi scripts/DebugLocalServiceBus.fsx create <topic>
+//   <connection string> | dotnet fsi scripts/DebugLocalServiceBus.fsx delete <topic> <namespace the topic was created in>
 //
 // Exit codes: 0 done, 2 bad setting or arguments, 3 the namespace differs from the one the topic was created in,
 // 4 Service Bus refused or failed the request.
@@ -27,7 +28,7 @@ let fail (code: int) (message: string) =
 
 /// Reads the test namespace's connection string and checks it the way the hosted harness does.
 let readConnection () =
-    let connection = Environment.GetEnvironmentVariable setting
+    let connection = stdin.ReadLine()
 
     if String.IsNullOrWhiteSpace connection then
         fail

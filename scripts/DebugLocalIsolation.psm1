@@ -30,7 +30,8 @@ $script:ClearedSettings = @(
 )
 
 # The names a Service Bus connection string can have in the launcher's environment: the test namespace's, and the one
-# Grace.Server reads. A build never gets either.
+# Grace.Server reads. The launcher holds the string in memory and removes both names from its own environment, so a
+# child process gets the string only when the launcher hands it over.
 $script:ServiceBusConnectionSettings = @('GRACE_TEST_SERVICEBUS_CONNECTION_STRING', 'grace__azure_service_bus__connectionstring')
 
 # Settings that keep the MSBuild work a `dotnet fsi` package restore starts from leaving a shared build server behind.
@@ -170,8 +171,8 @@ function Get-LaunchProfileEnvironment {
   Returns what an isolated launch from $RepoRoot starts: the run id, the AppHost command, and the environment for the
   AppHost process. A $null value removes a variable the developer's shell or the launch profile may carry. The stack
   runs without the Aspire dashboard, so it needs no dashboard, OTLP, or resource service port. The Service Bus
-  connection string isn't in the plan: the launcher adds it to the AppHost process's environment at launch, and
-  Grace.Server inherits it from there.
+  connection string isn't in the plan: the launcher adds it to the AppHost process's environment at launch, and the
+  AppHost takes it out of its own environment and gives it to Grace.Server alone.
 #>
 function New-IsolatedDebugLocalPlan {
   param(
@@ -219,7 +220,8 @@ function New-IsolatedDebugLocalPlan {
   return [pscustomobject]@{
     RunId                  = $runId
     RepoRoot               = $root
-    Paths                  = Get-IsolatedRunPaths -RunId $runId -UserProfile $UserProfile
+    Project                = $project
+    Paths                 = Get-IsolatedRunPaths -RunId $runId -UserProfile $UserProfile
     ContainerNames         = Get-IsolatedContainerNames -RunId $runId
     ServiceBusTopic        = $topic
     ServiceBusSubscription = $script:ServiceBusSubscription
@@ -243,6 +245,49 @@ function Invoke-IsolatedAppHostBuild {
   $build = Start-Process -FilePath $FilePath -ArgumentList $Plan.BuildCommandLine -WorkingDirectory $Plan.RepoRoot -Environment $Plan.BuildEnvironment `
     -RedirectStandardOutput $LogPath -RedirectStandardError "$LogPath.err" -NoNewWindow -Wait -PassThru
   if ($build.ExitCode -ne 0) { throw "Building this worktree's AppHost failed with exit code $($build.ExitCode). See $LogPath and $LogPath.err." }
+}
+
+<#
+  Checks, for a launch that skips the build, that this worktree's AppHost is already built, so the launch stops before
+  it creates anything. MSBuild says where the build puts the AppHost; it runs without either Service Bus connection
+  string name. $FilePath replaces `dotnet` in tests.
+#>
+function Assert-IsolatedAppHostBuilt {
+  param([Parameter(Mandatory)] $Plan, [string] $FilePath = 'dotnet')
+
+  $saved = Remove-IsolatedServiceBusSettings
+  try {
+    $lines = @(& $FilePath msbuild $Plan.Project -getProperty:TargetPath -nologo 2>$null)
+    $targetPath = if ($LASTEXITCODE -eq 0) { ($lines -join '').Trim() } else { '' }
+  } finally {
+    Restore-IsolatedServiceBusSettings -Saved $saved
+  }
+
+  if ([string]::IsNullOrWhiteSpace($targetPath)) {
+    throw "-NoBuild needs this worktree's AppHost already built, but MSBuild couldn't say where $($Plan.Project) builds to. Run without -NoBuild."
+  }
+  if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+    throw "-NoBuild needs this worktree's AppHost already built, but $targetPath doesn't exist. Run without -NoBuild."
+  }
+}
+
+<#
+  Removes every Service Bus connection string name from this process's environment and returns what each held, for
+  Restore-IsolatedServiceBusSettings.
+#>
+function Remove-IsolatedServiceBusSettings {
+  $saved = [ordered]@{}
+  foreach ($name in $script:ServiceBusConnectionSettings) {
+    $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+    [Environment]::SetEnvironmentVariable($name, $null)
+  }
+  return $saved
+}
+
+<# Puts back what Remove-IsolatedServiceBusSettings removed. #>
+function Restore-IsolatedServiceBusSettings {
+  param([Parameter(Mandatory)][Collections.IDictionary] $Saved)
+  foreach ($name in $Saved.Keys) { [Environment]::SetEnvironmentVariable($name, $Saved[$name]) }
 }
 
 # ----- The stack's endpoint -----
@@ -307,39 +352,56 @@ function Test-IsolatedEndpointOwned {
 # ----- Service Bus -----
 
 <#
-  Runs the Service Bus helper with the Azure SDK, the same operations and options as the hosted test harness. The helper
-  reads GRACE_TEST_SERVICEBUS_CONNECTION_STRING from the inherited environment; no argument or output carries it. The
-  helper's package restore runs with build servers off, so no MSBuild node it starts outlives it holding the string.
-  $Runner replaces the `dotnet fsi` call in tests.
+  Runs the Service Bus helper script and hands it the test namespace's connection string on its standard input. The
+  helper's process environment holds neither connection string name, so neither does the `dotnet msbuild` its package
+  restore starts, and that restore runs with build servers off. No argument or output carries the string. $FilePath and
+  $Prefix replace `dotnet fsi --quiet` in tests.
+#>
+function Invoke-IsolatedServiceBusProcess {
+  param(
+    [Parameter(Mandatory)][string] $ScriptPath,
+    [string[]] $Arguments = @(),
+    [string] $ConnectionString,
+    [string] $FilePath = 'dotnet',
+    [string[]] $Prefix = @('fsi', '--quiet')
+  )
+
+  $errorFile = [IO.Path]::GetTempFileName()
+  $saved = Remove-IsolatedServiceBusSettings
+  foreach ($setting in $script:NoBuildServerSettings.GetEnumerator()) {
+    $saved[$setting.Key] = [Environment]::GetEnvironmentVariable($setting.Key)
+    [Environment]::SetEnvironmentVariable($setting.Key, $setting.Value)
+  }
+  try {
+    $output = @($ConnectionString | & $FilePath @Prefix $ScriptPath @Arguments 2> $errorFile)
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Error = (Get-Content -Raw -LiteralPath $errorFile) }
+  } finally {
+    Restore-IsolatedServiceBusSettings -Saved $saved
+    Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+  }
+}
+
+<#
+  Runs the Service Bus helper with the Azure SDK, the same operations and options as the hosted test harness, with the
+  test namespace's connection string. $Runner replaces Invoke-IsolatedServiceBusProcess in tests.
 #>
 function Invoke-IsolatedServiceBus {
   param(
     [Parameter(Mandatory)][string[]] $Arguments,
+    [string] $ConnectionString,
     [scriptblock] $Runner = {
-      param($ScriptPath, $Arguments)
-      $errorFile = [IO.Path]::GetTempFileName()
-      $saved = @{}
-      try {
-        foreach ($setting in $script:NoBuildServerSettings.GetEnumerator()) {
-          $saved[$setting.Key] = [Environment]::GetEnvironmentVariable($setting.Key)
-          [Environment]::SetEnvironmentVariable($setting.Key, $setting.Value)
-        }
-        $output = @(& dotnet fsi --quiet $ScriptPath @Arguments 2> $errorFile)
-        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Error = (Get-Content -Raw -LiteralPath $errorFile) }
-      } finally {
-        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
-        Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
-      }
+      param($ScriptPath, $Arguments, $ConnectionString)
+      Invoke-IsolatedServiceBusProcess -ScriptPath $ScriptPath -Arguments $Arguments -ConnectionString $ConnectionString
     }
   )
 
-  return & $Runner $script:ServiceBusScript $Arguments
+  return & $Runner $script:ServiceBusScript $Arguments $ConnectionString
 }
 
-<# Checks the test namespace setting without any network call and returns the namespace it names. #>
+<# Checks the test namespace's connection string without any network call and returns the namespace it names. #>
 function Get-IsolatedServiceBusNamespace {
-  param([scriptblock] $Runner)
-  $parameters = @{ Arguments = @('describe') }
+  param([string] $ConnectionString, [scriptblock] $Runner)
+  $parameters = @{ Arguments = @('describe'); ConnectionString = $ConnectionString }
   if ($null -ne $Runner) { $parameters.Runner = $Runner }
   $result = Invoke-IsolatedServiceBus @parameters
   if ($result.ExitCode -ne 0) { throw "$($result.Error)".Trim() }
@@ -348,8 +410,8 @@ function Get-IsolatedServiceBusNamespace {
 
 <# Creates a run's topic and its grace-server subscription, and returns the namespace it created them in. #>
 function New-IsolatedServiceBusTopic {
-  param([Parameter(Mandatory)][string] $Topic, [scriptblock] $Runner)
-  $parameters = @{ Arguments = @('create', $Topic) }
+  param([Parameter(Mandatory)][string] $Topic, [string] $ConnectionString, [scriptblock] $Runner)
+  $parameters = @{ Arguments = @('create', $Topic); ConnectionString = $ConnectionString }
   if ($null -ne $Runner) { $parameters.Runner = $Runner }
   $result = Invoke-IsolatedServiceBus @parameters
   if ($result.ExitCode -ne 0) { throw "$($result.Error)".Trim() }
@@ -358,8 +420,8 @@ function New-IsolatedServiceBusTopic {
 
 <# Deletes a run's topic from the namespace it was created in. Returns 'deleted' or 'absent', or throws and deletes nothing. #>
 function Remove-IsolatedServiceBusTopic {
-  param([Parameter(Mandatory)][string] $Topic, [Parameter(Mandatory)][string] $Namespace, [scriptblock] $Runner)
-  $parameters = @{ Arguments = @('delete', $Topic, $Namespace) }
+  param([Parameter(Mandatory)][string] $Topic, [Parameter(Mandatory)][string] $Namespace, [string] $ConnectionString, [scriptblock] $Runner)
+  $parameters = @{ Arguments = @('delete', $Topic, $Namespace); ConnectionString = $ConnectionString }
   if ($null -ne $Runner) { $parameters.Runner = $Runner }
   $result = Invoke-IsolatedServiceBus @parameters
   if ($result.ExitCode -ne 0) { throw "$($result.Error)".Trim() }
@@ -524,6 +586,13 @@ function Stop-OwnedProcess {
   }
 }
 
+<# Lists the name of every container Docker has, running or not. Throws when Docker can't list them. #>
+function Get-DockerContainerNames {
+  $names = & docker ps -a --format '{{.Names}}' 2>$null
+  if ($LASTEXITCODE -ne 0) { throw "docker ps exited with code $LASTEXITCODE." }
+  return , @($names)
+}
+
 <# Returns the run's own containers among the names Docker lists: exact names only. #>
 function Select-IsolatedOwnedContainers {
   param([Parameter(Mandatory)][string] $RunId, [string[]] $ContainerNames)
@@ -544,11 +613,7 @@ function Stop-IsolatedDebugLocal {
     $State,
     [scriptblock] $GetProcessTable = { Get-ProcessTable },
     [scriptblock] $StopProcess = { param($Process) Stop-OwnedProcess -Process $Process },
-    [scriptblock] $ListContainers = {
-      $names = & docker ps -a --format '{{.Names}}' 2>$null
-      if ($LASTEXITCODE -ne 0) { throw "docker ps exited with code $LASTEXITCODE." }
-      , @($names)
-    },
+    [scriptblock] $ListContainers = { Get-DockerContainerNames },
     [scriptblock] $RemoveContainer = { param($Name) & docker rm -f $Name 2>$null | Out-Null },
     [scriptblock] $DeleteTopic = $null,
     [scriptblock] $Wait = { param($Seconds) Start-Sleep -Seconds $Seconds },
@@ -667,21 +732,28 @@ function Stop-IsolatedDebugLocal {
 }
 
 <#
-  Returns why a new launch of this worktree's stack must wait for a stop, or $null when it may start. A launch records
-  ContainersVerified = false, and only a stop that saw none of the run's containers left sets it to true, so a stop
-  that couldn't list containers, or a stack that was never stopped, blocks the next launch.
+  Returns why a new launch of this worktree's stack must wait for a stop, or $null when it may start: the processes and
+  topic the launcher state still records, and any of the run's containers that Docker lists now. It lists the
+  containers itself rather than trusting an earlier stop's listing, which may have come from another Docker context. A
+  listing that fails blocks the launch.
 #>
 function Get-IsolatedStartBlocker {
-  param($State)
+  param([Parameter(Mandatory)][string] $RunId, $State, [scriptblock] $ListContainers = { Get-DockerContainerNames })
 
-  if ($null -eq $State) { return $null }
   $left = [Collections.Generic.List[string]]::new()
-  $processes = $State.PSObject.Properties['Processes']
-  if ($null -ne $processes -and @($processes.Value).Count -gt 0) { $left.Add("$(@($processes.Value).Count) process(es)") }
-  $topic = $State.PSObject.Properties['ServiceBusTopic']
-  if ($null -ne $topic -and -not [string]::IsNullOrWhiteSpace([string] $topic.Value)) { $left.Add("Service Bus topic $($topic.Value)") }
-  $containers = $State.PSObject.Properties['ContainersVerified']
-  if ($null -eq $containers -or $containers.Value -ne $true) { $left.Add('containers not verified gone') }
+  if ($null -ne $State) {
+    $processes = $State.PSObject.Properties['Processes']
+    if ($null -ne $processes -and @($processes.Value).Count -gt 0) { $left.Add("$(@($processes.Value).Count) process(es)") }
+    $topic = $State.PSObject.Properties['ServiceBusTopic']
+    if ($null -ne $topic -and -not [string]::IsNullOrWhiteSpace([string] $topic.Value)) { $left.Add("Service Bus topic $($topic.Value)") }
+  }
+  try {
+    $listed = & $ListContainers
+    $containers = @(Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed))
+    if ($containers.Count -gt 0) { $left.Add("container(s) $($containers -join ', ')") }
+  } catch {
+    $left.Add("its containers couldn't be listed: $($_.Exception.Message)")
+  }
   if ($left.Count -eq 0) { return $null }
   return "The last stop of this worktree's isolated stack didn't finish ($($left -join '; ')). Run it again first: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop"
 }
@@ -690,19 +762,19 @@ function Get-IsolatedStartBlocker {
 
 <#
   Writes this stack's endpoint for other shells, under the run's own folder. The PAT isn't in these files: it stays in
-  the launching session's GRACE_TOKEN. A shell that moves to this endpoint from another one drops its GRACE_TOKEN, which
-  belongs to the other stack.
+  the launching session's GRACE_TOKEN. A shell that loads one drops any GRACE_TOKEN it had: nothing tells which stack
+  issued it, and another stack may have had this endpoint's port before.
 #>
 function Write-IsolatedCliEnvironment {
   param([Parameter(Mandatory)] $Paths, [Parameter(Mandatory)][string] $GraceServerUri)
 
   New-Item -ItemType Directory -Path $Paths.StateRoot -Force | Out-Null
   Set-Content -LiteralPath $Paths.CliEnvironment -Encoding utf8NoBOM -Value @(
-    "if (`$env:GRACE_SERVER_URI -ne '$GraceServerUri') { Remove-Item Env:GRACE_TOKEN -ErrorAction SilentlyContinue }"
+    'Remove-Item Env:GRACE_TOKEN -ErrorAction SilentlyContinue'
     "`$env:GRACE_SERVER_URI = '$GraceServerUri'"
   )
   Set-Content -LiteralPath $Paths.CliEnvironmentSh -Encoding utf8NoBOM -Value @(
-    "[ `"`${GRACE_SERVER_URI:-}`" = '$GraceServerUri' ] || unset GRACE_TOKEN"
+    'unset GRACE_TOKEN'
     "export GRACE_SERVER_URI='$GraceServerUri'"
   )
 }
@@ -711,8 +783,7 @@ function Write-IsolatedCliEnvironment {
   Hands a started stack to the CLI. It asks $CreateToken for a PAT first; only once that PAT exists does it write the
   endpoint files and put the endpoint and the PAT in this process's GRACE_SERVER_URI and GRACE_TOKEN, where the session
   that ran the launcher and its child processes find them. A failed PAT request changes neither. Without $CreateToken,
-  a session that moves to this endpoint from another drops its GRACE_TOKEN, which belongs to the other stack. The PAT
-  is never written anywhere.
+  the session drops any GRACE_TOKEN it had, since this launch didn't issue it. The PAT is never written anywhere.
 #>
 function Publish-IsolatedCliAccess {
   param([Parameter(Mandatory)] $Paths, [Parameter(Mandatory)][string] $GraceServerUri, [scriptblock] $CreateToken)
@@ -726,7 +797,7 @@ function Publish-IsolatedCliAccess {
   Write-IsolatedCliEnvironment -Paths $Paths -GraceServerUri $GraceServerUri
   if ($null -ne $token) {
     $env:GRACE_TOKEN = $token
-  } elseif ($env:GRACE_SERVER_URI -ne $GraceServerUri) {
+  } else {
     Remove-Item Env:GRACE_TOKEN -ErrorAction SilentlyContinue
   }
   $env:GRACE_SERVER_URI = $GraceServerUri

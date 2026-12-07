@@ -541,7 +541,7 @@ function Invoke-GateJobCheck {
   $livePath = Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'
   $gateModule = Join-Path $PSScriptRoot 'IsolatedLiveGate.psm1'
   $ast = [Management.Automation.Language.Parser]::ParseFile($livePath, [ref] $null, [ref] $null)
-  $setup = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$script:secrets', '$script:launched' } | ForEach-Object { $_.Extent.Text })
+  $setup = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$script:secrets', '$script:launched', '$script:serviceBusConnection' } | ForEach-Object { $_.Extent.Text })
   $functions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in 'Get-GatePrintableText', 'Start-Launcher', 'Wait-Launchers' }, $false) | ForEach-Object { $_.Extent.Text.Replace("Join-Path `$PSScriptRoot 'IsolatedLiveGate.psm1'", "'$gateModule'") })
   $root = Join-Path $scratch "job-check-$([guid]::NewGuid().ToString('N'))"
   $stubParam = 'param([switch] $Isolated, [switch] $Stop, [switch] $NoBuild, [int] $StartupTimeoutSeconds)'
@@ -846,6 +846,16 @@ Set-Content -LiteralPath (Get-IsolatedRunPaths -RunId $runId).LauncherState -Val
   $buildArgsSeen = if (Test-Path -LiteralPath $buildArgsFile) { [string] (Get-Content -Raw -LiteralPath $buildArgsFile) } else { '' }
   $buildSaw = if (Test-Path -LiteralPath $buildSawFile) { (Get-Content -LiteralPath $buildSawFile | ForEach-Object Trim) -join ', ' } else { '' }
   Assert-That 'the gate''s CLI build gets no Service Bus connection string and starts no build server' ($buildArgsSeen.Contains('--disable-build-servers', [StringComparison]::Ordinal) -and $buildSaw -eq '') "build ran with --disable-build-servers: $($buildArgsSeen.Contains('--disable-build-servers', [StringComparison]::Ordinal)); inherited: '$buildSaw'"
+
+  # The gate starts with both connection string names set. Each launcher job gets the test namespace's connection
+  # string, which the launcher needs, and not Grace.Server's name; the stubs record only booleans, then fail.
+  $recordHanded = @'
+$expected = 'Endpoint=sb://grace-1258-fake.servicebus.windows.net/;SharedAccessKeyName=fake-policy;SharedAccessKey=ZmFrZQ=='
+Set-Content -LiteralPath (Join-Path $root 'handed.txt') -Value ("test namespace: $($env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING -ceq $expected); grace-server name: $(-not [string]::IsNullOrEmpty($env:grace__azure_service_bus__connectionstring))")
+'@
+  $handedRun = Invoke-StubGate 'handed' (New-StubLauncher 'fail' 'ok' -BeforeStart $recordHanded) (New-StubLauncher 'fail' 'ok' -BeforeStart $recordHanded) -Environment @{ grace__azure_service_bus__connectionstring = 'grace-1258-synthetic-connection' }
+  $handedSaw = @(foreach ($root in (Join-Path $scratch 'handed a'), (Join-Path $scratch 'handed-b')) { Get-Content -Raw -LiteralPath (Join-Path $root 'handed.txt') -ErrorAction SilentlyContinue })
+  Assert-That 'each launcher job gets the test namespace''s connection string and not Grace.Server''s name' ($handedSaw.Count -eq 2 -and @($handedSaw | Where-Object { $_.Trim() -ceq 'test namespace: True; grace-server name: False' }).Count -eq 2) "launchers saw: $($handedSaw -join ' / '); exit $($handedRun.ExitCode)"
 } finally {
   if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 }
