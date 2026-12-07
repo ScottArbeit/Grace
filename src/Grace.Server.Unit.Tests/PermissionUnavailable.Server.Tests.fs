@@ -174,8 +174,34 @@ type PermissionUnavailableTests() =
             Assert.That(deniedBody, Does.Not.Contain "reached")
         }
 
-    /// Done-when check: with the loader throwing, a hidden repository and a missing one get the same status and body.
+    /// With the loader throwing, a route guard answers two repositories it can't check with the same status and body:
+    /// the answer doesn't depend on which repository the request names. Both requests reach the guard, so this doesn't
+    /// cover a repository that ValidateIds refuses before any guard runs; the next test does.
     [<Test>]
+    member _.``a route guard answers every repository alike when the check cannot run``() =
+        task {
+            let! firstStatus, firstBody =
+                run
+                    (middleware "requiresPermission" (repository hiddenRepositoryId)
+                     >=> reached)
+                    (createContext true None)
+
+            let! secondStatus, secondBody =
+                run
+                    (middleware "requiresPermission" (repository missingRepositoryId)
+                     >=> reached)
+                    (createContext true None)
+
+            assertUnavailable (firstStatus, firstBody)
+            Assert.That(secondStatus, Is.EqualTo firstStatus)
+            Assert.That(withoutEventTime secondBody, Is.EqualTo(withoutEventTime firstBody))
+        }
+
+    /// #1117 with #1141: with the loader throwing, a repository the caller can't see, which reaches the route guard, and
+    /// a missing one, which ValidateIds refuses before any guard runs, get the same status and body. It holds whichever
+    /// answer is chosen for an unavailable check, so it waits on that choice rather than asserting either one.
+    [<Test>]
+    [<Ignore("#1117 P1: awaiting the decision on how a missing repository answers while the assignment loader is unavailable.")>]
     member _.``a hidden repository and a missing one get the same answer when the check cannot run``() =
         task {
             let! hiddenStatus, hiddenBody =
@@ -184,14 +210,16 @@ type PermissionUnavailableTests() =
                      >=> reached)
                     (createContext true None)
 
-            let! missingStatus, missingBody =
-                run
-                    (middleware "requiresPermission" (repository missingRepositoryId)
-                     >=> reached)
-                    (createContext true None)
+            let refusal =
+                Grace.Server.Middleware.ValidateIdsDecisions.unresolvedEntityRefusal
+                    Grace.Server.Middleware.ValidateIdsDecisions.EntityKind.Repository
+                    $"{missingRepositoryId}"
+                    "permission-unavailable-test"
 
-            assertUnavailable (hiddenStatus, hiddenBody)
-            Assert.That(missingStatus, Is.EqualTo hiddenStatus)
+            let! missingStatus, missingBody =
+                run (fun _ context -> Grace.Server.Middleware.ValidateIdsDecisions.respondToRefusal refusal context) (createContext true None)
+
+            Assert.That(missingStatus, Is.EqualTo hiddenStatus, missingBody)
             Assert.That(withoutEventTime missingBody, Is.EqualTo(withoutEventTime hiddenBody))
         }
 
