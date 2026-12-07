@@ -14,7 +14,9 @@
   namespace named by GRACE_TEST_SERVICEBUS_CONNECTION_STRING. It runs without the Aspire dashboard. Run it with `&`
   from PowerShell to get the stack's GRACE_SERVER_URI and GRACE_TOKEN in your session; the PAT is never saved:
     & ./scripts/start-debuglocal.ps1 -Isolated
-  -Isolated -Stop stops that stack and keeps its data.
+  An isolated start needs PowerShell 7.7 or later, the first release on .NET 11.
+  -Isolated -Stop stops that stack and keeps its data, on any PowerShell 7. The AppHost runs without a window, so this
+  is how to stop the stack.
 #>
 
 [CmdletBinding()]
@@ -670,11 +672,17 @@ if ($Isolated -and $PSBoundParameters.ContainsKey("LaunchProfile")) {
   throw "-LaunchProfile doesn't apply with -Isolated: an isolated stack starts from the DebugLocal profile's settings without its fixed ports."
 }
 
+if ($Isolated) {
+  Import-Module (Join-Path $scriptDir "DebugLocalIsolation.psm1") -Force
+  # A start checks, before it creates or changes anything, that this PowerShell can start the AppHost. A stop needs no
+  # such check, so it runs on any PowerShell 7.
+  if (-not $Stop) { Assert-IsolatedStartSupported }
+}
+
 $logRoot = Join-Path $repoRoot ".grace/logs"
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 
 if ($Isolated) {
-  Import-Module (Join-Path $scriptDir "DebugLocalIsolation.psm1") -Force
   $isolatedRunId = Get-IsolatedRunId -RepoRoot $repoRoot
   $isolatedPaths = Get-IsolatedRunPaths -RunId $isolatedRunId
 

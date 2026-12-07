@@ -178,23 +178,37 @@ try {
   Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value $null
   Assert-Throws 'a file that isn''t an executable names no architecture' { Get-IsolatedExecutableArchitecture -Path $recorder } "isn't a Windows executable"
 
+  # An isolated start needs the process APIs .NET 11 added. This PowerShell has them; without them, the check names the
+  # PowerShell a start needs and the one running.
+  Assert-That 'this PowerShell has the process APIs an isolated start needs' (Test-IsolatedProcessStartSupport)
+  $supportMessage = $null
+  try { Assert-IsolatedStartSupported } catch { $supportMessage = $_.Exception.Message }
+  Assert-That 'on this PowerShell an isolated start goes on' ($null -eq $supportMessage) "message: $supportMessage"
+  Assert-Throws 'without those APIs an isolated start names the PowerShell it needs and the one running' { Assert-IsolatedStartSupported -ProcessApisPresent $false } "needs PowerShell 7\.7 or later, the first release on \.NET 11.*This is PowerShell $([regex]::Escape("$($PSVersionTable.PSVersion)")) on \.NET $([regex]::Escape("$([Environment]::Version)"))\. Nothing was changed\. -Isolated -Stop works"
+
   # The AppHost process alone gets the string, under Grace.Server's name, with the plan's settings and the run marker.
   # The settings handed over leave out the plan's own clearing of the test namespace name, so the start itself must
   # keep the name the launcher's environment has from the AppHost. The AppHost gets the runtime root of the dotnet that
   # built it, or the one already set.
   #
-  # A dummy AppHost waits until the launcher that started it has exited. Then it, and a child it starts with its own
-  # standard input, read end of input; its standard input handle takes no writes; and its output and errors reach the
-  # launch's logs. The launcher's own standard input holds text, which an AppHost that inherited it would read.
+  # A dummy AppHost reads end of input at once, while the launcher that started it still runs and waits for word of
+  # it, so no writer the launcher holds can be what ends its input. After the launcher exits, the dummy, and a child it
+  # starts with its own standard input, still read end of input; its standard input handle takes no writes; and its
+  # output and errors reach the launch's logs. The launcher's own standard input holds text, which an AppHost that
+  # inherited it would read.
   $appHostSettings = @{}
   foreach ($key in $planA.Environment.Keys) { if ($key -ne 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING') { $appHostSettings[$key] = $planA.Environment[$key] } }
   $appHostRecorder = Join-Path $scratch 'apphost-recorder.ps1'
   $appHostRecorded = Join-Path $scratch 'apphost-recorder.out'
   $appHostStarted = Join-Path $scratch 'apphost-started.out'
+  $appHostAtEof = Join-Path $scratch 'apphost-at-eof.out'
   $appHostStdout = Join-Path $scratch 'apphost.out'
   $appHostStderr = Join-Path $scratch 'apphost.err'
   Set-Content -LiteralPath $appHostRecorder -Encoding utf8NoBOM -Value @(
     '$launcherPid = [int] $args[0]'
+    '$earlyStdin = [Console]::In.ReadToEnd().Length'
+    '$launcherRanAtEof = $null -ne (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue)'
+    "Set-Content -LiteralPath '$appHostAtEof' -Value `$earlyStdin"
     '$deadline = (Get-Date).AddSeconds(30)'
     'while ($null -ne (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }'
     '$launcherExited = $null -eq (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue)'
@@ -211,7 +225,7 @@ try {
     '$writable = try { $stream = [IO.FileStream]::new([Console]::OpenStandardInputHandle(), [IO.FileAccess]::Write, 1); $stream.WriteByte(0); $stream.Flush(); ''yes'' } catch { "no ($($_.Exception.GetBaseException().GetType().Name))" }'
     'Write-Output ''dummy AppHost output'''
     '[Console]::Error.WriteLine(''dummy AppHost errors'')'
-    "Set-Content -LiteralPath '$appHostRecorded' -Value (""pid: `$PID; launcher exited: `$launcherExited; server: `$server; test name: `$testName; run: `$env:GRACE_TEST_RUN_ID; stdin: `$stdin; child stdin: `$childStdin; stdin writable: `$writable; root x64: `$env:DOTNET_ROOT_X64; root: `$env:DOTNET_ROOT; args: `$(`$args[1..(`$args.Count - 1)] -join '|')"")"
+    "Set-Content -LiteralPath '$appHostRecorded' -Value (""pid: `$PID; launcher exited: `$launcherExited; server: `$server; test name: `$testName; run: `$env:GRACE_TEST_RUN_ID; stdin while the launcher ran: `$earlyStdin; launcher ran then: `$launcherRanAtEof; stdin: `$stdin; child stdin: `$childStdin; stdin writable: `$writable; root x64: `$env:DOTNET_ROOT_X64; root: `$env:DOTNET_ROOT; args: `$(`$args[1..(`$args.Count - 1)] -join '|')"")"
   )
   $appHostSettingsFile = Join-Path $scratch 'apphost-settings.xml'
   $appHostSettings | Export-Clixml -LiteralPath $appHostSettingsFile
@@ -222,10 +236,12 @@ try {
     "  -WorkingDirectory '$scratch' -Environment (Import-Clixml -LiteralPath '$appHostSettingsFile') -ConnectionString 'grace-1258-fake-apphost-connection' -DotnetPath '$fakeMuxer' ``"
     "  -StdoutLog '$appHostStdout' -StderrLog '$appHostStderr'"
     "Set-Content -LiteralPath '$appHostStarted' -Value `$appHost.Id"
+    '$deadline = (Get-Date).AddSeconds(30)'
+    "while (-not (Test-Path -LiteralPath '$appHostAtEof') -and (Get-Date) -lt `$deadline) { Start-Sleep -Milliseconds 100 }"
   )
-  <# Runs the starter, which exits right after it starts the dummy AppHost, and returns what the dummy recorded. #>
+  <# Runs the starter, which exits once the dummy AppHost reports end of input, and returns what the dummy recorded. #>
   function Invoke-AppHostRecorder {
-    foreach ($file in $appHostRecorded, $appHostStarted) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file } }
+    foreach ($file in $appHostRecorded, $appHostStarted, $appHostAtEof) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file } }
     $null = 'launcher standard input text, synthetic' | & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $appHostStarter
     $deadline = (Get-Date).AddSeconds(60)
     while (-not (Test-Path -LiteralPath $appHostRecorded) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
@@ -237,6 +253,7 @@ try {
   $appHostSaw = $run.Saw
   Assert-That 'the started AppHost gets the string under Grace.Server''s name only, with the plan''s settings and the run marker' ($appHostSaw -clike "*; server: True; test name: False; run: $idA; *; args: --grace-isolated-run-id=$idA") "recorder: $appHostSaw"
   Assert-That 'the launcher gets the AppHost process itself' ($null -ne $run.StartedId -and $appHostSaw -clike "pid: $("$($run.StartedId)".Trim()); *") "started: $($run.StartedId); recorder: $appHostSaw"
+  Assert-That 'the started AppHost reads end of input while the launcher that started it still runs' ($appHostSaw -clike '*; stdin while the launcher ran: 0; launcher ran then: True; *') "recorder: $appHostSaw"
   Assert-That 'the started AppHost, and a child it starts, read end of input after the launcher has exited' ($appHostSaw -clike '*; launcher exited: True; *; stdin: 0; child stdin: 0; *') "recorder: $appHostSaw"
   Assert-That 'the started AppHost''s standard input handle takes no writes' ($appHostSaw -clike '*; stdin writable: no (*') "recorder: $appHostSaw"
   $appHostLogged = "$(Get-Content -Raw -LiteralPath $appHostStdout)".Trim()
@@ -651,15 +668,17 @@ Assert-That 'the helper creates only grace-test topics' ($badTopic.ExitCode -eq 
 <#
   Runs $Script, this checkout's launcher unless named, with $Arguments as typed on its command line, its run folders
   defaulted to the scratch profile, never the real one. $Environment adds to the environment it starts with.
+  -WithoutProcessApis makes the launcher's check report the process APIs missing, as on PowerShell 7.6.
 #>
-function Invoke-StartScript([string[]] $Arguments, [string] $Connection = $null, [string] $Script = $startScript, [hashtable] $Environment = @{}) {
+function Invoke-StartScript([string[]] $Arguments, [string] $Connection = $null, [string] $Script = $startScript, [hashtable] $Environment = @{}, [switch] $WithoutProcessApis) {
   $saved = @{ GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING }
   foreach ($name in $Environment.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
   try {
     $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING = $Connection
-    foreach ($name in $Environment.Keys) { [Environment]::SetEnvironmentVariable($name, $Environment[$name]) }
+    foreach ($name in $Environment.Keys) { Set-IsolatedEnvironmentValue -Name $name -Value $Environment[$name] }
     $tokens = @(foreach ($argument in $Arguments) { if ($argument.StartsWith('-')) { $argument } else { "'$($argument.Replace("'", "''"))'" } })
-    $command = "`$global:PSDefaultParameterValues['Get-IsolatedRunPaths:UserProfile'] = '$scratch'; & '$Script' $($tokens -join ' ')"
+    $missingApis = if ($WithoutProcessApis) { "`$global:PSDefaultParameterValues['Assert-IsolatedStartSupported:ProcessApisPresent'] = `$false; " } else { '' }
+    $command = "$missingApis`$global:PSDefaultParameterValues['Get-IsolatedRunPaths:UserProfile'] = '$scratch'; & '$Script' $($tokens -join ' ')"
     $output = & pwsh -NoProfile -NonInteractive -Command $command 2>&1 | Out-String
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
   } finally {
@@ -725,15 +744,29 @@ Set-Content -LiteralPath (Join-Path $dryRoot 'src/Grace.Aspire.AppHost/Grace.Asp
 )
 $dryScript = Join-Path $dryRoot 'scripts/start-debuglocal.ps1'
 $dryRunId = Get-IsolatedRunId -RepoRoot $dryRoot
+$dryPaths = Get-IsolatedRunPaths -RunId $dryRunId -UserProfile $scratch
+
+# On a PowerShell without the process APIs a start needs, a start stops before it writes, builds, calls Docker or creates
+# a topic, and says which PowerShell it needs. This runs first: the launches after it write those things.
+$dockerCallsBefore = @(Get-Content -LiteralPath $dockerSaw -ErrorAction SilentlyContinue).Count
+$withoutApis = Invoke-StartScript @('-Isolated') $fakeConnection -Script $dryScript -Environment $withFakeDocker -WithoutProcessApis
+$written = @(@((Join-Path $dryRoot '.grace'), (Join-Path $dryRoot 'scripts/DebugLocalServiceBus/bin'), (Join-Path $dryRoot 'scripts/DebugLocalServiceBus/obj'), (Join-Path $dryRoot 'src/Grace.Aspire.AppHost/bin'), $dryPaths.StateRoot, $dryPaths.LauncherState) | Where-Object { Test-Path -LiteralPath $_ })
+$versionPattern = "needs PowerShell 7\.7 or later.*This is PowerShell $([regex]::Escape("$($PSVersionTable.PSVersion)"))"
+Assert-That 'without the process APIs a start fails and names the PowerShell it needs and the one running' ($withoutApis.ExitCode -ne 0 -and ($withoutApis.Output -replace '\s+', ' ') -match $versionPattern) "exit $($withoutApis.ExitCode); output: $($withoutApis.Output)"
+Assert-That 'without the process APIs a start prepares, builds and creates nothing' ($withoutApis.Output -notmatch 'Preparing isolated|Building|Creating this stack' -and $written.Count -eq 0 -and @(Get-Content -LiteralPath $dockerSaw -ErrorAction SilentlyContinue).Count -eq $dockerCallsBefore) "left: $($written -join ', '); output: $($withoutApis.Output)"
+
+# A stop runs on that PowerShell, so it can clean up a stack a later PowerShell started.
+$stopWithoutApis = Invoke-StartScript @('-Isolated', '-Stop') -Environment $withFakeDocker -WithoutProcessApis
+Assert-That 'without the process APIs a stop still runs' ($stopWithoutApis.ExitCode -eq 0 -and $stopWithoutApis.Output -match 'Stopping isolated DebugLocal stack' -and $stopWithoutApis.Output -notmatch 'needs PowerShell 7\.7') "exit $($stopWithoutApis.ExitCode); output: $($stopWithoutApis.Output)"
 
 # A launch lists Docker's containers itself, whatever an earlier stop recorded, and waits while one of its own is there.
 $listed = Invoke-StartScript @('-Isolated', '-NoBuild') $fakeConnection -Script $dryScript -Environment ($withFakeDocker + @{ GRACE_1258_FAKE_CONTAINERS = "redis-$dryRunId" })
 Assert-That 'a launch waits while Docker lists one of its containers now' ($listed.ExitCode -ne 0 -and $listed.Output -match "didn't finish \(container\(s\) redis-$dryRunId\)" -and $listed.Output -notmatch 'Creating this stack') "exit $($listed.ExitCode); output: $($listed.Output)"
-Assert-That 'the launch''s own Docker listing inherits neither connection string name' (@(Get-Content -LiteralPath $dockerSaw | Where-Object { $_ -like 'inherited*' }).Count -eq 0)
+Assert-That 'on this PowerShell a start goes past the process API check' ($listed.Output -match 'Preparing isolated DebugLocal stack' -and $listed.Output -notmatch 'needs PowerShell 7\.7') "output: $($listed.Output)"
+Assert-That 'the launch''s own Docker listing inherits neither connection string name'(@(Get-Content -LiteralPath $dockerSaw | Where-Object { $_ -like 'inherited*' }).Count -eq 0)
 
 # With -NoBuild and no built AppHost, the launch stops before it records or creates anything.
 $unbuilt = Invoke-StartScript @('-Isolated', '-NoBuild') $fakeConnection -Script $dryScript -Environment $withFakeDocker
-$dryPaths = Get-IsolatedRunPaths -RunId $dryRunId -UserProfile $scratch
 Assert-That 'a -NoBuild launch without a built AppHost stops before it creates a topic' ($unbuilt.ExitCode -ne 0 -and ($unbuilt.Output -replace '[\s|]', '') -match 'Thisworktree''sAppHostisn''tbuilt:\S*bin\\Debug\\Grace\.Aspire\.AppHost\.exedoesn''texist\.Runwithout-NoBuild' -and $unbuilt.Output -notmatch 'Creating this stack' -and -not (Test-Path -LiteralPath $dryPaths.LauncherState)) "exit $($unbuilt.ExitCode); output: $($unbuilt.Output)"
 
 # ----- The live gate leaves stacks it didn't start -----

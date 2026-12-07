@@ -297,6 +297,33 @@ function Resolve-IsolatedAppHostExecutable {
   return $executable
 }
 
+<#
+  Reports whether this PowerShell's .NET has the process APIs Start-IsolatedAppHost needs: a pipe it can create, and a
+  start that takes explicit standard handles and a list of handles to inherit. .NET 11 added them; PowerShell 7.7 is the
+  first release on .NET 11.
+#>
+function Test-IsolatedProcessStartSupport {
+  foreach ($property in 'InheritedHandles', 'StandardInputHandle', 'StandardOutputHandle', 'StandardErrorHandle') {
+    if ($null -eq [Diagnostics.ProcessStartInfo].GetProperty($property)) { return $false }
+  }
+  return @([Microsoft.Win32.SafeHandles.SafeFileHandle].GetMethods() | Where-Object { $_.IsStatic -and $_.Name -eq 'CreateAnonymousPipe' }).Count -gt 0
+}
+
+<#
+  Stops an isolated start before it changes anything when this PowerShell can't start the AppHost. A stop doesn't
+  need these APIs and doesn't call this. $ProcessApisPresent replaces Test-IsolatedProcessStartSupport in tests, which
+  set it through $PSDefaultParameterValues.
+#>
+function Assert-IsolatedStartSupported {
+  [CmdletBinding()]
+  param([Nullable[bool]] $ProcessApisPresent)
+
+  $present = if ($null -ne $ProcessApisPresent) { [bool] $ProcessApisPresent } else { Test-IsolatedProcessStartSupport }
+  if (-not $present) {
+    throw "An isolated start needs PowerShell 7.7 or later, the first release on .NET 11, whose process APIs it starts the AppHost with. This is PowerShell $($PSVersionTable.PSVersion) on .NET $([Environment]::Version). Nothing was changed. -Isolated -Stop works on this PowerShell."
+  }
+}
+
 <# Returns the full path of the `dotnet` a build step runs: the first one on PATH. #>
 function Get-IsolatedDotnetPath {
   $dotnet = Get-Command -Name 'dotnet' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
