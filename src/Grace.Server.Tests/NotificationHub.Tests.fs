@@ -436,6 +436,18 @@ module private WatchWalkthroughHelpers =
             do! postAdminOkAsync "/promotion-set/update-input-promotions" update
 
             do! postAdminOkAsync "/promotion-set/apply" (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
+            return promotionSetId
+        }
+
+    /// Waits at most `timeout` for one delivery, failing the test with `description` when the deadline passes first.
+    let waitForDeliveryAsync (completion: Task<'T>) (timeout: TimeSpan) (description: string) =
+        task {
+            try
+                return! completion.WaitAsync(timeout)
+            with
+            | :? TimeoutException ->
+                Assert.Fail($"Timed out after {timeout.TotalSeconds:n0}s waiting for {description}.")
+                return Unchecked.defaultof<'T>
         }
 
     /// Opens a hub connection the way Watch does: Server-Sent Events, Grace's JSON protocol, automatic reconnect, and the
@@ -517,6 +529,9 @@ type WatchHostedWalkthroughTests() =
 
                         let closed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
+                        let reconnectMarkerReferenceId = Guid.NewGuid()
+                        let reconnectMarker = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
                         let parentPromotion = TaskCompletionSource<AutomationEventEnvelope * BranchId>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         use connection = WatchWalkthroughHelpers.createWatchConnection readerToken
@@ -557,6 +572,18 @@ type WatchHostedWalkthroughTests() =
                                         :> Task
                                 )
 
+                            // Only the repository group receives NotifyRepository, so the marker proves the repository join.
+                            use _repository =
+                                connection.On<RepositoryId, ReferenceId>(
+                                    "NotifyRepository",
+                                    fun notifiedRepositoryId referenceId ->
+                                        if notifiedRepositoryId = repositoryGuid
+                                           && referenceId = reconnectMarkerReferenceId then
+                                            reconnectMarker.TrySetResult(()) |> ignore
+
+                                        Task.CompletedTask
+                                )
+
                             // Start and register.
                             do! connection.StartAsync(cts.Token)
 
@@ -568,6 +595,7 @@ type WatchHostedWalkthroughTests() =
                             WatchWalkthroughHelpers.assertWatchTrustsParent firstBranch.BranchId parentBranch.BranchId "start"
 
                             // Reconnect: the old connection's groups are gone, so Watch registers again on the new one.
+                            let firstConnectionId = connection.ConnectionId
                             do! connection.StopAsync(cts.Token)
                             do! closed.Task.WaitAsync(cts.Token)
 
@@ -578,6 +606,9 @@ type WatchHostedWalkthroughTests() =
                             )
 
                             do! connection.StartAsync(cts.Token)
+                            let replacementConnectionId = connection.ConnectionId
+                            Assert.That(replacementConnectionId, Is.Not.Null.And.Not.Empty)
+                            Assert.That(replacementConnectionId, Is.Not.EqualTo(firstConnectionId), "the reconnect did not open a new hub connection")
 
                             Assert.That(
                                 Grace.CLI.Command.Watch.refreshSignalRSubscriptionsForActiveConnectionForWatchTests (fun () ->
@@ -588,10 +619,37 @@ type WatchHostedWalkthroughTests() =
 
                             WatchWalkthroughHelpers.assertWatchTrustsParent firstBranch.BranchId parentBranch.BranchId "reconnect"
 
+                            // Before the branch change registers again, one repository notification reaches the replacement.
+                            do!
+                                NotificationHubTestHelpers.saveReferenceAsync
+                                    Client
+                                    repositoryId
+                                    sourceBranch
+                                    reconnectMarkerReferenceId
+                                    "hosted Watch walkthrough reconnect marker"
+
+                            do!
+                                WatchWalkthroughHelpers.waitForDeliveryAsync
+                                    reconnectMarker.Task
+                                    (TimeSpan.FromSeconds(60.0))
+                                    $"NotifyRepository for Reference {reconnectMarkerReferenceId} on replacement connection {replacementConnectionId}"
+
                             // Branch change: the transition clears parent trust, and Watch registers the new branch.
                             configuration.BranchId <- secondBranch.BranchId
                             configuration.BranchName <- secondBranch.BranchName
                             Grace.CLI.Command.Watch.clearSignalRBranchSubscriptionForTransitionForWatchTests ()
+                            let clearedRegistration = Grace.CLI.Command.Watch.signalRRegistrationForWatchTests ()
+
+                            Assert.Multiple(
+                                Action (fun () ->
+                                    Assert.That(clearedRegistration.RegistrationCompleted, Is.False, "the branch change left the old registration complete")
+
+                                    Assert.That(
+                                        clearedRegistration.TrustedParentBranchId,
+                                        Is.EqualTo(BranchId.Empty),
+                                        "the branch change left parent trust in place"
+                                    ))
+                            )
 
                             Assert.That(
                                 Grace.CLI.Command.Watch.refreshSignalRSubscriptionsForActiveConnectionForWatchTests (fun () ->
@@ -613,13 +671,17 @@ type WatchHostedWalkthroughTests() =
                                     sourceReferenceId
                                     "hosted Watch walkthrough promotion input"
 
-                            do!
+                            let! promotionSetId =
                                 WatchWalkthroughHelpers.applyPromotionSetAsync
                                     repositoryId
                                     parentBranch
                                     { BranchId = sourceBranch.BranchId; ReferenceId = sourceReferenceId; DirectoryVersionId = sourceBranch.BasedOn.DirectoryId }
 
-                            let! envelope, watchedBranchId = parentPromotion.Task.WaitAsync(cts.Token)
+                            let! envelope, watchedBranchId =
+                                WatchWalkthroughHelpers.waitForDeliveryAsync
+                                    parentPromotion.Task
+                                    (TimeSpan.FromSeconds(90.0))
+                                    $"parent Promotion of target branch {parentBranch.BranchId} from PromotionSet {promotionSetId}"
 
                             Assert.Multiple(
                                 Action (fun () ->
