@@ -927,6 +927,95 @@ type UploadSessionActorTests() =
             Assert.That(decision.Session.CleanupReminderOperationId, Is.EqualTo(Some "op-finalize:cleanup"))
         | Error error -> Assert.Fail($"Expected finalize to succeed, got {error.Error}.")
 
+    /// #1276 "A slow upload can finish": "a retry doesn't resend blocks already confirmed." An upload confirms its first
+    /// block and stops. Resuming the same session later, the client confirms only the block that wasn't confirmed, and
+    /// the session finalizes from both: the first confirmation is kept as it was, with its own instant, and is never
+    /// asked for again. The SDK doesn't resume a session yet (ManifestUpload.SDK.fs:308 starts a new one per call), so
+    /// this pins the UploadSession seam a retry builds on.
+    [<Test>]
+    member _.AResumedSessionFinalizesWithoutReconfirmingABlockItAlreadyConfirmed() =
+        let firstBytes = Text.Encoding.UTF8.GetBytes("hello first")
+        let secondBytes = Text.Encoding.UTF8.GetBytes("hello second")
+        let fileBytes = Array.concat [ firstBytes; secondBytes ]
+        let firstBlock = encodedBlock firstBytes
+        let secondBlock = encodedBlock secondBytes
+        let manifest = manifestFor fileBytes [| firstBlock; secondBlock |]
+        let firstConfirmedAt = timestamp.Plus(Duration.FromMinutes 5L)
+        let resumedAt = timestamp.Plus(Duration.FromMinutes 50L)
+        let at correlationId instant : EventMetadata = { metadata correlationId with Timestamp = instant }
+
+        /// Runs one command over the events so far and returns the new session and all events.
+        let step (dto, events) command (eventMetadata: EventMetadata) =
+            let decision =
+                decisionOrFail $"Expected {eventMetadata.CorrelationId} to succeed" (UploadSessionActor.decideCommand events dto command eventMetadata)
+
+            decision, (decision.Session, events @ decision.Events)
+
+        let _, started = step (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes)) (at "corr-start" timestamp)
+
+        let _, firstIntent =
+            step started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-intent-first" firstBlock 0L)) (at "corr-intent-first" timestamp)
+
+        let _, secondIntent =
+            step
+                firstIntent
+                (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-intent-second" secondBlock (int64 firstBytes.Length)))
+                (at "corr-intent-second" timestamp)
+
+        let _, interrupted =
+            step
+                secondIntent
+                (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-confirm-first" firstBlock.Address firstBlock.Payload))
+                (at "corr-confirm-first" firstConfirmedAt)
+
+        let resumedConfirm, resumed =
+            step
+                interrupted
+                (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-confirm-second" secondBlock.Address secondBlock.Payload))
+                (at "corr-confirm-second" resumedAt)
+
+        let finalized, _ =
+            step
+                resumed
+                (finalize
+                    "op-finalize"
+                    manifest
+                    [|
+                        payloadFor firstBlock
+                        payloadFor secondBlock
+                    |])
+                (at "corr-finalize" (resumedAt.Plus(Duration.FromMinutes 1L)))
+
+        let confirmedAddresses (events: UploadSessionEvent list) =
+            events
+            |> List.choose (fun stored ->
+                match stored.Event with
+                | UploadSessionEventType.BlockUploadConfirmed (_, confirmed) -> Some confirmed.ContentBlockAddress
+                | _ -> None)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(confirmedAddresses resumedConfirm.Events, Is.EqualTo [ secondBlock.Address ], "The resumed upload confirmed only the second block")
+
+                Assert.That(
+                    (fst resumed).ConfirmedBlockUploads
+                    |> Array.map (fun confirmed -> confirmed.ContentBlockAddress, confirmed.ConfirmedAt),
+                    Is.EqualTo [| firstBlock.Address, firstConfirmedAt
+                                  secondBlock.Address, resumedAt |],
+                    "The first confirmation is kept with its own instant"
+                )
+
+                Assert.That(
+                    confirmedAddresses (snd resumed),
+                    Is.EqualTo [ firstBlock.Address
+                                 secondBlock.Address ],
+                    "One confirmation per block"
+                )
+
+                Assert.That(finalized.WasIdempotentReplay, Is.False, "The finalize is fresh work")
+                Assert.That(finalized.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress), "The session finalized the manifest"))
+        )
+
     /// #1145: a first finalize is stamped when its evidence is verified, not when its request arrived. The request
     /// arrived 16 minutes before verification ended, as a slow hydration of a large manifest leaves it, or carries an
     /// instant 10 ms after verification, from a server whose clock runs ahead of the grain's. Either way the Finalized
