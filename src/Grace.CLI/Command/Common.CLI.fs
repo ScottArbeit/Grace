@@ -95,6 +95,7 @@ module Common =
                 FileCount: int option
                 TotalFileSize: int64 option
                 RootSha256Hash: string option
+                RootBlake3Hash: string option
             }
 
         /// Models connect dto values passed between the parser and common handlers.
@@ -390,6 +391,13 @@ module Common =
                 $"{blake3Display} (SHA-256 {sha256Display})"
             else
                 blake3Display
+
+        /// Formats the root version hash summary line: BLAKE3 by default, with SHA-256 only when --show-sha256 asks for it.
+        /// A missing BLAKE3 value renders as unavailable; SHA-256 never stands in for it.
+        let formatRootVersionHashSummary (hashDisplayMode: VersionHashDisplayMode) (blake3Hash: Blake3Hash option) (sha256Hash: Sha256Hash option) =
+            let blake3Hash = blake3Hash |> Option.defaultValue String.Empty
+            let sha256Hash = sha256Hash |> Option.defaultValue String.Empty
+            $"Root BLAKE3 hash: {formatVersionHashPair hashDisplayMode blake3Hash sha256Hash}"
 
         /// Evaluates is hex against parsed options and command state.
         let private isHex value =

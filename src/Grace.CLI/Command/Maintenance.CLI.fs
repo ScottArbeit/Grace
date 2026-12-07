@@ -170,17 +170,23 @@ module Maintenance =
         rootHashFromIndex
         |> Option.orElse rootHashFromStatusMeta
 
-    /// Reads short hash from ParseResult, local configuration, or Grace ids.
-    let private getShortHash (sha256Hash: Sha256Hash) =
-        if String.IsNullOrWhiteSpace(sha256Hash) then String.Empty
-        elif sha256Hash.Length <= 8 then sha256Hash
-        else sha256Hash.Substring(0, 8)
+    /// Writes the root version hash summary: BLAKE3 by default, SHA-256 only with --show-sha256.
+    /// When the BLAKE3 root hash is missing, the line says so; SHA-256 never stands in for it.
+    let private writeRootHashSummary (parseResult: ParseResult) (graceStatus: GraceStatus) =
+        let rootBlake3Hash =
+            tryGetRootBlake3Hash graceStatus
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
-    /// Writes root sha summary data through the CLI output contract.
-    let private writeRootShaSummary (graceStatus: GraceStatus) =
-        match tryGetRootSha256Hash graceStatus with
-        | Some rootSha256Hash -> AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Root SHA-256 hash: {getShortHash rootSha256Hash}[/]")
-        | None -> AnsiConsole.MarkupLine($"[{Colors.Error}]Root SHA-256 hash: unavailable (root directory entry missing).[/]")
+        let rootSha256Hash =
+            tryGetRootSha256Hash graceStatus
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+
+        let summary = HashOptions.formatRootVersionHashSummary (HashOptions.bindVersionHashDisplayMode parseResult) rootBlake3Hash rootSha256Hash
+
+        match rootBlake3Hash, rootSha256Hash with
+        | Some _, _ -> AnsiConsole.MarkupLine($"[{Colors.Highlighted}]{summary}[/]")
+        | None, Some _ -> AnsiConsole.MarkupLine($"[{Colors.Error}]{summary}[/]")
+        | None, None -> AnsiConsole.MarkupLine($"[{Colors.Error}]Root BLAKE3 hash: unavailable (root directory entry missing).[/]")
 
     /// Converts command data into the required shape.
     let private toStatsDto (graceStatus: GraceStatus) : LocalOutputDto.MaintenanceStatsDto =
@@ -613,7 +619,7 @@ module Maintenance =
 
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files scanned: {fileCount}; total file size: {totalFileSize:N0}.[/]")
 
-                    writeRootShaSummary graceStatus
+                    writeRootHashSummary parseResult graceStatus
                     return 0
                 else
                     let! previousGraceStatus = readGraceStatusFile ()
@@ -848,7 +854,7 @@ module Maintenance =
 
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files: {dto.FileCount}; total file size: {dto.TotalFileSize:N0}.[/]")
 
-                    writeRootShaSummary graceStatus
+                    writeRootHashSummary parseResult graceStatus
 
                     return 0
             }
@@ -880,7 +886,7 @@ module Maintenance =
                         $"[{Colors.Highlighted}]Number of files: {dto.Summary.FileCount}; total file size: {dto.Summary.TotalFileSize:N0}.[/]"
                     )
 
-                    writeRootShaSummary graceStatus
+                    writeRootHashSummary parseResult graceStatus
 
                     if listDirectories then
                         if directoryCount = 0 then
@@ -1063,6 +1069,8 @@ module Maintenance =
         let updateIndexCommand =
             new Command("update-index", Description = "Recreates the local Grace index file based on the current working directory contents.")
             |> addCommonOptions
+            |> addOption HashOptions.fullHashes
+            |> addOption HashOptions.showSha256
 
         updateIndexCommand.Action <- new UpdateIndex()
         maintenanceCommand.Subcommands.Add(updateIndexCommand)
@@ -1077,6 +1085,8 @@ module Maintenance =
         let statsCommand =
             new Command("stats", Description = "Displays statistics about the current working directory.")
             |> addCommonOptions
+            |> addOption HashOptions.fullHashes
+            |> addOption HashOptions.showSha256
 
         statsCommand.Action <- new Stats()
         maintenanceCommand.Subcommands.Add(statsCommand)
@@ -1086,6 +1096,8 @@ module Maintenance =
             |> addCommonOptions
             |> addOption Options.listDirectories
             |> addOption Options.listFiles
+            |> addOption HashOptions.fullHashes
+            |> addOption HashOptions.showSha256
 
         listContentsCommand.Action <- new ListContents()
         maintenanceCommand.Subcommands.Add(listContentsCommand)
