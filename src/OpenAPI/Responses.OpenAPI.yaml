@@ -53,6 +53,23 @@
         application/json:
           schema:
             $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    EntityNotFound:
+      description: >-
+        The organization, repository, or branch in the request doesn't exist, or the caller can't see it. Both cases get
+        this same answer, so it doesn't reveal whether the entity exists. A caller who can see the entity but lacks the
+        requested permission gets 403 instead.
+      content:
+        application/json:
+          schema:
+            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization, repository, or branch
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
     '409':
       description: Conflict
       content:

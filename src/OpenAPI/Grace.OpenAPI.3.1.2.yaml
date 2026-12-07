@@ -1859,8 +1859,8 @@ paths:
           $ref: '#/components/responses/DirectoryVersionZipPreparationResponse'
         '400':
           $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /cache/redeemDirectoryVersionZipFill:
@@ -9996,6 +9996,20 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/DirectoryVersionZipPreparation'
+    EntityNotFound:
+      description: The organization, repository, or branch in the request doesn't exist, or the caller can't see it. Both cases get this same answer, so it doesn't reveal whether the entity exists. A caller who can see the entity but lacks the requested permission gets 403 instead.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization, repository, or branch
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
     DirectoryVersionZipFillSourceResponse:
       description: Exact artifact and fresh read-only Blob source.
       content:
