@@ -368,3 +368,267 @@ type NotificationHubTests() =
             | :? HttpRequestException as ex -> Assert.That(ex.Message, Does.Contain("401").Or.Contain("Unauthorized"))
             | :? InvalidOperationException as ex -> Assert.That(ex.Message, Does.Contain("401").Or.Contain("Unauthorized"))
         }
+
+/// Groups the admin setup and Watch wiring of the hosted Watch walkthrough.
+module private WatchWalkthroughHelpers =
+
+    /// Posts one request as the bootstrap admin and fails the test unless the server accepts it.
+    let postAdminOkAsync (route: string) (parameters: 'T) =
+        task {
+            use! response = Client.PostAsync(route, createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.IsSuccessStatusCode, Is.True, $"{route}: {body}")
+        }
+
+    /// Grants `userId` the RepositoryReader role, which carries RepositoryRead, on one repository as the bootstrap admin.
+    let grantRepositoryReaderAsync repositoryId userId =
+        let parameters = Parameters.Access.GrantRoleParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- repositoryId
+        parameters.PrincipalType <- "User"
+        parameters.PrincipalId <- userId
+        parameters.ScopeKind <- "repo"
+        parameters.RoleId <- "RepositoryReader"
+        parameters.Source <- "test"
+        parameters.CorrelationId <- generateCorrelationId ()
+        postAdminOkAsync "/authorize/grant-role" parameters
+
+    /// Mints a personal access token for `userId`, signed in as that user.
+    let createPersonalAccessTokenForUserAsync (userId: string) =
+        task {
+            use client = new HttpClient(BaseAddress = Uri graceServerBaseAddress)
+            client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
+            let parameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
+            parameters.TokenName <- $"watch-walkthrough-{Guid.NewGuid():N}"
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            use! response = client.PostAsync("/authenticate/token/create", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.IsSuccessStatusCode, Is.True, body)
+
+            let returnValue = deserialize<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> body
+
+            return returnValue.ReturnValue.Token
+        }
+
+    /// Scopes one PromotionSet request to the fixture's owner, organization, and `repositoryId`.
+    let private scopedPromotionSet<'T when 'T :> Parameters.PromotionSet.PromotionSetParameters> (parameters: 'T) repositoryId promotionSetId : 'T =
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- repositoryId
+        parameters.PromotionSetId <- promotionSetId
+        parameters.CorrelationId <- generateCorrelationId ()
+        parameters
+
+    /// Applies one PromotionSet onto `targetBranch` as the bootstrap admin. Its single input carries the target's own base
+    /// directory, so the apply writes a terminal Promotion on the target without changing its content.
+    let applyPromotionSetAsync repositoryId (targetBranch: Grace.Types.Branch.BranchDto) (input: Grace.Types.PromotionSet.PromotionPointer) =
+        task {
+            let promotionSetId = $"{Guid.NewGuid()}"
+
+            let create = scopedPromotionSet (Parameters.PromotionSet.CreatePromotionSetParameters()) repositoryId promotionSetId
+            create.TargetBranchId <- $"{targetBranch.BranchId}"
+            do! postAdminOkAsync "/promotion-set/create" create
+
+            let update = scopedPromotionSet (Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters()) repositoryId promotionSetId
+            update.PromotionPointers <- [ input ]
+            do! postAdminOkAsync "/promotion-set/update-input-promotions" update
+
+            do! postAdminOkAsync "/promotion-set/apply" (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
+        }
+
+    /// Opens a hub connection the way Watch does: Server-Sent Events, Grace's JSON protocol, automatic reconnect, and the
+    /// user's personal access token as the access token.
+    let createWatchConnection (accessToken: string) =
+        HubConnectionBuilder()
+            .WithAutomaticReconnect()
+            .WithUrl(
+                $"{graceServerBaseAddress}/notifications",
+                fun (options: HttpConnectionOptions) ->
+                    options.Transports <- Microsoft.AspNetCore.Http.Connections.HttpTransportType.ServerSentEvents
+                    options.AccessTokenProvider <- Func<Task<string>>(fun () -> Task.FromResult accessToken)
+            )
+            .AddJsonProtocol(fun options -> Grace.CLI.Command.Watch.configureGraceSignalRJsonProtocolForWatchTests options)
+            .Build()
+
+    /// Runs Watch's own branch registration, repository then current branch then parent branch, on `connection`.
+    let registerWatchBranch (connection: HubConnection) (watchProcessId: Guid) (cancellationToken: CancellationToken) =
+        Grace.CLI.Command.Watch.registerCurrentSignalRParentBranchOnConnectionForWatchTests
+            (fun () -> connection.State)
+            (fun () -> $"{connection.ConnectionId}")
+            (fun parameters -> Grace.SDK.Branch.GetParentBranch(parameters))
+            (fun repositoryId cancellationToken -> connection.InvokeAsync("RegisterRepository", repositoryId, cancellationToken))
+            (fun repositoryId branchId cancellationToken ->
+                connection.InvokeAsync("RegisterCurrentBranchSource", repositoryId, branchId, watchProcessId.ToString("N"), cancellationToken))
+            (fun branchId parentBranchId cancellationToken -> connection.InvokeAsync("RegisterParentBranch", branchId, parentBranchId, cancellationToken))
+            cancellationToken
+
+    /// Asserts that Watch now trusts `parentBranchId` as the granted parent of `branchId` in a completed registration.
+    let assertWatchTrustsParent (branchId: BranchId) (parentBranchId: BranchId) (step: string) =
+        let registration = Grace.CLI.Command.Watch.signalRRegistrationForWatchTests ()
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(registration.RegistrationCompleted, Is.True, $"{step}: Watch registration did not complete")
+                Assert.That(registration.BranchId, Is.EqualTo(branchId), $"{step}: Watch registered the wrong branch")
+                Assert.That(registration.TrustedParentBranchId, Is.EqualTo(parentBranchId), $"{step}: Watch trusts the wrong parent"))
+        )
+
+/// Covers the hosted Watch walkthrough for a user who holds only RepositoryReader.
+[<NonParallelizable>]
+type WatchHostedWalkthroughTests() =
+
+    /// Verifies that a RepositoryReader user's Watch registers, registers again after a reconnect and after a branch
+    /// change, and then acts on a real parent Promotion that reaches it through Azure Service Bus.
+    [<Test>]
+    member _.RepositoryReaderWatchRegistersReconnectsChangesBranchAndReceivesParentPromotion() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let repositoryGuid = Guid.Parse repositoryId
+            let readerUserId = $"{Guid.NewGuid()}"
+            let watchProcessId = Guid.NewGuid()
+
+            // A fresh parent branch, so no approval policy or required validation from another test applies to its apply.
+            let! defaultBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parentBranch = BranchServerTestHelpers.createBranchAsync repositoryId defaultBranch $"watch-parent-{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parentBranch
+            let! firstBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"watch-first-{Guid.NewGuid():N}"
+            let! secondBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"watch-second-{Guid.NewGuid():N}"
+            let! sourceBranch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"watch-source-{Guid.NewGuid():N}"
+
+            do! WatchWalkthroughHelpers.grantRepositoryReaderAsync repositoryId readerUserId
+            let! readerToken = WatchWalkthroughHelpers.createPersonalAccessTokenForUserAsync readerUserId
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        use cts = new CancellationTokenSource(TimeSpan.FromMinutes(3.0))
+
+                        // Watch reads the repository and branch from the CLI configuration and calls Grace as the reader.
+                        Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some readerToken })
+                        let configuration = Grace.Shared.Client.Configuration.Current()
+                        configuration.OwnerId <- Guid.Parse ownerId
+                        configuration.OrganizationId <- Guid.Parse organizationId
+                        configuration.RepositoryId <- repositoryGuid
+                        configuration.BranchId <- firstBranch.BranchId
+                        configuration.BranchName <- firstBranch.BranchName
+                        Grace.CLI.Command.Watch.resetSignalRSubscriptionRefreshForWatchTests ()
+
+                        let closed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let parentPromotion = TaskCompletionSource<AutomationEventEnvelope * BranchId>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use connection = WatchWalkthroughHelpers.createWatchConnection readerToken
+
+                        try
+                            // Watch ends the registration generation when its connection closes or starts reconnecting.
+                            connection.add_Closed (fun _ ->
+                                Grace.CLI.Command.Watch.invalidateSignalRRegistrationForConnectionLossForWatchTests ()
+                                closed.TrySetResult() |> ignore
+                                Task.CompletedTask)
+
+                            connection.add_Reconnecting (fun _ ->
+                                Grace.CLI.Command.Watch.invalidateSignalRRegistrationForConnectionLossForWatchTests ()
+                                Task.CompletedTask)
+
+                            // Watch's own automation-event handler decides whether a Promotion is a trusted parent's; its
+                            // auto-rebase step here only records what reached it.
+                            use _automation =
+                                connection.On<AutomationEventEnvelope>(
+                                    "NotifyAutomationEvent",
+                                    fun envelope ->
+                                        (Grace.CLI.Command.Watch.handleSignalRAutomationEventForWatchTests
+                                            (fun () -> Task.FromResult GraceStatus.Default)
+                                            (fun _ ->
+                                                task {
+                                                    parentPromotion.TrySetResult(
+                                                        (envelope,
+                                                         Grace
+                                                             .Shared
+                                                             .Client
+                                                             .Configuration
+                                                             .Current()
+                                                             .BranchId)
+                                                    )
+                                                    |> ignore
+                                                })
+                                            envelope)
+                                        :> Task
+                                )
+
+                            // Start and register.
+                            do! connection.StartAsync(cts.Token)
+
+                            match! WatchWalkthroughHelpers.registerWatchBranch connection watchProcessId cts.Token with
+                            | Ok (Grace.CLI.Command.Watch.Registered (_, Some registeredParent)) ->
+                                Assert.That(registeredParent.BranchId, Is.EqualTo(parentBranch.BranchId))
+                            | other -> Assert.Fail($"Watch did not register branch {firstBranch.BranchId} with its parent: {other}")
+
+                            WatchWalkthroughHelpers.assertWatchTrustsParent firstBranch.BranchId parentBranch.BranchId "start"
+
+                            // Reconnect: the old connection's groups are gone, so Watch registers again on the new one.
+                            do! connection.StopAsync(cts.Token)
+                            do! closed.Task.WaitAsync(cts.Token)
+
+                            Assert.That(
+                                (Grace.CLI.Command.Watch.signalRRegistrationForWatchTests ())
+                                    .RegistrationCompleted,
+                                Is.False
+                            )
+
+                            do! connection.StartAsync(cts.Token)
+
+                            Assert.That(
+                                Grace.CLI.Command.Watch.refreshSignalRSubscriptionsForActiveConnectionForWatchTests (fun () ->
+                                    WatchWalkthroughHelpers.registerWatchBranch connection watchProcessId cts.Token),
+                                Is.True,
+                                "Watch did not register again after the reconnect"
+                            )
+
+                            WatchWalkthroughHelpers.assertWatchTrustsParent firstBranch.BranchId parentBranch.BranchId "reconnect"
+
+                            // Branch change: the transition clears parent trust, and Watch registers the new branch.
+                            configuration.BranchId <- secondBranch.BranchId
+                            configuration.BranchName <- secondBranch.BranchName
+                            Grace.CLI.Command.Watch.clearSignalRBranchSubscriptionForTransitionForWatchTests ()
+
+                            Assert.That(
+                                Grace.CLI.Command.Watch.refreshSignalRSubscriptionsForActiveConnectionForWatchTests (fun () ->
+                                    WatchWalkthroughHelpers.registerWatchBranch connection watchProcessId cts.Token),
+                                Is.True,
+                                "Watch did not register the new branch after the branch change"
+                            )
+
+                            WatchWalkthroughHelpers.assertWatchTrustsParent secondBranch.BranchId parentBranch.BranchId "branch change"
+
+                            // The admin promotes onto the parent; the terminal Promotion reaches Watch through Service Bus.
+                            let sourceReferenceId = Guid.NewGuid()
+
+                            do!
+                                NotificationHubTestHelpers.saveReferenceAsync
+                                    Client
+                                    repositoryId
+                                    sourceBranch
+                                    sourceReferenceId
+                                    "hosted Watch walkthrough promotion input"
+
+                            do!
+                                WatchWalkthroughHelpers.applyPromotionSetAsync
+                                    repositoryId
+                                    parentBranch
+                                    { BranchId = sourceBranch.BranchId; ReferenceId = sourceReferenceId; DirectoryVersionId = sourceBranch.BasedOn.DirectoryId }
+
+                            let! envelope, watchedBranchId = parentPromotion.Task.WaitAsync(cts.Token)
+
+                            Assert.Multiple(
+                                Action (fun () ->
+                                    Assert.That(envelope.EventType, Is.EqualTo(AutomationEventType.PromotionSetApplied))
+                                    Assert.That(envelope.RepositoryId, Is.EqualTo(repositoryGuid))
+                                    Assert.That(envelope.DataJson, Does.Contain($"{parentBranch.BranchId}"))
+                                    Assert.That(watchedBranchId, Is.EqualTo(secondBranch.BranchId)))
+                            )
+                        finally
+                            Grace.CLI.Command.Watch.resetSignalRSubscriptionRefreshForWatchTests ()
+                    })
+        }
