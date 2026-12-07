@@ -3105,8 +3105,23 @@ module Services =
             Recovered: bool
         }
 
-    /// Returns the DirectoryVersionIds a failed server call reported as missing, or an empty array for any other failure.
-    let missingDirectoryVersionIds (error: GraceError) = Grace.SDK.DirectoryVersion.GetMissingDirectoryVersionIds error
+    /// Returns the DirectoryVersionIds a failed server call reported as missing in its `MissingDirectoryVersionIds`
+    /// property, or an empty array for any other failure. Grace.SDK returns a 400 answer with the server's serialized
+    /// GraceError as its Error text, so the property is read from that text when the error itself carries none.
+    let missingDirectoryVersionIds (error: GraceError) : DirectoryVersionId array =
+        match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
+        | [||] when
+            not (String.IsNullOrWhiteSpace error.Error)
+            && error
+                .Error
+                .TrimStart()
+                .StartsWith("{", StringComparison.Ordinal)
+            ->
+            try
+                Grace.Types.DirectoryVersion.MissingDirectoryVersions.get (deserialize<GraceError> error.Error)
+            with
+            | _ -> Array.empty
+        | missingIds -> missingIds
 
     /// Copies the missing DirectoryVersionIds `source` reports onto `error` as its typed property, so an error that
     /// wraps the server's answer in more text still carries them to the renderer.

@@ -1192,7 +1192,7 @@ module Common =
             let error =
                 match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
                 | [||] ->
-                    match Grace.SDK.DirectoryVersion.GetMissingDirectoryVersionIds error with
+                    match Grace.CLI.Services.missingDirectoryVersionIds error with
                     | [||] -> error
                     | missingIds ->
                         error

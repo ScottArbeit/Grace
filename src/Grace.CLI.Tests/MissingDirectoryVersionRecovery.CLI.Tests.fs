@@ -2107,7 +2107,7 @@ module MissingDirectoryVersionSdkTests =
             match saveThroughSdk () with
             | Ok _ -> Assert.Fail("Expected the save to fail.")
             | Error error ->
-                DirectoryVersion.GetMissingDirectoryVersionIds error
+                Grace.CLI.Services.missingDirectoryVersionIds error
                 |> should equal [| missingA; missingB |])
 
     /// Proof 9: a non-400 failure, which Grace.SDK deserializes as a GraceError, keeps the typed missing ids.
@@ -2119,7 +2119,7 @@ module MissingDirectoryVersionSdkTests =
             match saveThroughSdk () with
             | Ok _ -> Assert.Fail("Expected the save to fail.")
             | Error error ->
-                DirectoryVersion.GetMissingDirectoryVersionIds error
+                Grace.CLI.Services.missingDirectoryVersionIds error
                 |> should equal [| missingId |])
 
     /// An error that is not the typed answer yields no ids, so the CLI does not start recovery for it.
@@ -2129,5 +2129,5 @@ module MissingDirectoryVersionSdkTests =
             match saveThroughSdk () with
             | Ok _ -> Assert.Fail("Expected the save to fail.")
             | Error error ->
-                DirectoryVersion.GetMissingDirectoryVersionIds error
+                Grace.CLI.Services.missingDirectoryVersionIds error
                 |> should be Empty)
