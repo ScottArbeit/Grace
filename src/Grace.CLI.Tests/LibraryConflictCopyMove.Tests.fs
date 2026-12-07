@@ -994,6 +994,102 @@ module LibraryConflictCopyMoveTests =
         finally
             removeFolder folder
 
+    /// Tries to swap a checked folder for a junction to another folder, as a same-user script could between the last check
+    /// and the rename or probe. Says whether the swap went through.
+    let private trySwapForJunction (checkedFolder: string) (target: string) =
+        try
+            Directory.Move(checkedFolder, checkedFolder + "-before-swap")
+            junction checkedFolder target
+            true
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> false
+
+    /// Review P1: a folder swapped for a junction after the last check can't redirect the rename. Every checked folder is
+    /// held from the check through the rename, so the swap is refused, B's file moves beside itself inside the Library,
+    /// and nothing behind the junction target changes.
+    [<Test>]
+    [<NonParallelizable>]
+    let ``a folder swapped for a junction after the last check can't redirect the move`` () =
+        let folder = windowsFolder ()
+        let outside = Path.Combine(rootOf folder, "outside")
+        let previous = LibraryFilesystem.afterConflictCopyCheck
+
+        try
+            Directory.CreateDirectory(outside) |> ignore
+            File.WriteAllText(Path.Combine(outside, "Photos"), "outside the Library")
+
+            let albums =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(folder, "Albums")
+                    )
+                    .FullName
+
+            File.WriteAllText(Path.Combine(albums, "Photos"), "mine")
+            let copy = conflictName "Photos" (Guid.NewGuid()) 0
+            let mutable swapped = None
+            LibraryFilesystem.afterConflictCopyCheck <- fun _ -> swapped <- Some(trySwapForJunction albums outside)
+
+            try
+                LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind (Path.Combine(albums, "Photos")) (Path.Combine(albums, copy))
+                |> ignore
+            with
+            | :? IOException
+            | :? InvalidOperationException -> ()
+
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            Assert.That(swapped, Is.EqualTo(Some false), "The checked folder can't be swapped during the move.")
+
+            Assert.That(
+                Directory.GetFileSystemEntries(outside)
+                |> Array.map Path.GetFileName,
+                Is.EqualTo [| "Photos" |]
+            )
+
+            Assert.That(File.ReadAllText(Path.Combine(outside, "Photos")), Is.EqualTo "outside the Library")
+            Assert.That(File.ReadAllText(Path.Combine(albums, copy)), Is.EqualTo "mine")
+        finally
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            removeFolder folder
+
+    /// Review P1, the move decision: a folder swapped for a junction after the last check can't make the probe read an
+    /// entry outside the Library. The probe reads B's own file, not the folder behind the junction.
+    [<Test>]
+    [<NonParallelizable>]
+    let ``a folder swapped for a junction after the last check can't change what the decision reads`` () =
+        let folder = windowsFolder ()
+        let outside = Path.Combine(rootOf folder, "outside")
+        let previous = LibraryFilesystem.afterConflictCopyCheck
+
+        try
+            Directory.CreateDirectory(Path.Combine(outside, "Photos"))
+            |> ignore
+
+            let albums =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(folder, "Albums")
+                    )
+                    .FullName
+
+            File.WriteAllText(Path.Combine(albums, "Photos"), "mine")
+            let mutable swapped = None
+            LibraryFilesystem.afterConflictCopyCheck <- fun _ -> swapped <- Some(trySwapForJunction albums outside)
+
+            let kind =
+                try
+                    LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(albums, "Photos"))
+                with
+                | :? InvalidOperationException -> None
+
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            Assert.That(swapped, Is.EqualTo(Some false), "The checked folder can't be swapped during the probe.")
+            Assert.That(kind, Is.EqualTo(Some fileKind))
+        finally
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            removeFolder folder
+
     /// S2 and S4: B's file moves to its conflict-copy name with its own bytes, and nothing stays at the original name.
     [<Test>]
     let ``a file moves to its conflict-copy name with its bytes`` () =

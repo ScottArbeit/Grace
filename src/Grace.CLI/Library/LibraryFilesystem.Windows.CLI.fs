@@ -29,6 +29,25 @@ module internal LibraryWin32 =
     [<Literal>]
     let OpenReparsePoint = 0x00200000u
 
+    /// FILE_LIST_DIRECTORY: read access to a folder, which counts for sharing, so a handle holding it can refuse others
+    /// delete access.
+    [<Literal>]
+    let ListDirectory = 0x00000001u
+
+    [<Literal>]
+    let ReadAttributes = 0x00000080u
+
+    /// FILE_SHARE_READ ||| FILE_SHARE_WRITE, without FILE_SHARE_DELETE: nobody can rename or delete the entry meanwhile.
+    [<Literal>]
+    let ShareReadWrite = 0x00000003u
+
+    [<Literal>]
+    let ShareAll = 0x00000007u
+
+    /// Lets CreateFileW open a folder.
+    [<Literal>]
+    let BackupSemantics = 0x02000000u
+
     /// FILE_INFO_BY_HANDLE_CLASS.FileDispositionInfo.
     [<Literal>]
     let FileDispositionInfo = 4
@@ -453,10 +472,42 @@ module internal LibraryFilesystem =
         finally
             if File.Exists(staged) then File.Delete(staged)
 
-    /// #1148: raises when a Library path isn't inside the working root, or it or any folder from it up to the root is a
-    /// reparse point. These are the checks apply makes before publication. Returns whether every folder above the path
-    /// exists.
-    let private ordinaryAncestry (root: string) (path: string) =
+    /// #1148: runs after the conflict-copy checks, while the folders they checked are held, and just before the probe or
+    /// rename. Tests replace it to try to swap a checked folder for a junction.
+    let mutable internal afterConflictCopyCheck: string -> unit = ignore
+
+    /// #1148: opens one entry itself, never what a reparse point leads to, with this access and sharing. None when it
+    /// isn't there.
+    let private openEntry (path: string) access share =
+        let handle =
+            LibraryWin32.CreateFileW(
+                LibraryWin32.extendedPath path,
+                access,
+                share,
+                0n,
+                LibraryWin32.OpenExisting,
+                LibraryWin32.BackupSemantics
+                ||| LibraryWin32.OpenReparsePoint,
+                0n
+            )
+
+        if handle.IsInvalid then
+            let error = Marshal.GetLastWin32Error()
+            handle.Dispose()
+
+            // ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND.
+            if error = 2 || error = 3 then
+                None
+            else
+                raise (IOException($"Library sync couldn't open '{path}'.", Marshal.GetHRForLastWin32Error()))
+        else
+            Some handle
+
+    /// #1148: holds every folder from the working root down to a Library path's own folder open, without delete
+    /// sharing, so none of them can be renamed, deleted or swapped for a junction until the result is disposed. Raises
+    /// when the path isn't inside the root, or a folder on the way is a reparse point or isn't a folder: the checks apply
+    /// makes before publication. The second value says whether every folder was there.
+    let private holdAncestry (root: string) (path: string) =
         let root =
             Path
                 .GetFullPath(root)
@@ -464,35 +515,87 @@ module internal LibraryFilesystem =
 
         let path = Path.GetFullPath path
 
-        let reparse (entry: string) =
-            File
-                .GetAttributes(entry)
-                .HasFlag(FileAttributes.ReparsePoint)
-
         if not (path.StartsWith(root + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) then
             invalidOp "A Library path left the working root."
 
-        let mutable parent = Path.GetDirectoryName path
-        let mutable complete = true
+        let rec folders (folder: string) acc =
+            if folder.Length >= root.Length then
+                folders (Path.GetDirectoryName folder) (folder :: acc)
+            else
+                acc
 
-        while parent.Length >= root.Length do
-            if not (Directory.Exists(parent)) then
-                complete <- false
-            elif reparse parent then
-                invalidOp "Library filesystem ancestry changed before the conflict-copy move."
+        let held = ResizeArray<SafeFileHandle>()
 
-            parent <- Path.GetDirectoryName(parent)
+        let release =
+            { new IDisposable with
+                member _.Dispose() = held |> Seq.iter (fun handle -> handle.Dispose())
+            }
 
-        if (File.Exists path || Directory.Exists path)
-           && reparse path then
-            invalidOp "Library synchronization does not follow reparse points."
+        try
+            let mutable complete = true
 
-        complete
+            for folder in folders (Path.GetDirectoryName path) [] do
+                if complete then
+                    match
+                        openEntry
+                            folder
+                            (LibraryWin32.ListDirectory
+                             ||| LibraryWin32.ReadAttributes)
+                            LibraryWin32.ShareReadWrite
+                        with
+                    | None -> complete <- false
+                    | Some handle ->
+                        held.Add handle
+                        let attributes = File.GetAttributes(handle)
 
-    /// #1148: refuses a conflict-copy move unless source and destination are siblings inside the working root, every
-    /// folder from theirs up to the root exists and is an ordinary folder, and the source isn't a reparse point, so a
-    /// folder swapped for a junction after the receipt was stored can't redirect the rename outside the Library.
-    let private requireOrdinaryMove (root: string) (source: string) (destination: string) =
+                        if
+                            attributes.HasFlag(FileAttributes.ReparsePoint)
+                            || not (attributes.HasFlag(FileAttributes.Directory))
+                        then
+                            invalidOp "Library filesystem ancestry changed before the conflict-copy move."
+
+            release, complete
+        with
+        | _ ->
+            release.Dispose()
+            reraise ()
+
+    /// #1148: the kind of the entry at a path, read from the entry itself. Raises when it's a reparse point.
+    let private entryKind (path: string) =
+        match openEntry path LibraryWin32.ReadAttributes LibraryWin32.ShareAll with
+        | None -> None
+        | Some handle ->
+            use handle = handle
+            let attributes = File.GetAttributes(handle)
+
+            if attributes.HasFlag(FileAttributes.ReparsePoint) then
+                invalidOp "Library synchronization does not follow reparse points."
+            elif attributes.HasFlag(FileAttributes.Directory) then
+                Some Grace.Types.Common.ItemKind.Directory
+            else
+                Some Grace.Types.Common.ItemKind.File
+
+    /// #1148: what kind of entry sits at a Library path, for the conflict-copy move decision. Every folder from the
+    /// working root down is checked and held while the entry itself is read, so a junction can't make a move look done
+    /// or still to do. A path whose folder is gone holds nothing.
+    let conflictCopyEntryKind (root: string) (path: string) =
+        let held, complete = holdAncestry root path
+        use _ = held
+
+        if complete then
+            afterConflictCopyCheck path
+            entryKind path
+        else
+            None
+
+    /// #1148: moves this copy's own Library file or folder to its conflict-copy name, never over anything already there.
+    /// A rename keeps the entry itself, so its bytes and everything inside a folder go with it, and a save that lands at
+    /// the old name afterwards is a new file there, which capture finds. A program holding the file, or a file inside the
+    /// folder, open without delete sharing blocks the move, as it blocks File.Replace: the run stops and a later run tries
+    /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source. Every
+    /// folder from the working root down to the entry's is checked and held, without delete sharing, from before it looks
+    /// at the source until the rename is done, so a folder swapped for a junction can't redirect the rename.
+    let moveToConflictCopy (root: string) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
         if
             not
                 (
@@ -505,38 +608,23 @@ module internal LibraryFilesystem =
         then
             invalidOp "A conflict-copy move stays beside its entry inside the working root."
 
-        if not (ordinaryAncestry root source) then
+        let held, complete = holdAncestry root source
+        use _ = held
+
+        if not complete then
             invalidOp "Library filesystem ancestry changed before the conflict-copy move."
 
-    /// #1148: what kind of entry sits at a Library path, for the conflict-copy move decision, read only through ordinary
-    /// folders: the same checks as the move itself, so a junction can't make a move look done or still to do. A path
-    /// whose folder is gone holds nothing.
-    let conflictCopyEntryKind (root: string) (path: string) =
-        if not (ordinaryAncestry root path) then None
-        elif Directory.Exists path then Some Grace.Types.Common.ItemKind.Directory
-        elif File.Exists path then Some Grace.Types.Common.ItemKind.File
-        else None
-
-    /// #1148: moves this copy's own Library file or folder to its conflict-copy name, never over anything already there.
-    /// A rename keeps the entry itself, so its bytes and everything inside a folder go with it, and a save that lands at
-    /// the old name afterwards is a new file there, which capture finds. A program holding the file, or a file inside the
-    /// folder, open without delete sharing blocks the move, as it blocks File.Replace: the run stops and a later run tries
-    /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source. Every
-    /// move first passes requireOrdinaryMove, before it looks at the source and again just before the rename.
-    let moveToConflictCopy (root: string) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
-        requireOrdinaryMove root source destination
-
-        let present () =
-            match kind with
-            | Grace.Types.Common.ItemKind.File -> File.Exists source
-            | Grace.Types.Common.ItemKind.Directory -> Directory.Exists source
+        let present () = entryKind source = Some kind
 
         if not (present ()) then
             false
         else
             if kind = Grace.Types.Common.ItemKind.File then beforeDisplace source
 
-            requireOrdinaryMove root source destination
+            if not (present ()) then
+                invalidOp "The Library entry changed just before its conflict-copy move."
+
+            afterConflictCopyCheck source
 
             try
                 match kind with
