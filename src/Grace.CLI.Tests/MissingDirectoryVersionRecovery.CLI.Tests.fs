@@ -131,6 +131,9 @@ module MissingDirectoryVersionRecoveryTests =
         /// losing it would.
         member val AlwaysMissing: DirectoryVersionId option = None with get, set
 
+        /// When set, Reference create always answers that this DirectoryVersion is missing from the root's tree.
+        member val ReferenceAlwaysMissing: DirectoryVersionId option = None with get, set
+
         /// File content the server holds only as a manifest, with no whole-file blob, by BLAKE3 hash.
         member val ManifestOnly = Dictionary<Blake3Hash, FileManifest>()
 
@@ -235,16 +238,17 @@ module MissingDirectoryVersionRecoveryTests =
         member this.CreateReference(root: LocalDirectoryVersion) =
             this.ReferenceRequests.Add root.DirectoryVersionId
 
-            if this.IsPresent root.DirectoryVersionId then
+            let treeError (missing: DirectoryVersionId list) =
+                GraceError.Create "Reference root DirectoryVersion's tree is missing DirectoryVersions." correlationId
+                |> MissingDirectoryVersions.addTo missing
+
+            match this.ReferenceAlwaysMissing, this.IsPresent root.DirectoryVersionId with
+            | Some alwaysMissingId, _ -> Task.FromResult(Error(treeError [ alwaysMissingId ]))
+            | None, true ->
                 match this.Traverse root.DirectoryVersionId with
                 | _, [] -> Task.FromResult(Ok(Guid.NewGuid()))
-                | _, unreachable ->
-                    let error =
-                        GraceError.Create "Reference root DirectoryVersion's tree is missing DirectoryVersions." correlationId
-                        |> MissingDirectoryVersions.addTo unreachable
-
-                    Task.FromResult(Error error)
-            else
+                | _, unreachable -> Task.FromResult(Error(treeError unreachable))
+            | None, false ->
                 let error =
                     GraceError.Create "Reference root DirectoryVersion does not exist." correlationId
                     |> MissingDirectoryVersions.addTo [ root.DirectoryVersionId ]
@@ -1014,6 +1018,119 @@ module MissingDirectoryVersionRecoveryTests =
             |> Seq.toList
             |> should equal [ "a/b/grand.txt" ]
 
+    /// A working copy whose previous save is root -> "a" and root -> "b" -> "b/c", and whose next save changes only
+    /// "root.txt", so the new root names the unchanged "a" and "b". Returns the fixture and the ids of "a", "b" and "b/c".
+    let private mixedGapFixture () =
+        let aFile = file "a/a.txt" "a bytes"
+        let cFile = file "b/c/c.txt" "b/c bytes"
+        let bFile = file "b/b.txt" "b bytes"
+        let rootBefore = file "root.txt" "root bytes before"
+        let rootAfter = file "root.txt" "root bytes after the edit"
+
+        let aId, bId, cId, previousRootId, newRootId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        let a = directory aId "a" [] [ aFile ]
+        let c = directory cId "b/c" [] [ cFile ]
+        let b = directory bId "b" [ cId ] [ bFile ]
+        let previousRoot = directory previousRootId "." [ aId; bId ] [ rootBefore ]
+        let server = FakeServer()
+
+        for stored in withRealHashes [ previousRoot; a; b; c ] do
+            server.Store[ stored.DirectoryVersionId ] <- stored
+
+        for testFile in [ aFile; bFile; cFile; rootBefore ] do
+            server.Content[ testFile.Version.Blake3Hash ] <- testFile.Bytes
+
+        let previousStatus = statusOf previousRoot [ previousRoot; a; b; c ]
+        let newRoot = directory newRootId "." [ aId; bId ] [ rootAfter ]
+        withRealHashes [ newRoot; a; b; c ] |> ignore
+
+        let localBytes = Dictionary<RelativePath, byte array>()
+
+        for testFile in [ aFile; bFile; cFile; rootAfter ] do
+            localBytes[testFile.Path] <- testFile.Bytes
+
+        {
+            Server = server
+            Counters = LocalCounters()
+            LocalBytes = localBytes
+            UnavailableLocally = HashSet<RelativePath>()
+            PreviousStatus = previousStatus
+            UpdatedStatus = statusOf newRoot [ newRoot; a; b; c ]
+            NewDirectoryVersions = List<LocalDirectoryVersion>([ newRoot ])
+            Differences =
+                List<FileSystemDifference>(
+                    [
+                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File (RelativePath "root.txt")
+                    ]
+                )
+            ChangedFiles = [ rootAfter.Version ]
+            GrandchildId = cId
+            ChildId = aId
+            NewChildId = Guid.Empty
+            SiblingId = bId
+            PreviousRootId = previousRootId
+            NewRootId = newRootId
+            GrandchildFile = cFile
+            SiblingFile = aFile
+        },
+        (aId, bId, cId)
+
+    /// The directory upload reports the missing child "a"; after that recovery, the Reference step reports "b/c" under
+    /// the surviving "b". One save recovers from both: the Reference step's gap gets its own single recovery.
+    [<Test>]
+    let ``a save recovers when the directory upload and the Reference report different missing DirectoryVersions`` () =
+        let fixture, (aId, bId, cId) = mixedGapFixture ()
+
+        for missingId in [ aId; cId ] do
+            fixture.Server.Store.Remove missingId |> ignore
+
+        match save fixture fixture.Differences with
+        | Error error -> Assert.Fail($"Expected the save to recover from both reports, got: {error.Error}")
+        | Ok captured ->
+            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
+            unreachable |> should be Empty
+
+            for path, oldIds in
+                [
+                    "a", [ aId ]
+                    "b", [ bId ]
+                    "b/c", [ cId ]
+                ] do
+                oldIds
+                |> should not' (contain (atPath reached path).DirectoryVersionId)
+
+            fixture.Server.SaveRequests.Count
+            |> should equal 3
+
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 2
+
+            fixture.Counters.AppliedStatuses.Count
+            |> should equal 1
+
+    /// The Reference step's own recovery is also bounded: when its retry is still missing DirectoryVersions, the save
+    /// fails without a third Reference request and writes no local status.
+    [<Test>]
+    let ``a save fails after one Reference-step recovery when the Reference keeps reporting missing DirectoryVersions`` () =
+        let fixture, (aId, _, cId) = mixedGapFixture ()
+
+        fixture.Server.Store.Remove aId |> ignore
+        fixture.Server.Store.Remove cId |> ignore
+        fixture.Server.ReferenceAlwaysMissing <- Some cId
+
+        match save fixture fixture.Differences with
+        | Ok _ -> Assert.Fail("Expected the save to fail after the Reference step's one recovery.")
+        | Error error ->
+            missingDirectoryVersionIds error
+            |> should equal [| cId |]
+
+            fixture.Server.ReferenceRequests.Count
+            |> should equal 2
+
+            fixture.Counters.AppliedStatuses
+            |> should be Empty
+
     /// F3: when "a" is lost but "a/b" survives, recovery reads "a/b" once, reuses it, and rebuilds only "a" and the root.
     [<Test>]
     let ``a save rebuilds a missing parent and reuses the surviving child under it`` () =
@@ -1311,23 +1428,6 @@ module MissingDirectoryVersionRecoveryTests =
                 |> Error)
 
         assertStoppedBeforeRebuild fixture result
-
-    /// Finding 5: a 200 carrying the default record (a stale existence cache) counts as missing, explicitly.
-    [<Test>]
-    let ``recovery treats a default record from a read as missing`` () =
-        let fixture, result = saveWithGrandchildRead (fun _ -> Ok DirectoryVersionDto.Default)
-
-        match result with
-        | Error error -> Assert.Fail($"Expected the save to recover, got: {error.Error}")
-        | Ok captured ->
-            fixture.Server.SaveRequests.Count
-            |> should equal 2
-
-            let reached, unreachable = fixture.Server.Traverse captured.RootDirectoryId
-            unreachable |> should be Empty
-
-            fixture.Counters.FreshIds
-            |> should contain (atPath reached "a/b").DirectoryVersionId
 
     /// Finding 4: a relinked DirectoryVersion whose local file has no BLAKE3 picks up the server's populated one through
     /// manifest matching. That changes the directory hash, so recovery stops instead of sending a different hash.

@@ -2996,7 +2996,7 @@ module Services =
             /// The server's DirectoryVersions this save already holds in memory: its saved-tree read and what it sent.
             /// Recovery reuses their FileVersions when it relinks one; it never reads them again.
             KnownDirectoryVersions: DirectoryVersion array
-            /// True when this save already spent its one recovery.
+            /// True when a recovery rebuilt DirectoryVersions, so local status must take the rebuilt ids.
             Recovered: bool
         }
 
@@ -3165,8 +3165,8 @@ module Services =
     ///
     /// The server names only the missing DirectoryVersions it saw: a child of what a save sent, or a gap in a Reference's
     /// traversal. Their descendants are unknown, so each is read once with /directory/get. Only an answer about the queried
-    /// id counts as evidence: the default record (no id), that id's record with DeletedAt, or a typed missing answer naming
-    /// exactly that id means missing; that id's record without DeletedAt survives and keeps its id. A record for another
+    /// id counts as evidence: that id's record with DeletedAt, or a typed missing answer naming exactly that id, means
+    /// missing (the server answers a read of an actor with no state with that typed answer, never a default record); that id's record without DeletedAt survives and keeps its id. A record for another
     /// id, a missing answer naming other ids, or any other failure stops recovery. This runs only after a typed missing
     /// answer, so a healthy save makes none of these reads.
     let private classifyMissingSubtrees
@@ -3199,10 +3199,6 @@ module Services =
                     enqueueChildren id
                 else
                     match! operations.GetDirectoryVersion id with
-                    | Ok directoryVersionDto when directoryVersionDto.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty ->
-                        // A stale existence check can let /directory/get answer 200 with the default record.
-                        missing.Add id |> ignore
-                        enqueueChildren id
                     | Ok directoryVersionDto when
                         directoryVersionDto.DirectoryVersion.DirectoryVersionId = id
                         && directoryVersionDto.DeletedAt.IsSome
@@ -3554,8 +3550,13 @@ module Services =
                 | Error error -> return Error error
         }
 
-    /// Creates a save's Reference. When the server answers that DirectoryVersions in the root's tree are missing, and the
-    /// save has not already recovered, rebuilds them from the working copy with fresh ids and retries once.
+    /// Creates a save's Reference. When the server answers that DirectoryVersions in the root's tree are missing, rebuilds
+    /// them from the working copy with fresh ids and retries the Reference once.
+    ///
+    /// The directory upload sees only the children of what a save sends, so it can miss a gap deeper under an unchanged
+    /// DirectoryVersion that only the Reference's traversal finds. The Reference step therefore gets its own single
+    /// recovery even after the upload recovered. Each step retries once, and the rebuild only accepts ids in the save's
+    /// current tree, so a save sends at most three DirectoryVersion uploads and two Reference requests.
     let createReferenceWithRecovery
         (operations: MissingDirectoryVersionRecoveryOperations)
         (createReference: LocalDirectoryVersion -> Task<Result<'T, GraceError>>)
@@ -3565,7 +3566,6 @@ module Services =
         task {
             match! createReference (getRootDirectoryVersion outcome.GraceStatus) with
             | Ok created -> return Ok(created, outcome)
-            | Error error when outcome.Recovered -> return Error error
             | Error error ->
                 match missingDirectoryVersionIds error with
                 | [||] -> return Error error
