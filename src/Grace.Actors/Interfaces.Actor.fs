@@ -762,6 +762,10 @@ module Interfaces =
         /// Reads the current authoritative Library catalog.
         abstract member GetCatalog: correlationId: CorrelationId -> Task<LibraryCatalogDto>
 
+        /// Reads the current authoritative Library catalog with the committed cursor from the same control read, so a
+        /// Reference can record the Library state it was created against without a second Library read.
+        abstract member GetAnchoredCatalog: correlationId: CorrelationId -> Task<LibraryAnchoredCatalogDto>
+
         /// Decides and persists one idempotent catalog add or remove after the caller supplies version-control emptiness evidence.
         abstract member ChangeCatalog:
             addLibrary: bool ->

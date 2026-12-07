@@ -796,6 +796,7 @@ module Branch =
                     referenceText
                     referenceType
                     links
+                    libraryAnchor
                     =
                     task {
                         let referenceActor = Reference.CreateActorProxy referenceId repositoryId this.correlationId
@@ -812,7 +813,8 @@ module Branch =
                                 blake3Hash,
                                 referenceType,
                                 referenceText,
-                                links
+                                links,
+                                libraryAnchor
                             )
 
                         metadata.Properties[ nameof (RepositoryId) ] <- $"{repositoryId}"
@@ -826,7 +828,7 @@ module Branch =
                     }
 
                 /// Creates a strict Reference with the identity owned by its producer contract.
-                let addReferenceToCurrentBranch referenceId directoryId sha256Hash blake3Hash referenceText referenceType links =
+                let addReferenceToCurrentBranch referenceId directoryId sha256Hash blake3Hash referenceText referenceType links libraryAnchor =
                     addReferenceWithId
                         referenceId
                         true
@@ -840,11 +842,12 @@ module Branch =
                         referenceText
                         referenceType
                         links
+                        libraryAnchor
 
                 /// Maps every Branch Reference producer to the uniform durable Reference Create contract.
                 let callerOwnedReferenceCommand command =
                     task {
-                        let createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash referenceType referenceText links =
+                        let createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash referenceType referenceText links libraryAnchor =
                             referenceId,
                             branchDto.RepositoryId,
                             ReferenceCommand.Create(
@@ -858,7 +861,8 @@ module Branch =
                                 blake3Hash,
                                 referenceType,
                                 referenceText,
-                                links
+                                links,
+                                libraryAnchor
                             )
 
                         match command with
@@ -883,7 +887,8 @@ module Branch =
                                         basedOnReference.Blake3Hash,
                                         ReferenceType.Rebase,
                                         basedOnReference.ReferenceText,
-                                        [ ReferenceLinkType.BasedOn basedOn ]
+                                        [ ReferenceLinkType.BasedOn basedOn ],
+                                        None
                                     )
                                 )
                         | BranchCommand.Rebase (referenceId, basedOn) ->
@@ -900,9 +905,9 @@ module Branch =
                                         ReferenceType.Rebase
                                         basedOnReference.ReferenceText
                                         [ ReferenceLinkType.BasedOn basedOn ]
+                                        None
                                 )
-                        | BranchCommand.Assign (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                        | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                        | BranchCommand.Assign (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
                             return
                                 Some(
                                     createFromCurrentBranch
@@ -913,11 +918,35 @@ module Branch =
                                         ReferenceType.Promotion
                                         referenceText
                                         List.empty
+                                        None
                                 )
-                        | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                        | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                             return
-                                Some(createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash ReferenceType.Commit referenceText List.empty)
-                        | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                Some(
+                                    createFromCurrentBranch
+                                        referenceId
+                                        directoryVersionId
+                                        sha256Hash
+                                        blake3Hash
+                                        ReferenceType.Promotion
+                                        referenceText
+                                        List.empty
+                                        libraryAnchor
+                                )
+                        | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                            return
+                                Some(
+                                    createFromCurrentBranch
+                                        referenceId
+                                        directoryVersionId
+                                        sha256Hash
+                                        blake3Hash
+                                        ReferenceType.Commit
+                                        referenceText
+                                        List.empty
+                                        libraryAnchor
+                                )
+                        | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                             return
                                 Some(
                                     createFromCurrentBranch
@@ -928,16 +957,46 @@ module Branch =
                                         ReferenceType.Checkpoint
                                         referenceText
                                         List.empty
+                                        libraryAnchor
                                 )
-                        | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
-                            return
-                                Some(createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash ReferenceType.Save referenceText List.empty)
-                        | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
-                            return Some(createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash ReferenceType.Tag referenceText List.empty)
-                        | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                        | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                             return
                                 Some(
-                                    createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash ReferenceType.External referenceText List.empty
+                                    createFromCurrentBranch
+                                        referenceId
+                                        directoryVersionId
+                                        sha256Hash
+                                        blake3Hash
+                                        ReferenceType.Save
+                                        referenceText
+                                        List.empty
+                                        libraryAnchor
+                                )
+                        | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                            return
+                                Some(
+                                    createFromCurrentBranch
+                                        referenceId
+                                        directoryVersionId
+                                        sha256Hash
+                                        blake3Hash
+                                        ReferenceType.Tag
+                                        referenceText
+                                        List.empty
+                                        libraryAnchor
+                                )
+                        | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                            return
+                                Some(
+                                    createFromCurrentBranch
+                                        referenceId
+                                        directoryVersionId
+                                        sha256Hash
+                                        blake3Hash
+                                        ReferenceType.External
+                                        referenceText
+                                        List.empty
+                                        libraryAnchor
                                 )
                         | _ -> return None
                     }
@@ -1006,6 +1065,7 @@ module Branch =
                                                     [
                                                         ReferenceLinkType.BasedOn promotionDto.ReferenceId
                                                     ]
+                                                    None
                                                 with
                                             | Ok _ ->
                                                 //logToConsole $"In BranchActor.Handle.processCommand: rebaseReferenceDto: {rebaseReferenceDto}."
@@ -1035,6 +1095,7 @@ module Branch =
                                                 [
                                                     ReferenceLinkType.BasedOn promotionDto.ReferenceId
                                                 ]
+                                                None
                                             with
                                         | Ok rebaseReferenceDto ->
                                             //logToConsole $"In BranchActor.Handle.processCommand: rebaseReferenceDto: {rebaseReferenceDto}."
@@ -1070,11 +1131,12 @@ module Branch =
                                                 referenceText
                                                 ReferenceType.Promotion
                                                 List.empty
+                                                None
                                             with
                                         | Ok returnValue ->
                                             return Ok(Assigned(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                         | Error error -> return Error error
-                                    | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                    | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                                         match!
                                             addReferenceToCurrentBranch
                                                 referenceId
@@ -1084,11 +1146,12 @@ module Branch =
                                                 referenceText
                                                 ReferenceType.Promotion
                                                 List.empty
+                                                libraryAnchor
                                             with
                                         | Ok returnValue ->
                                             return Ok(Promoted(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                         | Error error -> return Error error
-                                    | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                    | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                                         match!
                                             addReferenceToCurrentBranch
                                                 referenceId
@@ -1098,11 +1161,12 @@ module Branch =
                                                 referenceText
                                                 ReferenceType.Commit
                                                 List.empty
+                                                libraryAnchor
                                             with
                                         | Ok returnValue ->
                                             return Ok(Committed(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                         | Error error -> return Error error
-                                    | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                    | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                                         match!
                                             addReferenceToCurrentBranch
                                                 referenceId
@@ -1112,11 +1176,12 @@ module Branch =
                                                 referenceText
                                                 ReferenceType.Checkpoint
                                                 List.empty
+                                                libraryAnchor
                                             with
                                         | Ok returnValue ->
                                             return Ok(Checkpointed(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                         | Error error -> return Error error
-                                    | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                    | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                                         match!
                                             addReferenceToCurrentBranch
                                                 referenceId
@@ -1126,10 +1191,11 @@ module Branch =
                                                 referenceText
                                                 ReferenceType.Save
                                                 List.empty
+                                                libraryAnchor
                                             with
                                         | Ok returnValue -> return Ok(Saved(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                         | Error error -> return Error error
-                                    | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                    | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                                         match!
                                             addReferenceToCurrentBranch
                                                 referenceId
@@ -1139,11 +1205,12 @@ module Branch =
                                                 referenceText
                                                 ReferenceType.Tag
                                                 List.empty
+                                                libraryAnchor
                                             with
                                         | Ok returnValue ->
                                             return Ok(Tagged(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                         | Error error -> return Error error
-                                    | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                    | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
                                         match!
                                             addReferenceToCurrentBranch
                                                 referenceId
@@ -1153,6 +1220,7 @@ module Branch =
                                                 referenceText
                                                 ReferenceType.External
                                                 List.empty
+                                                libraryAnchor
                                             with
                                         | Ok returnValue ->
                                             return Ok(ExternalCreated(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))

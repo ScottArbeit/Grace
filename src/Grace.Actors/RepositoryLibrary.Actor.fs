@@ -1011,6 +1011,14 @@ type RepositoryLibraryActor
                 return control.Catalog
             }
 
+        member this.GetAnchoredCatalog _ =
+            task {
+                let repositoryId = this.GetPrimaryKey()
+                let! control, _ = currentControl repositoryId
+
+                return { Catalog = control.Catalog; Anchor = { CommittedCursor = control.CommittedCursor; CatalogVersion = control.Catalog.Version } }
+            }
+
         member this.ChangeCatalog add expectedVersion path operationId requestHash principalId authorization outgoingSystemEmpty correlationId =
             task {
                 let repositoryId = this.GetPrimaryKey()

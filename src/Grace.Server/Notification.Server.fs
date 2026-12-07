@@ -616,7 +616,7 @@ module Notification =
             match graceEvent with
             | GraceEvent.ReferenceEvent referenceEvent ->
                 match referenceEvent.Event with
-                | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, directoryVersionId, _, _, referenceType, _, _) ->
+                | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, directoryVersionId, _, _, referenceType, _, _, _) ->
                     ManifestContributionTelemetry.enrichReferenceActivity $"{referenceId:D}" $"{repositoryId:D}" $"{directoryVersionId:D}" $"{referenceType}"
                 | _ -> ()
             | _ -> ()
@@ -960,7 +960,7 @@ module Notification =
                     | _ -> return None
                 | ReferenceEvent referenceEvent ->
                     match referenceEvent.Event with
-                    | ReferenceEventType.Created (_, _, _, repositoryId, branchId, _, _, _, referenceType, _, links) when
+                    | ReferenceEventType.Created (_, _, _, repositoryId, branchId, _, _, _, referenceType, _, links, _) when
                         referenceType = ReferenceType.Promotion
                         ->
                         match tryGetTerminalPromotionSetId links with
@@ -1172,7 +1172,8 @@ module Notification =
                                                   blake3Hash,
                                                   referenceType,
                                                   referenceText,
-                                                  links) ->
+                                                  links,
+                                                  _) ->
                         /// Emits the same-branch notification after Reference replay and branch recomputation complete.
                         let emitCurrentBranchReference branchName =
                             task {
