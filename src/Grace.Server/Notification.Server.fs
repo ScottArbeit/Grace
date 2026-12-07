@@ -75,6 +75,15 @@ module Notification =
     /// Builds the SignalR group key reserved for authorized library wake subscribers.
     let internal libraryGroupKey (repositoryId: RepositoryId) = $"library:{repositoryId:N}"
 
+    // Every notification group name starts with the kind of resource it is for, so a repository and a branch that
+    // share an ID never share a group.
+
+    /// Builds the SignalR group key for repository-wide notifications.
+    let internal repositoryGroupKey (repositoryId: RepositoryId) = $"repository:{repositoryId:N}"
+
+    /// Builds the SignalR group key for notifications about the children of a parent branch.
+    let internal parentBranchGroupKey (parentBranchId: BranchId) = $"parent-branch:{parentBranchId:N}"
+
     [<Literal>]
     let private CurrentBranchGroupItemKey = "Grace.Notification.CurrentBranchGroup"
 
@@ -283,7 +292,14 @@ module Notification =
         task {
             let! permission = canRegisterRepositorySubscription evaluator principal repositoryId repositoryDto
 
-            do! joinPermittedGroup groups connectionId $"{repositoryId}" repositorySubscriptionRefusedMessage $"RepositoryId {repositoryId}" permission
+            do!
+                joinPermittedGroup
+                    groups
+                    connectionId
+                    (repositoryGroupKey repositoryId)
+                    repositorySubscriptionRefusedMessage
+                    $"RepositoryId {repositoryId}"
+                    permission
         }
 
     /// Adds a connection to a parent branch's notification group. `branchId` must be the connection's authorized current
@@ -313,7 +329,7 @@ module Notification =
                 joinPermittedGroup
                     groups
                     connectionId
-                    $"{parentBranchId}"
+                    (parentBranchGroupKey parentBranchId)
                     parentBranchSubscriptionRefusedMessage
                     $"ParentBranchId {parentBranchId} of BranchId {branchId}"
                     permission
@@ -602,7 +618,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{repositoryId}")
+                        .Group(repositoryGroupKey repositoryId)
                         .NotifyRepository(repositoryId, referenceId)
             }
             :> Task
@@ -623,7 +639,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnSave(branchName, parentBranchName, parentBranchId, referenceId)
 
                 ()
@@ -646,7 +662,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnCheckpoint(branchName, parentBranchName, parentBranchId, referenceId)
             }
             :> Task
@@ -667,7 +683,7 @@ module Notification =
                 do!
                     this
                         .Clients
-                        .Group($"{parentBranchId}")
+                        .Group(parentBranchGroupKey parentBranchId)
                         .NotifyOnCommit(branchName, parentBranchName, parentBranchId, referenceId)
             }
             :> Task
@@ -690,7 +706,7 @@ module Notification =
                         if envelope.RepositoryId = RepositoryId.Empty then
                             String.Empty
                         else
-                            $"{envelope.RepositoryId}"
+                            repositoryGroupKey envelope.RepositoryId
 
                     if String.IsNullOrWhiteSpace groupKey then
                         do! this.Clients.All.NotifyAutomationEvent(envelope)
@@ -776,7 +792,7 @@ module Notification =
                             if envelope.RepositoryId = RepositoryId.Empty then
                                 String.Empty
                             else
-                                $"{envelope.RepositoryId}"
+                                repositoryGroupKey envelope.RepositoryId
 
                         if String.IsNullOrWhiteSpace groupKey then
                             do! hubContext.Clients.All.NotifyAutomationEvent(envelope)
@@ -1139,7 +1155,7 @@ module Notification =
                         if envelope.RepositoryId = RepositoryId.Empty then
                             String.Empty
                         else
-                            $"{envelope.RepositoryId}"
+                            repositoryGroupKey envelope.RepositoryId
 
                     if String.IsNullOrWhiteSpace groupKey then
                         do! hubContext.Clients.All.NotifyAutomationEvent(envelope)
@@ -1527,7 +1543,7 @@ module Notification =
                                     do!
                                         hubContext
                                             .Clients
-                                            .Group($"{branchDto.ParentBranchId}")
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
                                             .NotifyOnCommit(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
                                 else
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of commit.")
@@ -1570,7 +1586,7 @@ module Notification =
                                     do!
                                         hubContext
                                             .Clients
-                                            .Group($"{branchDto.ParentBranchId}")
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
                                             .NotifyOnCheckpoint(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
 
                         | ReferenceType.Save ->
@@ -1631,7 +1647,7 @@ module Notification =
                                     do!
                                         hubContext
                                             .Clients
-                                            .Group($"{branchDto.ParentBranchId}")
+                                            .Group(parentBranchGroupKey branchDto.ParentBranchId)
                                             .NotifyOnSave(branchDto.BranchName, parentBranchDto.BranchName, parentBranchDto.ParentBranchId, referenceId)
                                 else
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of save.")
@@ -1643,7 +1659,7 @@ module Notification =
                         do!
                             hubContext
                                 .Clients
-                                .Group($"{repositoryId}")
+                                .Group(repositoryGroupKey repositoryId)
                                 .NotifyRepository(repositoryId, referenceId)
                     | _ -> ()
                 | RepositoryEvent repositoryEvent ->

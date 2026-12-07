@@ -5,6 +5,7 @@ open Grace.Server.Branch
 open Grace.Server.Security
 open Grace.Types.Common
 open Grace.Types.Authorization
+open Grace.Types.Automation
 open Grace.Types.Reference
 open Grace.Types.Library
 open Microsoft.AspNetCore.SignalR
@@ -14,6 +15,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Security.Claims
+open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
 
@@ -218,6 +220,52 @@ type NotificationServerTests() =
             | :? HubException as ex -> return Some ex.Message
         }
 
+    /// Creates fake hub caller clients that record the group each hub publisher sends to.
+    let groupRecordingCallerClients (observedGroups: ResizeArray<string>) =
+        let client =
+            { new IGraceClientConnection with
+                member _.RegisterRepository _ = Task.CompletedTask
+                member _.RegisterParentBranch _ _ = Task.CompletedTask
+                member _.RegisterCurrentBranch _ _ = Task.CompletedTask
+                member _.RegisterLibraryContent _ = Task.CompletedTask
+                member _.NotifyRepository(_, _) = Task.CompletedTask
+                member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
+                member _.NotifyCurrentBranchReference _ = Task.CompletedTask
+                member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
+                member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
+                member _.NotifyOnSave(_, _, _, _) = Task.CompletedTask
+                member _.NotifyAutomationEvent _ = Task.CompletedTask
+                member _.ServerToClientMessage _ = Task.CompletedTask
+            }
+
+        { new IHubCallerClients<IGraceClientConnection> with
+            member _.All = client
+            member _.AllExcept _ = client
+            member _.Caller = client
+            member _.Client _ = client
+            member _.Clients _ = client
+
+            member _.Group groupName =
+                observedGroups.Add groupName
+                client
+
+            member _.GroupExcept(groupName, _) =
+                observedGroups.Add groupName
+                client
+
+            member _.Groups _ = client
+            member _.Others = client
+            member _.OthersInGroup _ = client
+            member _.User _ = client
+            member _.Users _ = client
+        }
+
+    /// Finds SignalR group calls in F# source whose group name is written inline instead of coming from a group-key helper.
+    let inlineGroupNames (source: string) =
+        Regex.Matches(source, @"(?:\.Group|\.GroupExcept)\(\s*\$\x22|(?:AddToGroupAsync|RemoveFromGroupAsync)\([^,]*,\s*\$\x22")
+        |> Seq.map (fun matched -> matched.Value)
+        |> Seq.toList
+
     /// Verifies that branch Name Glob Matching Is Case Insensitive And Supports Wildcard.
     [<TestCase("main", "main", true)>]
     [<TestCase("MAIN", "main", true)>]
@@ -230,18 +278,33 @@ type NotificationServerTests() =
         let actual = Subscriber.matchesBranchGlob (BranchName branchName) glob
         Assert.That(actual, Is.EqualTo(expected))
 
-    /// Verifies that current branch SignalR group keys cannot collide with legacy raw GUID groups.
+    /// Verifies that every notification group name starts with its resource kind, so a repository and a branch that share
+    /// an ID never share a group.
     [<Test>]
-    member _.CurrentBranchGroupKeyIsDistinctFromRepositoryAndParentBranchGroups() =
-        let repositoryId = Guid.Parse("11111111-1111-1111-1111-111111111111")
+    member _.NotificationGroupKeysNameTheirResourceKind() =
+        let sharedId = Guid.Parse("11111111-1111-1111-1111-111111111111")
         let branchId = Guid.Parse("22222222-2222-2222-2222-222222222222")
-        let groupKey = currentBranchGroupKey repositoryId branchId
+
+        let keys =
+            [
+                repositoryGroupKey sharedId
+                parentBranchGroupKey sharedId
+                libraryGroupKey sharedId
+                currentBranchGroupKey sharedId sharedId
+            ]
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(groupKey, Is.EqualTo("current-branch:11111111111111111111111111111111:22222222222222222222222222222222"))
-                Assert.That(groupKey, Is.Not.EqualTo($"{repositoryId}"))
-                Assert.That(groupKey, Is.Not.EqualTo($"{branchId}")))
+                Assert.That(repositoryGroupKey sharedId, Is.EqualTo("repository:11111111111111111111111111111111"))
+                Assert.That(parentBranchGroupKey sharedId, Is.EqualTo("parent-branch:11111111111111111111111111111111"))
+                Assert.That(libraryGroupKey sharedId, Is.EqualTo("library:11111111111111111111111111111111"))
+
+                Assert.That(
+                    currentBranchGroupKey sharedId branchId,
+                    Is.EqualTo("current-branch:11111111111111111111111111111111:22222222222222222222222222222222")
+                )
+
+                Assert.That(keys, Is.Unique))
         )
 
     /// Verifies the coarse wake targets only the authorized library group and preserves its content-free payload.
@@ -1126,7 +1189,16 @@ type NotificationServerTests() =
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(refusal, Is.EqualTo(None))
-                    Assert.That(operations, Is.EqualTo([ ("add", $"{subscriberRepositoryId}") ]))
+
+                    Assert.That(
+                        operations,
+                        Is.EqualTo(
+                            [
+                                ("add", $"repository:{subscriberRepositoryId:N}")
+                            ]
+                        )
+                    )
+
                     Assert.That(requestedScopes, Does.Contain subscriberScope))
             )
         }
@@ -1248,7 +1320,7 @@ type NotificationServerTests() =
                         operations,
                         Is.EqualTo(
                             [
-                                ("add", $"{subscriberParentBranchId}")
+                                ("add", $"parent-branch:{subscriberParentBranchId:N}")
                             ]
                         )
                     )
@@ -1371,3 +1443,61 @@ type NotificationServerTests() =
                     Assert.That(operations, Is.Empty))
             )
         }
+
+    /// #1244: every hub publisher sends to the kind-named group its registration joins.
+    [<Test>]
+    member _.HubPublishersSendToKindNamedGroups() =
+        task {
+            let sharedId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e07")
+            let observedGroups = ResizeArray<string>()
+            use hub = new NotificationHub()
+            hub.Clients <- groupRecordingCallerClients observedGroups
+
+            let envelope =
+                AutomationEventEnvelope.Create
+                    AutomationEventType.PromotionSetCreated
+                    (NodaTime.Instant.FromUnixTimeSeconds 0L)
+                    "correlation"
+                    subscriberOwnerId
+                    subscriberOrganizationId
+                    sharedId
+                    "actor"
+                    "{}"
+
+            do! hub.NotifyRepository(sharedId, Guid.NewGuid())
+            do! hub.NotifyOnSave(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
+            do! hub.NotifyOnCheckpoint(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
+            do! hub.NotifyOnCommit(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
+            do! hub.NotifyAutomationEvent envelope
+
+            let repositoryGroup = $"repository:{sharedId:N}"
+            let parentBranchGroup = $"parent-branch:{sharedId:N}"
+
+            Assert.That(
+                observedGroups,
+                Is.EqualTo(
+                    [
+                        repositoryGroup
+                        parentBranchGroup
+                        parentBranchGroup
+                        parentBranchGroup
+                        repositoryGroup
+                    ]
+                )
+            )
+        }
+
+    /// #1244: no SignalR group name in the notification server is written inline; each comes from a group-key helper,
+    /// including the event publishers that run outside the hub.
+    [<Test>]
+    member _.NotificationGroupNamesComeFromGroupKeyHelpers() =
+        let notificationServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Notification.Server.fs"))
+        let notificationSource = File.ReadAllText notificationServerPath
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(inlineGroupNames """hubContext.Clients.Group($"{repositoryId}")""", Has.Length.EqualTo(1))
+                Assert.That(inlineGroupNames """groups.AddToGroupAsync(connectionId, $"{parentBranchId}")""", Has.Length.EqualTo(1))
+                Assert.That(inlineGroupNames "hubContext.Clients.Group(repositoryGroupKey repositoryId)", Is.Empty)
+                Assert.That(inlineGroupNames notificationSource, Is.Empty))
+        )
