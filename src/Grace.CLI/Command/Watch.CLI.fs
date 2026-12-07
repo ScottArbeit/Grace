@@ -8477,14 +8477,20 @@ module Watch =
             | None -> raise (InvalidOperationException($"Failed to copy {fullPath} to the object cache before upload."))
         }
 
-    /// Copies a file from the working directory to the object directory, with its SHA-256 hash, and then uploads it to storage.
-    let copyFileToObjectDirectoryAndUploadToStorage (getUploadMetadataForFilesParameters: GetUploadMetadataForFilesParameters) fullPath =
+    /// Copies a file from the working directory to the object directory, with its SHA-256 hash, and then uploads it to
+    /// storage, asking `stillAllowed` immediately before each file upload, blob write and Grace Server request.
+    let copyFileToObjectDirectoryAndUploadToStorageWhile
+        (stillAllowed: unit -> bool)
+        (getUploadMetadataForFilesParameters: GetUploadMetadataForFilesParameters)
+        fullPath
+        =
         copyFileToObjectDirectoryAndUploadToStorageWithClients
             copyToObjectDirectory
             getCachedFileVersionForUploadSkip
-            uploadFilesToObjectStorage
+            (uploadFilesToObjectStorageWhile stillAllowed)
             getUploadMetadataForFilesParameters
             fullPath
+
 
     /// Decompresses the GraceStatus information from the memory stream.
     let retrieveGraceStatusFromMemoryStream () =
@@ -8686,9 +8692,25 @@ module Watch =
                     then
                         retryPendingFileStabilization pendingFile now "the final path was absent"
                     else
+                        // The upload awaits the copy, upload metadata, blob existence checks, signed URLs and
+                        // authentication, so the uploader asks this again before each write it starts.
+                        let pendingUploadStillAllowed () =
+                            pendingFileWorkMatchesCurrentScope pendingFile
+                            && (match resyncAttempt with
+                                | Some attempt -> isGraceWatchResyncAttemptActive attempt
+                                | None ->
+                                    not (isGraceWatchResyncPending ())
+                                    && currentGraceWatchRuntimeMode ()
+                                       <> GraceWatchRuntimeMode.Suspended)
+
                         try
                             logToAnsiConsole Colors.Verbose $"Stabilizing {pendingFile.FullPath}. filesToProcess.Count: {filesToProcess.Count}."
-                            do! copyFileToObjectDirectoryAndUploadToStorageClient getUploadMetadataForFilesParameters (FilePath pendingFile.FullPath)
+
+                            do!
+                                copyFileToObjectDirectoryAndUploadToStorageClient
+                                    pendingUploadStillAllowed
+                                    getUploadMetadataForFilesParameters
+                                    (FilePath pendingFile.FullPath)
 
                             let scopeStillCurrent = pendingFileWorkMatchesCurrentScope pendingFile
                             let currentMode = currentGraceWatchRuntimeMode ()
@@ -8861,8 +8883,9 @@ module Watch =
                     return false
         }
 
-    /// Processes any changed files since the last timer tick.
-    let internal processChangedFilesWithClients
+    /// Processes any changed files since the last timer tick. `copyFileToObjectDirectoryAndUploadToStorageClient`
+    /// receives the pending file's check, which it asks before each write it starts.
+    let internal processChangedFilesWithGuardedClients
         readGraceStatusMetaClient
         readGraceStatusFileClient
         copyFileToObjectDirectoryAndUploadToStorageClient
@@ -9472,12 +9495,34 @@ module Watch =
                 GC.Collect(2, GCCollectionMode.Forced, blocking = true, compacting = true)
         }
 
+    /// Processes any changed files since the last timer tick, with a copy-and-upload client that ignores the pending
+    /// file's check.
+    let internal processChangedFilesWithClients
+        readGraceStatusMetaClient
+        readGraceStatusFileClient
+        (copyFileToObjectDirectoryAndUploadToStorageClient: GetUploadMetadataForFilesParameters -> FilePath -> Task<unit>)
+        updateGraceStatusClient
+        scanForDifferencesClient
+        updateGraceStatusFromDifferencesClient
+        applyGraceStatusIncrementalClient
+        updateGraceWatchInterprocessFileClient
+        =
+        processChangedFilesWithGuardedClients
+            readGraceStatusMetaClient
+            readGraceStatusFileClient
+            (fun (_: unit -> bool) parameters fullPath -> copyFileToObjectDirectoryAndUploadToStorageClient parameters fullPath)
+            updateGraceStatusClient
+            scanForDifferencesClient
+            updateGraceStatusFromDifferencesClient
+            applyGraceStatusIncrementalClient
+            updateGraceWatchInterprocessFileClient
+
     /// Coordinates process changed files behavior for this CLI command path.
     let processChangedFiles () =
-        processChangedFilesWithClients
+        processChangedFilesWithGuardedClients
             readGraceStatusMeta
             readGraceStatusFile
-            copyFileToObjectDirectoryAndUploadToStorage
+            copyFileToObjectDirectoryAndUploadToStorageWhile
             updateGraceStatus
             scanForDifferencesWithWatchIgnoreSnapshot
             updateGraceStatusFromDifferences
