@@ -88,8 +88,14 @@ module internal LibraryConflictCopyMove =
                 index <- name.IndexOf(Marker, index + 1, StringComparison.Ordinal)
         ]
 
+    /// A name that starts with `stem` and goes on past any byte budget: one more rune of four UTF-8 bytes, the most a
+    /// rune takes, then an extension too long to keep beside the suffix. conflictName makes the whole-name form from it
+    /// and cuts it just after `stem` when `stem` fills that form's budget, as it cut the name a stem was read from.
+    let private beyondBudget (stem: string) = stem + "😀." + String('a', MaximumSegmentBytes)
+
     /// Whether `name` is exactly the conflict-copy name this operation's id gives some original name, by the one shared
-    /// rule the server and sync use.
+    /// rule the server and sync use. A reading's original name is the name in full unless the rule cut it to fit; a cut
+    /// name's original is unknown, so beyondBudget stands in for one that the rule cuts at the same place.
     let conflictCopyNameOf (operationId: Guid) (name: string) =
         carriesOperationId operationId name
         && conflictCopyNameReadings name
@@ -97,7 +103,11 @@ module internal LibraryConflictCopyMove =
                operationId
                    .ToString("N")
                    .StartsWith(reading.OperationIdPrefix, StringComparison.Ordinal)
-               && conflictName reading.OriginalName operationId reading.Attempt = name)
+               && [
+                   reading.OriginalName
+                   beyondBudget reading.OriginalName
+                  ]
+                  |> List.exists (fun original -> conflictName original operationId reading.Attempt = name))
 
     /// The one operation among these whose id a conflict-copy name carries, or None when no operation or more than one
     /// does.

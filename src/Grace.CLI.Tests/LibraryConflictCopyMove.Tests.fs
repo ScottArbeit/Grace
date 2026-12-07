@@ -201,6 +201,28 @@ module LibraryConflictCopyMoveTests =
 
         Assert.That(conflictCopyPath rootPath received, Is.EqualTo(Some $"Library/{copy}"), copy)
 
+    /// Review P3 (round 3): a legal name whose extension leaves no room beside the suffix, such as "x." and 240 more
+    /// bytes, gets the whole-name form, cut to fit, sometimes short of the budget when the next rune doesn't fit. The
+    /// name alone still names its operation.
+    [<Test>]
+    let ``a conflict-copy name cut to fit still names its operation`` ([<Values("a", "é", "😀")>] rune: string) ([<Values(0, 1)>] attempt: int) =
+        let original =
+            "x."
+            + String.replicate (240 / Text.Encoding.UTF8.GetByteCount rune) rune
+
+        let create = captured $"Library/{original}" "b0" (SavedBase.NewFile(placement original)) 1L
+        let copy = conflictName original create.OperationId attempt
+
+        Assert.That(copy.StartsWith("x." + rune, StringComparison.Ordinal), Is.True, "The whole-name form, cut to fit.")
+        Assert.That(copy.Length, Is.LessThan(original.Length + 19), "Cut to fit.")
+        Assert.That(conflictCopyNameOf create.OperationId copy, Is.True)
+
+        Assert.That(
+            operationOfConflictCopyName [| create |] copy
+            |> Option.map (fun value -> value.OperationId),
+            Is.EqualTo(Some create.OperationId)
+        )
+
     /// The name finds its operation among this copy's operations, and only when exactly one carries it.
     [<Test>]
     let ``a conflict-copy name finds the one operation whose id it carries`` () =
