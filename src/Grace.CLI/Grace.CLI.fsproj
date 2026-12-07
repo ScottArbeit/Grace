@@ -83,8 +83,8 @@
 		<PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="11.0.0" />
 		<PackageReference Include="Microsoft.Extensions.Logging.Configuration" Version="11.0.0" />
 		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
-		<PackageReference Include="Microsoft.Identity.Client" Version="4.92.0" />
-		<PackageReference Include="Microsoft.Identity.Client.Extensions.Msal" Version="4.92.0" />
+		<PackageReference Include="Microsoft.Identity.Client" Version="4.93.0" />
+		<PackageReference Include="Microsoft.Identity.Client.Extensions.Msal" Version="4.93.0" />
 		<PackageReference Include="NodaTime" Version="3.3.7" />
 		<PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />
 		<PackageReference Include="OpenTelemetry" Version="1.21.0" />
