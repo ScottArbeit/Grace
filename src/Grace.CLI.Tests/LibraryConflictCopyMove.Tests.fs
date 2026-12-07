@@ -898,6 +898,40 @@ module LibraryConflictCopyMoveTests =
         finally
             removeFolder folder
 
+    /// The move decision reads what's on disk through the same checks: an entry behind a junction can't make a move look
+    /// done (Record) or still to do (Move), and an ordinary entry reads as its kind.
+    [<Test>]
+    let ``the move decision reads entries only through ordinary folders`` () =
+        let folder = windowsFolder ()
+        let outside = Path.Combine(rootOf folder, "outside")
+
+        try
+            Directory.CreateDirectory(outside) |> ignore
+            File.WriteAllText(Path.Combine(outside, "Photos"), "outside the Library")
+
+            Directory.CreateDirectory(Path.Combine(folder, "Plain"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(folder, "notes.txt"), "mine")
+            let albums = Path.Combine(folder, "Albums")
+            junction albums outside
+
+            Assert.Throws<InvalidOperationException> (fun () ->
+                LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(albums, "Photos"))
+                |> ignore)
+            |> ignore
+
+            Assert.Throws<InvalidOperationException> (fun () ->
+                LibraryFilesystem.conflictCopyEntryKind (rootOf folder) albums
+                |> ignore)
+            |> ignore
+
+            Assert.That(LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(folder, "notes.txt")), Is.EqualTo(Some fileKind))
+            Assert.That(LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(folder, "Plain")), Is.EqualTo(Some folderKind))
+            Assert.That(LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(folder, "absent")), Is.EqualTo None)
+        finally
+            removeFolder folder
+
     /// An entry that is itself a reparse point isn't moved, as capture doesn't follow one either.
     [<Test>]
     let ``an entry that is itself a junction isn't moved`` () =

@@ -453,43 +453,69 @@ module internal LibraryFilesystem =
         finally
             if File.Exists(staged) then File.Delete(staged)
 
-    /// #1148: refuses a conflict-copy move unless source and destination are siblings inside the working root, every
-    /// folder from theirs up to the root is an ordinary folder, and the source isn't a reparse point. These are the
-    /// checks apply makes before publication, so a folder swapped for a junction after the receipt was stored can't
-    /// redirect the rename outside the Library.
-    let private requireOrdinaryMove (root: string) (source: string) (destination: string) =
+    /// #1148: raises when a Library path isn't inside the working root, or it or any folder from it up to the root is a
+    /// reparse point. These are the checks apply makes before publication. Returns whether every folder above the path
+    /// exists.
+    let private ordinaryAncestry (root: string) (path: string) =
         let root =
             Path
                 .GetFullPath(root)
                 .TrimEnd(Path.DirectorySeparatorChar)
 
-        let source = Path.GetFullPath source
-        let folder = Path.GetDirectoryName source
+        let path = Path.GetFullPath path
 
-        if
-            not (String.Equals(folder, Path.GetDirectoryName(Path.GetFullPath destination), StringComparison.OrdinalIgnoreCase))
-            || not (source.StartsWith(root + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-        then
-            invalidOp "A conflict-copy move stays beside its entry inside the working root."
+        let reparse (entry: string) =
+            File
+                .GetAttributes(entry)
+                .HasFlag(FileAttributes.ReparsePoint)
 
-        let mutable parent = folder
+        if not (path.StartsWith(root + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) then
+            invalidOp "A Library path left the working root."
+
+        let mutable parent = Path.GetDirectoryName path
+        let mutable complete = true
 
         while parent.Length >= root.Length do
-            if
-                not (Directory.Exists(parent))
-                || File
-                    .GetAttributes(parent)
-                    .HasFlag(FileAttributes.ReparsePoint)
-            then
+            if not (Directory.Exists(parent)) then
+                complete <- false
+            elif reparse parent then
                 invalidOp "Library filesystem ancestry changed before the conflict-copy move."
 
             parent <- Path.GetDirectoryName(parent)
 
-        if
-            (File.Exists source || Directory.Exists source)
-            && File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint)
-        then
+        if (File.Exists path || Directory.Exists path)
+           && reparse path then
             invalidOp "Library synchronization does not follow reparse points."
+
+        complete
+
+    /// #1148: refuses a conflict-copy move unless source and destination are siblings inside the working root, every
+    /// folder from theirs up to the root exists and is an ordinary folder, and the source isn't a reparse point, so a
+    /// folder swapped for a junction after the receipt was stored can't redirect the rename outside the Library.
+    let private requireOrdinaryMove (root: string) (source: string) (destination: string) =
+        if
+            not
+                (
+                    String.Equals(
+                        Path.GetDirectoryName(Path.GetFullPath source),
+                        Path.GetDirectoryName(Path.GetFullPath destination),
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+        then
+            invalidOp "A conflict-copy move stays beside its entry inside the working root."
+
+        if not (ordinaryAncestry root source) then
+            invalidOp "Library filesystem ancestry changed before the conflict-copy move."
+
+    /// #1148: what kind of entry sits at a Library path, for the conflict-copy move decision, read only through ordinary
+    /// folders: the same checks as the move itself, so a junction can't make a move look done or still to do. A path
+    /// whose folder is gone holds nothing.
+    let conflictCopyEntryKind (root: string) (path: string) =
+        if not (ordinaryAncestry root path) then None
+        elif Directory.Exists path then Some Grace.Types.Common.ItemKind.Directory
+        elif File.Exists path then Some Grace.Types.Common.ItemKind.File
+        else None
 
     /// #1148: moves this copy's own Library file or folder to its conflict-copy name, never over anything already there.
     /// A rename keeps the entry itself, so its bytes and everything inside a folder go with it, and a save that lands at
