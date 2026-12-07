@@ -98,56 +98,89 @@ module internal LibraryConflictCopyMove =
         with
         | :? ArgumentException -> false
 
-    /// The legal originals the shared rule may have cut to `stem` for this attempt, enough that every name it makes by
-    /// cutting regenerates from one of them. The rule cuts only the whole-name form, at the last rune that fits the
-    /// bytes the suffix leaves, so a cut stem falls short of that budget by k bytes, 0 to 3, and the next rune took
-    /// more than k. An original that starts with the stem, goes on with a rune of exactly k + 1 bytes, then some number
-    /// of plain letters, has the same extension rule outcome as any legal original cut there: as long an extension
-    /// when the extension was too long to keep, and the same kept-extension name when that spelled a device name.
-    let private cutOriginals (stem: string) attempt =
-        let suffixBytes =
+    /// The legal originals the shared rule may have cut to `stem`, before `extension`, for this attempt in a folder at
+    /// `parentPath`: enough that every name it makes by cutting regenerates from one of them. The rule cuts a stem at the
+    /// last rune that fits a byte budget, the segment limit's or the path limit's (#1126), so a cut stem falls short of
+    /// that budget by k bytes, 0 to 3, and the next rune took more than k. A shorter original that keeps its extension
+    /// regenerates the same name on its own; these stand-ins matter when the extension couldn't be kept, because
+    /// shortening such an original would change its extension. An original that starts with the stem, goes on with a
+    /// rune of exactly k + 1 bytes and then plain letters, before the same extension, has the same extension-rule outcome
+    /// as any legal original cut there.
+    let private cutOriginals (parentPath: string) (stem: string) (extension: string) attempt =
+        let bytes (value: string) = Text.Encoding.UTF8.GetByteCount value
+
+        let fixedBytes =
             Marker.Length
             + PrefixLength
             + (if attempt = 0 then 0 else 1 + (string attempt).Length)
+            + bytes extension
 
-        let stemBytes = Text.Encoding.UTF8.GetByteCount stem
-        let short = MaximumSegmentBytes - suffixBytes - stemBytes
+        let pathBudget =
+            MaximumPathBytes
+            - bytes (parentPath.Normalize(Text.NormalizationForm.FormC))
+            - 1
 
-        if short < 0 || short > 3 then
-            []
-        else
-            let next = [| "a"; "é"; "€"; "😀" |][short]
+        [ MaximumSegmentBytes; pathBudget ]
+        |> List.distinct
+        |> List.collect (fun budget ->
+            let short = budget - fixedBytes - bytes stem
 
-            let room =
-                MaximumSegmentBytes
-                - stemBytes
-                - Text.Encoding.UTF8.GetByteCount next
+            if short < 0 || short > 3 then
+                []
+            else
+                let next = [| "a"; "é"; "€"; "😀" |][short]
 
-            [
-                for letters in 0..room -> stem + next + String('a', letters)
-            ]
+                let room =
+                    MaximumSegmentBytes
+                    - bytes stem
+                    - bytes next
+                    - bytes extension
 
-    /// Whether `name` is exactly the conflict-copy name this operation's id gives some legal original name, by the one
-    /// shared rule the server and sync use. A reading's original name is the name in full unless the rule cut it to fit;
+                [
+                    for letters in 0..room -> stem + next + String('a', letters) + extension
+                ])
+
+    /// Whether `name` is exactly the conflict-copy name this operation's id gives some legal original name in the folder
+    /// at `parentPath`, by the one shared rule the server and sync use. Each place the operation's suffix appears splits
+    /// the name into a stem and an extension; the original is the two together unless the rule cut the stem to fit, and
     /// a cut name is accepted only when a legal original cut at the same place regenerates it.
-    let conflictCopyNameOf (operationId: Guid) (name: string) =
+    let conflictCopyNameOf (parentPath: string) (operationId: Guid) (name: string) =
+        let id = operationId.ToString("N")
+
+        let splits (suffix: string) =
+            let rec from (start: int) =
+                seq {
+                    let index = name.IndexOf(suffix, start, StringComparison.Ordinal)
+
+                    if index >= 0 then
+                        yield name.Substring(0, index), name.Substring(index + suffix.Length)
+                        yield! from (index + 1)
+                }
+
+            from 0
+
         carriesOperationId operationId name
         && conflictCopyNameReadings name
-           |> List.exists (fun reading ->
-               operationId
-                   .ToString("N")
-                   .StartsWith(reading.OperationIdPrefix, StringComparison.Ordinal)
-               && reading.OriginalName
-                  :: cutOriginals reading.OriginalName reading.Attempt
-                  |> List.exists (fun original ->
-                      conflictName original operationId reading.Attempt = name
-                      && legalName original))
+           |> List.filter (fun reading -> id.StartsWith(reading.OperationIdPrefix, StringComparison.Ordinal))
+           |> List.map (fun reading -> reading.Attempt)
+           |> List.distinct
+           |> List.exists (fun attempt ->
+               splits (
+                   suffixOf operationId
+                   + (if attempt = 0 then "" else $".{attempt}")
+               )
+               |> Seq.exists (fun (stem, extension) ->
+                   (stem + extension)
+                   :: cutOriginals parentPath stem extension attempt
+                   |> List.exists (fun original ->
+                       conflictName parentPath original operationId attempt = name
+                       && legalName original)))
 
-    /// The one operation among these whose id a conflict-copy name carries, or None when no operation or more than one
-    /// does.
-    let operationOfConflictCopyName (operations: Operation array) (name: string) =
+    /// The one operation among these whose id a conflict-copy name in the folder at `parentPath` carries, or None when no
+    /// operation or more than one does.
+    let operationOfConflictCopyName (parentPath: string) (operations: Operation array) (name: string) =
         match operations
-              |> Array.filter (fun operation -> conflictCopyNameOf operation.OperationId name)
+              |> Array.filter (fun operation -> conflictCopyNameOf parentPath operation.OperationId name)
             with
         | [| operation |] -> Some operation
         | _ -> None

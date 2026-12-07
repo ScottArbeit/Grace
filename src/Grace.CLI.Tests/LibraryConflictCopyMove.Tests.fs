@@ -82,7 +82,7 @@ module LibraryConflictCopyMoveTests =
     /// A local folder create whose stored receipt is a conflict copy of the item that took its name.
     let private folderCreate name (holder: LibraryItemDto) ticks =
         let operationId = Guid.NewGuid()
-        let copy = item ItemKind.Directory (conflictName name operationId 0) None
+        let copy = item ItemKind.Directory (conflictName "Library" name operationId 0) None
 
         {
             OperationId = operationId
@@ -153,11 +153,11 @@ module LibraryConflictCopyMoveTests =
                 "a.tar.gz", 0
                 "report.7z", 1
             ] do
-            let name = conflictName original operationId attempt
+            let name = conflictName "Library" original operationId attempt
 
             Assert.That(conflictCopyNameReadings name, Does.Contain { OriginalName = original; OperationIdPrefix = "1a2b3c4d5"; Attempt = attempt }, name)
 
-            Assert.That(conflictCopyNameOf operationId name, Is.True, name)
+            Assert.That(conflictCopyNameOf "Library" operationId name, Is.True, name)
 
         Assert.Multiple(
             Action (fun () ->
@@ -172,7 +172,11 @@ module LibraryConflictCopyMoveTests =
                     ] do
                     Assert.That(conflictCopyNameReadings name, Is.Empty, name)
 
-                Assert.That(conflictCopyNameOf (Guid.NewGuid()) (conflictName "notes.txt" operationId 0), Is.False, "Another operation's name."))
+                Assert.That(
+                    conflictCopyNameOf "Library" (Guid.NewGuid()) (conflictName "Library" "notes.txt" operationId 0),
+                    Is.False,
+                    "Another operation's name."
+                ))
         )
 
     /// Every name the server's rule makes reads back to its operation, including names whose extension is all digits
@@ -184,16 +188,16 @@ module LibraryConflictCopyMoveTests =
         ([<Values(0, 1)>] attempt: int)
         =
         let create = captured $"Library/{original}" "b0" (SavedBase.NewFile(placement original)) 1L
-        let copy = conflictName original create.OperationId attempt
+        let copy = conflictName "Library" original create.OperationId attempt
 
         let received =
             create
             |> withReceipt ChangeKind.CreateFile (item ItemKind.File copy (Some "b0")) (Some(Guid.NewGuid()))
 
-        Assert.That(conflictCopyNameOf create.OperationId copy, Is.True, copy)
+        Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.True, copy)
 
         Assert.That(
-            operationOfConflictCopyName [| create |] copy
+            operationOfConflictCopyName "Library" [| create |] copy
             |> Option.map (fun value -> value.OperationId),
             Is.EqualTo(Some create.OperationId),
             copy
@@ -211,14 +215,14 @@ module LibraryConflictCopyMoveTests =
             + String.replicate (240 / Text.Encoding.UTF8.GetByteCount rune) rune
 
         let create = captured $"Library/{original}" "b0" (SavedBase.NewFile(placement original)) 1L
-        let copy = conflictName original create.OperationId attempt
+        let copy = conflictName "Library" original create.OperationId attempt
 
         Assert.That(copy.StartsWith("x." + rune, StringComparison.Ordinal), Is.True, "The whole-name form, cut to fit.")
         Assert.That(copy.Length, Is.LessThan(original.Length + 19), "Cut to fit.")
-        Assert.That(conflictCopyNameOf create.OperationId copy, Is.True)
+        Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.True)
 
         Assert.That(
-            operationOfConflictCopyName [| create |] copy
+            operationOfConflictCopyName "Library" [| create |] copy
             |> Option.map (fun value -> value.OperationId),
             Is.EqualTo(Some create.OperationId)
         )
@@ -239,9 +243,9 @@ module LibraryConflictCopyMoveTests =
         Assert.Multiple(
             Action (fun () ->
                 Assert.That(Text.Encoding.UTF8.GetByteCount neverMade, Is.EqualTo 255)
-                Assert.That(conflictCopyNameOf create.OperationId neverMade, Is.False, "No legal original is cut to that.")
-                Assert.That(conflictCopyNameOf create.OperationId ("CON" + suffix), Is.False, "CON isn't a legal original.")
-                Assert.That(operationOfConflictCopyName [| create |] neverMade, Is.EqualTo None))
+                Assert.That(conflictCopyNameOf "Library" create.OperationId neverMade, Is.False, "No legal original is cut to that.")
+                Assert.That(conflictCopyNameOf "Library" create.OperationId ("CON" + suffix), Is.False, "CON isn't a legal original.")
+                Assert.That(operationOfConflictCopyName "Library" [| create |] neverMade, Is.EqualTo None))
         )
 
     /// Review P3 (round 5): Windows allows a filename with an unpaired UTF-16 surrogate, which normalization can't read.
@@ -251,13 +255,13 @@ module LibraryConflictCopyMoveTests =
     let ``a name with an unpaired surrogate doesn't name its operation`` ([<Values(0xD800, 0xDC00)>] surrogate: int) =
         let original = $"notes.{string (char surrogate)}txt"
         let create = captured "Library/notes.txt" "b0" (SavedBase.NewFile(placement "notes.txt")) 1L
-        let copy = conflictName original create.OperationId 0
+        let copy = conflictName "Library" original create.OperationId 0
 
         Assert.Multiple(
             Action (fun () ->
                 Assert.That(carriesOperationId create.OperationId copy, Is.True)
-                Assert.That(conflictCopyNameOf create.OperationId copy, Is.False)
-                Assert.That(operationOfConflictCopyName [| create |] copy, Is.EqualTo None))
+                Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.False)
+                Assert.That(operationOfConflictCopyName "Library" [| create |] copy, Is.EqualTo None))
         )
 
     /// Review P3 (round 4): an original whose kept extension would leave only a device name of its stem gets the whole-name
@@ -266,16 +270,19 @@ module LibraryConflictCopyMoveTests =
     let ``a cut conflict-copy name made instead of a device name still names its operation`` () =
         let original = "Console." + String('a', 232)
         let create = captured $"Library/{original}" "b0" (SavedBase.NewFile(placement original)) 1L
-        let copy = conflictName original create.OperationId 0
+        let copy = conflictName "Library" original create.OperationId 0
 
         Assert.That(copy.StartsWith("Console.aaa", StringComparison.Ordinal), Is.True, "The whole-name form, cut to fit.")
-        Assert.That(conflictCopyNameOf create.OperationId copy, Is.True)
+        Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.True)
 
     /// Every name the shared rule makes from a legal original names its operation: a fixed-seed sweep of long legal
     /// names. A short head (sometimes the start of a device name) and, often, a dot, then a long body of runes of every
     /// UTF-8 length, so extensions are often too long to keep and stems are cut on and off rune boundaries.
     [<Test>]
-    let ``every conflict-copy name made from a legal original names its operation`` () =
+    let ``every conflict-copy name made from a legal original names its operation`` ([<Values(0, 4)>] deepFolders: int) =
+        // Deep folders leave the path limit (#1126) less room than the segment limit, so it cuts most names.
+        let parentPath = String.Join("/", Array.append [| "Library" |] (Array.init deepFolders (fun index -> String(char (int 'p' + index), 200))))
+
         let random = Random(1148)
 
         let heads =
@@ -321,13 +328,13 @@ module LibraryConflictCopyMoveTests =
 
             if normalizeName original = Ok original then
                 for attempt in [ 0; 1; 12 ] do
-                    let copy = conflictName original operationId attempt
+                    let copy = conflictName parentPath original operationId attempt
                     checkedNames <- checkedNames + 1
 
                     if not (copy.Contains(Path.GetFileNameWithoutExtension original, StringComparison.Ordinal)) then
                         cutNames <- cutNames + 1
 
-                    Assert.That(conflictCopyNameOf operationId copy, Is.True, $"{original} ({attempt})")
+                    Assert.That(conflictCopyNameOf parentPath operationId copy, Is.True, $"{original} ({attempt})")
 
         Assert.That(checkedNames, Is.GreaterThan 3000)
         Assert.That(cutNames, Is.GreaterThan 1000, "Most names are cut.")
@@ -337,15 +344,15 @@ module LibraryConflictCopyMoveTests =
     let ``a conflict-copy name finds the one operation whose id it carries`` () =
         let create = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
         let other = captured "Library/Other" "o" (SavedBase.NewFile(placement "Other")) 2L
-        let name = conflictName "Photos" create.OperationId 0
+        let name = conflictName "Library" "Photos" create.OperationId 0
 
         Assert.That(
-            operationOfConflictCopyName [| other; create |] name
+            operationOfConflictCopyName "Library" [| other; create |] name
             |> Option.map (fun value -> value.OperationId),
             Is.EqualTo(Some create.OperationId)
         )
 
-        Assert.That(operationOfConflictCopyName [| other |] name, Is.EqualTo None)
+        Assert.That(operationOfConflictCopyName "Library" [| other |] name, Is.EqualTo None)
 
     /// What's on the in-memory disk: each repository-relative path's kind and, for a file, its bytes.
     type private Disk = Map<string, Grace.Types.Common.ItemKind * string>
@@ -445,7 +452,7 @@ module LibraryConflictCopyMoveTests =
     let private fileFirst withSaveInside =
         let photos = item ItemKind.File "Photos" (Some "A")
         let create = folderCreate "Photos" photos 1L
-        let copy = conflictName "Photos" create.OperationId 0
+        let copy = conflictName "Library" "Photos" create.OperationId 0
 
         let disk =
             [
@@ -462,7 +469,7 @@ module LibraryConflictCopyMoveTests =
     let private folderFirst () =
         let photos = item ItemKind.Directory "Photos" None
         let create = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
-        let copy = conflictName "Photos" create.OperationId 0
+        let copy = conflictName "Library" "Photos" create.OperationId 0
 
         let create =
             create
@@ -489,7 +496,7 @@ module LibraryConflictCopyMoveTests =
         let notes = item ItemKind.File "notes.txt" (Some "n0")
         let folder = item ItemKind.Directory "notes.txt" None
         let edit = captured "Library/notes.txt" "e1" (SavedBase.MaterializedItem notes) 1L
-        let copy = conflictName "notes.txt" edit.OperationId 0
+        let copy = conflictName "Library" "notes.txt" edit.OperationId 0
 
         let restored = { (named copy notes) with Content = Some(contentVersion "e1"); ContentRevision = Some "cursor-4" }
 
@@ -705,12 +712,12 @@ module LibraryConflictCopyMoveTests =
         let folder = { Kind = "item"; LibraryPath = None; ItemId = Some photos.ItemId }
 
         let elsewhere =
-            { (item ItemKind.File (conflictName "Photos" create.OperationId 0) (Some "b0")) with
-                Namespace = Some { Parent = folder; Name = conflictName "Photos" create.OperationId 0; NamespaceVersion = Guid.NewGuid() }
+            { (item ItemKind.File (conflictName "Library" "Photos" create.OperationId 0) (Some "b0")) with
+                Namespace = Some { Parent = folder; Name = conflictName "Library" "Photos" create.OperationId 0; NamespaceVersion = Guid.NewGuid() }
             }
 
-        let otherName = item ItemKind.File (conflictName "Photos" (Guid.NewGuid()) 0) (Some "b0")
-        let mineName = conflictName "Photos" create.OperationId 0
+        let otherName = item ItemKind.File (conflictName "Library" "Photos" (Guid.NewGuid()) 0) (Some "b0")
+        let mineName = conflictName "Library" "Photos" create.OperationId 0
         let mine = item ItemKind.File mineName (Some "b0")
 
         let receipt value =
@@ -733,7 +740,7 @@ module LibraryConflictCopyMoveTests =
         let albums = item ItemKind.Directory "Albums" None
         let inAlbums = { Kind = "item"; LibraryPath = None; ItemId = Some albums.ItemId }
         let create = captured "Library/Albums/Photos" "b0" (SavedBase.NewFile { Parent = inAlbums; Name = "Photos" }) 1L
-        let copy = conflictName "Photos" create.OperationId 0
+        let copy = conflictName "Library" "Photos" create.OperationId 0
 
         let copyItem = { (item ItemKind.File copy (Some "b0")) with Namespace = Some { Parent = inAlbums; Name = copy; NamespaceVersion = Guid.NewGuid() } }
 
@@ -789,7 +796,7 @@ module LibraryConflictCopyMoveTests =
         let drafts = item ItemKind.Directory "Drafts" None
         let inDrafts = { Kind = "item"; LibraryPath = None; ItemId = Some drafts.ItemId }
         let create = captured "Library/Drafts/notes.txt" "b0" (SavedBase.NewFile { Parent = inDrafts; Name = "notes.txt" }) 1L
-        let copy = conflictName "notes.txt" create.OperationId 0
+        let copy = conflictName "Library" "notes.txt" create.OperationId 0
 
         let copyItem = { (item ItemKind.File copy (Some "b0")) with Namespace = Some { Parent = inDrafts; Name = copy; NamespaceVersion = Guid.NewGuid() } }
 
@@ -1062,7 +1069,7 @@ module LibraryConflictCopyMoveTests =
             |> applied
 
         let second = captured "Library/notes.txt" "e2" (SavedBase.PendingSave(first.OperationId, notes)) 2L
-        let copy = conflictName "notes.txt" second.OperationId 0
+        let copy = conflictName "Library" "notes.txt" second.OperationId 0
 
         let restored = { (named copy edited) with Content = Some(contentVersion "e2"); ContentRevision = Some "cursor-5"; LastChangeCursor = "cursor-5" }
 
@@ -1232,7 +1239,7 @@ module LibraryConflictCopyMoveTests =
             File.WriteAllText(Path.Combine(outside, "Photos"), "outside the Library")
             let albums = Path.Combine(folder, "Albums")
             junction albums outside
-            let copy = conflictName "Photos" (Guid.NewGuid()) 0
+            let copy = conflictName "Library" "Photos" (Guid.NewGuid()) 0
 
             Assert.Throws<InvalidOperationException> (fun () ->
                 moveUnder (rootOf folder) fileKind (Path.Combine(albums, "Photos")) (Path.Combine(albums, copy))
@@ -1291,7 +1298,7 @@ module LibraryConflictCopyMoveTests =
             Directory.CreateDirectory(outside) |> ignore
             let photos = Path.Combine(folder, "Photos")
             junction photos outside
-            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "Photos" (Guid.NewGuid()) 0)
 
             Assert.Throws<InvalidOperationException> (fun () ->
                 moveUnder (rootOf folder) folderKind photos destination
@@ -1325,7 +1332,7 @@ module LibraryConflictCopyMoveTests =
                     .FullName
 
             File.WriteAllText(source, "mine")
-            let copy = conflictName "notes.txt" (Guid.NewGuid()) 0
+            let copy = conflictName "Library" "notes.txt" (Guid.NewGuid()) 0
 
             Assert.Throws<InvalidOperationException> (fun () ->
                 moveUnder (rootOf folder) fileKind source (Path.Combine(other, copy))
@@ -1376,7 +1383,7 @@ module LibraryConflictCopyMoveTests =
                     .FullName
 
             File.WriteAllText(Path.Combine(albums, "Photos"), "mine")
-            let copy = conflictName "Photos" (Guid.NewGuid()) 0
+            let copy = conflictName "Library" "Photos" (Guid.NewGuid()) 0
             let mutable swapped = None
             LibraryFilesystem.afterConflictCopyCheck <- fun _ -> swapped <- Some(trySwapForJunction albums outside)
 
@@ -1461,7 +1468,7 @@ module LibraryConflictCopyMoveTests =
                     .FullName
 
             File.WriteAllText(Path.Combine(photos, "a.txt"), "a")
-            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "Photos" (Guid.NewGuid()) 0)
             let mutable swapped = None
             LibraryFilesystem.afterConflictCopyCheck <- fun _ -> swapped <- Some(trySwapForJunction photos outside)
 
@@ -1552,7 +1559,7 @@ module LibraryConflictCopyMoveTests =
         try
             File.WriteAllText(Path.Combine(first, "Photos"), "mine")
             File.WriteAllText(Path.Combine(second, "Photos"), "elsewhere")
-            let copy = conflictName "Photos" (Guid.NewGuid()) 0
+            let copy = conflictName "Library" "Photos" (Guid.NewGuid()) 0
             let source = Path.Combine(root, "Library", "Photos")
             LibraryFilesystem.afterConflictCopyCheck <- fun _ -> retarget link (Path.Combine(baseFolder, "second"))
 
@@ -1591,7 +1598,7 @@ module LibraryConflictCopyMoveTests =
         try
             File.WriteAllText(Path.Combine(first, "Photos"), "mine")
             File.WriteAllText(Path.Combine(second, "Photos"), "elsewhere")
-            let copy = conflictName "Photos" (Guid.NewGuid()) 0
+            let copy = conflictName "Library" "Photos" (Guid.NewGuid()) 0
             let source = Path.Combine(root, "Library", "Photos")
             let destination = Path.Combine(root, "Library", copy)
             use held = LibraryFilesystem.holdConflictCopyRoot root
@@ -1658,7 +1665,7 @@ module LibraryConflictCopyMoveTests =
 
         try
             let source = Path.Combine(folder, "notes.txt")
-            let destination = Path.Combine(folder, conflictName "notes.txt" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "notes.txt" (Guid.NewGuid()) 0)
             File.WriteAllText(source, "edited on B")
 
             Assert.That(moveUnder (rootOf folder) fileKind source destination, Is.True)
@@ -1674,7 +1681,7 @@ module LibraryConflictCopyMoveTests =
 
         try
             let source = Path.Combine(folder, "Photos")
-            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "Photos" (Guid.NewGuid()) 0)
             Directory.CreateDirectory(source) |> ignore
             File.WriteAllText(Path.Combine(source, "a.txt"), "a")
             File.WriteAllText(Path.Combine(source, "b.txt"), "b")
@@ -1693,7 +1700,7 @@ module LibraryConflictCopyMoveTests =
 
         try
             let source = Path.Combine(folder, "notes.txt")
-            let destination = Path.Combine(folder, conflictName "notes.txt" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "notes.txt" (Guid.NewGuid()) 0)
             File.WriteAllText(source, "mine")
 
             if fileThere then
@@ -1723,7 +1730,7 @@ module LibraryConflictCopyMoveTests =
 
         try
             let source = Path.Combine(folder, "Photos")
-            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "Photos" (Guid.NewGuid()) 0)
             File.WriteAllText(source, "b0")
 
             do
@@ -1749,7 +1756,7 @@ module LibraryConflictCopyMoveTests =
 
         try
             let source = Path.Combine(folder, "Photos")
-            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "Photos" (Guid.NewGuid()) 0)
             Directory.CreateDirectory(source) |> ignore
             File.WriteAllText(Path.Combine(source, "a.txt"), "a")
 
@@ -1777,7 +1784,7 @@ module LibraryConflictCopyMoveTests =
 
         try
             let source = Path.Combine(folder, "notes.txt")
-            let destination = Path.Combine(folder, conflictName "notes.txt" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "notes.txt" (Guid.NewGuid()) 0)
             File.WriteAllText(source, "e1")
             LibraryFilesystem.beforeDisplace <- fun path -> File.WriteAllText(path, "e2, saved during the move")
 
@@ -1795,7 +1802,7 @@ module LibraryConflictCopyMoveTests =
 
         try
             let source = Path.Combine(folder, "Photos")
-            let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
+            let destination = Path.Combine(folder, conflictName "Library" "Photos" (Guid.NewGuid()) 0)
 
             Assert.That(moveUnder (rootOf folder) fileKind source destination, Is.False)
             Directory.CreateDirectory(source) |> ignore
