@@ -3243,6 +3243,203 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(postingSize, Is.LessThan(4096))
         }
 
+    /// Measures the Cosmos request units the dedupe index spends on one large finalization and one discovery of
+    /// MaxDiscoveryKeyChunkAddresses key chunks (#1175). Orleans' Cosmos grain storage doesn't report request charges,
+    /// so this test charges each index request again through its own Cosmos client. A read is a point read of the stored
+    /// item. A write is a create of a copy of the stored item under a scratch id in the same partition (the same size and
+    /// indexing policy), deleted at once. The lookups that find each item's id are test-only queries and are not counted.
+    /// Explicit: it runs only when a test filter selects it.
+    [<Test; Explicit("Measurement: run only by selecting MeasureDedupeIndexRequestUnits.")>]
+    member _.MeasureDedupeIndexRequestUnits() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = repositoryIds[0]
+            let correlationId = generateCorrelationId ()
+            let sessionId = Guid.NewGuid()
+            let scope = exactUploadScope sessionId
+            let tag = Guid.NewGuid().ToString("N")
+            let blockCount = Parameters.Storage.MaxDiscoveryKeyChunkAddresses
+
+            let blockPayloads = Array.init blockCount (fun index -> Encoding.UTF8.GetBytes $"dedupe-request-units-{tag}-block-{index:D4}")
+
+            let encodedBlocks = blockPayloads |> Array.map encodeBlock
+            let payload = Array.concat blockPayloads
+
+            let offsets =
+                blockPayloads
+                |> Array.scan (fun offset bytes -> offset + int64 bytes.Length) 0L
+
+            let blocks = Array.init blockCount (fun index -> encodedBlocks[index], offsets[index], int64 blockPayloads[index].Length)
+
+            let! start =
+                startManifestUploadSession
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    $"start-dedupe-request-units-{tag}"
+                    (manifestForBlocks (StoragePoolId Constants.DefaultStoragePoolId) payload blocks)
+                    "sdk-dedupe-request-units"
+
+            let storagePoolId = start.ReturnValue.Session.StoragePoolId
+            let manifest = manifestForBlocks storagePoolId payload blocks
+
+            for index in 0 .. blockCount - 1 do
+                let block, offset, length = blocks[index]
+
+                let! _ =
+                    confirmUploadedBlock
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        block
+                        offset
+                        length
+                        $"register-dedupe-request-units-{index}"
+                        $"confirm-dedupe-request-units-{index}"
+
+                ()
+
+            let! finalized = finalizeManifestUpload repositoryId correlationId sessionId scope $"finalize-dedupe-request-units-{tag}" manifest
+            Assert.That(finalized.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
+
+            // Save the manifest so every block's range is active and each block's one chunk gets a posting.
+            let fileVersion = manifestBackedFileVersion (RelativePath scope) payload manifest
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DedupeRequestUnits{tag}"
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+
+            let manifestKey = DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) manifest.ManifestAddress
+
+            let blockWindowKeys =
+                encodedBlocks
+                |> Array.map (fun block -> DedupeIndex.blockWindowsKey storagePoolId block.Address)
+
+            let keyChunkAddresses =
+                encodedBlocks
+                |> Array.map (fun block -> block.Chunks[0].Address)
+
+            let postingKeys =
+                keyChunkAddresses
+                |> Array.map (fun chunkAddress -> DedupeIndex.tokenPostingKey storagePoolId (DedupeIndex.protectedChunkToken storagePoolId chunkAddress))
+
+            let! _ = waitForPartitionItemSizeAsync state manifestKey "manifest record"
+
+            for postingKey in postingKeys do
+                let! _ = waitForPartitionItemSizeAsync state postingKey "token posting"
+                ()
+
+            let! discoveryResponse = postDiscoveryAsync Client repositoryIds[1] keyChunkAddresses
+            let! discoveryBody = discoveryResponse.Content.ReadAsStringAsync()
+            Assert.That(discoveryResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), discoveryBody)
+
+            let discovery = deserialize<GraceReturnValue<Parameters.Storage.DiscoverContentBlocksResult>> discoveryBody
+
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let itemIdAsync (partitionKey: string) =
+                task {
+                    use iterator =
+                        container.GetItemQueryIterator<string>(
+                            QueryDefinition("SELECT VALUE c.id FROM c"),
+                            requestOptions = QueryRequestOptions(PartitionKey = PartitionKey partitionKey)
+                        )
+
+                    let ids = ResizeArray<string>()
+
+                    while iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync()
+                        ids.AddRange page
+
+                    Assert.That(ids, Has.Count.EqualTo(1), $"Expected one stored item in partition {partitionKey}.")
+                    return ids[0]
+                }
+
+            let readChargeAsync (partitionKey: string) =
+                task {
+                    let! id = itemIdAsync partitionKey
+                    use! response = container.ReadItemStreamAsync(id, PartitionKey partitionKey)
+                    Assert.That(response.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {response.StatusCode}.")
+                    return response.Headers.RequestCharge
+                }
+
+            let writeChargeAsync (partitionKey: string) =
+                task {
+                    let! id = itemIdAsync partitionKey
+                    use! stored = container.ReadItemStreamAsync(id, PartitionKey partitionKey)
+                    Assert.That(stored.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {stored.StatusCode}.")
+                    let copy = Nodes.JsonNode.Parse(stored.Content).AsObject()
+
+                    for systemProperty in
+                        [
+                            "_rid"
+                            "_self"
+                            "_etag"
+                            "_attachments"
+                            "_ts"
+                        ] do
+                        copy.Remove systemProperty |> ignore
+
+                    let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
+                    copy["id"] <- Nodes.JsonValue.Create scratchId
+                    use content = new MemoryStream(Encoding.UTF8.GetBytes(copy.ToJsonString()))
+                    use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
+                    use! deleted = container.DeleteItemStreamAsync(scratchId, PartitionKey partitionKey)
+                    Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch create in {partitionKey} returned {created.StatusCode}.")
+                    Assert.That(deleted.IsSuccessStatusCode, Is.True, $"Scratch delete in {partitionKey} returned {deleted.StatusCode}.")
+                    return created.Headers.RequestCharge
+                }
+
+            let sumAsync (charge: string -> Threading.Tasks.Task<float>) (partitionKeys: string array) =
+                task {
+                    let mutable total = 0.0
+
+                    for partitionKey in partitionKeys do
+                        let! requestCharge = charge partitionKey
+                        total <- total + requestCharge
+
+                    return total
+                }
+
+            // Finalize: the manifest grain's activation read and its one awaited write.
+            let! manifestRead = readChargeAsync manifestKey
+            let! manifestWrite = writeChargeAsync manifestKey
+
+            // Upkeep after Finalize and Save: each block-window record is written twice (IndexBlock, then the metadata
+            // change that posts its window) and each posting once.
+            let! blockWindowWrite = sumAsync writeChargeAsync blockWindowKeys
+            let! postingWrite = sumAsync writeChargeAsync postingKeys
+
+            // Discovery: one posting read and one block-window read per key chunk.
+            let! postingRead = sumAsync readChargeAsync postingKeys
+            let! blockWindowRead = sumAsync readChargeAsync blockWindowKeys
+
+            let finalizeCharge = manifestRead + manifestWrite
+            let upkeepCharge = 2.0 * blockWindowWrite + postingWrite
+            let discoveryCharge = postingRead + blockWindowRead
+
+            TestContext.Out.WriteLine(
+                $"MEASURE dedupe index RU for one manifest of {blockCount} one-chunk blocks: "
+                + $"Finalize {finalizeCharge:F2} RU (manifest read {manifestRead:F2} + write {manifestWrite:F2}); "
+                + $"upkeep {upkeepCharge:F2} RU (2 x {blockWindowWrite:F2} block-window writes + {postingWrite:F2} posting writes); "
+                + $"discovery of {keyChunkAddresses.Length} key chunks {discoveryCharge:F2} RU "
+                + $"({postingRead:F2} posting reads + {blockWindowRead:F2} block-window reads); "
+                + $"{discovery.ReturnValue.CandidateContentBlocks.Length} candidates"
+            )
+
+            Assert.That(discovery.ReturnValue.CandidateContentBlocks, Is.Not.Empty, "Discovery finds the saved manifest's blocks.")
+            Assert.That(manifestWrite, Is.GreaterThan(0.0))
+            Assert.That(blockWindowWrite, Is.GreaterThan(0.0))
+            Assert.That(postingWrite, Is.GreaterThan(0.0))
+            Assert.That(discoveryCharge, Is.GreaterThan(0.0))
+        }
+
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.
     [<Test>]
     member _.ContentBlockDownloadUriRejectsManifestFinalizedForDifferentAuthorizedScope() =
