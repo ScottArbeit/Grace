@@ -522,7 +522,8 @@ type UploadSessionActorTests() =
     /// don't move it.
     [<Test>]
     member _.OnlyNewProgressExtendsTheInactivityDeadline() =
-        let hour = UploadSessionActor.inactivityWindow
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
         let tick = Duration.FromTicks 1L
         let clock = UploadSessionInactivityClock(timestamp)
         let startedAt = clock.Read()
@@ -630,7 +631,8 @@ type UploadSessionActorTests() =
     /// whose manifest is complete, is never due.
     [<Test>]
     member _.AnInactivityCheckExpiresAnOpenSessionOnlyOnce() =
-        let hour = UploadSessionActor.inactivityWindow
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
         let tick = Duration.FromTicks 1L
         let clock = UploadSessionInactivityClock(timestamp)
 
@@ -693,6 +695,54 @@ type UploadSessionActorTests() =
             Is.False,
             "A session whose manifest is complete is never due."
         )
+
+        // The grain records Finalized before it schedules cleanup, so a restart in between leaves the session Finalized.
+        let finalizedBeforeCleanup =
+            let events =
+                snd finalized
+                |> List.filter (fun uploadSessionEvent ->
+                    match uploadSessionEvent.Event with
+                    | UploadSessionEventType.CleanupReminderScheduled _ -> false
+                    | _ -> true)
+
+            applyAll events UploadSessionDto.Default, events
+
+        Assert.That((fst finalizedBeforeCleanup).LifecycleState, Is.EqualTo(UploadSessionLifecycleState.Finalized))
+
+        Assert.That(
+            UploadSessionActor.isDueForInactivityExpiry (fst finalizedBeforeCleanup) (deadlineOf finalizedBeforeCleanup) (finalizeClock.Read()),
+            Is.False,
+            "A Finalized session whose cleanup is not yet scheduled is never due."
+        )
+
+        // Every open state the existing Expire accepts is due at its deadline, and not one tick before.
+        let openClock = UploadSessionInactivityClock(timestamp)
+        let openedAt = openClock.Read()
+        let startedOnly = recordAt (UploadSessionDto.Default, []) (UploadSessionCommand.Start(start "op-start")) openedAt
+        let discovering = recordAt startedOnly (discovery "op-discovery" [| reuseHint |]) openedAt
+        let claiming = recordAt discovering (claim "op-claim" reuseHint (reuseMetadata 7L [| reusableMetadataRange |])) openedAt
+
+        let openSessions =
+            [
+                UploadSessionLifecycleState.Started, startedOnly
+                UploadSessionLifecycleState.Discovering, discovering
+                UploadSessionLifecycleState.UploadingBlocks, started
+                UploadSessionLifecycleState.ClaimingRanges, claiming
+            ]
+
+        let isDueAt (openClock: UploadSessionInactivityClock) (session: UploadSessionDto, events: UploadSessionEvent list) =
+            UploadSessionActor.isDueForInactivityExpiry session (UploadSessionActor.inactivityDeadline events) (openClock.Read())
+
+        openClock.Advance(hour - tick)
+
+        for expectedState, recorded in openSessions do
+            Assert.That((fst recorded).LifecycleState, Is.EqualTo(expectedState))
+            Assert.That(isDueAt openClock recorded, Is.False, $"A {expectedState} session is not due one tick before its deadline.")
+
+        openClock.Advance(tick)
+
+        for expectedState, recorded in openSessions do
+            Assert.That(isDueAt openClock recorded, Is.True, $"A {expectedState} session is due at its deadline.")
 
     /// Verifies that finalized Session Rejects Lifecycle Mutation.
     [<Test>]
