@@ -1751,9 +1751,24 @@ module LibraryLocalStateTests =
 
             let rejected = LibraryOperation.receive rejection uploaded
 
+            // #1146: a save chained on an earlier unapplied save stores that save and the item it was captured against.
+            let chained =
+                { captured with
+                    OperationId = Guid.NewGuid()
+                    Work =
+                        OperationWork.SavedFile(
+                            { intent with Base = SavedBase.PendingSave(accepted.OperationId, accepted.Accepted.Value.Item) },
+                            SavedFileProgress.Captured
+                        )
+                }
+
+            Assert.That(serialize chained, Does.Contain("\"pendingSave\""))
+            Assert.That(chained.MaterializedBase, Is.EqualTo(Some accepted.Accepted.Value.Item))
+
             for operation in
                 [
                     captured
+                    chained
                     uploaded
                     rejected
                     accepted
@@ -3349,4 +3364,458 @@ module LibraryLocalStateTests =
                 )
             finally
                 removeJunction second outside
+        }
+
+    /// Reads a copy's own saves that haven't applied, oldest first.
+    let private pendingSaves (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) =
+        readOperations configuration.GraceStatusFile configuration.RepositoryId
+        |> Array.filter (fun operation ->
+            operation.Direction = "local"
+            && not operation.Terminal
+            && operation.SourceObject.IsSome)
+
+    /// #1146: a second save of a file whose first save hasn't applied is based on that save, not on the materialized
+    /// item both were made against. A crash right after the second save is recorded leaves the chain intact, and the
+    /// next capture doesn't record it again. On main, the second save is based on the materialized item.
+    [<Test>]
+    let ``a save of a file with an unapplied save is based on that save`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, item = renameCopy ()
+            let source = Path.Combine(configuration.RootDirectory, "Library/item.bin")
+            File.WriteAllBytes(source, [| 1uy |])
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            File.WriteAllBytes(source, [| 2uy |])
+
+            throws<OperationCanceledException> (fun () ->
+                LibrarySynchronization.captureSavedWith (fun _ -> raise (OperationCanceledException())) configuration
+                |> ignore)
+
+            let saves = pendingSaves configuration
+            Assert.That(saves.Length, Is.EqualTo(2))
+            Assert.That(saves[0].MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(saves[0].PredecessorId, Is.EqualTo(None))
+            Assert.That(saves[1].PredecessorId, Is.EqualTo(Some saves[0].OperationId))
+            // The item still finds the save's file wherever a folder rename or a delete leaves it.
+            Assert.That(saves[1].MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            Assert.That(pendingSaves configuration, Is.EqualTo<PendingOperation>(saves))
+        }
+
+    /// A synthetic file item at one content version, for the submit-after-acceptance tests.
+    let private fileItem (itemId: Guid) name (bytes: byte array) revision =
+        let content = LibraryFilesystem.content bytes
+
+        {
+            ItemId = itemId
+            ItemKind = ItemKind.File
+            LastChangeCursor = revision
+            Namespace = Some { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = name; NamespaceVersion = Guid.NewGuid() }
+            Content =
+                Some
+                    {
+                        ContentVersionId = Guid.NewGuid()
+                        Blake3Hash = content.Blake3Hash
+                        Sha256Hash = content.Sha256Hash
+                        Size = content.Size
+                        CreatedAt = getCurrentInstant ()
+                    }
+            ContentRevision = Some revision
+            Tombstone = None
+        }
+
+    /// A captured save of `Library/notes.txt` on the given base.
+    let private savedNotes ticks bytes sourceBase =
+        {
+            OperationId = Guid.NewGuid()
+            CreatedAtTicks = ticks
+            Work = OperationWork.SavedFile({ SourcePath = "Library/notes.txt"; Object = objectReference bytes; Base = sourceBase }, SavedFileProgress.Captured)
+        }
+
+    /// Records Grace's acceptance of a captured save the way submit does: the request is frozen, the upload completes,
+    /// and receive checks the receipt before storing it. The save isn't applied.
+    let private acceptSave (item: LibraryItemDto) conflict (operation: PendingOperation) =
+        let change: LibraryChangeDto =
+            {
+                OperationId = operation.OperationId
+                ChangeKind = ChangeKind.UpdateContent
+                AcceptedAt = getCurrentInstant ()
+                AcceptedBy = "library-test"
+                LibraryCatalogVersion = Guid.NewGuid()
+                Item = item
+                Conflict = conflict
+            }
+
+        let receipt: LibraryOperationReceiptDto =
+            {
+                OperationId = operation.OperationId
+                RequestHash = "hash"
+                Outcome = if conflict.IsSome then OutcomeKind.ConflictCopy else OutcomeKind.Accepted
+                Change = Some change
+                ReasonCode = None
+                CurrentLibraryCatalog = None
+            }
+
+        operation
+        |> LibraryOperation.freezeRequest "frozen-request"
+        |> LibraryOperation.uploaded
+        |> LibraryOperation.receive receipt
+
+    /// Checks that a request edits exactly the given item version.
+    let private assertEdits (item: LibraryItemDto) (request: Grace.Shared.Parameters.Library.SubmitLibraryChangeParameters) =
+        Assert.That(request.ChangeKind, Is.EqualTo(ChangeKind.UpdateContent))
+        Assert.That(request.ItemId.Value, Is.EqualTo(item.ItemId))
+
+        Assert.That(
+            request.ContentPrecondition,
+            Is.EqualTo(
+                Some
+                    {
+                        ItemId = item.ItemId
+                        ExpectedContentVersionId = item.Content.Value.ContentVersionId
+                        ExpectedContentRevision = item.ContentRevision.Value
+                    }
+            )
+        )
+
+    /// #1146 option A: a save chained on a save is ready once this copy holds the predecessor's acceptance receipt,
+    /// before the predecessor applies. It edits the exact item and version accepted, not the materialized item it was
+    /// captured against. Before option A, it waited until the predecessor applied.
+    [<Test>]
+    let ``a save chained on a save submits once its predecessor is accepted, as an edit of the accepted version`` () =
+        let itemId = Guid.NewGuid()
+        let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+        let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+        let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+        let acceptedVersion = fileItem itemId "notes.txt" [| 1uy |] "opaque-v1"
+        let accepted = acceptSave acceptedVersion None first
+
+        Assert.That(accepted.Terminal || accepted.Prepared, Is.False, "The predecessor is accepted but not applied.")
+
+        let prior = LibrarySynchronization.editBase [| accepted; chained |] chained
+
+        Assert.That(
+            prior,
+            Is.EqualTo((Ok(Some acceptedVersion): Result<LibraryItemDto option, Guid>)),
+            "The chained save waits for its predecessor to apply although Grace has accepted it."
+        )
+
+        let request =
+            LibrarySynchronization.changeRequest
+                (Grace.Shared.Client.Configuration.GraceConfiguration())
+                "chained-save"
+                chained
+                (Result.defaultValue None prior)
+                (Some(Guid.NewGuid()))
+
+        assertEdits acceptedVersion request
+
+        Assert.That(request.ContentPrecondition.Value.ExpectedContentVersionId, Is.Not.EqualTo(materialized.Content.Value.ContentVersionId))
+
+    /// #1146 option A: when Grace accepts the predecessor as a conflict copy, the chained save edits that conflict copy at
+    /// its accepted version, not the item both saves were captured against.
+    [<Test>]
+    let ``a save chained on a save accepted as a conflict copy edits that conflict copy`` () =
+        let itemId = Guid.NewGuid()
+        let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+        let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+        let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+        let copy = fileItem (Guid.NewGuid()) $"notes.conflict-{first.OperationId:N}.txt" [| 1uy |] "opaque-copy"
+
+        let conflict =
+            Some
+                {
+                    OriginalItemId = itemId
+                    BaseContentVersionId = Some materialized.Content.Value.ContentVersionId
+                    BaseContentRevision = materialized.ContentRevision
+                }
+
+        let accepted = acceptSave copy conflict first
+        Assert.That(accepted.Receipt.Value.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
+        Assert.That(accepted.Terminal, Is.False)
+
+        let prior = LibrarySynchronization.editBase [| accepted; chained |] chained
+
+        Assert.That(prior, Is.EqualTo((Ok(Some copy): Result<LibraryItemDto option, Guid>)), "The chained save doesn't target the accepted conflict copy.")
+
+        LibrarySynchronization.changeRequest
+            (Grace.Shared.Client.Configuration.GraceConfiguration())
+            "chained-save"
+            chained
+            (Result.defaultValue None prior)
+            (Some(Guid.NewGuid()))
+        |> assertEdits copy
+
+    /// #1146 option A: a save chained on a save never submits while the predecessor has no acceptance receipt: captured,
+    /// uploaded and waiting for its answer, rejected, or failing to submit in this pass.
+    [<Test>]
+    let ``a save chained on a save does not submit before its predecessor is accepted`` () =
+        task {
+            let itemId = Guid.NewGuid()
+            let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+            let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+            let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+            let waiting: Result<LibraryItemDto option, Guid> = Error first.OperationId
+
+            let uploaded =
+                first
+                |> LibraryOperation.freezeRequest "frozen-request"
+                |> LibraryOperation.uploaded
+
+            let rejection: LibraryOperationReceiptDto =
+                {
+                    OperationId = first.OperationId
+                    RequestHash = "hash"
+                    Outcome = OutcomeKind.Rejected
+                    Change = None
+                    ReasonCode = Some RejectionReason.ContentChanged
+                    CurrentLibraryCatalog = None
+                }
+
+            let rejected = LibraryOperation.receive rejection uploaded
+
+            for predecessor in [ first; uploaded; rejected ] do
+                Assert.That(LibrarySynchronization.editBase [| predecessor; chained |] chained, Is.EqualTo(waiting))
+
+            let calls = ResizeArray<Guid>()
+
+            let failing (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    return raise (InvalidOperationException("The server is unavailable."))
+                }
+
+            let! failure =
+                task {
+                    try
+                        let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None failing [| first; chained |]
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            Assert.That(failure.IsSome, Is.True)
+            Assert.That(calls, Is.EqualTo([ first.OperationId ]), "The chained save submitted before its predecessor was accepted.")
+        }
+
+    /// #1146 option A: one pass submits the first save, then, from the receipt that submit returned, the save chained on
+    /// it, with no other call. The fake server below is the only server access the pass has, and it sees exactly one
+    /// submit per save. Before option A, the chained save waited for a later pass, after the first save applied.
+    [<Test>]
+    let ``a save chained on a save submits in the same pass as its predecessor with no extra server call`` () =
+        task {
+            let itemId = Guid.NewGuid()
+            let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+            let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+            let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+
+            let versions =
+                dict [ first.OperationId, fileItem itemId "notes.txt" [| 1uy |] "opaque-v1"
+                       chained.OperationId, fileItem itemId "notes.txt" [| 2uy |] "opaque-v2" ]
+
+            let calls = ResizeArray<Guid>()
+
+            let server (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    return acceptSave versions[operation.OperationId] None operation
+                }
+
+            let! submitted = LibrarySynchronization.submitReady Threading.CancellationToken.None server [| first; chained |]
+
+            Assert.That(submitted, Is.True)
+
+            Assert.That(
+                calls,
+                Is.EqualTo(
+                    [
+                        first.OperationId
+                        chained.OperationId
+                    ]
+                ),
+                "The chained save didn't submit in the pass that accepted its predecessor."
+            )
+        }
+
+    /// #1146 option A: three saves of one file, each chained on the one before, submit in order, each exactly once, so
+    /// each reaches the journal once. A later pass over what the first pass stored submits nothing again.
+    [<Test>]
+    let ``three chained saves submit once each, in order`` () =
+        task {
+            let itemId = Guid.NewGuid()
+            let materialized = fileItem itemId "notes.txt" [| 0uy |] "opaque-v0"
+            let first = savedNotes 1L [| 1uy |] (SavedBase.MaterializedItem materialized)
+            let second = savedNotes 2L [| 2uy |] (SavedBase.PendingSave(first.OperationId, materialized))
+            let third = savedNotes 3L [| 3uy |] (SavedBase.PendingSave(second.OperationId, materialized))
+            let stored = Collections.Generic.Dictionary<Guid, PendingOperation>()
+            let calls = ResizeArray<Guid>()
+
+            let server (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    let accepted = acceptSave (fileItem itemId "notes.txt" [| byte calls.Count |] $"opaque-v{calls.Count}") None operation
+                    stored[operation.OperationId] <- accepted
+                    return accepted
+                }
+
+            let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server [| first; second; third |]
+
+            Assert.That(
+                calls,
+                Is.EqualTo(
+                    [
+                        first.OperationId
+                        second.OperationId
+                        third.OperationId
+                    ]
+                )
+            )
+
+            Assert.That(
+                LibrarySynchronization.editBase
+                    [|
+                        stored[first.OperationId]
+                        stored[second.OperationId]
+                        third
+                    |]
+                    third,
+                Is.EqualTo((Ok(Some stored[second.OperationId].Accepted.Value.Item): Result<LibraryItemDto option, Guid>))
+            )
+
+            let! again =
+                LibrarySynchronization.submitReady
+                    Threading.CancellationToken.None
+                    server
+                    [|
+                        stored[first.OperationId]
+                        stored[second.OperationId]
+                        stored[third.OperationId]
+                    |]
+
+            Assert.That(again, Is.False)
+            Assert.That(calls.Count, Is.EqualTo(3))
+        }
+
+    /// #1146 option A leaves save-after-create as it was: a save chained on a create waits until the create applies, even
+    /// once Grace has accepted the create, and then edits the item the create made.
+    [<Test>]
+    let ``a save chained on a create still waits until the create applies`` () =
+        task {
+            let placement = { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = "notes.txt" }
+            let create = savedNotes 1L [| 1uy |] (SavedBase.NewFile placement)
+            let chained = savedNotes 2L [| 2uy |] (SavedBase.PendingCreate(create.OperationId, placement))
+            let created = fileItem (Guid.NewGuid()) "notes.txt" [| 1uy |] "opaque-created"
+            let calls = ResizeArray<Guid>()
+
+            let server (operation: PendingOperation) =
+                task {
+                    calls.Add operation.OperationId
+                    return acceptSave created None operation
+                }
+
+            let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server [| create; chained |]
+            Assert.That(calls, Is.EqualTo([ create.OperationId ]))
+
+            let accepted = acceptSave created None create
+            let waiting: Result<LibraryItemDto option, Guid> = Error create.OperationId
+            Assert.That(LibrarySynchronization.editBase [| accepted; chained |] chained, Is.EqualTo(waiting))
+
+            let applied =
+                accepted
+                |> LibraryOperation.prepare
+                    {
+                        ExpectedCursor = "opaque-before"
+                        ExpectedAncestry = [||]
+                        ExpectedTarget = TargetObservation.Absent
+                        SourcePath = "Library/notes.txt"
+                        TargetPath = "Library/notes.txt"
+                        Echo = EchoState.Clear
+                    }
+                |> LibraryOperation.complete
+
+            Assert.That(LibrarySynchronization.editBase [| applied; chained |] chained, Is.EqualTo((Ok(Some created): Result<LibraryItemDto option, Guid>)))
+        }
+
+    /// #1146: three saves of one file before any applies chain in order, each on the one before, for a synced file and
+    /// for a new file whose create hasn't applied. The third waits for the second, not the first. On main, the third
+    /// save of a synced file is based on the materialized item, and the third save of a new file on the create.
+    [<TestCase("Library/item.bin"); TestCase("Library/new.bin")>]
+    let ``three saves of one file chain in order`` (path: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let source = Path.Combine(configuration.RootDirectory, path)
+
+            for bytes in [ 1uy; 2uy; 3uy ] do
+                File.WriteAllBytes(source, [| bytes |])
+                Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            let saves = pendingSaves configuration
+            Assert.That(saves.Length, Is.EqualTo(3))
+            Assert.That(saves[0].PredecessorId, Is.EqualTo(None))
+            Assert.That(saves[1].PredecessorId, Is.EqualTo(Some saves[0].OperationId))
+            Assert.That(saves[2].PredecessorId, Is.EqualTo(Some saves[1].OperationId))
+            Assert.That(LibrarySynchronization.editBase saves saves[2], Is.EqualTo((Error saves[1].OperationId: Result<LibraryItemDto option, Guid>)))
+        }
+
+    /// #1146: history pruning keeps a terminal save while a save chained on it is still pending, because the chained
+    /// save's request is built from it. On main, only a pending create's successors keep it.
+    [<Test>]
+    let ``pruning keeps the save a chained save waits on`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, first = prepared ()
+            enable db initial
+            insertOperation db initial.RepositoryId first
+            complete db initial first
+            let item = first.Accepted.Value.Item
+
+            let chained =
+                {
+                    OperationId = Guid.NewGuid()
+                    CreatedAtTicks = 2L
+                    Work =
+                        OperationWork.SavedFile(
+                            { SourcePath = first.SourcePath; Object = objectReference [| 2uy |]; Base = SavedBase.PendingSave(first.OperationId, item) },
+                            SavedFileProgress.Captured
+                        )
+                }
+
+            insertOperation db initial.RepositoryId chained
+
+            // A later change moves the applied tip past the predecessor, so nothing else keeps it.
+            let current = (readRepository db initial.RepositoryId).Value
+
+            let laterChange =
+                { first.Accepted.Value with
+                    OperationId = Guid.NewGuid()
+                    Item =
+                        { item with
+                            ItemId = Guid.NewGuid()
+                            LastChangeCursor = "opaque-later"
+                            Namespace = Some { item.Namespace.Value with Name = "other.bin" }
+                        }
+                }
+
+            let later = { incoming current.AppliedCursor "Library/other.bin" "Library/other.bin" None EchoState.Clear laterChange with CreatedAtTicks = 3L }
+            insertOperation db initial.RepositoryId later
+            complete db current later
+            pruneClassified db initial.RepositoryId 0
+
+            Assert.That(
+                readOperations db initial.RepositoryId
+                |> Array.map (fun operation -> operation.OperationId),
+                Is.EquivalentTo(
+                    [|
+                        first.OperationId
+                        chained.OperationId
+                        later.OperationId
+                    |]
+                )
+            )
         }

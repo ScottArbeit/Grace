@@ -22,12 +22,17 @@ module internal LibraryOperation =
     /// Selects the parent/name of a newly captured item before its namespace request is frozen.
     type CreationPlacement = { Parent: LibraryParentDto; Name: string }
 
-    /// Retains the exact materialized edit base or originating creation for a saved file.
+    /// Retains the exact materialized edit base, or the earlier unapplied local save a saved file chains on.
     [<RequireQualifiedAccess>]
     type SavedBase =
         | MaterializedItem of LibraryItemDto
         | NewFile of CreationPlacement
+        /// Chains on an earlier save of a new file whose create hasn't applied: the create, or a save chained on it.
         | PendingCreate of Guid * CreationPlacement
+        /// #1146: chains on an earlier unapplied save of an existing item and edits whatever that save produces: the
+        /// item itself, or its conflict copy. The item is the one the file was captured against. It finds the save's
+        /// file, and isn't the edit's precondition.
+        | PendingSave of Guid * LibraryItemDto
 
     /// Holds the selected source and object even after the working filename or bytes change.
     type SavedFileIntent = { SourcePath: string; Object: SavedObject; Base: SavedBase }
@@ -314,15 +319,18 @@ module internal LibraryOperation =
         member this.MaterializedBase =
             match this.Work with
             | OperationWork.SavedFile ({ Base = SavedBase.MaterializedItem item }, _)
+            | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (_, item) }, _)
             | OperationWork.ExplicitRename ({ MaterializedItem = item }, _) -> Some item
             | OperationWork.Incoming (_, _, previous, _) -> previous
             | _ -> None
 
-        /// Keeps a later save dependent on its original pending creation.
+        /// The earlier local save or create a saved file chains on. The file submits only once that one is terminal, as
+        /// an edit of the item it produced (#1146).
         [<JsonIgnore>]
-        member this.OriginatingCreateId =
+        member this.PredecessorId =
             match this.Work with
-            | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _) -> Some id
+            | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _)
+            | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) -> Some id
             | _ -> None
 
         /// Projects the single genuine acceptance; baseline installation has none.
