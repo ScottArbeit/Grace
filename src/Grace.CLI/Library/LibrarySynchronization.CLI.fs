@@ -1098,10 +1098,11 @@ module internal LibrarySynchronization =
                         let last = item.Tombstone.Value.LastNamespace
                         keepFolders last.Parent
 
+                        // #1148: a moved chain's latest save sits at its rewritten SourcePath, not at the item's last name.
                         livePath last.Parent
-                        |> Option.iter (fun parent ->
-                            let kept = parent + "/" + last.Name
-
+                        |> Option.map (fun parent -> parent + "/" + last.Name)
+                        |> LibraryConflictCopyMove.keptSaveKey operations save
+                        |> Option.iter (fun kept ->
                             match byPath.TryGetValue(kept) with
                             | true, saves -> saves.Add(save)
                             | _ -> byPath[kept] <- ResizeArray [ save ])
@@ -1213,8 +1214,13 @@ module internal LibrarySynchronization =
                         else
                             None
 
+                    // #1148: once the item's own file has moved to its conflict copy, what's at its path is a later save,
+                    // even with the item's materialized bytes.
                     let unchanged =
-                        match prior, observed with
+                        match prior
+                              |> Option.filter (fun item -> not (LibraryConflictCopyMove.entryMovedAway operations item)),
+                              observed
+                            with
                         | Some item, None -> item.ItemKind = ItemKind.Directory
                         | Some item, Some captured ->
                             item.Content
@@ -1379,6 +1385,60 @@ module internal LibrarySynchronization =
 
     /// Captures saved changes after complete object publication, without injecting an interruption.
     let internal captureSaved configuration = captureSavedWith ignore configuration
+
+    /// #1148: finishes every conflict-copy move this copy owes. A local create or save that came back as a conflict copy
+    /// while its own entry still sits at the original name moves to the receipt's exact name, never over anything, and
+    /// the move is then recorded (LibraryLocalState.recordConflictCopyMove); a move an interruption left unrecorded is
+    /// recorded. Each step comes from LibraryConflictCopyMove.planConflictCopyStep over what's on disk after the last,
+    /// so a pass interrupted anywhere resumes from what's there. One working root is held for the pass, and nothing is
+    /// opened when no move is owed. Sync runs it at run start before capture and before each incoming change applies.
+    let internal finishConflictCopyMovesWith record (configuration: GraceConfiguration) =
+        let mutable root: LibraryFilesystem.ConflictCopyRoot option = None
+
+        try
+            let mutable finished = false
+            let mutable steps = 0
+
+            while not finished do
+                let items = readItems configuration.GraceStatusFile configuration.RepositoryId
+                let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
+                let parentPath = tryParentPath items
+
+                match LibraryConflictCopyMove.conflictCopyProbes parentPath operations with
+                | [] -> finished <- true
+                | paths ->
+                    steps <- steps + 1
+
+                    if steps > 2 * operations.Length + 2 then
+                        invalidOp "Library conflict-copy moves didn't settle."
+
+                    let held =
+                        match root with
+                        | Some held -> held
+                        | None ->
+                            let held = LibraryFilesystem.holdConflictCopyRoot configuration.RootDirectory
+                            root <- Some held
+                            held
+
+                    let probed =
+                        paths
+                        |> List.map (fun path -> path, LibraryFilesystem.conflictCopyEntryKind held (fullPath configuration path))
+                        |> Map.ofList
+
+                    match LibraryConflictCopyMove.planConflictCopyStep parentPath operations probed with
+                    | LibraryConflictCopyMove.ConflictCopyStep.Done -> finished <- true
+                    | LibraryConflictCopyMove.ConflictCopyStep.Move (operation, source, destination) ->
+                        // The record comes only from the next plan, after a rename that happened. False means nothing
+                        // of that kind was there any more: nothing moved, and the rows stay as they are.
+                        LibraryFilesystem.moveToConflictCopy held operation.Kind (fullPath configuration source) (fullPath configuration destination)
+                        |> ignore
+                    | LibraryConflictCopyMove.ConflictCopyStep.Record (_, rows) -> record configuration.GraceStatusFile configuration.RepositoryId rows
+        finally
+            root
+            |> Option.iter (fun held -> (held :> IDisposable).Dispose())
+
+    /// #1148: finishes every conflict-copy move this copy owes (finishConflictCopyMovesWith).
+    let internal finishConflictCopyMoves configuration = finishConflictCopyMovesWith recordConflictCopyMove configuration
 
     /// What a local operation's request edits: its materialized base, or nothing for a create. A save chained on an
     /// earlier save or create edits the item that one produced, so it's Error, naming the predecessor, until that one is
@@ -1630,6 +1690,9 @@ module internal LibrarySynchronization =
         task {
             cancellationToken.ThrowIfCancellationRequested()
             do! checkCatalog configuration correlationId expected
+            // #1148: a move owed to a conflict copy happens before the change that needs its name, or a rename of a
+            // folder above it, applies.
+            finishConflictCopyMoves configuration
             captureSaved configuration |> ignore
             let items = readItems configuration.GraceStatusFile configuration.RepositoryId
 
@@ -1789,6 +1852,13 @@ module internal LibrarySynchronization =
                                else
                                    false))
 
+                // #1148: the deleted item's own file moved to its conflict copy, so what's at its path now is a later save,
+                // which capture records: the delete keeps it.
+                let movedAway =
+                    change.Item.Tombstone.IsSome
+                    && previous
+                       |> Option.exists (LibraryConflictCopyMove.entryMovedAway operations)
+
                 // #1144: a folder an incoming delete would remove, but that holds a captured save that hasn't applied yet,
                 // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back. The
                 // save is found where its item sits on disk now, through renamed and deleted folders above it.
@@ -1833,6 +1903,7 @@ module internal LibrarySynchronization =
                             actual.IsSome
                             && not (saved && actual <> materialized)
                             && not keptFolder
+                            && not movedAway
                         elif change.Item.ItemKind = ItemKind.Directory then
                             actual.IsNone || priorPath <> targetRelative
                         else
@@ -1981,13 +2052,14 @@ module internal LibrarySynchronization =
                             None
 
                     let captured =
-                        current.IsSome
-                        && current <> materialized
-                        && readOperations configuration.GraceStatusFile configuration.RepositoryId
-                           |> Array.exists (fun pending ->
-                               savedHere pending priorPath
-                               && pending.SourceObject
-                                  |> Option.exists (fun reference -> current = Some(LibraryOperation.fingerprint reference.Content)))
+                        (movedAway && current.IsSome)
+                        || current.IsSome
+                           && current <> materialized
+                           && readOperations configuration.GraceStatusFile configuration.RepositoryId
+                              |> Array.exists (fun pending ->
+                                  savedHere pending priorPath
+                                  && pending.SourceObject
+                                     |> Option.exists (fun reference -> current = Some(LibraryOperation.fingerprint reference.Content)))
 
                     if captured then
                         keptSave <- current
@@ -1999,7 +2071,7 @@ module internal LibrarySynchronization =
                         if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized configuration.RootDirectory then
                             invalidOp "Library deletion would remove locally changed bytes."
                     elif Directory.Exists(priorTarget) then
-                        if keptFolder then
+                        if keptFolder || movedAway then
                             keptSave <- Some "directory"
                         else
                             Directory.Delete(priorTarget, false)
@@ -2228,6 +2300,8 @@ module internal LibrarySynchronization =
 
                     try
                         cancellationToken.ThrowIfCancellationRequested()
+                        // #1148: finish or record any conflict-copy move before capture looks at its paths.
+                        finishConflictCopyMoves configuration
                         captureSaved configuration |> ignore
                         let before = state configuration
                         let pending = readOperations configuration.GraceStatusFile configuration.RepositoryId
