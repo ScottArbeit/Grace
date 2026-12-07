@@ -35,6 +35,13 @@ module AuthorizationMiddleware =
         setStatusCode StatusCodes.Status403Forbidden
         >=> text message
 
+    /// Answers a denied permission check through `DenialAnswer.decide`: 403 for an entity the caller can see, and the
+    /// not-found answer a missing entity gets for one the caller can't see (#1117). Every route guard below denies here.
+    let private answerDenial (visibility: EntityVisibility) (reason: string) : HttpHandler =
+        match DenialAnswer.decide visibility reason with
+        | DenialAnswer.Forbidden reason -> forbidden reason
+        | DenialAnswer.NotFound -> fun _ context -> EntityNotFound.respond context
+
     /// Formats resource for structured logs or responses.
     let private formatResource (resource: Resource) =
         match resource with
@@ -162,13 +169,13 @@ module AuthorizationMiddleware =
                     let claims = PrincipalMapper.getEffectiveClaims context.User
                     let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
                     let! resource = resourceFromContext context
-                    let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
+                    let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                     match decision with
                     | Decided (Allowed _) -> return! next context
                     | Decided (Denied reason) ->
                         logDenied context operation principalSummary (formatResource resource) reason
-                        return! forbidden reason next context
+                        return! answerDenial visibility reason next context
                     | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context
             }
 
@@ -195,6 +202,7 @@ module AuthorizationMiddleware =
                     let! resource = resourceFromContext context
                     let mutable allowed = false
                     let mutable deniedReason: string option = None
+                    let mutable deniedVisibility = EntityVisibility.Hidden
                     let mutable unavailable: (Operation * exn) option = None
                     let mutable index = 0
 
@@ -203,11 +211,14 @@ module AuthorizationMiddleware =
                           && unavailable.IsNone
                           && index < operations.Length do
                         let operation = operations[index]
-                        let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
+                        let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                         match decision with
                         | Decided (Allowed _) -> allowed <- true
                         | Decided (Denied reason) ->
+                            // Every check here is on the same resource, so each denial sees the entity the same way.
+                            deniedVisibility <- visibility
+
                             deniedReason <-
                                 match deniedReason with
                                 | Some existing -> Some $"{existing}; {operation}: {reason}"
@@ -226,7 +237,7 @@ module AuthorizationMiddleware =
 
                         let operationSummary = formatOperationSummary operations
                         logDenied context operations.Head principalSummary (formatResource resource) $"{operationSummary}: {reason}"
-                        return! forbidden reason next context
+                        return! answerDenial deniedVisibility reason next context
             }
 
     /// Handles the Grace Server requires permissions request.
@@ -248,22 +259,22 @@ module AuthorizationMiddleware =
                     let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
                     let! resources = resourcesFromContext context
 
-                    let mutable deniedReason: string option = None
+                    let mutable deniedReason: (string * EntityVisibility) option = None
                     let mutable unavailable: (Resource * exn) option = None
 
                     for resource in resources do
                         if deniedReason.IsNone && unavailable.IsNone then
-                            let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
+                            let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                             match decision with
                             | Decided (Allowed _) -> ()
-                            | Decided (Denied reason) -> deniedReason <- Some reason
+                            | Decided (Denied reason) -> deniedReason <- Some(reason, visibility)
                             | CouldNotEvaluate ex -> unavailable <- Some(resource, ex)
 
                     match deniedReason, unavailable with
-                    | Some reason, _ ->
+                    | Some (reason, visibility), _ ->
                         logDenied context operation principalSummary (formatResourceSummary resources) reason
-                        return! forbidden reason next context
+                        return! answerDenial visibility reason next context
                     | None, Some (resource, ex) -> return! permissionUnavailable context operation resource ex next context
                     | None, None -> return! next context
             }
@@ -303,7 +314,7 @@ module AuthorizationMiddleware =
                                 try
                                     let! decision =
                                         evaluator
-                                            .CheckAsync(principals, claims, operation, resource)
+                                            .CheckForRouteAsync(principals, claims, operation, resource)
                                             .WaitAsync(token)
 
                                     return Some decision
@@ -318,11 +329,11 @@ module AuthorizationMiddleware =
                                     (GraceError.Create "Permission could not be checked in time. Retry the request." (getCorrelationId context))
                                     next
                                     context
-                        | Some (Decided (Allowed _)) -> return! next context
-                        | Some (Decided (Denied reason)) ->
+                        | Some (Decided (Allowed _), _) -> return! next context
+                        | Some (Decided (Denied reason), visibility) ->
                             logDenied context operation principalSummary (formatResource resource) reason
-                            return! forbidden reason next context
-                        | Some (CouldNotEvaluate ex) -> return! permissionUnavailable context operation resource ex next context
+                            return! answerDenial visibility reason next context
+                        | Some (CouldNotEvaluate ex, _) -> return! permissionUnavailable context operation resource ex next context
             }
 
     /// Handles the Grace Server requires permission resolved request.
@@ -352,12 +363,12 @@ module AuthorizationMiddleware =
                         let principalSummary = formatPrincipals principals
                         let claims = PrincipalMapper.getEffectiveClaims context.User
                         let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-                        let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
+                        let! decision, visibility = evaluator.CheckForRouteAsync(principals, claims, operation, resource)
 
                         match decision with
                         | Decided (Allowed _) -> return! next context
                         | Decided (Denied reason) ->
                             logDenied context operation principalSummary (formatResource resource) reason
-                            return! forbidden reason next context
+                            return! answerDenial visibility reason next context
                         | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context
             }

@@ -152,13 +152,14 @@ type PermissionUnavailableTests() =
         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DebugEnvironment, originalEnvironment)
 
     /// Done-when check: a route behind any middleware helper answers a retryable 503 when the assignment loader times
-    /// out, and 403 when the loader answers with no matching role.
+    /// out. When the loader answers with no role, the caller can't see the repository, so the denial is the not-found
+    /// answer a missing repository gets (#1117).
     [<TestCase("requiresPermission")>]
     [<TestCase("requiresAnyPermission")>]
     [<TestCase("requiresPermissions")>]
     [<TestCase("requiresPermissionResolved")>]
     [<TestCase("requiresPermissionResolvedOptional")>]
-    member _.``a route answers 503 when its permission check cannot run and 403 when it is denied``(helper: string) =
+    member _.``a route answers 503 when its permission check cannot run and not-found when it is denied``(helper: string) =
         task {
             let route =
                 middleware helper (repository hiddenRepositoryId)
@@ -168,7 +169,8 @@ type PermissionUnavailableTests() =
             assertUnavailable unavailable
 
             let! deniedStatus, deniedBody = run route (createContext false None)
-            Assert.That(deniedStatus, Is.EqualTo 403, deniedBody)
+            Assert.That(deniedStatus, Is.EqualTo 404, deniedBody)
+            Assert.That(errorText deniedBody, Is.EqualTo EntityNotFound.Message)
             Assert.That(deniedBody, Does.Not.Contain "reached")
         }
 
