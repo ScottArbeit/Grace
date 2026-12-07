@@ -2394,9 +2394,10 @@ type LibraryActorTests() =
             Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo("Co" + suffix + ".txt"))
         }
 
-    /// The slot key main stored for "CON .txt" under longRoot. It's captured here, not computed by slotKey, so a stored
-    /// slot is seeded the way an earlier accepted change left it, whatever slotKey does now.
-    static member val private CapturedDeviceNameSlotKey = "b060314ccdf56029689e10d77dfa6cf972d40130b1955f4ca156c0d184ffe496"
+    /// The slot key main stores for "CON .txt" under longRoot, under the #1233 name-identity rule. It's captured here,
+    /// not computed by slotKey, so a stored slot is seeded the way an earlier accepted change left it, whatever slotKey
+    /// does now.
+    static member val private CapturedDeviceNameSlotKey = "cbb147b115ec251c17788683a7af91ea29c50489a181d09d6f946d65082c224e"
 
     /// Submits one change to a file named "CON .txt", a name Grace accepts, whose item and slot records are seeded as an
     /// earlier accepted change left them. Returns the receipt's outcome, or why the turn failed, with the stored control
