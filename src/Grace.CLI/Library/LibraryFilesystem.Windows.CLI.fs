@@ -453,12 +453,53 @@ module internal LibraryFilesystem =
         finally
             if File.Exists(staged) then File.Delete(staged)
 
+    /// #1148: refuses a conflict-copy move unless source and destination are siblings inside the working root, every
+    /// folder from theirs up to the root is an ordinary folder, and the source isn't a reparse point. These are the
+    /// checks apply makes before publication, so a folder swapped for a junction after the receipt was stored can't
+    /// redirect the rename outside the Library.
+    let private requireOrdinaryMove (root: string) (source: string) (destination: string) =
+        let root =
+            Path
+                .GetFullPath(root)
+                .TrimEnd(Path.DirectorySeparatorChar)
+
+        let source = Path.GetFullPath source
+        let folder = Path.GetDirectoryName source
+
+        if
+            not (String.Equals(folder, Path.GetDirectoryName(Path.GetFullPath destination), StringComparison.OrdinalIgnoreCase))
+            || not (source.StartsWith(root + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        then
+            invalidOp "A conflict-copy move stays beside its entry inside the working root."
+
+        let mutable parent = folder
+
+        while parent.Length >= root.Length do
+            if
+                not (Directory.Exists(parent))
+                || File
+                    .GetAttributes(parent)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp "Library filesystem ancestry changed before the conflict-copy move."
+
+            parent <- Path.GetDirectoryName(parent)
+
+        if
+            (File.Exists source || Directory.Exists source)
+            && File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint)
+        then
+            invalidOp "Library synchronization does not follow reparse points."
+
     /// #1148: moves this copy's own Library file or folder to its conflict-copy name, never over anything already there.
     /// A rename keeps the entry itself, so its bytes and everything inside a folder go with it, and a save that lands at
     /// the old name afterwards is a new file there, which capture finds. A program holding the file, or a file inside the
     /// folder, open without delete sharing blocks the move, as it blocks File.Replace: the run stops and a later run tries
-    /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source.
-    let moveToConflictCopy (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
+    /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source. Every
+    /// move first passes requireOrdinaryMove, before it looks at the source and again just before the rename.
+    let moveToConflictCopy (root: string) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
+        requireOrdinaryMove root source destination
+
         let present () =
             match kind with
             | Grace.Types.Common.ItemKind.File -> File.Exists source
@@ -468,6 +509,8 @@ module internal LibraryFilesystem =
             false
         else
             if kind = Grace.Types.Common.ItemKind.File then beforeDisplace source
+
+            requireOrdinaryMove root source destination
 
             try
                 match kind with
