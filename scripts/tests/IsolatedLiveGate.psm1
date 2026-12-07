@@ -178,30 +178,57 @@ function Invoke-GateFinalStops {
 # ----- Files that must not hold a secret -----
 
 <#
-  Returns the files a stack's run left on disk: everything under its run folder and Grace.Server's log folder, and the
-  launcher's AppHost logs for that run in its worktree's .grace/logs.
+  Returns the secrets in a Service Bus connection string: each SharedAccessKey or SharedAccessSignature value, read the
+  way the Azure SDK reads them, with segments split at ';', each name and value split at the first '=', whitespace
+  around both trimmed, and names matched in any casing. A string with neither is returned whole, trimmed.
+#>
+function Get-GateServiceBusSecrets {
+  param([AllowNull()][AllowEmptyString()][string] $ConnectionString)
+  if ([string]::IsNullOrWhiteSpace($ConnectionString)) { return }
+  $secrets = [Collections.Generic.List[string]]::new()
+  foreach ($segment in $ConnectionString.Split(';')) {
+    $separator = $segment.IndexOf('=')
+    if ($separator -lt 0) { continue }
+    $name = $segment.Substring(0, $separator).Trim()
+    $value = $segment.Substring($separator + 1).Trim()
+    $isSecret = [string]::Equals($name, 'SharedAccessKey', [StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($name, 'SharedAccessSignature', [StringComparison]::OrdinalIgnoreCase)
+    if ($isSecret -and $value.Length -gt 0) { $secrets.Add($value) }
+  }
+  if ($secrets.Count -eq 0) { $secrets.Add($ConnectionString.Trim()) }
+  return $secrets.ToArray()
+}
+
+<#
+  Returns the files a stack's run wrote at or after $WrittenSinceUtc: under its run folder and Grace.Server's log
+  folder, and the launcher's AppHost logs for that run in its worktree's .grace/logs. The run id comes from the
+  worktree's path, so the same folders hold earlier runs' files; those aren't this run's.
 #>
 function Get-GateStackFiles {
-  param([Parameter(Mandatory)] $Stack)
+  param([Parameter(Mandatory)] $Stack, [Parameter(Mandatory)][datetime] $WrittenSinceUtc)
   $files = [Collections.Generic.List[string]]::new()
+  $candidates = [Collections.Generic.List[IO.FileInfo]]::new()
   foreach ($directory in $Stack.Paths.StateRoot, $Stack.Paths.LogDirectory) {
     if (Test-Path -LiteralPath $directory -PathType Container) {
-      foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File -Force) { $files.Add($file.FullName) }
+      foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File -Force) { $candidates.Add($file) }
     }
   }
   $launcherLogs = Join-Path $Stack.Root '.grace/logs'
   if (Test-Path -LiteralPath $launcherLogs -PathType Container) {
     foreach ($file in Get-ChildItem -LiteralPath $launcherLogs -File -Force) {
-      if ($file.Name.Contains($Stack.RunId, [StringComparison]::Ordinal)) { $files.Add($file.FullName) }
+      if ($file.Name.Contains($Stack.RunId, [StringComparison]::Ordinal)) { $candidates.Add($file) }
     }
+  }
+  foreach ($file in $candidates) {
+    if ($file.LastWriteTimeUtc -ge $WrittenSinceUtc.ToUniversalTime()) { $files.Add($file.FullName) }
   }
   return $files.ToArray()
 }
 
 <#
   Returns each of $Path's files that holds one of $Secrets, read as UTF-8 and as UTF-16, and each file it couldn't read,
-  since the gate can't show that file holds none. It reads files that running processes still have open for writing. A
-  file that is gone by the time it is read holds nothing.
+  marked "(unreadable)", since the gate can't show that file holds none. It names files only, never a secret or an
+  error's text. It reads files that running processes still have open for writing. A file that is gone by the time it
+  is read holds nothing.
 #>
 function Find-GateFilesHoldingSecrets {
   param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets)
@@ -221,7 +248,7 @@ function Find-GateFilesHoldingSecrets {
     } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
       continue
     } catch {
-      $found.Add("$file (unreadable: $($_.Exception.Message))")
+      $found.Add("$file (unreadable)")
       continue
     }
     $texts = @([Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes))

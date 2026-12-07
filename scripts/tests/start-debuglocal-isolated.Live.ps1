@@ -10,8 +10,8 @@
   the stacks it owns, and fails when a final stop doesn't finish. Each PAT stays in
   memory: a launch runs in a background job, which hands back the endpoint and PAT it set, and the gate passes them to
   the CLI's process environment. It never prints or writes a PAT. Once both stacks start, and again at the end, it fails
-  if any file of either run or of the gate holds a PAT it was handed or the test namespace's key: the run folder,
-  Grace.Server's log folder, and the launcher's AppHost logs for the run.
+  if any file this run wrote for a stack it launched, or any file of the gate, holds a PAT it was handed or the test
+  namespace's key: the run folder, Grace.Server's log folder, and the launcher's AppHost logs for the run.
 
     pwsh ./scripts/tests/start-debuglocal-isolated.Live.ps1 -WorktreeA <path> -WorktreeB <path>
 #>
@@ -33,6 +33,8 @@ $WorktreeB = (Resolve-Path $WorktreeB).Path
 if ($WorktreeA -eq $WorktreeB) { throw 'Pass two different worktrees.' }
 if ([string]::IsNullOrWhiteSpace($env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING)) { throw 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING is not set.' }
 
+# Only files written from here on are this run's: earlier runs from the same worktrees use the same folders.
+$script:startedUtc = [datetime]::UtcNow
 $logRoot = Join-Path ([IO.Path]::GetTempPath()) "grace-1258-live-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -40,9 +42,9 @@ $ownerNotFound = 'The owner was not found.'
 $script:failures = [Collections.Generic.List[string]]::new()
 $script:owned = New-GateLedger
 # What no file may hold: every PAT a launch hands back, and the test namespace's key. They stay in memory.
-$script:secrets = [Collections.Generic.List[string]]::new()
-$serviceBusKey = [regex]::Match($env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING, '(?i)SharedAccessKey=([^;]+)').Groups[1].Value
-$script:secrets.Add($(if ([string]::IsNullOrEmpty($serviceBusKey)) { $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING } else { $serviceBusKey }))
+$script:secrets = [Collections.Generic.List[string]]::new([string[]] @(Get-GateServiceBusSecrets -ConnectionString $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING))
+# The stacks this run launched; the gate checks only their files.
+$script:launched = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 
 function Assert-That([string] $Case, [bool] $Condition, [string] $Detail = '') {
   if ($Condition) { Write-Host "PASS: $Case" -ForegroundColor Green } else { $script:failures.Add("$Case $Detail"); Write-Host "FAIL: $Case $Detail" -ForegroundColor Red }
@@ -69,20 +71,28 @@ function Start-Launcher($Stack, [string[]] $Arguments, [string] $Label) {
     $jobStartedTicks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
     try {
       & $Script @parameters *> $Log
+    } catch {
+      # The gate still learns any PAT the launch handed back before it failed, so it can look for it in files.
+      return [pscustomobject]@{ Ok = $false; Uri = $null; Token = $env:GRACE_TOKEN; Error = $_.Exception.Message; Identity = $null }
+    }
+    $uri = $env:GRACE_SERVER_URI
+    $token = $env:GRACE_TOKEN
+    try {
       $identity = $null
       if ($Arguments -notcontains '-Stop') {
         Import-Module $GateModule
         $identity = Get-LaunchIdentity -RunId $RunId -State (Read-GateLauncherState -Path $LauncherState) -ProcessTable (Get-ProcessTable) -JobProcessId $PID -JobStartedTicks $jobStartedTicks
       }
-      [pscustomobject]@{ Ok = $true; Uri = $env:GRACE_SERVER_URI; Token = $env:GRACE_TOKEN; Error = $null; Identity = $identity }
+      [pscustomobject]@{ Ok = $true; Uri = $uri; Token = $token; Error = $null; Identity = $identity }
     } catch {
-      [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = $_.Exception.Message; Identity = $null }
+      [pscustomobject]@{ Ok = $false; Uri = $null; Token = $token; Error = "the launch's identity couldn't be read: $($_.Exception.Message)"; Identity = $null }
     }
   }
 }
 
 <# Starts a stack in a launcher job; Wait-OwnedStacks records it as the gate's own only if that job started it. #>
 function Start-OwnedStack($Stack, [string[]] $Arguments, [string] $Label) {
+  [void] $script:launched.Add($Stack.RunId)
   return [pscustomobject]@{ Stack = $Stack; Job = Start-Launcher $Stack $Arguments $Label }
 }
 
@@ -158,11 +168,13 @@ function Get-ListenerOwner([int] $Port) {
 }
 
 <#
-  Checks that no file of $Stack's run, and no file of this gate, holds a PAT a launch handed back or the test namespace's
-  key. The failure names the files, never a secret.
+  Checks that no file this run wrote for $Stack, and no file of this gate, holds a PAT a launch handed back or the test
+  namespace's key. A stack this run never launched isn't checked: its files aren't this run's. The failure names the
+  files, never a secret.
 #>
 function Assert-NoSecretInFiles($Stack, [string] $When) {
-  $files = @(Get-GateStackFiles -Stack $Stack) + @(Get-ChildItem -LiteralPath $logRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
+  if (-not $script:launched.Contains($Stack.RunId)) { return }
+  $files = @(Get-GateStackFiles -Stack $Stack -WrittenSinceUtc $script:startedUtc) + @(Get-ChildItem -LiteralPath $logRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
   $holding = @(Find-GateFilesHoldingSecrets -Path $files -Secrets $script:secrets.ToArray())
   Assert-That "no file of stack $($Stack.RunId) or of this gate holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
 }
