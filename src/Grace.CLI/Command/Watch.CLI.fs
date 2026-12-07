@@ -8234,142 +8234,126 @@ module Watch =
 
                 return None
             else
-                let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory graceStatus.RootDirectoryId correlationId
+                let fileDifferences =
+                    differences
+                        .Where(fun diff -> diff.FileSystemEntryType = FileSystemEntryType.File)
+                        .ToList()
 
-                match savedDirectoryVersionsResult with
+                let message =
+                    if fileDifferences |> Seq.isEmpty then
+                        String.Empty
+                    else
+                        let sb = stringBuilderPool.Get()
+
+                        try
+                            for fileDifference in fileDifferences do
+                                match fileDifference.DifferenceType with
+                                | Change ->
+                                    sb.AppendLine($"{fileDifference.RelativePath}")
+                                    |> ignore
+                                | Add ->
+                                    sb.AppendLine($"Add {fileDifference.RelativePath}")
+                                    |> ignore
+                                | Delete ->
+                                    sb.AppendLine($"Delete {fileDifference.RelativePath}")
+                                    |> ignore
+
+                            let saveMessage = sb.ToString()
+                            saveMessage.Remove(saveMessage.LastIndexOf(Environment.NewLine), Environment.NewLine.Length)
+                        finally
+                            stringBuilderPool.Return(sb)
+
+                // The echo intent for the root this save's Reference names. Recovery can rebuild the root, so each
+                // attempt records its own root and fails the previous attempt's intent.
+                let localReferenceIntent = ref None
+
+                let failLocalReferenceIntent () =
+                    localReferenceIntent.Value
+                    |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
+
+                    localReferenceIntent.Value <- None
+
+                let createReferenceForRoot (rootDirectoryVersion: LocalDirectoryVersion) =
+                    failLocalReferenceIntent ()
+                    localReferenceIntent.Value <- Some(beginLocalCurrentBranchReferenceIntent rootDirectoryVersion correlationId)
+                    createSaveReference rootDirectoryVersion message correlationId
+
+                let updateObjectCacheAfterUpload (outcome: DirectoryVersionUploadOutcome) =
+                    task {
+                        if not (statusSideEffectStillAllowed "object-cache update") then
+                            return false
+                        else
+                            do! updateObjectCacheFile outcome.NewDirectoryVersions
+                            return true
+                    }
+
+                // If there are changes either to files or just to directories, create a save reference.
+                let! saveResult =
+                    task {
+                        try
+                            return!
+                                saveWatchChangesWithRecovery
+                                    (defaultMissingDirectoryVersionRecoveryOperations correlationId)
+                                    (fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId)
+                                    statusSideEffectStillAllowed
+                                    updateObjectCacheAfterUpload
+                                    (if differences.Count > 0 then Some createReferenceForRoot else None)
+                                    graceStatus
+                                    newGraceStatus
+                                    newDirectoryVersions
+                                    directoryUploadedFileVersions
+                                    correlationId
+                        with
+                        | ex ->
+                            failLocalReferenceIntent ()
+                            return raise ex
+                    }
+
+                match saveResult with
                 | Error error ->
+                    failLocalReferenceIntent ()
                     logToAnsiConsole Colors.Error $"{Markup.Escape(error.Error)}"
                     return None
-                | Ok savedDirectoryVersions ->
-                    // Upload the new directory versions.
-                    let directoryVersionsToSave =
-                        applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
-                            directoryUploadedFileVersions
-                            savedDirectoryVersions
-                            newDirectoryVersions
+                | Ok None -> return None
+                | Ok (Some (_, None)) ->
+                    // There were no changes to process, so just return the existing GraceStatus.
+                    return Some graceStatus
+                | Ok (Some (finalOutcome, Some returnValue)) ->
+                    let completedLocalReferenceId =
+                        match parseCreatedReferenceId correlationId returnValue with
+                        | Ok referenceId -> Some referenceId
+                        | Error _ -> None
 
-                    let! result =
-                        if statusSideEffectStillAllowed "directory-version upload" then
-                            saveDirectoryVersions directoryVersionsToSave correlationId
-                        else
-                            Task.FromResult(Error(GraceError.Create "Watch confidence lost before directory-version upload." correlationId))
+                    let newGraceStatusWithUpdatedTime = { finalOutcome.GraceStatus with LastSuccessfulDirectoryVersionUpload = getCurrentInstant () }
 
-                    match result with
-                    | Ok returnValue ->
-                        let newGraceStatus = syncGraceStatusRootDirectoryHash newGraceStatus
+                    if statusSideEffectStillAllowed "local status application" then
+                        try
+                            // A Reference-step recovery rebuilt DirectoryVersions after the object cache was updated.
+                            if finalOutcome.Recovered then
+                                do! updateObjectCacheFile finalOutcome.NewDirectoryVersions
 
-                        if not (statusSideEffectStillAllowed "object-cache update") then
-                            return None
-                        else
-                            do! updateObjectCacheFile newDirectoryVersions
+                            // Apply incremental changes to the Grace Status DB.
+                            do! applyGraceStatusIncrementalAndRecordRevision newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions differences
 
-                            let fileDifferences =
-                                differences
-                                    .Where(fun diff -> diff.FileSystemEntryType = FileSystemEntryType.File)
-                                    .ToList()
+                            match localReferenceIntent.Value, completedLocalReferenceId with
+                            | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)
+                            | Some intent, None -> localCurrentBranchReferenceEchoLedger.Fail(intent)
+                            | _ -> ()
 
-                            let message =
-                                if fileDifferences |> Seq.isEmpty then
-                                    String.Empty
-                                else
-                                    let sb = stringBuilderPool.Get()
+                            for fileVersion in directoryUploadedFileVersions do
+                                let mutable removedFileVersion = Unchecked.defaultof<FileVersion>
 
-                                    try
-                                        for fileDifference in fileDifferences do
-                                            //sb.AppendLine($"{(getDiscriminatedUnionCaseNameToString fileDifference.DifferenceType)}: {fileDifference.RelativePath}") |> ignore
-                                            match fileDifference.DifferenceType with
-                                            | Change ->
-                                                sb.AppendLine($"{fileDifference.RelativePath}")
-                                                |> ignore
-                                            | Add ->
-                                                sb.AppendLine($"Add {fileDifference.RelativePath}")
-                                                |> ignore
-                                            | Delete ->
-                                                sb.AppendLine($"Delete {fileDifference.RelativePath}")
-                                                |> ignore
+                                uploadedFileVersions.TryRemove(uploadedFileVersionIdentity fileVersion, &removedFileVersion)
+                                |> ignore
 
-                                        let saveMessage = sb.ToString()
-                                        saveMessage.Remove(saveMessage.LastIndexOf(Environment.NewLine), Environment.NewLine.Length)
-                                    finally
-                                        stringBuilderPool.Return(sb)
-
-                            // If there are changes either to files or just to directories, create a save reference.
-                            if (differences.Count > 0) then
-                                let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
-                                let saveReferenceCreationAllowed = statusSideEffectStillAllowed "save reference creation"
-
-                                let localReferenceIntent =
-                                    if saveReferenceCreationAllowed then
-                                        Some(beginLocalCurrentBranchReferenceIntent rootDirectoryVersion correlationId)
-                                    else
-                                        None
-
-                                let! saveReferenceResult =
-                                    task {
-                                        try
-                                            if saveReferenceCreationAllowed then
-                                                return! createSaveReference rootDirectoryVersion message correlationId
-                                            else
-                                                return Error(GraceError.Create "Watch confidence lost before save reference creation." correlationId)
-                                        with
-                                        | ex ->
-                                            localReferenceIntent
-                                            |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                            return raise ex
-                                    }
-
-                                match saveReferenceResult with
-                                | Ok returnValue ->
-                                    let completedLocalReferenceId =
-                                        match parseCreatedReferenceId correlationId returnValue with
-                                        | Ok referenceId -> Some referenceId
-                                        | Error _ -> None
-
-                                    let newGraceStatusWithUpdatedTime = { newGraceStatus with LastSuccessfulDirectoryVersionUpload = getCurrentInstant () }
-
-                                    if statusSideEffectStillAllowed "local status application" then
-                                        try
-                                            // Apply incremental changes to the Grace Status DB.
-                                            do! applyGraceStatusIncrementalAndRecordRevision newGraceStatusWithUpdatedTime newDirectoryVersions differences
-
-                                            match localReferenceIntent, completedLocalReferenceId with
-                                            | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)
-                                            | Some intent, None -> localCurrentBranchReferenceEchoLedger.Fail(intent)
-                                            | _ -> ()
-
-                                            for fileVersion in directoryUploadedFileVersions do
-                                                let mutable removedFileVersion = Unchecked.defaultof<FileVersion>
-
-                                                uploadedFileVersions.TryRemove(uploadedFileVersionIdentity fileVersion, &removedFileVersion)
-                                                |> ignore
-
-                                            //logToAnsiConsole Colors.Important $"Setting graceStatusHasChanged to false in updateGraceStatus(). Current value: {graceStatusHasChanged}."
-                                            graceStatusHasChanged <- currentGraceStatusRefreshGeneration () <> 0L // We *just* changed it ourselves, but a newer observed refresh must still be processed.
-                                            return Some newGraceStatusWithUpdatedTime
-                                        with
-                                        | ex ->
-                                            localReferenceIntent
-                                            |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                            return raise ex
-                                    else
-                                        localReferenceIntent
-                                        |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                        return None
-                                | Error error ->
-                                    localReferenceIntent
-                                    |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                    logToAnsiConsole Colors.Error $"{Markup.Escape(error.Error)}"
-                                    return None
-                            else
-                                // There were no changes to process, so just return the existing GraceStatus.
-                                //logToAnsiConsole Colors.Verbose "No fileDifferences or newDirectoryVersions to process; not updating GraceStatus."
-                                return Some graceStatus
-                    | Error error ->
-                        logToAnsiConsole Colors.Error $"{Markup.Escape(error.Error)}"
+                            graceStatusHasChanged <- currentGraceStatusRefreshGeneration () <> 0L // We *just* changed it ourselves, but a newer observed refresh must still be processed.
+                            return Some newGraceStatusWithUpdatedTime
+                        with
+                        | ex ->
+                            failLocalReferenceIntent ()
+                            return raise ex
+                    else
+                        failLocalReferenceIntent ()
                         return None
         }
 

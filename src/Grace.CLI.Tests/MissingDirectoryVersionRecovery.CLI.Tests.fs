@@ -1174,6 +1174,124 @@ module MissingDirectoryVersionRecoveryTests =
             fixture.Counters.AppliedStatuses
             |> should be Empty
 
+    /// Runs one of `grace watch`'s automatic saves through the chain its background status update uses.
+    let private watchSave (fixture: Fixture) =
+        let recoveryOperations =
+            {
+                SaveDirectoryVersions = fixture.Server.SaveDirectoryVersions
+                EnsureLocalFileContent =
+                    fun fileVersion ->
+                        fixture.Counters.EnsureCalls.Add fileVersion.RelativePath
+                        Task.FromResult(not (fixture.UnavailableLocally.Contains fileVersion.RelativePath))
+                UploadFileVersions = fixture.Server.UploadFileVersions fixture.LocalBytes
+                NewDirectoryVersionId =
+                    fun () ->
+                        let id = Guid.NewGuid()
+                        fixture.Counters.FreshIds.Add id
+                        id
+                GetDirectoryVersion = fixture.Server.GetDirectoryVersion
+            }
+
+        // Watch uploads changed files before its status update runs.
+        let uploadedFileVersions =
+            match (fixture.Server.UploadFileVersions fixture.LocalBytes fixture.ChangedFiles)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Ok fileVersions -> fileVersions
+            | Error error -> failwith error.Error
+
+        (saveWatchChangesWithRecovery
+            recoveryOperations
+            fixture.Server.GetSavedDirectoryVersions
+            (fun _ -> true)
+            (fun _ -> Task.FromResult true)
+            (Some fixture.Server.CreateReference)
+            fixture.PreviousStatus
+            fixture.UpdatedStatus
+            fixture.NewDirectoryVersions
+            uploadedFileVersions
+            correlationId)
+            .GetAwaiter()
+            .GetResult()
+
+    /// Returns the Reference root and final outcome of a Watch save that must have recovered.
+    let private watchSaveRecovered (fixture: Fixture) =
+        match watchSave fixture with
+        | Ok (Some (outcome, Some _)) -> outcome
+        | Ok other -> failwith $"Expected the Watch save to create a Reference, got: {other}"
+        | Error error -> failwith $"Expected the Watch save to recover, got: {error.Error}"
+
+    /// `grace watch`'s automatic save whose previous root the server no longer has proceeds from local status and
+    /// rebuilds what its own answer names, instead of dropping the save on the failed previous-tree read.
+    [<Test>]
+    let ``a watch automatic save whose previous root is gone rebuilds what is missing`` () =
+        let fixture = fixture ()
+
+        for id in
+            [
+                fixture.PreviousRootId
+                fixture.ChildId
+                fixture.GrandchildId
+            ] do
+            fixture.Server.Store.Remove id |> ignore
+
+        let outcome = watchSaveRecovered fixture
+
+        outcome.Recovered |> should equal true
+
+        fixture.Server.SaveRequests.Count
+        |> should equal 2
+
+        let root = getRootDirectoryVersion outcome.GraceStatus
+
+        fixture.Server.ReferenceRequests
+        |> Seq.last
+        |> should equal root.DirectoryVersionId
+
+        let reached, unreachable = fixture.Server.Traverse root.DirectoryVersionId
+        unreachable |> should be Empty
+
+        for path in [ "."; "a"; "a/b" ] do
+            fixture.Counters.FreshIds
+            |> should contain (atPath reached path).DirectoryVersionId
+
+        (atPath reached "c").DirectoryVersionId
+        |> should equal fixture.SiblingId
+
+    /// `grace watch`'s automatic save recovers when the directory upload and the Reference each answer with missing
+    /// DirectoryVersions, and its outcome carries the rebuilt ids local status must take.
+    [<Test>]
+    let ``a watch automatic save recovers from the directory upload's and the Reference's missing answers`` () =
+        let fixture, (aId, bId, cId) = mixedGapFixture ()
+
+        for missingId in [ aId; cId ] do
+            fixture.Server.Store.Remove missingId |> ignore
+
+        let outcome = watchSaveRecovered fixture
+
+        fixture.Server.SaveRequests.Count
+        |> should equal 3
+
+        fixture.Server.ReferenceRequests.Count
+        |> should equal 2
+
+        let root = getRootDirectoryVersion outcome.GraceStatus
+
+        fixture.Server.ReferenceRequests[1]
+        |> should equal root.DirectoryVersionId
+
+        let reached, unreachable = fixture.Server.Traverse root.DirectoryVersionId
+        unreachable |> should be Empty
+
+        for path, oldId in [ "a", aId; "b", bId; "b/c", cId ] do
+            (atPath reached path).DirectoryVersionId
+            |> should not' (equal oldId)
+
+            outcome.NewDirectoryVersions
+            |> Seq.map (fun ldv -> ldv.DirectoryVersionId)
+            |> should contain (atPath reached path).DirectoryVersionId
+
     /// A save that ends on the server's typed missing answer prints `--output Json` with the ids as
     /// `Properties.MissingDirectoryVersionIds`, not only inside the server's JSON embedded in the `Error` text.
     [<Test>]
