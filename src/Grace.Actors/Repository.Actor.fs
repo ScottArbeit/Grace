@@ -51,6 +51,9 @@ module Repository =
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         Guid(guidBytes)
 
+    /// The ReferenceId of the Promotion that Repository creation records on the new repository's first branch.
+    let initialPromotionReferenceId (repositoryId: RepositoryId) : ReferenceId = buildInitialWorkflowId "promotion-reference" repositoryId
+
     /// Compares a Repository Create command with the immutable facts in its durable Created event.
     let internal createCommandMatchesCreationEvent repositoryEventType command =
         match repositoryEventType, command with
@@ -71,6 +74,14 @@ module Repository =
             | Created _ -> Some repositoryEventType
             | _ -> None)
         |> Option.exists (fun createdEvent -> createCommandMatchesCreationEvent createdEvent command)
+
+    /// Reports whether a repository's first event created it with `repositoryName`, ignoring case. This is the test the
+    /// cold by-name lookup applies to `c.State[0].Event.created.repositoryName` in Services.resolveRepositoryId, so a
+    /// renamed repository still matches its created name and not its current one, as it does today (#1155).
+    let internal createdWithName (repositoryEventTypes: RepositoryEventType seq) (repositoryName: string) =
+        match Seq.tryHead repositoryEventTypes with
+        | Some (Created (createdRepositoryName, _, _, _, _)) -> String.Equals(createdRepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase)
+        | _ -> false
 
     /// Reports whether a persisted deterministic bootstrap directory matches the Repository workflow's immutable empty-root contract.
     let internal initialDirectoryMatches (expected: DirectoryVersion) (persisted: DirectoryVersion) =
@@ -183,7 +194,7 @@ module Repository =
 
                                 // Create the default branch.
                                 let branchId = buildInitialWorkflowId "branch" repositoryId
-                                let initialPromotionReferenceId = buildInitialWorkflowId "promotion-reference" repositoryId
+                                let initialPromotionReferenceId = initialPromotionReferenceId repositoryId
                                 let branchActor = Branch.CreateActorProxy branchId repositoryDto.RepositoryId this.correlationId
 
                                 // Only allow promotions and tags on the initial branch.
@@ -268,7 +279,8 @@ module Repository =
                                                 emptyDirectoryId,
                                                 emptySha256Hash,
                                                 emptyBlake3Hash,
-                                                (getLocalizedString StringResourceName.InitialPromotionMessage)
+                                                (getLocalizedString StringResourceName.InitialPromotionMessage),
+                                                None
                                             ))
                                             repositoryEvent.Metadata
 
@@ -578,6 +590,19 @@ module Repository =
             member this.Get correlationId =
                 this.correlationId <- correlationId
                 repositoryDto |> returnTask
+
+            /// Returns the current state when the repository was created with this name; reads only loaded events.
+            member this.GetIfCreatedAs repositoryName correlationId =
+                this.correlationId <- correlationId
+
+                let repositoryEventTypes =
+                    state.State
+                    |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
+
+                if createdWithName repositoryEventTypes repositoryName then
+                    repositoryDto |> returnTask
+                else
+                    RepositoryDto.Default |> returnTask
 
             /// Returns object storage provider data from the Repository actor state or related storage.
             member this.GetObjectStorageProvider correlationId =

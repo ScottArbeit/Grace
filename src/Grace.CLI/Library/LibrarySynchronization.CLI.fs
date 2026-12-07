@@ -192,6 +192,24 @@ module internal LibrarySynchronization =
                 |> Option.map (fun path -> path + "/" + ns.Name))
         | _ -> None
 
+    /// #1144: where an item sits on disk now, through deleted folders too. A deleted folder that still holds a kept save
+    /// stays at its last name, so a path is each folder's current name if it's live and its last name if it isn't.
+    let rec private diskPath (items: LibraryItemDto array) (item: LibraryItemDto) =
+        item.Namespace
+        |> Option.orElse (
+            item.Tombstone
+            |> Option.map (fun tombstone -> tombstone.LastNamespace)
+        )
+        |> Option.bind (fun ns ->
+            match ns.Parent.Kind, ns.Parent.LibraryPath, ns.Parent.ItemId with
+            | "root", Some root, None -> Some(root + "/" + ns.Name)
+            | "item", None, Some id ->
+                items
+                |> Array.tryFind (fun parent -> parent.ItemId = id)
+                |> Option.bind (diskPath items)
+                |> Option.map (fun path -> path + "/" + ns.Name)
+            | _ -> None)
+
     /// #1143: where a deleted item's kept save sits now. A delete leaves a captured save's file in place, and a later
     /// rename of its folder moves it, so it's the item's last name under its parent's current path.
     let private keptPath items (item: LibraryItemDto) =
@@ -428,11 +446,10 @@ module internal LibrarySynchronization =
                 pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
         }
 
-    /// Rereads the server catalog while the shared root lease protects local decision state.
-    let private checkCatalog configuration correlationId (expected: RepositoryState) =
+    /// Rereads the server catalog through getCatalog while the shared root lease protects local decision state.
+    let private checkCatalogWith (getCatalog: unit -> System.Threading.Tasks.Task<LibraryCatalogDto>) configuration (expected: RepositoryState) =
         task {
-            let! result = Libraries.GetCatalog(scoped configuration correlationId (GetLibraryCatalogParameters()))
-            let catalog = value result
+            let! catalog = getCatalog ()
 
             if catalog <> expected.Catalog then
                 if catalogOnlyAdds expected.Catalog catalog then
@@ -450,6 +467,10 @@ module internal LibrarySynchronization =
             if state configuration <> expected then
                 invalidOp "Library catalog or applied predecessor changed; synchronization has stopped before local effects."
         }
+
+    /// Rereads the server catalog while the shared root lease protects local decision state.
+    let private checkCatalog configuration correlationId (expected: RepositoryState) =
+        checkCatalogWith (fun () -> catalog configuration correlationId) configuration expected
 
     /// Requires every existing directory from the working root down to a Library folder to be an ordinary directory,
     /// so creating or using that folder can't follow a junction or land beside a file.
@@ -594,7 +615,9 @@ module internal LibrarySynchronization =
     /// Reports the selected rename using a typed internal outcome until the CLI output boundary.
     type RenameResult = { OperationId: Guid; SourcePath: string; TargetPath: string; Outcome: RenameOutcome }
 
-    /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent.
+    /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent. A
+    /// retired rejection is a record, not an intent: rerunning the command selects again with the same checks as a first
+    /// run, under a new operation.
     let internal selectRenameWith afterIntent (configuration: GraceConfiguration) sourcePath newName =
         let source =
             normalizeRepositoryRelativePath sourcePath
@@ -616,13 +639,14 @@ module internal LibrarySynchronization =
                 && operation.Placement.Name = name)
 
         match matching with
+        // A rejection not yet retired, and an unknown outcome, resume the same operation so a rename never doubles.
         | Some operation when not operation.Terminal -> operation
+        // A completed rename reports completion again. A retired rejection falls through to a fresh selection.
         | Some operation when
-            operation.Receipt
-            |> Option.exists (fun receipt -> receipt.Outcome = OutcomeKind.Rejected)
+            operation.Accepted.IsSome
+            && not (File.Exists(fullPath configuration source))
             ->
             operation
-        | Some operation when not (File.Exists(fullPath configuration source)) -> operation
         | _ ->
             if current.Baseline.IsSome
                || current.State <> "current"
@@ -694,6 +718,23 @@ module internal LibrarySynchronization =
             insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
             afterIntent ()
             operation
+
+    /// Reports whether a terminal rejected rename left this copy blocked: the copy is blocked, and the failure its last
+    /// failed sync run recorded names a rename operation that retired with a rejection. Only a failed sync run sets the
+    /// copy blocked, so a later failure of another source, such as Watch's catalog read, doesn't change the answer. Only
+    /// then does a rename attempt run the normal sync before its first-run checks. It reads the failure record and
+    /// operations only for a blocked copy, so a healthy attempt reads nothing more.
+    let internal rejectedRenameLeftBlocked (current: RepositoryState) (syncFailure: unit -> SyncFailure option) (operations: unit -> PendingOperation array) =
+        current.State = "blocked"
+        && match syncFailure () with
+           | Some { Source = SyncFailureSource.Sync; OperationId = Some operationId } ->
+               operations ()
+               |> Array.exists (fun operation ->
+                   operation.OperationId = operationId
+                   && operation.Rename
+                   && operation.Terminal
+                   && (LibraryOperation.rejection operation).IsSome)
+           | _ -> false
 
     /// Distinguishes server rejection, unresolved receipt, accepted obstruction, and completed local filenames.
     let internal renameResult (operation: PendingOperation) reason =
@@ -995,6 +1036,9 @@ module internal LibrarySynchronization =
                 (pathItems
                  |> Array.find (fun current -> current.ItemId = item.ItemId))
 
+        // #1144: where each deleted folder kept for a save inside it sits now, so it isn't captured as a new folder.
+        let keptFolders = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
         // #1164: each deleted item's latest pending save, by where its kept file sits now (#1143). Built once per scan,
         // with items looked up by ID, so each scanned file costs one lookup in a map that's usually empty.
         let keptSaves =
@@ -1029,10 +1073,30 @@ module internal LibrarySynchronization =
                         | _ -> None
                     | _ -> None
 
+                /// Records each deleted folder above a kept save; only the topmost one still has a live path.
+                let rec keepFolders (parent: LibraryParentDto) =
+                    let folder =
+                        parent.ItemId
+                        |> Option.bind (fun id ->
+                            match byId.TryGetValue(id) with
+                            | true, folder -> Some folder
+                            | _ -> None)
+
+                    match folder with
+                    | Some folder when folder.Tombstone.IsSome ->
+                        let last = folder.Tombstone.Value.LastNamespace
+
+                        livePath last.Parent
+                        |> Option.iter (fun path -> keptFolders.Add(path + "/" + last.Name) |> ignore)
+
+                        keepFolders last.Parent
+                    | _ -> ()
+
                 for KeyValue (itemId, save) in latest do
                     match byId.TryGetValue(itemId) with
                     | true, item when item.Tombstone.IsSome ->
                         let last = item.Tombstone.Value.LastNamespace
+                        keepFolders last.Parent
 
                         livePath last.Parent
                         |> Option.iter (fun parent ->
@@ -1239,6 +1303,11 @@ module internal LibrarySynchronization =
                        )
                        && not unchanged
                        && not pendingSource
+                       && not (
+                           prior.IsNone
+                           && observed.IsNone
+                           && keptFolders.Contains(relative)
+                       )
                        && not unpreparedRenameTarget
                        && publishedPending.Length <> 1 then
                         let recorded = operations
@@ -1480,6 +1549,24 @@ module internal LibrarySynchronization =
                     )
         }
 
+    /// Whether a pending operation is this item's accepted local save holding exactly the bytes at a moved file's
+    /// source. The save is matched by its item, not by the path it was captured at: a folder rename moves the saved file,
+    /// so a later rename or move of that file finds it under another path (#1151).
+    let internal isAcceptedSaveOf (itemId: Guid) (actual: string option) (pending: PendingOperation) =
+        pending.Direction = "local"
+        && not pending.Terminal
+        && pending.Uploaded
+        && pending.RequestJson.IsSome
+        && (pending.MaterializedBase
+            |> Option.exists (fun item -> item.ItemId = itemId))
+        && (pending.SourceObject
+            |> Option.exists (fun reference -> actual = Some(LibraryOperation.fingerprint reference.Content)))
+        && (pending.Accepted
+            |> Option.exists (fun accepted ->
+                accepted.OperationId = pending.OperationId
+                && (accepted.Item.Content
+                    |> Option.map contentFingerprint) = actual))
+
     /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
     let internal applyChangeWithCancellation
         afterPublication
@@ -1651,6 +1738,27 @@ module internal LibrarySynchronization =
                                else
                                    false))
 
+                // #1144: a folder an incoming delete would remove, but that holds a captured save that hasn't applied yet,
+                // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back. The
+                // save is found where its item sits on disk now, through renamed and deleted folders above it.
+                let keptFolder =
+                    change.Item.Tombstone.IsSome
+                    && change.Item.ItemKind = ItemKind.Directory
+                    && operations
+                       |> Array.exists (fun pending ->
+                           let inside (path: string) = path.StartsWith(priorPath + "/", StringComparison.OrdinalIgnoreCase)
+
+                           pending.Direction = "local"
+                           && not pending.Terminal
+                           && pending.SourceObject.IsSome
+                           && (inside pending.SourcePath
+                               || pending.MaterializedBase
+                                  |> Option.exists (fun materialized ->
+                                      items
+                                      |> Array.exists (fun item ->
+                                          item.ItemId = materialized.ItemId
+                                          && diskPath items item |> Option.exists inside))))
+
                 if not operation.Prepared then
                     if operation.Rename && actual.IsSome then
                         invalidOp "Library rename destination is occupied before preparation; preserve or move the obstruction before retrying."
@@ -1673,6 +1781,7 @@ module internal LibrarySynchronization =
                             // keeps only bytes that differ from the materialized ones, so the echo decides the same way.
                             actual.IsSome
                             && not (saved && actual <> materialized)
+                            && not keptFolder
                         elif change.Item.ItemKind = ItemKind.Directory then
                             actual.IsNone || priorPath <> targetRelative
                         else
@@ -1735,7 +1844,8 @@ module internal LibrarySynchronization =
 
                 revalidate ()
 
-                /// Allows rename source removal only when changed positive bytes already have an exact accepted saved operation.
+                /// Allows rename source removal only when changed positive bytes already have an exact accepted saved operation
+                /// of this item, wherever a folder rename has moved it since capture.
                 /// A file rename may remove changed source bytes only against their exact already-accepted pending content;
                 /// an empty source is excluded input and is always preserved. Returns the source content it accepted, which
                 /// is the only content the removal may then delete.
@@ -1760,22 +1870,11 @@ module internal LibrarySynchronization =
                             let saved =
                                 readOperations configuration.GraceStatusFile configuration.RepositoryId
                                 |> Array.tryFind (fun pending ->
-                                    pending.Direction = "local"
-                                    && not pending.Terminal
-                                    && pending.Uploaded
-                                    && pending.RequestJson.IsSome
-                                    && pathsEqual pending.SourcePath priorPath
-                                    && (pending.MaterializedBase
-                                        |> Option.exists (fun item -> item.ItemId = change.Item.ItemId))
+                                    isAcceptedSaveOf change.Item.ItemId actual pending
                                     && (pending.SourceObject
                                         |> Option.exists (fun reference ->
                                             use verified = LibraryFilesystem.openObject configuration reference
-                                            actual = Some(LibraryOperation.fingerprint reference.Content)))
-                                    && (pending.Accepted
-                                        |> Option.exists (fun accepted ->
-                                            accepted.OperationId = pending.OperationId
-                                            && (accepted.Item.Content
-                                                |> Option.map contentFingerprint) = actual)))
+                                            true)))
 
                             match saved with
                             | None -> invalidOp "Moved Library source has no exact accepted saved content."
@@ -1849,7 +1948,10 @@ module internal LibrarySynchronization =
                         if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized then
                             invalidOp "Library deletion would remove locally changed bytes."
                     elif Directory.Exists(priorTarget) then
-                        Directory.Delete(priorTarget, false)
+                        if keptFolder then
+                            keptSave <- Some "directory"
+                        else
+                            Directory.Delete(priorTarget, false)
                 elif change.Item.ItemKind = ItemKind.Directory then
                     if
                         priorPath <> targetRelative
@@ -2018,9 +2120,15 @@ module internal LibrarySynchronization =
 
             setState configuration.GraceStatusFile (state configuration) "blocked"
 
-    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
-    /// whether the run stopped because it used up its page budget.
-    let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
+    /// Takes the shared root lease and runs work only if proceed still holds for the copy's state under that lease, so a
+    /// decision made under an earlier lease can't act on a copy that changed since. Returns None, having changed nothing
+    /// and made no network call, when proceed no longer holds.
+    let internal underLeaseWhen
+        proceed
+        (work: RepositoryState -> System.Threading.Tasks.Task<'T>)
+        (configuration: GraceConfiguration)
+        (cancellationToken: CancellationToken)
+        =
         task {
             if not (OperatingSystem.IsWindows()) then
                 invalidOp "Library synchronization requires Windows 11."
@@ -2034,6 +2142,17 @@ module internal LibrarySynchronization =
             let original = state configuration
             requireActive original
 
+            if proceed original then
+                let! result = work original
+                return Some result
+            else
+                return None
+        }
+
+    /// Runs finite pending submissions and ordered pulls while the caller holds the shared root lease. Returns the status
+    /// and whether the run stopped because it used up its page budget.
+    let private runCountedHeld (configuration: GraceConfiguration) correlationId cancellationToken (original: RepositoryState) =
+        task {
             if original.Baseline.IsNone then
                 setState configuration.GraceStatusFile original "catchingUp"
 
@@ -2142,6 +2261,18 @@ module internal LibrarySynchronization =
                 return raise ex
         }
 
+    /// Runs the normal sync under the shared root lease only if proceed still holds under that lease.
+    let private runCountedWhen proceed (configuration: GraceConfiguration) correlationId cancellationToken =
+        underLeaseWhen proceed (runCountedHeld configuration correlationId cancellationToken) configuration cancellationToken
+
+    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
+    /// whether the run stopped because it used up its page budget.
+    let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
+        task {
+            let! result = runCountedWhen (fun _ -> true) configuration correlationId cancellationToken
+            return result.Value
+        }
+
     /// Runs finite pending submissions and ordered pulls under the existing shared root lease.
     let run configuration correlationId cancellationToken =
         task {
@@ -2205,14 +2336,31 @@ module internal LibrarySynchronization =
     /// `grace library rename <path> <new-name>` selects one clean nonempty materialized file in its existing parent. Keep
     /// the selected intent, generated operation ID, frozen namespace-only request and genuine receipt in the existing
     /// operation row. Acceptance applies through ordered pull; a definitive rejected unprepared rename retires and
-    /// returns before pulling. Preserve saved-content rejection, exact prepared Watch classification and the four
-    /// human/JSON outcomes (RenameOutcome).
-    let rename (configuration: GraceConfiguration) correlationId sourcePath newName cancellationToken =
+    /// returns before pulling. When that rejection left the copy blocked, the next attempt runs the normal sync before
+    /// selecting. Preserve saved-content rejection, exact prepared Watch classification and the four human/JSON outcomes
+    /// (RenameOutcome). getCatalog reads the server catalog. sync runs the normal sync only if its proceed check still
+    /// holds under the sync's own root lease, returning whether it used up its page budget, or None when it didn't run.
+    let internal renameWith
+        (getCatalog: unit -> System.Threading.Tasks.Task<LibraryCatalogDto>)
+        (sync: (RepositoryState -> bool) -> System.Threading.Tasks.Task<bool option>)
+        (configuration: GraceConfiguration)
+        sourcePath
+        newName
+        cancellationToken
+        =
         task {
             if not (OperatingSystem.IsWindows()) then
                 invalidOp "Library rename requires Windows 11."
 
-            let! selected =
+            let leftBlockedByRejection current =
+                rejectedRenameLeftBlocked
+                    current
+                    (fun () -> readSyncFailure configuration.GraceStatusFile configuration.RepositoryId)
+                    (fun () -> readOperations configuration.GraceStatusFile configuration.RepositoryId)
+
+            // Selects under the root lease. When syncFirst allows it and a terminal rejected rename left this copy
+            // blocked, it selects nothing, so the caller can run the normal sync outside the lease.
+            let select syncFirst =
                 task {
                     let scope =
                         WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
@@ -2220,11 +2368,32 @@ module internal LibrarySynchronization =
 
                     use! held = WorkingDirectoryUpdateCoordination.Lease.acquire scope cancellationToken
                     do! initialize configuration.GraceStatusFile
-                    requireActive (state configuration)
-                    // Pick up any added Library first, so a rename right after an addition isn't refused.
-                    do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
-                    do! checkCatalog configuration correlationId (state configuration)
-                    return selectRenameWith ignore configuration sourcePath newName
+                    let current = state configuration
+                    requireActive current
+
+                    if syncFirst && leftBlockedByRejection current then
+                        return None
+                    else
+                        // Pick up any added Library first, so a rename right after an addition isn't refused.
+                        do! adoptCatalogWith ignore getCatalog configuration
+                        do! checkCatalogWith getCatalog configuration (state configuration)
+                        return Some(selectRenameWith ignore configuration sourcePath newName)
+                }
+
+            let! first = select true
+
+            let! selected =
+                task {
+                    match first with
+                    | Some selected -> return selected
+                    | None ->
+                        // The normal sync clears the block and catches up, then the rename is selected with first-run
+                        // checks, so a source that moved or went away is refused before anything is submitted. The sync
+                        // checks again under its own lease; if something else changed the copy since, it doesn't run
+                        // and selection proceeds as it would without this retry.
+                        let! _ = sync leftBlockedByRejection
+                        let! retried = select false
+                        return retried.Value
                 }
 
             if selected.Terminal then
@@ -2233,8 +2402,8 @@ module internal LibrarySynchronization =
                 let! reason, outOfPages =
                     task {
                         try
-                            let! _, outOfPages = runCounted configuration correlationId cancellationToken
-                            return None, outOfPages
+                            let! ran = sync (fun _ -> true)
+                            return None, ran.Value
                         with
                         | ex -> return Some ex.Message, false
                     }
@@ -2257,3 +2426,17 @@ module internal LibrarySynchronization =
 
                 return renameResult persisted reason
         }
+
+    /// `grace library rename <path> <new-name>` through the server catalog and the normal sync. See renameWith.
+    let rename (configuration: GraceConfiguration) correlationId sourcePath newName cancellationToken =
+        renameWith
+            (fun () -> catalog configuration correlationId)
+            (fun proceed ->
+                task {
+                    let! ran = runCountedWhen proceed configuration correlationId cancellationToken
+                    return ran |> Option.map snd
+                })
+            configuration
+            sourcePath
+            newName
+            cancellationToken

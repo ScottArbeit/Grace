@@ -30,22 +30,30 @@ module Access =
 
     let private includeReason = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
 
-    /// Implements forbidden result for the server request pipeline.
-    let private forbiddenResult (context: HttpContext) (reason: string) =
-        let message =
-            if
-                includeReason
-                && not (String.IsNullOrWhiteSpace reason)
-            then
-                reason
-            else
-                "Forbidden."
+    /// Why an access route refused before doing its work: a permission decision, or a check that could not run.
+    type private Refusal =
+        | Forbidden of reason: string
+        | PermissionUnavailable of operation: Operation * resource: Resource * error: exn
 
-        task {
-            context.Response.StatusCode <- StatusCodes.Status403Forbidden
-            do! context.Response.WriteAsync(message)
-            return Some context
-        }
+    /// Answers a refusal: 403 for a denial, and a retryable 503 with no exception text when the check could not run.
+    let private refusalResult (context: HttpContext) (refusal: Refusal) =
+        match refusal with
+        | Forbidden reason ->
+            let message =
+                if
+                    includeReason
+                    && not (String.IsNullOrWhiteSpace reason)
+                then
+                    reason
+                else
+                    "Forbidden."
+
+            task {
+                context.Response.StatusCode <- StatusCodes.Status403Forbidden
+                do! context.Response.WriteAsync(message)
+                return Some context
+            }
+        | PermissionUnavailable (operation, resource, ex) -> AuthorizationMiddleware.permissionUnavailable context operation resource ex earlyReturn context
 
     /// Computes scope kind data used by Grace Server.
     let private scopeKind (scope: Scope) =
@@ -93,8 +101,9 @@ module Access =
             let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
 
             match decision with
-            | Allowed _ -> return Ok()
-            | Denied reason -> return Error reason
+            | Decided (Allowed _) -> return Ok()
+            | Decided (Denied reason) -> return Error(Forbidden reason)
+            | CouldNotEvaluate ex -> return Error(PermissionUnavailable(operation, resource, ex))
         }
 
     /// Checks authorization needed for authorize scope admin server behavior.
@@ -388,7 +397,7 @@ module Access =
                     let! authorizationResult = authorizeScopeAdmin context scope
 
                     match authorizationResult with
-                    | Error reason -> return! forbiddenResult context reason
+                    | Error refusal -> return! refusalResult context refusal
                     | Ok _ ->
                         let assignment =
                             {
@@ -437,7 +446,7 @@ module Access =
                             let! authorizationResult = authorizeScopeAdmin context scope
 
                             match authorizationResult with
-                            | Error reason -> return! forbiddenResult context reason
+                            | Error refusal -> return! refusalResult context refusal
                             | Ok _ ->
                                 let scopeKey = AccessControl.getScopeKey scope
                                 let actorProxy = ActorProxy.AccessControl.CreateActorProxy scopeKey correlationId
@@ -510,7 +519,7 @@ module Access =
                         let! authorizationResult = authorizeScopeAdmin context scope
 
                         match authorizationResult with
-                        | Error reason -> return! forbiddenResult context reason
+                        | Error refusal -> return! refusalResult context refusal
                         | Ok _ ->
                             let scopeKey = AccessControl.getScopeKey scope
                             let actorProxy = ActorProxy.AccessControl.CreateActorProxy scopeKey correlationId
@@ -574,7 +583,7 @@ module Access =
                     let! authorizationResult = authorize context Operation.RepositoryAdmin repositoryResource
 
                     match authorizationResult with
-                    | Error reason -> return! forbiddenResult context reason
+                    | Error refusal -> return! refusalResult context refusal
                     | Ok _ ->
                         match tryBuildUpsertPathPermission parameters correlationId with
                         | Error error -> return! context |> result400BadRequest error
@@ -601,7 +610,7 @@ module Access =
                     let! authorizationResult = authorize context Operation.RepositoryAdmin repositoryResource
 
                     match authorizationResult with
-                    | Error reason -> return! forbiddenResult context reason
+                    | Error refusal -> return! refusalResult context refusal
                     | Ok _ ->
                         match parseGuid parameters.RepositoryId (nameof parameters.RepositoryId) correlationId with
                         | Error error -> return! context |> result400BadRequest error
@@ -631,7 +640,7 @@ module Access =
                     let! authorizationResult = authorize context Operation.RepositoryAdmin repositoryResource
 
                     match authorizationResult with
-                    | Error reason -> return! forbiddenResult context reason
+                    | Error refusal -> return! refusalResult context refusal
                     | Ok _ ->
                         match parseGuid parameters.RepositoryId (nameof parameters.RepositoryId) correlationId with
                         | Error error -> return! context |> result400BadRequest error
@@ -677,7 +686,7 @@ module Access =
                                 | Some _ -> authorize context (adminOperationForResource resource) resource
 
                             match allowCheck with
-                            | Error reason -> return! forbiddenResult context reason
+                            | Error refusal -> return! refusalResult context refusal
                             | Ok _ ->
                                 let principalSet, effectiveClaims =
                                     match principalOption with
@@ -687,10 +696,14 @@ module Access =
                                         principals, claims
 
                                 let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-                                let! decision = evaluator.CheckAsync(principalSet, effectiveClaims, operation, resource)
 
-                                let returnValue = GraceReturnValue.Create decision correlationId
-                                return! context |> result200Ok returnValue
+                                match! evaluator.CheckAsync(principalSet, effectiveClaims, operation, resource) with
+                                | Decided decision ->
+                                    let returnValue = GraceReturnValue.Create decision correlationId
+                                    return! context |> result200Ok returnValue
+                                | CouldNotEvaluate ex ->
+                                    // "Could not check" is not an answer to report as Denied; the caller retries.
+                                    return! refusalResult context (PermissionUnavailable(operation, resource, ex))
             })
 
     /// Handles the Grace Server list roles request.

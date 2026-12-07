@@ -60,8 +60,10 @@
     <Compile Include="Library.Actor.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Actor.Tests.fs" />
     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
+    <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
     <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
+    <Compile Include="PermissionUnavailable.Server.Tests.fs" />
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
@@ -72,6 +74,8 @@
     <Compile Include="Reference.Actor.Tests.fs" />
     <Compile Include="SaveBoundary.Actor.Tests.fs" />
     <Compile Include="Services.VersionHashPrefixResolution.Tests.fs" />
+    <Compile Include="Services.ReferenceOrdering.Tests.fs" />
+    <Compile Include="Branch.ReferenceListHandler.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
     <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
@@ -91,6 +95,8 @@
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
+    <Compile Include="ServerContract.Unit.Tests.fs" />
+    <Compile Include="RepositoryGet.Server.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

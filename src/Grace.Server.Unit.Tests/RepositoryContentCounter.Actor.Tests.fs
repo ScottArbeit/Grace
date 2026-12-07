@@ -4,12 +4,428 @@ open Grace.Types.RepositoryContentCounter
 open Grace.Types.Common
 open NodaTime
 open NUnit.Framework
+open Orleans
+open Orleans.Runtime
 open System
 open System.Collections.Generic
+open System.IO
+open System.Reflection
+open System.Text
+open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 
 module RepositoryContentCounterActor = Grace.Actors.RepositoryContentCounter
+
+/// Answers calls on an interface double built at run time, such as a grain's context, runtime, or grain factory.
+type ActorTestDispatchProxy() =
+    inherit DispatchProxy()
+
+    /// Handles each call; the test that builds the double decides what every member returns.
+    member val Handler: MethodInfo -> obj array -> obj = (fun _ _ -> null) with get, set
+
+    override this.Invoke(methodInfo, arguments) = this.Handler methodInfo arguments
+
+/// Holds one grain's stored document the way grain storage does, so every new activation reads exactly what the last
+/// committed write left. `AfterCommit` runs after a write commits; throwing there models a write whose reply is lost.
+type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit -> 'T) =
+
+    /// The committed document, or `None` when nothing is stored.
+    member val Document: obj option = None with get, set
+
+    /// How many writes committed.
+    member val Writes = 0 with get, set
+
+    /// Runs after each committed write.
+    member val AfterCommit: 'T -> unit = ignore with get, set
+
+    /// Runs before each write commits; throwing there models a write that never reached storage.
+    member val BeforeCommit: 'T -> unit = ignore with get, set
+
+    /// Runs before each `ReadStateAsync` reload; throwing there models a reload that fails.
+    member val BeforeRead: unit -> unit = ignore with get, set
+
+    /// When true, each activation keeps the ETag it last read or wrote, and a write or clear succeeds only when that ETag
+    /// matches the stored document's, as Cosmos grain storage's `If-Match` does. A write whose reply is lost leaves the
+    /// activation's ETag stale. Off by default, where every write and clear succeeds.
+    member val EnforceEtag = false with get, set
+
+    /// The stored document's version, advanced by each committed write or clear.
+    member val Version = 0L with get, set
+
+    /// How many writes a stale ETag rejected.
+    member val RejectedWrites = 0 with get, set
+
+    /// How many clears a stale ETag rejected.
+    member val RejectedClears = 0 with get, set
+
+    /// How many clears were attempted, whether or not they succeeded.
+    member val ClearAttempts = 0 with get, set
+
+    /// The stored document's ETag, or null when nothing is stored.
+    member this.CurrentEtag = if this.Document.IsSome then $"v{this.Version}" else null
+
+    /// Starts one activation's view of the stored document.
+    member this.Activate() =
+        let current =
+            ref (
+                this.Document
+                |> Option.map load
+                |> Option.defaultWith createEmpty
+            )
+
+        let etag = ref this.CurrentEtag
+        let recordExists = ref this.Document.IsSome
+
+        let staleEtag () = Orleans.Storage.InconsistentStateException("If-Match failed: the activation's ETag is stale.", this.CurrentEtag, etag.Value)
+
+        { new IPersistentState<'T> with
+            member _.State
+                with get () = current.Value
+                and set value = current.Value <- value
+
+            member _.Etag =
+                if this.EnforceEtag then etag.Value
+                elif this.Document.IsSome then "stored"
+                else null
+
+            member _.RecordExists = if this.EnforceEtag then recordExists.Value else this.Document.IsSome
+
+            member _.ReadStateAsync() =
+                try
+                    this.BeforeRead()
+
+                    current.Value <-
+                        this.Document
+                        |> Option.map load
+                        |> Option.defaultWith createEmpty
+
+                    etag.Value <- this.CurrentEtag
+                    recordExists.Value <- this.Document.IsSome
+                    Task.CompletedTask
+                with
+                | ex -> Task.FromException ex
+
+            member _.WriteStateAsync() =
+                try
+                    if this.EnforceEtag && etag.Value <> this.CurrentEtag then
+                        this.RejectedWrites <- this.RejectedWrites + 1
+                        raise (staleEtag ())
+
+                    this.BeforeCommit current.Value
+                    this.Document <- Some(save current.Value)
+                    this.Version <- this.Version + 1L
+                    this.Writes <- this.Writes + 1
+                    this.AfterCommit current.Value
+                    etag.Value <- this.CurrentEtag
+                    recordExists.Value <- true
+                    Task.CompletedTask
+                with
+                | ex -> Task.FromException ex
+
+            member _.ClearStateAsync() =
+                this.ClearAttempts <- this.ClearAttempts + 1
+
+                if this.EnforceEtag && etag.Value <> this.CurrentEtag then
+                    this.RejectedClears <- this.RejectedClears + 1
+                    Task.FromException(staleEtag ())
+                else
+                    this.Document <- None
+                    this.Version <- this.Version + 1L
+                    current.Value <- createEmpty ()
+                    etag.Value <- null
+                    recordExists.Value <- false
+                    Task.CompletedTask
+        }
+
+/// Simulates one Orleans grain's turns for in-process tests: calls run one at a time and never reenter, as Grace's
+/// grains allow no interleaving, and a call that cannot get its turn within `timeout` fails the way an Orleans response
+/// timeout does. This is simulated scheduling, not the Orleans runtime.
+type SimulatedGrainTurns(name: string, timeout: TimeSpan) =
+    static let currentTurn = AsyncLocal<string>()
+    static let crossTurnCalls = System.Collections.Concurrent.ConcurrentQueue<string * string>()
+    let gate = new SemaphoreSlim(1, 1)
+
+    /// The grain whose turn the current call chain is running in, if any.
+    static member CurrentTurn = currentTurn.Value
+
+    /// Every call made from inside another grain's turn, as (caller, callee).
+    static member CrossTurnCalls = crossTurnCalls
+
+    /// The grain these turns belong to.
+    member _.Name = name
+
+    /// Calls that could not get their turn in time.
+    member val TimedOut = 0 with get, set
+
+    /// Runs when a call arrives while another call holds the turn.
+    member val OnContended: unit -> unit = ignore with get, set
+
+    /// Runs `call` in its own turn, after every earlier call to this grain finished.
+    member this.Run<'R>(call: Func<Task<'R>>) : Task<'R> =
+        task {
+            let caller = currentTurn.Value
+
+            if not (String.IsNullOrEmpty caller) then crossTurnCalls.Enqueue((caller, name))
+
+            if gate.CurrentCount = 0 then this.OnContended()
+
+            let! entered = gate.WaitAsync(timeout)
+
+            if not entered then
+                this.TimedOut <- this.TimedOut + 1
+                raise (TimeoutException $"{name} did not get its turn within {timeout}; the calls are waiting on each other.")
+
+            try
+                currentTurn.Value <- name
+                return! call.Invoke()
+            finally
+                gate.Release() |> ignore
+        }
+
+    /// Runs one boxed grain call that returns `Task<'R>` in its own turn.
+    static member RunBoxed<'R>(turns: SimulatedGrainTurns, invoke: Func<obj>) : Task<'R> = turns.Run<'R>(Func<Task<'R>>(fun () -> invoke.Invoke() :?> Task<'R>))
+
+/// A reminder grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedReminderActor =
+    inherit Grace.Actors.Interfaces.IReminderActor
+    inherit IGrainBase
+
+/// A DirectoryVersion grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedDirectoryVersionActor =
+    inherit Grace.Actors.Interfaces.IDirectoryVersionActor
+    inherit IGrainBase
+
+/// Drives real Grace grains in process: grain identity, a grain factory, grain storage documents, and the Cosmos SDK
+/// serializer that Grace's grain storage uses.
+module ActorTestHarness =
+
+    let private instanceMembers =
+        BindingFlags.Instance
+        ||| BindingFlags.Public
+        ||| BindingFlags.NonPublic
+
+    /// Creates an interface double whose calls all go to `handler`.
+    let dispatchProxy<'T> (handler: MethodInfo -> obj array -> obj) =
+        let instance = DispatchProxy.Create<'T, ActorTestDispatchProxy>()
+        (box instance :?> ActorTestDispatchProxy).Handler <- handler
+        instance
+
+    /// Wraps a grain reference so every call that returns a task runs in `turns`, one at a time. `'T` is the grain
+    /// interface plus `IGrainBase`, so Orleans helpers can read the grain's identity from it.
+    let turnGated<'T> (turns: SimulatedGrainTurns) (grainId: GrainId) (target: obj) =
+        let context =
+            dispatchProxy<IGrainContext> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "get_GrainId" -> box grainId
+                | name -> failwith $"Unexpected grain context call {name}.")
+
+        dispatchProxy<'T> (fun methodInfo arguments ->
+            let invoke () =
+                try
+                    methodInfo.Invoke(target, arguments)
+                with
+                | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+
+            let returnType = methodInfo.ReturnType
+
+            if methodInfo.Name = "get_GrainContext" then
+                box context
+            elif returnType.IsGenericType
+                 && returnType.GetGenericTypeDefinition() = typedefof<Task<_>> then
+                typeof<SimulatedGrainTurns>
+                    .GetMethod("RunBoxed")
+                    .MakeGenericMethod(returnType.GetGenericArguments()[0])
+                    .Invoke(null, [| box turns; box (Func<obj>(invoke)) |])
+            elif returnType = typeof<Task> then
+                turns.Run<unit>(
+                    Func<Task<unit>> (fun () ->
+                        task {
+                            do! (invoke () :?> Task)
+                            return ()
+                        })
+                )
+                :> Task
+                |> box
+            else
+                invoke ())
+
+    /// Gives a grain constructed in a test the identity, grain factory, and idle-deactivation hook of an activation.
+    let attachGrain (grain: Grain) (grainId: GrainId) (grainFactory: IGrainFactory) (onDeactivate: unit -> unit) =
+        let context =
+            dispatchProxy<IGrainContext> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "get_GrainId" -> box grainId
+                | name -> failwith $"Unexpected grain context call {name}.")
+
+        let runtime =
+            dispatchProxy<IGrainRuntime> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "get_GrainFactory" -> box grainFactory
+                | "DeactivateOnIdle" ->
+                    onDeactivate ()
+                    null
+                | name -> failwith $"Unexpected grain runtime call {name}.")
+
+        typeof<Grain>
+            .GetProperty("GrainContext", instanceMembers)
+            .SetValue(grain, context)
+
+        typeof<Grain>
+            .GetField("<Runtime>k__BackingField", instanceMembers)
+            .SetValue(grain, runtime)
+
+    /// The Cosmos SDK serializer Grace's grain storage uses, configured with Grace's production JSON options.
+    let cosmosSerializer =
+        Microsoft
+            .Azure
+            .Cosmos
+            .CosmosClientOptions(
+                UseSystemTextJsonSerializerWithOptions = Grace.Shared.Constants.JsonSerializerOptions
+            )
+            .Serializer
+
+    /// Orleans' Cosmos grain document, `GrainStateEntity<T>`: the envelope Cosmos grain storage writes and reads.
+    let private grainStateEntityType (stateType: Type) =
+        Type
+            .GetType("Orleans.Persistence.Cosmos.GrainStateEntity`1, Orleans.Persistence.Cosmos", true)
+            .MakeGenericType(stateType)
+
+    /// Writes `state` as Cosmos grain storage stores it: inside a `GrainStateEntity<'T>`, through the Cosmos serializer.
+    let toCosmosGrainDocument<'T> (state: 'T) =
+        let entityType = grainStateEntityType typeof<'T>
+        let entity = Activator.CreateInstance entityType
+
+        entityType
+            .GetProperty("Id")
+            .SetValue(entity, "repositorycontentcounter__fixture")
+
+        entityType
+            .GetProperty("GrainType")
+            .SetValue(entity, "repositorycontentcounter")
+
+        entityType
+            .GetProperty("PartitionKey")
+            .SetValue(entity, "fixture-partition")
+
+        entityType
+            .GetProperty("State")
+            .SetValue(entity, box state)
+
+        use stream =
+            typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
+                .GetMethod("ToStream")
+                .MakeGenericMethod(entityType)
+                .Invoke(cosmosSerializer, [| entity |])
+            :?> Stream
+
+        use reader = new StreamReader(stream)
+        reader.ReadToEnd()
+
+    /// Reads one stored grain document as Cosmos grain storage loads it, and returns its state. A rejected document
+    /// raises the serializer's own exception.
+    let fromCosmosGrainDocument<'T> (document: string) : 'T =
+        let entityType = grainStateEntityType typeof<'T>
+        use stream = new MemoryStream(Encoding.UTF8.GetBytes document)
+
+        let entity =
+            try
+                typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
+                    .GetMethod("FromStream")
+                    .MakeGenericMethod(entityType)
+                    .Invoke(cosmosSerializer, [| box stream |])
+            with
+            | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+
+        entityType.GetProperty("State").GetValue(entity) :?> 'T
+
+    /// A stored counter document, kept as the Cosmos grain document JSON an activation would read.
+    let counterDocument () =
+        StoredGrainDocument<RepositoryContentCounterState>(
+            (fun state -> box (toCosmosGrainDocument state)),
+            (fun document -> fromCosmosGrainDocument<RepositoryContentCounterState> (unbox<string> document)),
+            (fun () -> RepositoryContentCounterState())
+        )
+
+    /// The only test category that drives real grains; `InProcessGrainProcessTests` runs it in a child process.
+    [<Literal>]
+    let InProcessGrains = "InProcessGrains"
+
+    /// Why the grain tests are explicit: they run only in the child process, never in the main test run.
+    [<Literal>]
+    let InProcessGrainsOnly = "Run only through InProcessGrainProcessTests, which gives these tests their own process."
+
+    /// The environment the child process gets, and nothing else Grace reads. `Grace.Actors.Context` builds its blob
+    /// client on first use and `Grace.Shared.AzureEnvironment` reads its settings once per process, so only a process
+    /// started with these values may touch them. Local mode needs no Azure identity or credential loader, and the
+    /// blob endpoint carries no key or signature: it names a loopback discard port that no test contacts.
+    let inProcessGrainEnvironment =
+        [
+            Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment, "Local"
+            Grace.Shared.Constants.EnvironmentVariables.AzureStorageConnectionString, "BlobEndpoint=http://127.0.0.1:9/grace-unit-tests;"
+        ]
+
+    /// Admits one test at a time to the process-wide actor context, whichever fixture or thread it runs on.
+    let private actorContextGate = new SemaphoreSlim(1, 1)
+
+    /// Runs `body` with the process-wide actor context pointed at this test's grains and logging to `loggerFactory`,
+    /// then restores both. It refuses to run outside the child process that `InProcessGrainProcessTests` starts.
+    let withActorContextLogging (grainFactory: IGrainFactory) (loggerFactory: Microsoft.Extensions.Logging.ILoggerFactory) (body: unit -> Task) =
+        task {
+            let inChildProcess =
+                inProcessGrainEnvironment
+                |> List.forall (fun (name, value) -> Environment.GetEnvironmentVariable name = value)
+
+            if not inChildProcess then Assert.Fail(InProcessGrainsOnly)
+
+            do! actorContextGate.WaitAsync()
+            let previousClient = Grace.Actors.Context.orleansClient
+            let previousLoggerFactory = Grace.Actors.Context.loggerFactory
+            Grace.Actors.Context.setOrleansClient grainFactory
+            Grace.Actors.Context.setLoggerFactory loggerFactory
+
+            try
+                do! body ()
+            finally
+                Grace.Actors.Context.setOrleansClient previousClient
+                Grace.Actors.Context.setLoggerFactory previousLoggerFactory
+                actorContextGate.Release() |> ignore
+        }
+        :> Task
+
+    /// Runs `body` with the process-wide actor context pointed at this test's grains, logging nowhere.
+    let withActorContext (grainFactory: IGrainFactory) (body: unit -> Task) =
+        withActorContextLogging grainFactory Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance body
+
+    /// Builds a grain factory whose `GetGrain` calls go to `resolve` with the requested interface and key.
+    let grainFactory (resolve: Type -> obj -> obj) =
+        dispatchProxy<IGrainFactory> (fun methodInfo arguments ->
+            match methodInfo.Name, methodInfo.GetGenericArguments() with
+            | "GetGrain", [| grainInterface |] -> resolve grainInterface arguments[0]
+            | name, _ -> failwith $"Unexpected grain factory call {name}.")
+
+    /// Starts one activation of the real counter grain over a stored document.
+    let activateCounter
+        (document: StoredGrainDocument<RepositoryContentCounterState>)
+        (recentResult: Grace.Actors.IRepositoryCounterRecentResult)
+        (primaryKey: string)
+        (factory: IGrainFactory)
+        =
+        let grain = RepositoryContentCounterActor.RepositoryContentCounterActor(document.Activate(), recentResult)
+        attachGrain grain (GrainId.Create(GrainType.Create("repositorycontentcounter"), primaryKey)) factory ignore
+
+        (grain.OnActivateAsync CancellationToken.None)
+            .GetAwaiter()
+            .GetResult()
+
+        grain :> Grace.Actors.Interfaces.IRepositoryContentCounterActor
+
+    /// A storage meter that accepts every pending-change hint.
+    let acceptingStorageMeter () =
+        dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> (fun methodInfo _ ->
+            match methodInfo.Name with
+            | "NotifyPendingChange" -> box Task.CompletedTask
+            | name -> failwith $"Unexpected storage meter call {name}.")
 
 /// Covers repository Content Counter Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -60,6 +476,19 @@ type RepositoryContentCounterActorTests() =
     let applyAll events dto =
         events
         |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto event current) dto
+
+    /// Stands in for Redis after it lost every recent result and refuses new ones.
+    let unavailableRedis =
+        { new Grace.Actors.IRepositoryCounterRecentResult with
+            member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
+            member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
+        }
+
+    /// Applies one command to a stored counter and returns the next stored state, failing the test on a rejection.
+    let decideOn counter command =
+        (RepositoryContentCounterActor.decideCommand [] counter command (metadata "corr-fixture")
+         |> expectDecision)
+            .Counter
 
     /// Verifies repeated counter changes retain only the latest bounded completion snapshot.
     [<Test>]
@@ -364,27 +793,22 @@ type RepositoryContentCounterActorTests() =
                 Assert.That(persisted, Is.False)
         }
 
-    /// Verifies Redis loss pauses a removal before the bounded count is changed.
+    /// #1157: Redis that has lost every result and refuses new ones never pauses or fails a removal; the counter's own
+    /// pending entry carries the replay instead.
     [<Test>]
-    member _.RedisLossPausesRemovalBeforeCountChange() =
+    member _.RedisFailureNeverPausesOrFailsRemoval() =
         task {
             let added =
                 RepositoryContentCounterActor.decideCommand [] RepositoryContentCounterDto.Default (add "op-add") (metadata "corr-add")
                 |> expectDecision
 
-            let recent =
-                { new Grace.Actors.IRepositoryCounterRecentResult with
-                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
-                    member _.TrySetAsync(_, _, _, _, _) = Task.FromResult false
-                }
-
-            let mutable persisted = false
+            let mutable persisted = Array.empty<RepositoryContentCounterDto>
 
             let! result =
                 RepositoryContentCounterActor.handleWithRecentResult
-                    recent
-                    (fun _ ->
-                        persisted <- true
+                    unavailableRedis
+                    (fun snapshot ->
+                        persisted <- Array.append persisted [| snapshot |]
                         Task.CompletedTask)
                     None
                     added.Counter
@@ -392,12 +816,17 @@ type RepositoryContentCounterActorTests() =
                     (metadata "corr-remove")
                     CancellationToken.None
 
-            match result with
-            | Ok _ -> Assert.Fail("Expected removal to pause while Redis cannot preserve the previous result.")
-            | Error error -> Assert.That(error.Error, Does.Contain("removal paused"))
+            let decision = expectDecision result
+            Assert.That(decision.WasIdempotentReplay, Is.False)
+            Assert.That(decision.Counter.Count, Is.EqualTo(0L))
+            Assert.That(decision.Intents, Has.Length.EqualTo(1))
+            Assert.That(persisted, Is.EqualTo<RepositoryContentCounterDto array>([| decision.Counter |]))
 
-            Assert.That(persisted, Is.False)
-            Assert.That(added.Counter.Count, Is.EqualTo(1L))
+            Assert.That(
+                decision.Counter.PendingRemovals
+                |> List.map (fun pending -> pending.OperationId),
+                Is.EqualTo([ "op-remove" ])
+            )
         }
 
     /// Verifies a normal add still advances when Redis misses the operation and rejects both bounded-result writes.
@@ -436,64 +865,58 @@ type RepositoryContentCounterActorTests() =
             Assert.That(persisted, Is.EqualTo(decision.Counter))
         }
 
-    /// Verifies a removal whose Redis reply is lost remains recoverable from LastCompletedChange.
+    /// #1157: a removal whose Redis write was lost replays from the counter's pending entry, even after another
+    /// operation on the manifest has moved the counter's latest change on.
     [<Test>]
-    member _.RemovalRecoversAfterCompletedResultWriteReturnsUnknown() =
+    member _.RemovalReplaysFromItsPendingEntryAfterRedisLostItsResult() =
         task {
             let added =
                 RepositoryContentCounterActor.decideCommand [] RepositoryContentCounterDto.Default (add "op-add") (metadata "corr-add")
                 |> expectDecision
 
-            let firstRecent =
-                { new Grace.Actors.IRepositoryCounterRecentResult with
-                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
+            let mutable stored = added.Counter
 
-                    member _.TrySetAsync(_, _, _, change, _) = Task.FromResult(change.Operation = RepositoryContentCounterChangeOperation.Added)
-                }
-
-            let mutable persisted = RepositoryContentCounterDto.Default
+            let persist snapshot =
+                stored <- snapshot
+                Task.CompletedTask
 
             let! first =
                 RepositoryContentCounterActor.handleWithRecentResult
-                    firstRecent
-                    (fun snapshot ->
-                        persisted <- snapshot
-                        Task.CompletedTask)
+                    unavailableRedis
+                    persist
                     None
-                    added.Counter
+                    stored
                     (remove "op-remove")
                     (metadata "corr-remove")
                     CancellationToken.None
 
-            match first with
-            | Ok _ -> Assert.Fail("Expected the unconfirmed completed-result write to withhold removal intent.")
-            | Error error -> Assert.That(error.Error, Does.Contain("retained safely"))
+            let firstDecision = expectDecision first
 
-            Assert.That(persisted.Count, Is.EqualTo(0L))
-            Assert.That(persisted.LastCompletedChange.Value.OperationId, Is.EqualTo("op-remove"))
-
-            let recoveredRecent =
-                { new Grace.Actors.IRepositoryCounterRecentResult with
-                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult(None)
-                    member _.TrySetAsync(_, _, _, _, _) = Task.FromResult true
-                }
-
-            let! recovered =
+            let! _ =
                 RepositoryContentCounterActor.handleWithRecentResult
-                    recoveredRecent
-                    (fun _ -> Task.CompletedTask)
+                    unavailableRedis
+                    persist
                     None
-                    persisted
+                    stored
+                    (add "op-add-later")
+                    (metadata "corr-add-later")
+                    CancellationToken.None
+
+            let! retried =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
                     (remove "op-remove")
                     (metadata "corr-remove-retry")
                     CancellationToken.None
 
-            match recovered with
-            | Error error -> Assert.Fail($"Expected removal recovery, got {error.Error}.")
-            | Ok decision ->
-                Assert.That(decision.WasIdempotentReplay, Is.True)
-                Assert.That(decision.Intents.Length, Is.EqualTo(1))
-                Assert.That(decision.Counter.Count, Is.EqualTo(0L))
+            let replay = expectDecision retried
+            Assert.That(replay.WasIdempotentReplay, Is.True)
+            Assert.That(replay.Events, Is.Empty)
+            Assert.That(replay.Intents, Is.EqualTo(firstDecision.Intents), "The retry carries the original 1 to 0 crossing and revision.")
+            Assert.That(stored.Count, Is.EqualTo(1L), "The later add counts; the removal applied once.")
         }
 
     /// Verifies one repair-only command replaces the positive logical count in one snapshot without physical intents.
@@ -652,4 +1075,1092 @@ type RepositoryContentCounterActorTests() =
             Assert.That(decision.Counter, Is.EqualTo(first.Counter))
             Assert.That(decision.Intents, Is.Empty)
             Assert.That(persisted, Is.False)
+        }
+
+    /// Builds a counter whose pending list is full: `MaximumPendingRemovals` holders released without confirmation, and
+    /// one holder still counted.
+    member private _.FullCounter() =
+        let mutable counter = decideOn RepositoryContentCounterDto.Default (add "op-add-kept")
+
+        for holder in 1..MaximumPendingRemovals do
+            counter <- decideOn counter (add $"op-add-{holder}")
+
+        for holder in 1..MaximumPendingRemovals do
+            counter <- decideOn counter (remove $"op-remove-{holder}")
+
+        counter
+
+    /// #1157: a remove retried after another operation on the same manifest, with no Redis result, replays from its
+    /// pending entry and the count drops only once.
+    [<Test>]
+    member _.RetriedRemovalAfterAnotherOperationReplaysWithoutSecondDecrement() =
+        let twoHolders = decideOn (decideOn RepositoryContentCounterDto.Default (add "op-add-a")) (add "op-add-b")
+        let removed = decideOn twoHolders (remove "op-remove-a")
+        let afterSave = decideOn removed (add "op-add-c")
+
+        Assert.That(afterSave.LastCompletedChange.Value.OperationId, Is.EqualTo("op-add-c"), "Another operation took the latest-change slot.")
+
+        let retry =
+            RepositoryContentCounterActor.decideCommand [] afterSave (remove "op-remove-a") (metadata "corr-remove-retry")
+            |> expectDecision
+
+        Assert.That(retry.WasIdempotentReplay, Is.True)
+        Assert.That(retry.Events, Is.Empty)
+        Assert.That(retry.Intents, Is.Empty, "A 2 to 1 removal crossed nothing, and its replay says so.")
+        Assert.That(retry.Counter, Is.EqualTo(afterSave), "The replay changes nothing.")
+        Assert.That(retry.Counter.Count, Is.EqualTo(2L))
+
+    /// #1157: the last remove, retried after a new save brought the manifest back, replays its original 1 to 0 crossing
+    /// at its original revision, so the release workflow is re-driven, and the count is not lowered again.
+    [<Test>]
+    member _.RetriedLastRemovalReplaysItsOriginalCrossingAfterAnotherOperation() =
+        let oneHolder = decideOn RepositoryContentCounterDto.Default (add "op-add-a")
+
+        let removed =
+            RepositoryContentCounterActor.decideCommand [] oneHolder (remove "op-remove-a") (metadata "corr-remove")
+            |> expectDecision
+
+        let afterSave = decideOn removed.Counter (add "op-add-new-save")
+
+        let retry =
+            RepositoryContentCounterActor.decideCommand [] afterSave (remove "op-remove-a") (metadata "corr-remove-retry")
+            |> expectDecision
+
+        Assert.That(
+            removed.Intents,
+            Is.EqualTo(
+                [
+                    RepositoryContentCounterIntent.DecrementManifestReferenceCount(repositoryId, storagePoolId, manifestAddress, 2L)
+                ]
+            )
+        )
+
+        Assert.That(retry.WasIdempotentReplay, Is.True)
+        Assert.That(retry.Events, Is.Empty)
+        Assert.That(retry.Intents, Is.EqualTo(removed.Intents), "The replay carries the original crossing and revision.")
+        Assert.That(retry.Counter.Count, Is.EqualTo(1L), "The new save still counts.")
+
+    /// #1157: the pending entry rides in the same snapshot write as the decrement and its meter change.
+    [<Test>]
+    member _.RemovalWritesItsPendingEntryInTheSameSnapshotAsTheDecrement() =
+        task {
+            let oneHolder = decideOn RepositoryContentCounterDto.Default (add "op-add")
+            let mutable writes = Array.empty<RepositoryContentCounterDto>
+
+            let! result =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    (fun snapshot ->
+                        writes <- Array.append writes [| snapshot |]
+                        Task.CompletedTask)
+                    None
+                    oneHolder
+                    (remove "op-remove")
+                    (metadata "corr-remove")
+                    CancellationToken.None
+
+            let decision = expectDecision result
+            Assert.That(writes, Has.Length.EqualTo(1))
+            let written = writes[0]
+            Assert.That(written.Count, Is.EqualTo(0L))
+            Assert.That(written.PendingMeterChanges |> List.last, Is.EqualTo(({ Revision = 2L; LogicalBytesDelta = -2765L }: RepositoryStorageMeterChange)))
+
+            Assert.That(
+                written.PendingRemovals,
+                Is.EqualTo(
+                    [
+                        decision.Counter.LastCompletedChange.Value
+                    ]
+                )
+            )
+        }
+
+    /// #1157: a remove whose counter write fails leaves neither the decrement nor a pending entry, and its retry
+    /// lowers the count exactly once.
+    [<Test>]
+    member _.RemovalThatFailsBeforeItsWriteLeavesNothingBehind() =
+        task {
+            let mutable stored = decideOn RepositoryContentCounterDto.Default (add "op-add")
+            let before = stored
+            let mutable failWrite = true
+            let mutable retired = 0
+
+            // Writes through the counter's real commit path, the way its activation does.
+            let persist snapshot =
+                RepositoryContentCounterActor.commitSnapshot
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+                    (fun next ->
+                        if failWrite then raise (TimeoutException "Cosmos write failed")
+
+                        stored <- next
+                        Task.CompletedTask)
+                    (fun () -> retired <- retired + 1)
+                    (fun _ -> Task.CompletedTask)
+                    stored
+                    snapshot
+
+            let failed =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove")
+                    (metadata "corr-remove")
+                    CancellationToken.None
+
+            let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> failed :> Task))
+            Assert.That(stored, Is.EqualTo(before), "No decrement, meter change, or pending entry was stored.")
+            Assert.That(retired, Is.EqualTo(1))
+
+            failWrite <- false
+
+            let! retried =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove")
+                    (metadata "corr-remove-retry")
+                    CancellationToken.None
+
+            Assert.That((expectDecision retried).WasIdempotentReplay, Is.False)
+            Assert.That(stored.Count, Is.EqualTo(0L))
+            Assert.That(stored.PendingRemovals, Has.Length.EqualTo(1))
+        }
+
+    /// #1157: confirming drops only that removal's pending entry and leaves the count, revision, and latest change alone.
+    /// Confirming it again, confirming an unknown id, or confirming on a counter that was never initialized succeeds
+    /// without a write.
+    [<Test>]
+    member _.ConfirmingARemovalDropsOnlyItsPendingEntryAndRepeatsChangeNothing() =
+        task {
+            let twoHolders = decideOn (decideOn RepositoryContentCounterDto.Default (add "op-add-a")) (add "op-add-b")
+            let removed = decideOn (decideOn twoHolders (remove "op-remove-a")) (remove "op-remove-b")
+            let key = Some(RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress)
+            let mutable writes = Array.empty<RepositoryContentCounterDto>
+
+            let persist snapshot =
+                writes <- Array.append writes [| snapshot |]
+                Task.CompletedTask
+
+            let! confirmed = RepositoryContentCounterActor.completeRelationshipChange persist key removed "op-remove-a" (metadata "corr-confirm")
+            let confirmedCounter = (expectDecision confirmed).Counter
+
+            Assert.That(writes, Is.EqualTo<RepositoryContentCounterDto array>([| confirmedCounter |]))
+
+            Assert.That(
+                confirmedCounter.PendingRemovals
+                |> List.map (fun pending -> pending.OperationId),
+                Is.EqualTo([ "op-remove-b" ])
+            )
+
+            Assert.That(confirmedCounter.Count, Is.EqualTo(removed.Count))
+            Assert.That(confirmedCounter.Revision, Is.EqualTo(removed.Revision))
+            Assert.That(confirmedCounter.LastCompletedChange, Is.EqualTo(removed.LastCompletedChange))
+
+            let confirmAgain counter operationId =
+                task {
+                    let! repeated = RepositoryContentCounterActor.completeRelationshipChange persist key counter operationId (metadata "corr-confirm-again")
+                    let decision = expectDecision repeated
+                    Assert.That(decision.WasIdempotentReplay, Is.True)
+                    Assert.That(decision.Counter, Is.EqualTo(counter))
+                }
+
+            do! confirmAgain confirmedCounter "op-remove-a"
+            do! confirmAgain confirmedCounter "op-never-seen"
+            do! confirmAgain RepositoryContentCounterDto.Default "op-never-seen"
+
+            Assert.That(writes, Has.Length.EqualTo(1), "Repeated and unknown confirmations write nothing.")
+        }
+
+    /// #1157: a new removal against a full pending list is refused before any change: the tracked path answers a typed
+    /// `AtCapacity`, and a plain command is rejected as retryable.
+    [<Test>]
+    member this.NewRemovalAtCapacityIsRefusedBeforeAnyChange() =
+        task {
+            let full = this.FullCounter()
+            let mutable persisted = false
+
+            let! tracked =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    (fun _ ->
+                        persisted <- true
+                        Task.CompletedTask)
+                    None
+                    full
+                    (remove "op-remove-kept")
+                    (metadata "corr-remove-full")
+                    CancellationToken.None
+
+            match tracked with
+            | Ok (RepositoryContentCounterRemoval.AtCapacity pendingRemovalCount) -> Assert.That(pendingRemovalCount, Is.EqualTo(MaximumPendingRemovals))
+            | other -> Assert.Fail($"Expected AtCapacity, got {other}.")
+
+            Assert.That(persisted, Is.False)
+
+            match RepositoryContentCounterActor.decideCommand [] full (remove "op-remove-kept") (metadata "corr-remove-full-command") with
+            | Ok _ -> Assert.Fail("Expected a full counter to refuse a new removal.")
+            | Error error ->
+                Assert.That(error.Error, Does.Contain("unconfirmed removals"))
+                Assert.That(error.Properties["IsRetryable"], Is.EqualTo("true"))
+        }
+
+    /// #1157: one slot below the limit, a new removal proceeds and fills the list.
+    [<Test>]
+    member this.RemovalOneBelowCapacityProceeds() =
+        task {
+            let full = this.FullCounter()
+
+            let oneFree =
+                match RepositoryContentCounterActor.decideCompleteRelationshipChangeForKey None full "op-remove-1" (metadata "corr-confirm-one") with
+                | Ok decision -> decision.Counter
+                | Error error -> failwith error.Error
+
+            let! tracked =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    (fun _ -> Task.CompletedTask)
+                    None
+                    oneFree
+                    (remove "op-remove-kept")
+                    (metadata "corr-remove-last-slot")
+                    CancellationToken.None
+
+            match tracked with
+            | Ok (RepositoryContentCounterRemoval.Removed decision) ->
+                Assert.That(decision.WasIdempotentReplay, Is.False)
+                Assert.That(decision.Counter.Count, Is.EqualTo(0L))
+                Assert.That(decision.Counter.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals))
+            | other -> Assert.Fail($"Expected the removal to proceed, got {other}.")
+        }
+
+    /// #1157: at capacity, a pending removal still replays, a confirmation still drains the list, adds still count, and a
+    /// new removal proceeds once a slot is free.
+    [<Test>]
+    member this.ReplaysConfirmationsAndAddsContinueAtCapacity() =
+        task {
+            let full = this.FullCounter()
+            let mutable stored = full
+
+            let persist snapshot =
+                stored <- snapshot
+                Task.CompletedTask
+
+            let! replay =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove-7")
+                    (metadata "corr-replay-full")
+                    CancellationToken.None
+
+            match replay with
+            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.True)
+            | other -> Assert.Fail($"Expected a pending removal to replay at capacity, got {other}.")
+
+            Assert.That(stored, Is.EqualTo(full))
+
+            let! added =
+                RepositoryContentCounterActor.handleWithRecentResult
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (add "op-add-at-capacity")
+                    (metadata "corr-add-full")
+                    CancellationToken.None
+
+            Assert.That((expectDecision added).Counter.Count, Is.EqualTo(full.Count + 1L))
+            Assert.That(stored.PendingRemovals, Is.EqualTo(full.PendingRemovals), "An add neither needs nor takes a slot.")
+
+            let! confirmed = RepositoryContentCounterActor.completeRelationshipChange persist None stored "op-remove-7" (metadata "corr-confirm-full")
+            expectDecision confirmed |> ignore
+            Assert.That(stored.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals - 1))
+
+            let! drained =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove-kept")
+                    (metadata "corr-remove-after-drain")
+                    CancellationToken.None
+
+            match drained with
+            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.False)
+            | other -> Assert.Fail($"Expected a new removal after the list drained, got {other}.")
+
+            Assert.That(stored.PendingRemovals, Has.Length.EqualTo(MaximumPendingRemovals))
+        }
+
+    /// #1157: adds are untracked as before, and the Library path's tracked add keeps, replays, and completes its own
+    /// `PendingTrackedAdd` while a removal is pending.
+    [<Test>]
+    member _.AddsAndTrackedAddsLeavePendingRemovalsUnchanged() =
+        task {
+            let withPendingRemoval = decideOn (decideOn (decideOn RepositoryContentCounterDto.Default (add "op-add-a")) (add "op-add-b")) (remove "op-remove-a")
+            let pendingBefore = withPendingRemoval.PendingRemovals
+            let mutable stored = withPendingRemoval
+
+            let persist snapshot =
+                stored <- snapshot
+                Task.CompletedTask
+
+            let afterAdd = decideOn stored (add "op-add-c")
+            Assert.That(afterAdd.PendingRemovals, Is.EqualTo(pendingBefore))
+            Assert.That(afterAdd.PendingTrackedAdd, Is.EqualTo(None))
+
+            let! tracked = RepositoryContentCounterActor.handleTrackedAdd persist None stored (add "op-library-add") (metadata "corr-library")
+            let trackedDecision = expectDecision tracked
+            Assert.That(stored.PendingTrackedAdd.Value.OperationId, Is.EqualTo("op-library-add"))
+            Assert.That(stored.PendingRemovals, Is.EqualTo(pendingBefore))
+
+            let! replayed = RepositoryContentCounterActor.handleTrackedAdd persist None stored (add "op-library-add") (metadata "corr-library-retry")
+            Assert.That((expectDecision replayed).WasIdempotentReplay, Is.True)
+            Assert.That(stored.Count, Is.EqualTo(trackedDecision.Counter.Count))
+
+            let! completed = RepositoryContentCounterActor.completeTrackedAdd persist None stored "op-library-add" (metadata "corr-library-complete")
+            expectDecision completed |> ignore
+            Assert.That(stored.PendingTrackedAdd, Is.EqualTo(None))
+            Assert.That(stored.PendingRemovals, Is.EqualTo(pendingBefore))
+        }
+
+    /// Builds a grain factory for counter tests whose only other grain is an accepting storage meter.
+    member private _.CounterGrainFactory() =
+        ActorTestHarness.grainFactory (fun grainInterface _ ->
+            if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> then
+                box (ActorTestHarness.acceptingStorageMeter ())
+            else
+                failwith $"Unexpected grain {grainInterface.Name}.")
+
+    /// A counter with every field away from its default except `PendingRemovals`: two adds, a last change, a pending
+    /// meter change, and a logical size.
+    member private _.StoredCounter() = decideOn (decideOn RepositoryContentCounterDto.Default (add "op-old-add-a")) (add "op-old-add-b")
+
+    /// The Cosmos grain document the build before `PendingRemovals` stored for `counter`: Orleans' envelope around the
+    /// bare counter, without that one field.
+    member private _.DocumentStoredBeforePendingRemovals(counter: RepositoryContentCounterDto) =
+        let document =
+            JsonNode
+                .Parse(ActorTestHarness.toCosmosGrainDocument counter)
+                .AsObject()
+
+        document["State"]
+            .AsObject()
+            .Remove "PendingRemovals"
+        |> ignore
+
+        document
+
+    /// The counter record's fields other than `PendingRemovals`, each of which a stored document must still carry.
+    static member OtherRequiredCounterFields =
+        Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(typeof<RepositoryContentCounterDto>)
+        |> Array.map (fun field -> field.Name)
+        |> Array.filter (fun name -> name <> "PendingRemovals")
+
+    /// Review P1: through Orleans' Cosmos grain document, `GrainStateEntity<T>`, and the Cosmos serializer with Grace's
+    /// production JSON options, the counter's stored document is byte for byte what a grain holding the bare counter
+    /// writes: same envelope, same `State` key, same field names and casing. A document stored before `PendingRemovals`
+    /// existed loads as the same counter, and writing it back changes nothing but that field, now an empty list. An
+    /// explicit empty list loads the same way.
+    [<Test>]
+    member this.CounterGrainDocumentChangesNothingButTheDefaultedPendingRemovals() =
+        let stored = this.StoredCounter()
+
+        Assert.That(
+            stored.LastCompletedChange.IsSome
+            && not stored.PendingMeterChanges.IsEmpty,
+            Is.True
+        )
+
+        let written = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)
+        let bareCounterDocument = ActorTestHarness.toCosmosGrainDocument stored
+        Assert.That(written, Is.EqualTo(bareCounterDocument), "The stored document must be exactly the bare counter's document.")
+
+        let writtenDocument = JsonNode.Parse written
+
+        let stateFields =
+            writtenDocument[ "State" ].AsObject()
+            |> Seq.map (fun property -> property.Key)
+            |> Seq.toList
+
+        let recordFields =
+            Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(typeof<RepositoryContentCounterDto>)
+            |> Array.map (fun field -> field.Name)
+            |> Array.toList
+
+        Assert.That(stateFields, Is.EqualTo(recordFields), "The state carries every record field, named and cased as declared.")
+
+        let oldDocument = this.DocumentStoredBeforePendingRemovals stored
+        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (oldDocument.ToJsonString())
+        Assert.That(loaded.Counter, Is.EqualTo(stored), "Only the missing field may be defaulted.")
+
+        let rewritten =
+            JsonNode
+                .Parse(ActorTestHarness.toCosmosGrainDocument loaded)
+                .AsObject()
+
+        let expected = oldDocument.DeepClone().AsObject()
+        expected[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+
+        Assert.That(
+            JsonNode.DeepEquals(rewritten, expected),
+            Is.True,
+            $"Writing the old document back may only add an empty PendingRemovals.{Environment.NewLine}Old: {oldDocument.ToJsonString()}{Environment.NewLine}Rewritten: {rewritten.ToJsonString()}"
+        )
+
+        let explicitEmpty = this.DocumentStoredBeforePendingRemovals stored
+        explicitEmpty[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+
+        Assert.That(
+            (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (explicitEmpty.ToJsonString()))
+                .Counter,
+            Is.EqualTo(stored)
+        )
+
+    /// Review P1: pending removals survive a write and a read of the Cosmos grain document unchanged.
+    [<Test>]
+    member this.PopulatedPendingRemovalsRoundTripThroughTheCosmosGrainDocument() =
+        let stored = decideOn (decideOn (this.StoredCounter()) (remove "op-pending-a")) (remove "op-pending-b")
+
+        Assert.That(
+            stored.PendingRemovals
+            |> List.map (fun pending -> pending.OperationId),
+            Is.EqualTo([ "op-pending-a"; "op-pending-b" ])
+        )
+
+        let written = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)
+        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> written
+        Assert.That(loaded.Counter, Is.EqualTo(stored))
+        Assert.That(ActorTestHarness.toCosmosGrainDocument loaded, Is.EqualTo(written))
+
+    /// Review P1: only `PendingRemovals` may be missing. A stored document missing any other counter field is still
+    /// rejected, exactly as before.
+    [<TestCaseSource("OtherRequiredCounterFields")>]
+    member this.CounterGrainDocumentMissingAnyOtherFieldIsStillRejected(field: string) =
+        let document = this.DocumentStoredBeforePendingRemovals(this.StoredCounter())
+        document[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+        Assert.That(document[ "State" ].AsObject().Remove field, Is.True)
+
+        Assert.Throws<System.Text.Json.JsonException> (fun () ->
+            ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
+            |> ignore)
+        |> ignore
+
+    /// Review P1: a counter document stored before `PendingRemovals` existed, read through the Cosmos grain document,
+    /// replays its last change in the real grain, then keeps a new pending removal across fresh activations until the
+    /// removal is confirmed; the retried removal replays from the reloaded entry. An explicit empty list behaves the
+    /// same.
+    [<TestCase("missing")>]
+    [<TestCase("empty")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.CounterDocumentStoredBeforePendingRemovalsLoadsReplaysAndKeepsNewEntries(pendingRemovalsShape: string) =
+        task {
+            let stored = this.StoredCounter()
+            let document = this.DocumentStoredBeforePendingRemovals stored
+
+            if pendingRemovalsShape = "empty" then
+                document[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+
+            let storedDocument = ActorTestHarness.counterDocument ()
+            storedDocument.Document <- Some(box (document.ToJsonString()))
+            let factory = this.CounterGrainFactory()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            let activate () = ActorTestHarness.activateCounter storedDocument unavailableRedis key factory
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let counter = activate ()
+                        let! loaded = counter.Get "corr-loaded"
+                        Assert.That(loaded, Is.EqualTo(stored))
+
+                        let! replay = counter.Handle (add "op-old-add-b") (metadata "corr-old-replay")
+
+                        match replay with
+                        | Ok returnValue -> Assert.That(returnValue.ReturnValue.WasIdempotentReplay, Is.True)
+                        | Error error -> Assert.Fail($"The old document's last add did not replay: {error.Error}")
+
+                        Assert.That(storedDocument.Writes, Is.Zero, "A replay must not write.")
+
+                        let! removal = counter.RemoveTrackedReference "op-new-remove" repositoryId storagePoolId manifestAddress (metadata "corr-remove")
+
+                        match removal with
+                        | Ok returnValue ->
+                            match returnValue.ReturnValue with
+                            | RepositoryContentCounterRemoval.Removed decision -> Assert.That(decision.WasIdempotentReplay, Is.False)
+                            | other -> Assert.Fail($"Expected the removal to apply, got {other}.")
+                        | Error error -> Assert.Fail($"The removal failed: {error.Error}")
+
+                        Assert.That(storedDocument.Writes, Is.EqualTo(1))
+
+                        let written =
+                            JsonNode
+                                .Parse(unbox<string> storedDocument.Document.Value)
+                                .AsObject()
+
+                        Assert.That(written[ "State" ].AsObject().ContainsKey "Count", Is.True, "The written state must be the bare counter.")
+
+                        let! afterReload = (activate ()).Get "corr-reload"
+                        Assert.That(afterReload.Count, Is.EqualTo(1L))
+
+                        Assert.That(
+                            afterReload.PendingRemovals
+                            |> List.map (fun pending -> pending.OperationId),
+                            Is.EqualTo([ "op-new-remove" ])
+                        )
+
+                        let! _ = (activate ()).Handle (add "op-intervening-add") (metadata "corr-intervening")
+                        let! retried = (activate ()).RemoveTrackedReference "op-new-remove" repositoryId storagePoolId manifestAddress (metadata "corr-retry")
+
+                        match retried with
+                        | Ok returnValue ->
+                            match returnValue.ReturnValue with
+                            | RepositoryContentCounterRemoval.Removed decision ->
+                                Assert.That(decision.WasIdempotentReplay, Is.True, "The reloaded pending entry must replay the removal.")
+                                Assert.That(decision.Counter.Count, Is.EqualTo(2L))
+                            | other -> Assert.Fail($"Expected a replay, got {other}.")
+                        | Error error -> Assert.Fail($"The retried removal failed: {error.Error}")
+
+                        let! confirmed = (activate ()).CompleteRelationshipChange "op-new-remove" (metadata "corr-confirm")
+                        Assert.That(Result.isOk confirmed, Is.True)
+                        let! final = (activate ()).Get "corr-final"
+                        Assert.That(final.Count, Is.EqualTo(2L))
+                        Assert.That(final.PendingRemovals, Is.Empty)
+                    }
+                    :> Task)
+        }
+
+    /// A stored counter holding two adds, as a Cosmos grain document.
+    member private this.CounterDocumentWithTwoAdds() =
+        let storedDocument = ActorTestHarness.counterDocument ()
+        storedDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState(this.StoredCounter()))))
+        storedDocument
+
+    /// Review P3: a cache whose reads and writes never answer holds back neither a new removal's durable write, nor
+    /// its replay through either grain entrypoint, nor its confirmation. The removal never reads the cache, and the
+    /// best-effort cache write is still started.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.StalledCacheNeverHoldsARemovalItsReplayOrItsConfirmation() =
+        task {
+            let stall = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let writeStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let reads = ref 0
+
+            let stalledCache =
+                { new Grace.Actors.IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) =
+                        Interlocked.Increment(&reads.contents) |> ignore
+
+                        task {
+                            do! stall.Task
+                            return None
+                        }
+
+                    member _.TrySetAsync(_, _, _, _, _) =
+                        writeStarted.TrySetResult() |> ignore
+
+                        task {
+                            do! stall.Task
+                            return false
+                        }
+                }
+
+            // Fails when the work is still waiting after ten seconds, which only the stalled cache could cause.
+            let completesPromptly (step: string) (work: Task<'T>) =
+                task {
+                    let! finished = Task.WhenAny(work :> Task, Task.Delay(TimeSpan.FromSeconds 10.0))
+
+                    if not (obj.ReferenceEquals(finished, work)) then
+                        Assert.Fail($"{step} waited on the stalled cache.")
+
+                    return! work
+                }
+
+            let storedDocument = this.CounterDocumentWithTwoAdds()
+            let factory = this.CounterGrainFactory()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let counter = ActorTestHarness.activateCounter storedDocument stalledCache key factory
+
+                            let! removed =
+                                completesPromptly
+                                    "The new removal"
+                                    (counter.RemoveTrackedReference "op-stalled-remove" repositoryId storagePoolId manifestAddress (metadata "corr-remove"))
+
+                            match removed with
+                            | Ok returnValue ->
+                                match returnValue.ReturnValue with
+                                | RepositoryContentCounterRemoval.Removed decision ->
+                                    Assert.That(decision.WasIdempotentReplay, Is.False)
+                                    Assert.That(decision.Counter.Count, Is.EqualTo(1L))
+                                | other -> Assert.Fail($"Expected the removal to apply, got {other}.")
+                            | Error error -> Assert.Fail($"The removal failed: {error.Error}")
+
+                            Assert.That(storedDocument.Writes, Is.EqualTo(1), "The decrement must be durable before the reply.")
+
+                            let! retried =
+                                completesPromptly
+                                    "The tracked replay"
+                                    (counter.RemoveTrackedReference "op-stalled-remove" repositoryId storagePoolId manifestAddress (metadata "corr-retry"))
+
+                            match retried with
+                            | Ok returnValue ->
+                                match returnValue.ReturnValue with
+                                | RepositoryContentCounterRemoval.Removed decision -> Assert.That(decision.WasIdempotentReplay, Is.True)
+                                | other -> Assert.Fail($"Expected a replay, got {other}.")
+                            | Error error -> Assert.Fail($"The replay failed: {error.Error}")
+
+                            let! handled = completesPromptly "The command replay" (counter.Handle (remove "op-stalled-remove") (metadata "corr-handle"))
+
+                            match handled with
+                            | Ok returnValue -> Assert.That(returnValue.ReturnValue.WasIdempotentReplay, Is.True)
+                            | Error error -> Assert.Fail($"The command replay failed: {error.Error}")
+
+                            let! confirmed =
+                                completesPromptly "The confirmation" (counter.CompleteRelationshipChange "op-stalled-remove" (metadata "corr-confirm"))
+
+                            Assert.That(Result.isOk confirmed, Is.True)
+
+                            let! state = counter.Get "corr-state"
+                            Assert.That(state.Count, Is.EqualTo(1L))
+                            Assert.That(state.PendingRemovals, Is.Empty)
+                            Assert.That(storedDocument.Writes, Is.EqualTo(2), "Only the decrement and the confirmation write.")
+                            Assert.That(reads.Value, Is.Zero, "A removal must answer from durable state, not the cache.")
+
+                            let! cacheWrite = Task.WhenAny(writeStarted.Task :> Task, Task.Delay(TimeSpan.FromSeconds 10.0))
+                            Assert.That(obj.ReferenceEquals(cacheWrite, writeStarted.Task), Is.True, "The best-effort cache write must still be started.")
+                        }
+                        :> Task)
+            finally
+                stall.TrySetResult() |> ignore
+        }
+
+    /// Review P3: a background cache write that fails, by faulting its task or by throwing before it returns one, is
+    /// reported as a warning and never escapes as an unobserved task exception, even when the logger itself throws.
+    /// The removal it follows is durable and answered either way.
+    [<TestCase("faulted")>]
+    [<TestCase("thrown")>]
+    [<TestCase("logger-throws")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.FailedBackgroundCacheWriteIsReportedAndNeverUnobserved(failure: string) =
+        task {
+            let marker = $"advisory-cache-failure-{Guid.NewGuid():N}"
+            let failedCache = InvalidOperationException(marker)
+
+            let failingCache =
+                { new Grace.Actors.IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) = Task.FromResult None
+
+                    member _.TrySetAsync(_, _, _, _, _) =
+                        if failure = "thrown" then
+                            raise failedCache
+                        else
+                            Task.FromException<bool>(failedCache)
+                }
+
+            let reported = ResizeArray<Microsoft.Extensions.Logging.LogLevel * exn>()
+            let bothReported = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let logger =
+                { new Microsoft.Extensions.Logging.ILogger with
+                    member _.BeginScope<'TState>(_: 'TState) = null
+
+                    member _.IsEnabled _ = true
+
+                    member _.Log<'TState>(level, _, _: 'TState, ex: exn, _: Func<'TState, exn, string>) =
+                        if not (isNull ex) && ex.Message = marker then
+                            let count =
+                                lock reported (fun () ->
+                                    reported.Add((level, ex))
+                                    reported.Count)
+
+                            // The removal starts two writes: the change leaving the one-slot memory, and its own.
+                            if count = 2 then bothReported.TrySetResult() |> ignore
+
+                            if failure = "logger-throws" then
+                                raise (InvalidOperationException($"{marker}: the logger failed too"))
+                }
+
+            let loggerFactory =
+                { new Microsoft.Extensions.Logging.ILoggerFactory with
+                    member _.CreateLogger _ = logger
+                    member _.AddProvider _ = ()
+                    member _.Dispose() = ()
+                }
+
+            let unobserved = ResizeArray<exn>()
+
+            let onUnobserved =
+                EventHandler<UnobservedTaskExceptionEventArgs> (fun _ args ->
+                    if args.Exception.Flatten().InnerExceptions
+                       |> Seq.exists (fun ex -> ex.Message.StartsWith marker) then
+                        lock unobserved (fun () -> unobserved.Add args.Exception))
+
+            let storedDocument = this.CounterDocumentWithTwoAdds()
+            let factory = this.CounterGrainFactory()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            TaskScheduler.UnobservedTaskException.AddHandler onUnobserved
+
+            try
+                do!
+                    ActorTestHarness.withActorContextLogging factory loggerFactory (fun () ->
+                        task {
+                            let counter = ActorTestHarness.activateCounter storedDocument failingCache key factory
+                            let! removed = counter.RemoveTrackedReference "op-cache-fails" repositoryId storagePoolId manifestAddress (metadata "corr-remove")
+
+                            match removed with
+                            | Ok returnValue ->
+                                match returnValue.ReturnValue with
+                                | RepositoryContentCounterRemoval.Removed decision -> Assert.That(decision.Counter.Count, Is.EqualTo(1L))
+                                | other -> Assert.Fail($"Expected the removal to apply, got {other}.")
+                            | Error error -> Assert.Fail($"The removal failed: {error.Error}")
+
+                            Assert.That(storedDocument.Writes, Is.EqualTo(1), "The decrement is durable whatever the cache does.")
+
+                            let! settled = Task.WhenAny(bothReported.Task :> Task, Task.Delay(TimeSpan.FromSeconds 10.0))
+                            Assert.That(obj.ReferenceEquals(settled, bothReported.Task), Is.True, "Both failed cache writes must be reported.")
+
+                            Assert.That(
+                                lock reported (fun () ->
+                                    reported
+                                    |> Seq.forall (fun (level, ex) ->
+                                        level = Microsoft.Extensions.Logging.LogLevel.Warning
+                                        && obj.ReferenceEquals(ex, failedCache))),
+                                Is.True,
+                                "Each failure is a warning carrying the cache's own exception."
+                            )
+
+                            // Gives each background task time to finish, then collects it, which raises any exception it
+                            // left unobserved.
+                            do! Task.Delay(TimeSpan.FromMilliseconds 250.0)
+                            GC.Collect()
+                            GC.WaitForPendingFinalizers()
+                            GC.Collect()
+                            GC.WaitForPendingFinalizers()
+                        }
+                        :> Task)
+            finally
+                TaskScheduler.UnobservedTaskException.RemoveHandler onUnobserved
+
+            Assert.That(unobserved, Is.Empty, "A failed cache write must never become an unobserved task exception.")
+        }
+
+    /// Review P3: under a cache stall that lasts through 256 removals and their confirmations, this process keeps at
+    /// most `MaximumAdvisoryCacheWritesInFlight` advisory writes in flight and skips the rest without queueing them.
+    /// Every removal and confirmation is durable and answered promptly, saturation is reported once, and retained state
+    /// stays bounded. Releasing the stall, or cancelling through the owner, drains every write; afterwards nothing is in
+    /// flight, nothing faulted unobserved, and new writes start again.
+    [<TestCase("released")>]
+    [<TestCase("cancelled")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.SustainedCacheStallKeepsAdvisoryWritesBoundedAndDrains(cleanup: string) =
+        task {
+            let removals = 256
+            let writes = RepositoryContentCounterActor.advisoryCacheWrites
+            let limit = RepositoryContentCounterActor.MaximumAdvisoryCacheWritesInFlight
+            let stall = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let started = ref 0
+            let completed = ref 0
+            let cancelled = ref 0
+            let reads = ref 0
+
+            let stalledCache =
+                { new Grace.Actors.IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) =
+                        Interlocked.Increment(&reads.contents) |> ignore
+                        Task.FromResult None
+
+                    member _.TrySetAsync(_, _, _, _, cancellationToken) =
+                        Interlocked.Increment(&started.contents) |> ignore
+
+                        task {
+                            try
+                                do! stall.Task.WaitAsync(cancellationToken)
+
+                                Interlocked.Increment(&completed.contents)
+                                |> ignore
+
+                                return true
+                            with
+                            | :? OperationCanceledException ->
+                                Interlocked.Increment(&cancelled.contents)
+                                |> ignore
+
+                                return raise (OperationCanceledException(cancellationToken))
+                        }
+                }
+
+            let saturationWarnings = ref 0
+            let failureReports = ref 0
+
+            let logger =
+                { new Microsoft.Extensions.Logging.ILogger with
+                    member _.BeginScope<'TState>(_: 'TState) = null
+                    member _.IsEnabled _ = true
+
+                    member _.Log<'TState>(_, _, state: 'TState, _, _: Func<'TState, exn, string>) =
+                        let text = $"{state}"
+
+                        if text.Contains "at their limit" then
+                            Interlocked.Increment(&saturationWarnings.contents)
+                            |> ignore
+                        elif text.Contains "Advisory recent-result write for operation" then
+                            Interlocked.Increment(&failureReports.contents)
+                            |> ignore
+                }
+
+            let loggerFactory =
+                { new Microsoft.Extensions.Logging.ILoggerFactory with
+                    member _.CreateLogger _ = logger
+                    member _.AddProvider _ = ()
+                    member _.Dispose() = ()
+                }
+
+            let unobserved = ref 0
+
+            let onUnobserved =
+                EventHandler<UnobservedTaskExceptionEventArgs> (fun _ _ ->
+                    Interlocked.Increment(&unobserved.contents)
+                    |> ignore)
+
+            // One more add than removals, so a last removal after the stall still has a reference to release.
+            let stored =
+                [ 1 .. removals + 1 ]
+                |> List.fold (fun counter index -> decideOn counter (add $"op-seed-{index}")) RepositoryContentCounterDto.Default
+
+            let storedDocument = ActorTestHarness.counterDocument ()
+            storedDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)))
+            let factory = this.CounterGrainFactory()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+
+            let completesPromptly (step: string) (work: Task<'T>) =
+                task {
+                    let! finished = Task.WhenAny(work :> Task, Task.Delay(TimeSpan.FromSeconds 10.0))
+
+                    if not (obj.ReferenceEquals(finished, work)) then
+                        Assert.Fail($"{step} waited on the stalled cache.")
+
+                    return! work
+                }
+
+            TaskScheduler.UnobservedTaskException.AddHandler onUnobserved
+
+            try
+                do!
+                    ActorTestHarness.withActorContextLogging factory loggerFactory (fun () ->
+                        task {
+                            let! settledBefore = writes.DrainAsync(TimeSpan.FromSeconds 10.0)
+                            Assert.That(settledBefore && writes.InFlight = 0, Is.True, "Earlier tests left no write in flight.")
+                            let skippedBefore = writes.Skipped
+                            let counter = ActorTestHarness.activateCounter storedDocument stalledCache key factory
+                            let mutable index = 1
+
+                            while index <= removals do
+                                let operationId = $"op-stall-remove-{index}"
+
+                                let! removed =
+                                    completesPromptly
+                                        $"Removal {index}"
+                                        (counter.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress (metadata $"corr-remove-{index}"))
+
+                                match removed with
+                                | Ok returnValue ->
+                                    match returnValue.ReturnValue with
+                                    | RepositoryContentCounterRemoval.Removed decision -> Assert.That(decision.WasIdempotentReplay, Is.False)
+                                    | other -> Assert.Fail($"Expected removal {index} to apply, got {other}.")
+                                | Error error -> Assert.Fail($"Removal {index} failed: {error.Error}")
+
+                                let! confirmed =
+                                    completesPromptly
+                                        $"Confirmation {index}"
+                                        (counter.CompleteRelationshipChange operationId (metadata $"corr-confirm-{index}"))
+
+                                Assert.That(Result.isOk confirmed, Is.True)
+                                Assert.That(writes.InFlight, Is.LessThanOrEqualTo(limit), "The in-flight limit holds at every step.")
+                                index <- index + 1
+
+                            let! state = counter.Get "corr-stalled-state"
+                            Assert.That(state.Count, Is.EqualTo(1L))
+                            Assert.That(state.PendingRemovals, Is.Empty)
+                            Assert.That(storedDocument.Writes, Is.EqualTo(2 * removals), "Every removal and confirmation is durable.")
+                            Assert.That(reads.Value, Is.Zero, "Removals never read the cache.")
+
+                            let skipped = writes.Skipped - skippedBefore
+                            Assert.That(writes.InFlight, Is.EqualTo(limit))
+                            Assert.That(started.Value, Is.EqualTo(limit), "Only admitted writes ever reach the cache.")
+
+                            Assert.That(
+                                int64 started.Value + skipped,
+                                Is.EqualTo(int64 (2 * removals)),
+                                "Each removal offers two writes; the rest are skipped."
+                            )
+
+                            Assert.That(saturationWarnings.Value, Is.EqualTo(1), "Saturation is reported once per episode.")
+
+                            match cleanup with
+                            | "cancelled" -> writes.Cancel()
+                            | _ -> stall.TrySetResult() |> ignore
+
+                            let! drained = writes.DrainAsync(TimeSpan.FromSeconds 10.0)
+                            Assert.That(drained, Is.True, "The owner drains every write within its bound.")
+                            Assert.That(writes.InFlight, Is.Zero)
+
+                            match cleanup with
+                            | "cancelled" ->
+                                Assert.That(cancelled.Value, Is.EqualTo(limit))
+                                Assert.That(failureReports.Value, Is.EqualTo(limit), "Each cancelled write is reported.")
+                            | _ -> Assert.That(completed.Value, Is.EqualTo(limit))
+
+                            // Writes start again once slots are free, without a new saturation warning.
+                            stall.TrySetResult() |> ignore
+                            let! afterStall = counter.RemoveTrackedReference "op-after-stall" repositoryId storagePoolId manifestAddress (metadata "corr-after")
+                            Assert.That(Result.isOk afterStall, Is.True)
+                            let! drainedAfter = writes.DrainAsync(TimeSpan.FromSeconds 10.0)
+                            Assert.That(drainedAfter && writes.InFlight = 0, Is.True)
+                            Assert.That(started.Value, Is.EqualTo(limit + 2))
+                            Assert.That(saturationWarnings.Value, Is.EqualTo(1))
+
+                            do! Task.Delay(TimeSpan.FromMilliseconds 250.0)
+                            GC.Collect()
+                            GC.WaitForPendingFinalizers()
+                            GC.Collect()
+                            GC.WaitForPendingFinalizers()
+                        }
+                        :> Task)
+            finally
+                stall.TrySetResult() |> ignore
+                TaskScheduler.UnobservedTaskException.RemoveHandler onUnobserved
+
+            Assert.That(unobserved.Value, Is.Zero, "No advisory write faulted unobserved.")
+        }
+
+/// Runs the tests that drive real Grace grains in a child test process. `Grace.Actors.Context` and
+/// `Grace.Shared.AzureEnvironment` fix their settings for the life of a process, so those tests get a process of their
+/// own whose environment is set only on its start info: this process's environment is never changed, no other fixture
+/// sees those settings, and the child carries none of the caller's other Grace settings.
+[<Parallelizable(ParallelScope.Self)>]
+type InProcessGrainProcessTests() =
+
+    /// How many grain test cases the assembly declares, counted from their attributes.
+    let expectedGrainTests () =
+        typeof<InProcessGrainProcessTests>.Assembly.GetTypes ()
+        |> Seq.collect (fun fixture -> fixture.GetMethods(BindingFlags.Instance ||| BindingFlags.Public))
+        |> Seq.filter (fun testMethod ->
+            testMethod.GetCustomAttributes<CategoryAttribute>()
+            |> Seq.exists (fun category -> category.Name = ActorTestHarness.InProcessGrains))
+        |> Seq.sumBy (fun testMethod ->
+            match testMethod.GetCustomAttributes<TestCaseAttribute>()
+                  |> Seq.length
+                with
+            | 0 -> 1
+            | cases -> cases)
+
+    /// Every grain test passes in its own process.
+    [<Test>]
+    member _.GrainTestsPassInTheirOwnProcess() =
+        task {
+            let assemblyPath =
+                typeof<InProcessGrainProcessTests>
+                    .Assembly
+                    .Location
+
+            let resultsDirectory = Path.Combine(Path.GetTempPath(), $"grace-unit-grain-tests-{Guid.NewGuid():N}")
+
+            Directory.CreateDirectory resultsDirectory
+            |> ignore
+
+            try
+                let dotnet =
+                    match Environment.GetEnvironmentVariable "DOTNET_HOST_PATH" with
+                    | path when
+                        not (String.IsNullOrEmpty path)
+                        && File.Exists path
+                        ->
+                        path
+                    | _ -> "dotnet"
+
+                let startInfo =
+                    Diagnostics.ProcessStartInfo(
+                        dotnet,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        WorkingDirectory = Path.GetDirectoryName assemblyPath
+                    )
+
+                [
+                    "test"
+                    assemblyPath
+                    "--filter"
+                    $"TestCategory={ActorTestHarness.InProcessGrains}"
+                    "--results-directory"
+                    resultsDirectory
+                    "--logger"
+                    "trx;LogFileName=grains.trx"
+                    "--logger"
+                    "console;verbosity=normal"
+                ]
+                |> List.iter startInfo.ArgumentList.Add
+
+                // The child gets none of the caller's Grace settings, only the grain test environment.
+                startInfo.Environment.Keys
+                |> Seq.filter (fun name -> name.StartsWith("grace__", StringComparison.OrdinalIgnoreCase))
+                |> Seq.toList
+                |> List.iter (fun name -> startInfo.Environment.Remove name |> ignore)
+
+                ActorTestHarness.inProcessGrainEnvironment
+                |> List.iter (fun (name, value) -> startInfo.Environment[ name ] <- value)
+
+                use child = new Diagnostics.Process(StartInfo = startInfo)
+                child.Start() |> ignore
+                let output = child.StandardOutput.ReadToEndAsync()
+                let errors = child.StandardError.ReadToEndAsync()
+                use timeout = new CancellationTokenSource(TimeSpan.FromMinutes 10.0)
+
+                try
+                    do! child.WaitForExitAsync(timeout.Token)
+                with
+                | :? OperationCanceledException ->
+                    child.Kill(true)
+                    Assert.Fail("The grain test process did not finish within ten minutes.")
+
+                let! output = output
+                let! errors = errors
+                TestContext.Out.WriteLine(output)
+
+                if not (String.IsNullOrWhiteSpace errors) then TestContext.Out.WriteLine(errors)
+
+                Assert.That(child.ExitCode, Is.Zero, "The grain test process failed; its output is above.")
+
+                let counters =
+                    Xml
+                        .Linq
+                        .XDocument
+                        .Load(Path.Combine(resultsDirectory, "grains.trx"))
+                        .Descendants()
+                    |> Seq.find (fun element -> element.Name.LocalName = "Counters")
+
+                let counter (name: string) = int (counters.Attribute(Xml.Linq.XName.Get name).Value)
+                let expected = expectedGrainTests ()
+                Assert.That(expected, Is.GreaterThan(0))
+                Assert.That(counter "total", Is.EqualTo(expected), "Every grain test case must be found.")
+                Assert.That(counter "passed", Is.EqualTo(expected), "Every grain test case must run and pass.")
+                Assert.That(counter "failed", Is.Zero)
+            finally
+                try
+                    Directory.Delete(resultsDirectory, true)
+                with
+                | _ -> ()
         }

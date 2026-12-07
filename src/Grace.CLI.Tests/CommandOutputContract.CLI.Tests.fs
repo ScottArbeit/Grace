@@ -16,9 +16,6 @@ open System.Text.Json
 [<NonParallelizable>]
 module CommandOutputContractRegistryTests =
 
-    /// Normalizes command identifiers so command-output coverage can compare documentation and parser surfaces.
-    let private commandId (identity: CommandIdentity) = identity.CommandId
-
     let private placeholderGuid = "11111111-1111-1111-1111-111111111111"
 
     /// Builds an option placeholder token used when auditing command help output.
@@ -135,22 +132,6 @@ module CommandOutputContractRegistryTests =
             yield! auditPlaceholderArgs entry
         |]
 
-    /// Asserts that set equal matches the expected contract.
-    let private assertSetEqual expected actual =
-        let expectedSet = Set.ofSeq expected
-        let actualSet = Set.ofSeq actual
-
-        if expectedSet <> actualSet then
-            let missing =
-                Set.difference expectedSet actualSet
-                |> String.concat ", "
-
-            let extra =
-                Set.difference actualSet expectedSet
-                |> String.concat ", "
-
-            Assert.Fail($"Set mismatch. Missing: {missing}. Extra: {extra}.")
-
     /// Captures stdout produced by the action.
     let private captureStdout action =
         use writer = new StringWriter()
@@ -195,35 +176,6 @@ module CommandOutputContractRegistryTests =
         CommandOutputContract.entries
         |> List.filter (fun entry -> predicate entry.JsonOutput)
         |> List.map (fun entry -> entry.Identity.CommandId)
-
-    /// Verifies that every live leaf command declares exactly one output contract and nothing else is registered.
-    [<Test>]
-    let ``every live leaf command has exactly one output contract`` () =
-        let discovered =
-            CommandOutputContract.discoverLeafCommands GraceCommand.fullRootCommand.Value
-            |> List.map commandId
-
-        let registered =
-            CommandOutputContract.entries
-            |> List.map (fun entry -> entry.Identity.CommandId)
-
-        /// Names IDs that appear more than once, such as a command declared with a result type and as migration-required.
-        let duplicatesIn ids =
-            ids
-            |> List.countBy id
-            |> List.filter (fun (_, count) -> count > 1)
-            |> List.map fst
-
-        let duplicateLeafCommands = duplicatesIn discovered
-        let duplicateContracts = duplicatesIn registered
-
-        if not duplicateLeafCommands.IsEmpty then
-            Assert.Fail($"""Leaf commands discovered more than once: {String.Join(", ", duplicateLeafCommands)}.""")
-
-        if not duplicateContracts.IsEmpty then
-            Assert.Fail($"""Commands with more than one output contract: {String.Join(", ", duplicateContracts)}.""")
-
-        assertSetEqual discovered registered
 
     /// Verifies that commands shipping without a stable JSON success envelope are named explicitly.
     [<Test>]

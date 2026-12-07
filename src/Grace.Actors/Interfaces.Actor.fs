@@ -737,6 +737,11 @@ module Interfaces =
         /// Returns a record with the current state of the repository.
         abstract member Get: correlationId: CorrelationId -> Task<RepositoryDto>
 
+        /// Returns the current state of the repository when its first event created it with this name, ignoring case,
+        /// the test a cold by-name lookup applies; otherwise RepositoryDto.Default. A request by name reads this instead
+        /// of Get, so a cached name for an erased repository can't answer for a new one that reuses its ID (#1155).
+        abstract member GetIfCreatedAs: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
+
         /// Returns the object storage provider for this repository.
         abstract member GetObjectStorageProvider: correlationId: CorrelationId -> Task<ObjectStorageProvider>
 
@@ -756,6 +761,10 @@ module Interfaces =
 
         /// Reads the current authoritative Library catalog.
         abstract member GetCatalog: correlationId: CorrelationId -> Task<LibraryCatalogDto>
+
+        /// Reads the current authoritative Library catalog with the committed cursor from the same control read, so a
+        /// Reference can record the Library state it was created against without a second Library read.
+        abstract member GetAnchoredCatalog: correlationId: CorrelationId -> Task<LibraryAnchoredCatalogDto>
 
         /// Decides and persists one idempotent catalog add or remove after the caller supplies version-control emptiness evidence.
         abstract member ChangeCatalog:
@@ -861,6 +870,21 @@ module Interfaces =
 
         /// Releases the tracked add identity after its dependent workflow and receipt are durable.
         abstract member CompleteTrackedReference:
+            operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
+        /// Removes one reference and keeps the change pending until `CompleteRelationshipChange`, so a retry replays it.
+        /// Answers `AtCapacity`, changing nothing, when the counter already holds its maximum unconfirmed removals.
+        abstract member RemoveTrackedReference:
+            operationId: RepositoryContentCounterOperationId ->
+            repositoryId: RepositoryId ->
+            storagePoolId: StoragePoolId ->
+            manifestAddress: ManifestAddress ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<RepositoryContentCounterRemoval>>
+
+        /// Drops a removal's pending entry once its caller has removed the manifest edge. Unknown or already confirmed
+        /// ids succeed and change nothing.
+        abstract member CompleteRelationshipChange:
             operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
         /// Atomically replaces a proven positive logical count without emitting physical contribution intents.

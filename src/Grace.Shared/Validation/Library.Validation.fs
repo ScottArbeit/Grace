@@ -4,6 +4,7 @@ open Grace.Shared.Parameters.Library
 open Grace.Types.Library
 open NodaTime
 open System
+open System.Collections.Generic
 open System.Globalization
 open System.IO
 open System.Text
@@ -108,11 +109,70 @@ module Library =
     /// Applies case-insensitive portable equality to two normalized paths.
     let pathsEqual left right = String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
 
+    /// The uppercase mappings of Grace's Library name identity rule, read once per process from the pinned table.
+    let private nameIdentityMappings =
+        lazy
+            (let mappings = Dictionary<int, int>(LibraryNameIdentityTable.MappingCount)
+
+             for pair in LibraryNameIdentityTable.Mappings.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) do
+                 let separator = pair.IndexOf(':')
+
+                 mappings.Add(
+                     Int32.Parse(pair.AsSpan(0, separator), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                     Int32.Parse(pair.AsSpan(separator + 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
+                 )
+
+             if mappings.Count
+                <> LibraryNameIdentityTable.MappingCount then
+                 invalidOp "The Library name identity table is incomplete."
+
+             mappings)
+
+    /// Returns the identity of one normalized Library name or root path under Grace's name identity rule: each code
+    /// point replaced by its uppercase from the pinned table, or kept when the table has none. Two names are the same
+    /// Library name exactly when their identities are ordinally equal. The rule never consults the host's ICU, culture,
+    /// or comparers, so every server agrees on it. Code points the table doesn't know, including ones newer than its
+    /// Unicode version, stand for themselves.
+    let nameIdentity (name: string) =
+        let mappings = nameIdentityMappings.Value
+        let builder = Grace.Shared.Utilities.stringBuilderPool.Get()
+
+        try
+            use mutable enumerator = name.EnumerateRunes().GetEnumerator()
+
+            while enumerator.MoveNext() do
+                let rune =
+                    match mappings.TryGetValue enumerator.Current.Value with
+                    | true, upper -> Rune upper
+                    | false, _ -> enumerator.Current
+
+                if rune.IsBmp then
+                    builder.Append(char rune.Value) |> ignore
+                else
+                    builder.Append(rune.ToString()) |> ignore
+
+            builder.ToString()
+        finally
+            Grace.Shared.Utilities.stringBuilderPool.Return(builder)
+
+    /// Returns true when two normalized Library names or root paths are the same name under Grace's name identity rule.
+    let sameNameIdentity left right = String.Equals(nameIdentity left, nameIdentity right, StringComparison.Ordinal)
+
     /// Returns true when either root owns the other root's exact path or descendants.
     let librariesOverlap left right =
         pathsEqual left right
         || left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase)
         || right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase)
+
+    /// Returns true when either root is the other root, or holds it, under Grace's name identity rule. Slot keys and root
+    /// lookup use that rule, so two roots the rule calls one path would share one slot namespace.
+    let librariesOverlapByNameIdentity left right =
+        let left = nameIdentity left
+        let right = nameIdentity right
+
+        String.Equals(left, right, StringComparison.Ordinal)
+        || left.StartsWith(right + "/", StringComparison.Ordinal)
+        || right.StartsWith(left + "/", StringComparison.Ordinal)
 
     /// Returns true when one normalized repository-relative path belongs to the exact root policy.
     let configurationOwnsPath (configuration: LibraryCatalogDto) (path: string) =
@@ -219,10 +279,10 @@ module Library =
             normalizeRepositoryRelativePath libraryPath
             |> Result.mapError (fun _ -> CatalogRejectionReason.UnsupportedPath)
             |> Result.bind (fun normalizedRoot ->
-                if
-                    current.Libraries
-                    |> Array.exists (librariesOverlap normalizedRoot)
-                then
+                if current.Libraries
+                   |> Array.exists (fun configured ->
+                       librariesOverlap normalizedRoot configured
+                       || librariesOverlapByNameIdentity normalizedRoot configured) then
                     Error CatalogRejectionReason.LibraryOverlap
                 else
                     normalizeLibraries (Array.append current.Libraries [| normalizedRoot |])
@@ -237,6 +297,38 @@ module Library =
                             PreviousVersion = Some current.Version
                         }))
 
+    /// Returns the stored catalog entry that removing one normalized root spelling removes, or None when no entry
+    /// matches. Removal and its emptiness check both use it, so the check looks under the entry that is removed.
+    let libraryToRemove (current: LibraryCatalogDto) normalizedRoot =
+        current.Libraries
+        |> Array.tryFind (fun configured -> pathsEqual configured normalizedRoot)
+
+    /// Removes one stored catalog entry, matched exactly, at one exact catalog version. Finishing a saved removal uses
+    /// it with the entry the deciding turn checked, so no host's comparison picks the entry again.
+    let removeLibraryEntry expectedVersion newVersion (storedEntry: string) createdAt createdBy (current: LibraryCatalogDto) =
+        if expectedVersion <> current.Version then
+            Error OutcomeKind.StalePolicy
+        elif
+            not
+                (
+                    current.Libraries
+                    |> Array.exists (fun configured -> String.Equals(configured, storedEntry, StringComparison.Ordinal))
+                )
+        then
+            Error CatalogRejectionReason.UnsupportedPath
+        else
+            Ok
+                {
+                    RepositoryId = current.RepositoryId
+                    Version = newVersion
+                    Libraries =
+                        current.Libraries
+                        |> Array.filter (fun configured -> not (String.Equals(configured, storedEntry, StringComparison.Ordinal)))
+                    CreatedAt = createdAt
+                    CreatedBy = createdBy
+                    PreviousVersion = Some current.Version
+                }
+
     /// Applies one exact-version root removal after the caller has proven the Library namespace empty.
     let removeLibrary expectedVersion newVersion libraryPath createdAt createdBy (current: LibraryCatalogDto) =
         if expectedVersion <> current.Version then
@@ -245,22 +337,9 @@ module Library =
             normalizeRepositoryRelativePath libraryPath
             |> Result.mapError (fun _ -> CatalogRejectionReason.UnsupportedPath)
             |> Result.bind (fun normalizedRoot ->
-                let retained =
-                    current.Libraries
-                    |> Array.filter (fun configured -> not (pathsEqual configured normalizedRoot))
-
-                if retained.Length = current.Libraries.Length then
-                    Error CatalogRejectionReason.UnsupportedPath
-                else
-                    Ok
-                        {
-                            RepositoryId = current.RepositoryId
-                            Version = newVersion
-                            Libraries = retained
-                            CreatedAt = createdAt
-                            CreatedBy = createdBy
-                            PreviousVersion = Some current.Version
-                        })
+                match libraryToRemove current normalizedRoot with
+                | None -> Error CatalogRejectionReason.UnsupportedPath
+                | Some removed -> removeLibraryEntry expectedVersion newVersion removed createdAt createdBy current)
 
     /// Checks the exact lowercase 64-character hexadecimal hash contract.
     let isLowercaseHash (value: string) =

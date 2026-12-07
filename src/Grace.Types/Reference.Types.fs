@@ -38,7 +38,8 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            LibraryAnchor: Library.LibraryAnchor option
         | AddLink of link: ReferenceLinkType
         | RemoveLink of link: ReferenceLinkType
         | DeleteLogical of force: bool * DeleteReason: DeleteReason
@@ -62,7 +63,10 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            /// Internal metadata: the Library state the Reference was created against, when its creation path read the
+            /// Library catalog. Skippable so Created events stored before anchors existed still load, as Skip.
+            LibraryAnchor: System.Text.Json.Serialization.Skippable<Library.LibraryAnchor>
         | LinkAdded of link: ReferenceLinkType
         | LinkRemoved of link: ReferenceLinkType
         | LogicalDeleted of force: bool * DeleteReason: DeleteReason
@@ -139,7 +143,8 @@ module Reference =
                            blake3Hash,
                            referenceType,
                            referenceText,
-                           links) ->
+                           links,
+                           _) ->
                     if String.IsNullOrWhiteSpace(string sha256Hash) then
                         invalidArg (nameof Sha256Hash) "Reference Created events must include the root DirectoryVersion Sha256Hash."
 

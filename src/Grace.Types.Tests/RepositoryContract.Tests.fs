@@ -1,5 +1,8 @@
 namespace Grace.Types.Tests
 
+open Markdig
+open Markdig.Syntax
+open Markdig.Syntax.Inlines
 open NUnit.Framework
 open System
 open System.IO
@@ -362,6 +365,86 @@ type RepositoryContractTests() =
                         yield $"{relativePath path}:{index + 1}: {line.Trim()}"
         ]
 
+    let referencesDeletedGuide (documentPath: string) (text: string) =
+        let rootedGuide = Regex(@"(?:skills[\\/]grace[\\/]|src[\\/](?:[^\\/]+[\\/])*AGENTS\.md)", RegexOptions.IgnoreCase)
+        let pathToken = Regex(@"(?:\.{1,2}[\\/]|(?:src|skills)[\\/])[^\s""'<>()\x60]+", RegexOptions.IgnoreCase)
+        let markdownLink = Regex(@"\]\(\s*<?(?<target>[^)\s<>]+)")
+        let referenceLink = Regex(@"^\s*\[[^\]]+\]:\s*<?(?<target>[^\s<>]+)", RegexOptions.Multiline)
+        let quotedGuide = Regex(@"[""'](?<target>[^""'\s]*AGENTS\.md(?:[?#][^""'\s]*)?)[""']", RegexOptions.IgnoreCase)
+
+        let targets =
+            seq {
+                if Path
+                    .GetExtension(documentPath)
+                       .Equals(".toml", StringComparison.OrdinalIgnoreCase) then
+                    for candidate in pathToken.Matches(text) |> Seq.cast<Match> do
+                        yield candidate.Value
+
+                    for pattern in
+                        [
+                            markdownLink
+                            referenceLink
+                            quotedGuide
+                        ] do
+                        for candidate in pattern.Matches(text) |> Seq.cast<Match> do
+                            yield candidate.Groups["target"].Value
+                else
+                    let document = Markdown.Parse(text)
+
+                    for link in document.Descendants<LinkInline>() do
+                        if not (isNull link.Url) then yield link.Url
+
+                    // Definitions can be unused and are stored separately from the block tree.
+                    let definitions = document.GetLinkReferenceDefinitions(false)
+
+                    if not (isNull definitions) then
+                        for definition in definitions do
+                            match definition with
+                            | :? LinkReferenceDefinition as link when not (isNull link.Url) -> yield Markdig.Helpers.HtmlHelper.Unescape(link.Url, false)
+                            | _ -> ()
+            }
+        // Preserve the existing rooted literal-reference rule within each line.
+        // Relative Markdown references come from destinations, not titles or prose fragments.
+        (text.Split('\n')
+         |> Array.exists (fun line -> rootedGuide.IsMatch(line)))
+        || (targets
+            |> Seq.exists (fun raw ->
+                let pathAndSuffix =
+                    Uri
+                        .UnescapeDataString(raw.TrimEnd('.', ',', ';'))
+                        .Split([| '#'; '?' |])
+
+                let token = pathAndSuffix[ 0 ].Replace('\\', '/')
+                let mutable absoluteUri = Unchecked.defaultof<Uri>
+
+                let isRemote =
+                    Uri.TryCreate(token, UriKind.Absolute, &absoluteUri)
+                    && not absoluteUri.IsFile
+
+                if isRemote then
+                    false
+                elif
+                    not
+                        (
+                            token.EndsWith("AGENTS.md", StringComparison.OrdinalIgnoreCase)
+                            || token.Contains("skills/grace", StringComparison.OrdinalIgnoreCase)
+                        )
+                then
+                    false
+                else
+                    let target = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(documentPath), token))
+
+                    let relative =
+                        Path
+                            .GetRelativePath(repoRoot, target)
+                            .Replace('\\', '/')
+
+                    relative.StartsWith("skills/grace/", StringComparison.OrdinalIgnoreCase)
+                    || (relative.StartsWith("src/", StringComparison.OrdinalIgnoreCase)
+                        && Path
+                            .GetFileName(target)
+                            .Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase))))
+
     /// Enforces that Grace.Types stays independent of ASP.NET Core and Giraffe, and prevents new System.Net.Http usage outside grandfathered PromotionSet.Types.fs.
     [<Test>]
     member _.GraceTypesHasNoHttpOrAspNetCoreDependencies() =
@@ -545,4 +628,116 @@ type RepositoryContractTests() =
             matches,
             Is.Empty,
             $"""Use SharedGraceServerRestartScenarios for server stop/restart tests:{Environment.NewLine}{String.Join(Environment.NewLine, matches)}"""
+        )
+
+    [<TestCase("src/docs/ENVIRONMENT.md", "[old](../Grace.Server/AGENTS.md)", true)>]
+    [<TestCase("src/docs/ENVIRONMENT.md", "[old](../AGENTS.md)", true)>]
+    [<TestCase("src/docs/ENVIRONMENT.md", "[old](../../skills/grace/SKILL.md)", true)>]
+    [<TestCase("src/docs/settings.toml", "old = '..\\Grace.Server\\AGENTS.md'", true)>]
+    [<TestCase("src/docs/ENVIRONMENT.md", "[root](../../AGENTS.md)", false)>]
+    [<TestCase("AGENTS.md", "[guide](CONTRIBUTING.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[old](AGENTS.md)", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old](<AGENTS.md>)", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old]: AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/settings.toml", "guide = 'AGENTS.md'", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old](AGENTS%2Emd)", true)>]
+    [<TestCase("AGENTS.md", "[root](AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n[old]:\n  AGENTS.md", true)>]
+    [<TestCase("README.md", "[Guide][old]\n\n[old]:\n  AGENTS.md", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Remote](https://example.org/AGENTS.md \"AGENTS.md\")", false)>]
+    [<TestCase("README.md", "The implementation is under src/.\n\n[Root instructions](./AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Remote](https://example.org/guide \"./AGENTS.md\")", false)>]
+    [<TestCase("src/Grace.Server/README.md", "> [Guide][old]\n>\n> [old]: ./AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "> [Guide][old]\n>\n> [old]:\n>   AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", ">> [Guide][old]\n>>\n>> [old]: ./AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n- [old]: ./AGENTS.md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[Guide][old]\n\n1. [old]: ./AGENTS.md", true)>]
+    [<TestCase("README.md", "> [Guide][old]\n>\n> [old]: ./AGENTS.md", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[Root guide](../../AGENTS.md)\n\n```markdown\n> [old]: ./AGENTS.md\n```", false)>]
+    [<TestCase("src/Grace.Server/README.md", "    [old](./AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "`[old](./AGENTS.md)`", false)>]
+    [<TestCase("src/Grace.Server/README.md", "\\[old](./AGENTS.md)", false)>]
+    [<TestCase("src/Grace.Server/README.md", "```markdown\n[old](./AGENTS.md)\n```\n\n[real](./AGENTS.md)", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old]: ./AGENTS&#46;md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[old]: ./AGENTS&#x2e;md", true)>]
+    [<TestCase("src/Grace.Server/README.md", "[remote]: https://example.org/AGENTS&#46;md", false)>]
+    [<TestCase("README.md", "[root]: ./AGENTS&#46;md", false)>]
+    [<TestCase("src/Grace.Server/README.md", "[literal]: ./AGENTS&amp;#46;md", false)>]
+    member _.DeletedGuideReferencesResolveRelativeTargets(document: string, line: string, expected: bool) =
+        Assert.That(referencesDeletedGuide (Path.Combine(repoRoot, document)) line, Is.EqualTo expected)
+
+    /// Enforces that pruned coding-agent instruction guides remain deleted and no tracked Markdown or TOML file links to them.
+    [<Test>]
+    member _.TrackedDocsDoNotReferenceDeletedAgentGuides() =
+        let nestedAgentGuides =
+            Directory.EnumerateFiles(srcRoot, "AGENTS.md", SearchOption.AllDirectories)
+            |> Seq.filter (fun path -> not (isBuildArtifactPath path))
+            |> Seq.map relativePath
+            |> Seq.toArray
+
+        Assert.That(
+            nestedAgentGuides,
+            Is.Empty,
+            $"""Nested AGENTS.md files under src/ were pruned per ablation results:{Environment.NewLine}{String.Join(Environment.NewLine, nestedAgentGuides)}"""
+        )
+
+        let skillRoot = Path.Combine(repoRoot, "skills", "grace")
+
+        let remainingSkillFiles =
+            if Directory.Exists(skillRoot) then
+                Directory.EnumerateFiles(skillRoot, "*", SearchOption.AllDirectories)
+                |> Seq.map relativePath
+                |> Seq.toArray
+            else
+                Array.empty
+
+        Assert.That(
+            remainingSkillFiles,
+            Is.Empty,
+            $"""skills/grace files were pruned per ablation results:{Environment.NewLine}{String.Join(Environment.NewLine, remainingSkillFiles)}"""
+        )
+
+        let docFiles =
+            let startInfo = System.Diagnostics.ProcessStartInfo("git")
+            startInfo.WorkingDirectory <- repoRoot
+            startInfo.UseShellExecute <- false
+            startInfo.CreateNoWindow <- true
+            startInfo.RedirectStandardOutput <- true
+            startInfo.RedirectStandardError <- true
+            startInfo.StandardOutputEncoding <- Encoding.UTF8
+            startInfo.ArgumentList.Add("ls-files")
+            startInfo.ArgumentList.Add("-z")
+            use git = new System.Diagnostics.Process(StartInfo = startInfo)
+            Assert.That(git.Start(), Is.True, "Could not list tracked repository files.")
+            let output = git.StandardOutput.ReadToEndAsync()
+            let error = git.StandardError.ReadToEndAsync()
+
+            if not (git.WaitForExit(30_000)) then
+                git.Kill(true)
+                failwith "Listing tracked repository files timed out."
+
+            Assert.That(git.ExitCode, Is.EqualTo 0, error.GetAwaiter().GetResult())
+
+            output
+                .GetAwaiter()
+                .GetResult()
+                .Split('\u0000', StringSplitOptions.RemoveEmptyEntries)
+            |> Array.filter (fun path ->
+                path.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".toml", StringComparison.OrdinalIgnoreCase))
+            |> Array.map (fun path -> Path.Combine(repoRoot, path))
+
+        let staleReferences =
+            [
+                for path in docFiles do
+                    let content = File.ReadAllText(path)
+
+                    if referencesDeletedGuide path content then
+                        yield $"{relativePath path}: references a deleted coding-agent guide"
+            ]
+
+        Assert.That(
+            staleReferences,
+            Is.Empty,
+            $"""Tracked docs and configs must not reference deleted agent guides:{Environment.NewLine}{String.Join(Environment.NewLine, staleReferences)}"""
         )

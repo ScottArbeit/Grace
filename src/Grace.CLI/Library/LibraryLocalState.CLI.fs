@@ -857,10 +857,8 @@ module internal LibraryLocalState =
                 ]
             |> ignore)
 
-    /// Reads this copy's latest Library failure and successful sync, with or without participation. Each source keeps
-    /// its own failure, so a later failure of one kind never erases a still-unresolved failure of another; status shows
-    /// the most recent one.
-    let readHealth dbPath (repositoryId: Guid) =
+    /// Reads each source's retained failure and the last successful sync for one repository on this copy.
+    let private readFailures dbPath (repositoryId: Guid) =
         use connection = openConnection dbPath
         use command = connection.CreateCommand()
 
@@ -896,6 +894,14 @@ module internal LibraryLocalState =
 
             if not (reader.IsDBNull(6)) then lastSuccess <- Some(reader.GetInt64(6))
 
+        failures, lastSuccess
+
+    /// Reads this copy's latest Library failure and successful sync, with or without participation. Each source keeps
+    /// its own failure, so a later failure of one kind never erases a still-unresolved failure of another; status shows
+    /// the most recent one.
+    let readHealth dbPath (repositoryId: Guid) =
+        let failures, lastSuccess = readFailures dbPath repositoryId
+
         {
             LastFailure =
                 failures
@@ -903,6 +909,12 @@ module internal LibraryLocalState =
                 |> Seq.tryHead
             LastSuccessAtUnixTicks = lastSuccess
         }
+
+    /// Reads the failure the last failed sync run recorded, the one that left the copy blocked, whatever other sources
+    /// recorded since.
+    let readSyncFailure dbPath (repositoryId: Guid) =
+        fst (readFailures dbPath repositoryId)
+        |> Seq.tryFind (fun failure -> failure.Source = SyncFailureSource.Sync)
 
     /// Records the latest failure of one source; failures of other sources and the last successful sync are kept.
     let recordFailure dbPath (repositoryId: Guid) (failure: SyncFailure) =
