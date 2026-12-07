@@ -1961,13 +1961,13 @@ module LibraryLocalStateTests =
         let expected = LibraryFilesystem.fingerprint target
 
         throws<InvalidOperationException> (fun () ->
-            LibraryFilesystem.publishAtomic (fun () -> File.WriteAllBytes(target, [| 3uy |])) (Guid.NewGuid()) staged target expected [| 4uy |])
+            LibraryFilesystem.publishAtomic (fun () -> File.WriteAllBytes(target, [| 3uy |])) (Guid.NewGuid()) staged target expected [| 4uy |] root)
         |> ignore
 
         Assert.That(File.ReadAllBytes(target)[0], Is.EqualTo(3uy))
         Assert.That(File.Exists(staged), Is.False)
 
-        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) [| 0uy; 255uy |]
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) [| 0uy; 255uy |] root
 
         Assert.That(
             File
@@ -2012,7 +2012,8 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
 
         withSaveBeforeDisplace "saved by an editor" (fun () ->
-            throws<InvalidOperationException> (fun () -> LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target None "incoming"B))
+            throws<InvalidOperationException> (fun () ->
+                LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target None "incoming"B (Path.GetDirectoryName folder)))
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("saved by an editor"))
         Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
@@ -2029,10 +2030,10 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
         File.WriteAllText(target, "materialized")
         let operationId = Guid.NewGuid()
-        let copy = Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0
+        let copy = Grace.Shared.Validation.Library.conflictName "Library" "plan.txt" operationId 0
 
         withSaveBeforeDisplace "saved by an editor" (fun () ->
-            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B)
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
         Assert.That(File.ReadAllText(Path.Combine(folder, copy)), Is.EqualTo("saved by an editor"))
@@ -2050,11 +2051,11 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
         File.WriteAllText(target, "materialized")
 
-        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "first"B
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "first"B (Path.GetDirectoryName folder)
         Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
 
         let operationId = Guid.NewGuid()
-        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0)
+        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "Library" "plan.txt" operationId 0)
         let expected = LibraryFilesystem.fingerprint target
 
         // The editor opens the file after sync's last check; sync's check itself can't read a file open for writing.
@@ -2065,7 +2066,7 @@ module LibraryLocalStateTests =
             fun path -> editor.Value <- Some(new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite ||| FileShare.Delete))
 
         try
-            LibraryFilesystem.publishAtomic ignore operationId staged target expected "second"B
+            LibraryFilesystem.publishAtomic ignore operationId staged target expected "second"B (Path.GetDirectoryName folder)
         finally
             LibraryFilesystem.beforeDisplace <- previous
 
@@ -2088,14 +2089,184 @@ module LibraryLocalStateTests =
         File.WriteAllText(target, "materialized")
         let materialized = LibraryFilesystem.fingerprint target
 
-        let kept = withSaveBeforeDisplace "saved by an editor" (fun () -> LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized)
+        let kept =
+            withSaveBeforeDisplace "saved by an editor" (fun () ->
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized (Path.GetDirectoryName folder))
 
         Assert.That(kept, Is.True)
         Assert.That(File.ReadAllText(target), Is.EqualTo("saved by an editor"))
         Assert.That(namesIn folder, Is.EqualTo([| "plan.txt" |]))
 
-        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target), Is.False)
+        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target) (Path.GetDirectoryName folder), Is.False)
         Assert.That(namesIn folder, Is.Empty)
+
+    /// Creates folders under a Library until the folder's repository-relative path is exactly this many bytes, and
+    /// returns the folder and that path.
+    let private libraryFolderOfBytes (folder: string) (bytes: int) =
+        let relative =
+            "Library/"
+            + String.init (bytes - "Library/".Length) (fun index -> if index % 201 = 200 then "/" else "p")
+
+        let full = Path.Combine(Path.GetDirectoryName(folder), relative.Replace('/', Path.DirectorySeparatorChar))
+        Directory.CreateDirectory(full) |> ignore
+        full, relative
+
+    /// #1126: a save kept during an incoming replace of a file whose path is 1,010 bytes stays under a conflict-copy
+    /// name whose path fits the 1,024-byte Library limit, so capture can send it. The stem is shortened; the suffix and
+    /// the extension stay.
+    [<Test>]
+    let ``a save kept beside a file near the path limit gets a conflict copy that fits`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let deep, deepRelative = libraryFolderOfBytes folder 900
+        let name = String.replicate 105 "n" + ".txt"
+        let target = Path.Combine(deep, name)
+        Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + name), Is.EqualTo(1010))
+        File.WriteAllText(target, "materialized")
+        let operationId = Guid.NewGuid()
+
+        withSaveBeforeDisplace "saved by an editor" (fun () ->
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
+
+        let copy =
+            namesIn deep
+            |> Array.except [| name |]
+            |> Array.exactlyOne
+
+        let copyRelative = deepRelative + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
+                Assert.That(File.ReadAllText(Path.Combine(deep, copy)), Is.EqualTo("saved by an editor"))
+                Assert.That(Text.Encoding.UTF8.GetByteCount copyRelative, Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes))
+                Assert.That(copy, Does.StartWith("nnnn"))
+
+                Assert.That(
+                    copy,
+                    Does.EndWith(
+                        $".conflict-{operationId:N}".Substring(0, 19)
+                        + ".txt"
+                    )
+                )
+
+                Assert.That(copy, Is.EqualTo(Grace.Shared.Validation.Library.conflictName deepRelative name operationId 0)))
+        )
+
+    /// #1126 review: a save kept beside a file whose ordinary conflict name drops a long extension, near the path limit,
+    /// gets that same whole-name form shortened to fit, so capture can send it.
+    [<Test>]
+    let ``a save kept beside a file whose conflict name drops its extension near the limit gets a copy that fits`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let folder, staged = libraryFolder ()
+        let deep, deepRelative = libraryFolderOfBytes folder 773
+        let name = "Console." + String.replicate 232 "a"
+        let target = Path.Combine(deep, name)
+        Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + name), Is.EqualTo(1014))
+        File.WriteAllText(target, "materialized")
+        let operationId = Guid.NewGuid()
+
+        withSaveBeforeDisplace "saved by an editor" (fun () ->
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder))
+
+        let copy =
+            namesIn deep
+            |> Array.except [| name |]
+            |> Array.exactlyOne
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(File.ReadAllText(Path.Combine(deep, copy)), Is.EqualTo("saved by an editor"))
+                Assert.That(Text.Encoding.UTF8.GetByteCount(deepRelative + "/" + copy), Is.LessThanOrEqualTo(Grace.Shared.Validation.Library.MaximumPathBytes))
+                Assert.That(copy, Does.StartWith("Console.aaa")))
+        )
+
+    /// #1126: capture treats a file whose path is over the 1,024-byte Library limit as it always has. Here neither has a
+    /// synced folder to go in, so capture records nothing for it, keeps it, and doesn't stop. A conflict copy kept where
+    /// its folder leaves no room is one of these; once its folder is synced, the server refuses it as too long and status
+    /// reports that.
+    [<TestCase("conflict copy")>]
+    [<TestCase("ordinary file")>]
+    let ``a file over the Library path limit is kept and doesn't stop capture`` (kind: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let db, repository = configuration.GraceStatusFile, configuration.RepositoryId
+            let folder = Path.Combine(configuration.RootDirectory, "Library")
+            let crowded, crowdedRelative = libraryFolderOfBytes folder 1001
+
+            let name =
+                if kind = "conflict copy" then
+                    Grace.Shared.Validation.Library.conflictName crowdedRelative "a.txt" (Guid.NewGuid()) 0
+                else
+                    String.replicate 30 "o" + ".txt"
+
+            File.WriteAllText(Path.Combine(crowded, name), "kept on this copy")
+            let relative = crowdedRelative + "/" + name
+            Assert.That(Text.Encoding.UTF8.GetByteCount relative, Is.GreaterThan(Grace.Shared.Validation.Library.MaximumPathBytes))
+
+            let outcome = ref Unchecked.defaultof<LibrarySynchronization.CaptureOutcome>
+
+            Assert.DoesNotThrow (fun () ->
+                outcome.Value <- LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration)
+
+            let outcome = outcome.Value
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(outcome.LeftForNextCapture, Is.False)
+                    Assert.That(File.ReadAllText(Path.Combine(crowded, name)), Is.EqualTo("kept on this copy"))
+
+                    Assert.That(
+                        readOperations db repository
+                        |> Array.filter (fun operation -> operation.SourcePath = relative),
+                        Is.Empty
+                    ))
+            )
+        }
+
+    /// #1126 review: a name that turns decomposed after composing runs is measured as the server measures it, composed.
+    /// Here the decomposed path is 1,055 bytes and the composed one 1,005, so the save waits for the next capture to
+    /// compose it, exactly as a short one does, instead of stopping on a length the server would accept.
+    [<Test>]
+    let ``a save near the limit that turns decomposed after composing waits for the next capture`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, before, _ = renameCopy ()
+            let folder = Path.Combine(configuration.RootDirectory, "Library")
+            let deep, deepRelative = libraryFolderOfBytes folder 900
+            let decomposed = String.replicate 50 "é" + ".txt"
+            let raw = deepRelative + "/" + decomposed
+            Assert.That(Text.Encoding.UTF8.GetByteCount raw, Is.EqualTo(1055))
+            Assert.That(Text.Encoding.UTF8.GetByteCount(raw.Normalize(Text.NormalizationForm.FormC)), Is.EqualTo(1005))
+
+            let composeThenSave configuration =
+                LibrarySynchronization.composeNamesWith ignore configuration
+                File.WriteAllText(Path.Combine(deep, decomposed), "saved just after composing")
+
+            let deferred = ref Unchecked.defaultof<LibrarySynchronization.CaptureOutcome>
+            Assert.DoesNotThrow(fun () -> deferred.Value <- LibrarySynchronization.captureSavedAfter composeThenSave ignore configuration)
+            let deferred = deferred.Value
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deferred.LeftForNextCapture, Is.True)
+
+                    Assert.That(
+                        readOperations configuration.GraceStatusFile before.RepositoryId
+                        |> Array.filter (fun operation -> operation.SourcePath.StartsWith(deepRelative + "/e", StringComparison.Ordinal)),
+                        Is.Empty
+                    ))
+            )
+        }
 
     /// #1122 review: while sync checks a file it displaced, another program can't rename that file and put a different
     /// one at its name for sync to delete. The file sync deletes is the file it hashed.
@@ -2108,7 +2279,7 @@ module LibraryLocalStateTests =
         let target = Path.Combine(folder, "plan.txt")
         File.WriteAllText(target, "materialized")
         let operationId = Guid.NewGuid()
-        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "plan.txt" operationId 0)
+        let copy = Path.Combine(folder, Grace.Shared.Validation.Library.conflictName "Library" "plan.txt" operationId 0)
         let renamed = Path.Combine(folder, "renamed by another program.txt")
         let previous = LibraryFilesystem.afterDiscardCheck
 
@@ -2123,7 +2294,7 @@ module LibraryLocalStateTests =
                 | :? UnauthorizedAccessException -> ()
 
         try
-            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B
+            LibraryFilesystem.publishAtomic ignore operationId staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder)
         finally
             LibraryFilesystem.afterDiscardCheck <- previous
 
@@ -2145,11 +2316,11 @@ module LibraryLocalStateTests =
         Assert.That(target.Length, Is.GreaterThan(260))
         File.WriteAllText(target, "materialized")
 
-        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "incoming"B
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target (LibraryFilesystem.fingerprint target) "incoming"B (Path.GetDirectoryName folder)
 
         Assert.That(File.ReadAllText(target), Is.EqualTo("incoming"))
         Assert.That(namesIn deep, Is.EqualTo([| "plan.txt" |]))
-        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target), Is.False)
+        Assert.That(LibraryFilesystem.removeFile (Guid.NewGuid()) target (LibraryFilesystem.fingerprint target) (Path.GetDirectoryName folder), Is.False)
         Assert.That(namesIn deep, Is.Empty)
 
     /// #1123 review: a file swapped for a reparse point just before sync removes it is kept and put back, even when its
@@ -2168,7 +2339,7 @@ module LibraryLocalStateTests =
 
         let kept =
             try
-                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized (Path.GetDirectoryName folder)
             finally
                 LibraryFilesystem.beforeDisplace <- previous
 
@@ -2215,7 +2386,7 @@ module LibraryLocalStateTests =
 
         let kept =
             try
-                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized
+                LibraryFilesystem.removeFile (Guid.NewGuid()) target materialized (Path.GetDirectoryName folder)
             finally
                 LibraryFilesystem.beforeDisplace <- previous
 
@@ -2236,7 +2407,7 @@ module LibraryLocalStateTests =
 
         try
             try
-                LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target materialized "incoming"B
+                LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged target materialized "incoming"B (Path.GetDirectoryName folder)
             with
             | :? InvalidOperationException
             | :? IOException -> ()

@@ -1996,7 +1996,7 @@ module internal LibrarySynchronization =
                             invalidOp "Library deletion would remove locally changed bytes."
 
                         // A save after that check is put back, not deleted.
-                        if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized then
+                        if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized configuration.RootDirectory then
                             invalidOp "Library deletion would remove locally changed bytes."
                     elif Directory.Exists(priorTarget) then
                         if keptFolder then
@@ -2057,6 +2057,7 @@ module internal LibrarySynchronization =
                             target
                             operation.ExpectedTarget
                             bytes
+                            configuration.RootDirectory
 
                     if
                         priorPath <> targetRelative
@@ -2065,7 +2066,7 @@ module internal LibrarySynchronization =
                         let accepted = requireMovedSource ()
 
                         // A save to the old path after that check is put back, not deleted.
-                        if LibraryFilesystem.removeFile operation.OperationId priorTarget accepted then
+                        if LibraryFilesystem.removeFile operation.OperationId priorTarget accepted configuration.RootDirectory then
                             invalidOp "Accepted Library source changed immediately before rename."
 
                     if LibraryFilesystem.fingerprint target

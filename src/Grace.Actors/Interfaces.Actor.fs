@@ -288,6 +288,9 @@ module Interfaces =
         /// Returns the OrganizationId for the given OrganizationName.
         abstract member GetOrganizationId: correlationId: CorrelationId -> Task<OrganizationId option>
 
+        /// Forgets the OrganizationId for the given OrganizationName.
+        abstract member ClearOrganizationId: correlationId: CorrelationId -> Task
+
     /// Defines the operations for the Owner actor.
     [<Interface>]
     type IOwnerActor =
@@ -978,6 +981,9 @@ module Interfaces =
 
         /// Returns the RepositoryId for the given RepositoryName.
         abstract member GetRepositoryId: correlationId: CorrelationId -> Task<RepositoryId option>
+
+        /// Forgets the RepositoryId for the given RepositoryName.
+        abstract member ClearRepositoryId: correlationId: CorrelationId -> Task
 
     /// Defines the operations for the PersonalAccessToken actor.
     [<Interface>]

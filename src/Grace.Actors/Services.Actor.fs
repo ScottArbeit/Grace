@@ -1073,6 +1073,68 @@ module Services =
                 return None
         }
 
+    /// Looks up an organization name under an owner, past the MemoryCache: in its OrganizationName actor, then in storage,
+    ///   and publishes what it finds. Callers hold the name's gate; see resolveOrganizationId.
+    let private lookupOrganizationIdByName (ownerId: OwnerId) (organizationName: string) (correlationId: CorrelationId) =
+        task {
+            // Check if we have an active OrganizationName actor with a cached result.
+            let organizationNameActorProxy = OrganizationName.CreateActorProxy ownerId organizationName correlationId
+
+            match! organizationNameActorProxy.GetOrganizationId correlationId with
+            | Some organizationId ->
+                // Add this OrganizationName and OrganizationId to the MemoryCache.
+                memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationId
+                memoryCache.CreateOrganizationIdEntry organizationId MemoryCache.Exists
+                return Some $"{organizationId}"
+            | None ->
+                // We have to call into Actor storage to get the OrganizationId.
+                match actorStateStorageProvider with
+                | Unknown -> return None
+                | AzureCosmosDb ->
+                    let queryDefinition =
+                        QueryDefinition(
+                            """
+                                SELECT c.State[0].Event.created.organizationId AS OrganizationId
+                                FROM c
+                                WHERE STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
+                                    AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                                    AND c.GrainType = @grainType
+                                    AND c.PartitionKey = @partitionKey
+                                """
+                        )
+                            .WithParameter("@organizationName", organizationName)
+                            .WithParameter("@ownerId", ownerId)
+                            .WithParameter("@grainType", StateName.Organization)
+                            .WithParameter("@partitionKey", StateName.Organization)
+
+                    let iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
+
+                    if iterator.HasMoreResults then
+                        let! currentResultSet = iterator.ReadNextAsync()
+
+                        let organizationId =
+                            currentResultSet
+                                .FirstOrDefault(
+                                    { organizationId = String.Empty }
+                                )
+                                .organizationId
+
+                        if String.IsNullOrEmpty(organizationId) then
+                            // We didn't find the OrganizationId. The miss isn't cached; see resolveOrganizationId.
+                            return None
+                        else
+                            // Add this OrganizationName and OrganizationId to the MemoryCache.
+                            let organizationGuid = Guid.Parse(organizationId)
+                            memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid
+                            memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
+
+                            do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
+                            return Some organizationId
+                    else
+                        return None
+                | MongoDB -> return None
+        }
+
     /// Gets the OrganizationId by either returning OrganizationId if provided, or searching by OrganizationName.
     let resolveOrganizationId (ownerId: OwnerId) (organizationId: string) (organizationName: string) (correlationId: CorrelationId) =
         task {
@@ -1094,72 +1156,28 @@ module Services =
                 return None
             else
                 // Check if we have this organization name in MemoryCache.
-                match memoryCache.GetOrganizationNameEntry organizationName with
+                // Only names that exist are cached. A miss isn't, so a lookup that overlaps a create can't leave the new
+                //   organization's name cached as missing.
+                match memoryCache.GetOrganizationNameEntry ownerId organizationName with
                 | Some organizationGuid ->
-                    if organizationGuid.Equals(MemoryCache.EntityDoesNotExistGuid) then
-                        // We have already checked and the organization does not exist.
-                        return None
-                    else
-                        memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
-                        return Some $"{organizationGuid}"
+                    memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
+                    return Some $"{organizationGuid}"
                 | None ->
-                    // Check if we have an active OrganizationName actor with a cached result.
-                    let organizationNameActorProxy = OrganizationName.CreateActorProxy ownerId organizationName correlationId
-
-                    match! organizationNameActorProxy.GetOrganizationId correlationId with
-                    | Some organizationId ->
-                        // Add this OrganizationName and OrganizationId to the MemoryCache.
-                        memoryCache.CreateOrganizationNameEntry organizationName organizationId
-                        memoryCache.CreateOrganizationIdEntry organizationId MemoryCache.Exists
-                        return Some $"{organizationId}"
-                    | None ->
-                        // We have to call into Actor storage to get the OrganizationId.
-                        match actorStateStorageProvider with
-                        | Unknown -> return None
-                        | AzureCosmosDb ->
-                            let queryDefinition =
-                                QueryDefinition(
-                                    """
-                                    SELECT c.State[0].Event.created.organizationId AS OrganizationId
-                                    FROM c
-                                    WHERE STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
-                                        AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                        AND c.GrainType = @grainType
-                                        AND c.PartitionKey = @partitionKey
-                                    """
-                                )
-                                    .WithParameter("@organizationName", organizationName)
-                                    .WithParameter("@ownerId", ownerId)
-                                    .WithParameter("@grainType", StateName.Organization)
-                                    .WithParameter("@partitionKey", StateName.Organization)
-
-                            let iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
-
-                            if iterator.HasMoreResults then
-                                let! currentResultSet = iterator.ReadNextAsync()
-
-                                let organizationId =
-                                    currentResultSet
-                                        .FirstOrDefault(
-                                            { organizationId = String.Empty }
-                                        )
-                                        .organizationId
-
-                                if String.IsNullOrEmpty(organizationId) then
-                                    // We didn't find the OrganizationId, so add this OrganizationName to the MemoryCache and indicate that we have already checked.
-                                    memoryCache.CreateOrganizationNameEntry organizationName MemoryCache.EntityDoesNotExistGuid
-                                    return None
-                                else
-                                    // Add this OrganizationName and OrganizationId to the MemoryCache.
-                                    organizationGuid <- Guid.Parse(organizationId)
-                                    memoryCache.CreateOrganizationNameEntry organizationName organizationGuid
-                                    memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
-
-                                    do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
-                                    return Some organizationId
-                            else
-                                return None
-                        | MongoDB -> return None
+                    // Hold the name's gate from the lookup through publishing, so a physical deletion of this name can't
+                    //   run between them and have its ID published again after its cleanup.
+                    return!
+                        lookupUnderNameGate
+                            nameLookupGate
+                            [
+                                organizationNameKey ownerId organizationName
+                            ]
+                            (fun () ->
+                                task {
+                                    // Another lookup may have published this name while this one waited.
+                                    match memoryCache.GetOrganizationNameEntry ownerId organizationName with
+                                    | Some organizationGuid -> return Some $"{organizationGuid}"
+                                    | None -> return! lookupOrganizationIdByName ownerId organizationName correlationId
+                                })
         }
 
     /// Reads the owner and organization Grace recorded for a repository, from the repository's own record. None means no
@@ -1207,6 +1225,70 @@ module Services =
             | _ -> return None
         }
 
+    /// Looks up a repository name under an owner and organization, past the MemoryCache: in its RepositoryName actor, then
+    ///   in storage, and publishes what it finds. Callers hold the name's gate; see resolveRepositoryId.
+    let private lookupRepositoryIdByName (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) (correlationId: CorrelationId) =
+        task {
+            // Check if we have an active RepositoryName actor with a cached result.
+            let repositoryNameActorProxy = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId
+
+            match! repositoryNameActorProxy.GetRepositoryId correlationId with
+            | Some repositoryId ->
+                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
+                memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
+                return Some repositoryId
+            | None ->
+                // We have to call into Actor storage to get the RepositoryId.
+                match actorStateStorageProvider with
+                | Unknown -> return None
+                | AzureCosmosDb ->
+                    let queryDefinition =
+                        QueryDefinition(
+                            """
+                                SELECT c.State[0].Event.created.repositoryId AS RepositoryId
+                                FROM c
+                                WHERE STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
+                                    AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
+                                    AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                                    AND c.GrainType = @grainType
+                               """
+                        )
+                            .WithParameter("@repositoryName", repositoryName)
+                            .WithParameter("@organizationId", organizationId)
+                            .WithParameter("@ownerId", ownerId)
+                            .WithParameter("@grainType", StateName.Repository)
+
+                    let iterator = cosmosContainer.GetItemQueryIterator<RepositoryIdRecord>(queryDefinition)
+                    let mutable repositoryIdString = String.Empty
+
+                    // The query searches every partition, and Cosmos can answer it with empty pages before the
+                    // page that holds the match, so read until a match or the last page.
+                    while String.IsNullOrEmpty(repositoryIdString)
+                          && iterator.HasMoreResults do
+                        let! currentResultSet = iterator.ReadNextAsync()
+
+                        repositoryIdString <-
+                            currentResultSet
+                                .FirstOrDefault(
+                                    { repositoryId = String.Empty }
+                                )
+                                .repositoryId
+
+                    if String.IsNullOrEmpty(repositoryIdString) then
+                        // We didn't find the RepositoryId. The miss isn't cached; see resolveRepositoryId.
+                        return None
+                    else
+                        // Add this RepositoryName and RepositoryId to the MemoryCache.
+                        let repositoryId = Guid.Parse(repositoryIdString)
+                        memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
+                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
+
+                        // Set the RepositoryId in the RepositoryName actor.
+                        do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId
+                        return Some repositoryId
+                | MongoDB -> return None
+        }
+
     /// Gets the RepositoryId by returning RepositoryId if provided, or searching by RepositoryName within the provided owner and organization.
     let resolveRepositoryId (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: string) (repositoryName: string) (correlationId: CorrelationId) =
         task {
@@ -1227,75 +1309,29 @@ module Services =
                 // We don't have a RepositoryId or RepositoryName, so we can't resolve the RepositoryId.
                 return None
             else
+                // Only names that exist are cached. A miss isn't, so a lookup that overlaps a create can't leave the new
+                //   repository's name cached as missing.
                 match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
                 | Some repositoryGuid ->
-                    if repositoryGuid.Equals(Constants.MemoryCache.EntityDoesNotExist) then
-                        // We have already checked and the repository does not exist.
-                        return None
-                    else
-                        // We have already checked and the repository exists.
-                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
-                        return Some repositoryGuid
+                    // We have already checked and the repository exists.
+                    memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
+                    return Some repositoryGuid
                 | None ->
-                    // Check if we have an active RepositoryName actor with a cached result.
-                    let repositoryNameActorProxy = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId
-
-                    match! repositoryNameActorProxy.GetRepositoryId correlationId with
-                    | Some repositoryId ->
-                        memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
-                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
-                        return Some repositoryId
-                    | None ->
-                        // We have to call into Actor storage to get the RepositoryId.
-                        match actorStateStorageProvider with
-                        | Unknown -> return None
-                        | AzureCosmosDb ->
-                            let queryDefinition =
-                                QueryDefinition(
-                                    """
-                                    SELECT c.State[0].Event.created.repositoryId AS RepositoryId
-                                    FROM c
-                                    WHERE STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
-                                        AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
-                                        AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                        AND c.GrainType = @grainType
-                                   """
-                                )
-                                    .WithParameter("@repositoryName", repositoryName)
-                                    .WithParameter("@organizationId", organizationId)
-                                    .WithParameter("@ownerId", ownerId)
-                                    .WithParameter("@grainType", StateName.Repository)
-
-                            let iterator = cosmosContainer.GetItemQueryIterator<RepositoryIdRecord>(queryDefinition)
-                            let mutable repositoryIdString = String.Empty
-
-                            // The query searches every partition, and Cosmos can answer it with empty pages before the
-                            // page that holds the match, so read until a match or the last page.
-                            while String.IsNullOrEmpty(repositoryIdString)
-                                  && iterator.HasMoreResults do
-                                let! currentResultSet = iterator.ReadNextAsync()
-
-                                repositoryIdString <-
-                                    currentResultSet
-                                        .FirstOrDefault(
-                                            { repositoryId = String.Empty }
-                                        )
-                                        .repositoryId
-
-                            if String.IsNullOrEmpty(repositoryIdString) then
-                                // We didn't find the RepositoryId, so add this RepositoryName to the MemoryCache and indicate that we have already checked.
-                                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName MemoryCache.EntityDoesNotExistGuid
-                                return None
-                            else
-                                // Add this RepositoryName and RepositoryId to the MemoryCache.
-                                let repositoryId = Guid.Parse(repositoryIdString)
-                                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
-                                memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
-
-                                // Set the RepositoryId in the RepositoryName actor.
-                                do! repositoryNameActorProxy.SetRepositoryId repositoryId correlationId
-                                return Some repositoryId
-                        | MongoDB -> return None
+                    // Hold the name's gate from the lookup through publishing, so a physical deletion of this name can't
+                    //   run between them and have its ID published again after its cleanup.
+                    return!
+                        lookupUnderNameGate
+                            nameLookupGate
+                            [
+                                repositoryNameKey ownerId organizationId repositoryName
+                            ]
+                            (fun () ->
+                                task {
+                                    // Another lookup may have published this name while this one waited.
+                                    match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
+                                    | Some repositoryGuid -> return Some repositoryGuid
+                                    | None -> return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId
+                                })
         }
 
     /// Checks whether a branch has been deleted by querying the actor, and updates the MemoryCache with the result.
