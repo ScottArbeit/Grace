@@ -32,40 +32,10 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
     let log = ApplicationContext.loggerFactory.CreateLogger($"{nameof ValidateIdsMiddleware}.Server")
 
     /// Holds the request body type for each endpoint.
-    let typeLookup = ConcurrentDictionary<String, Type>()
+    let bodyTypes = ValidateIdsDecisions.BodyTypeCache()
 
     /// Holds the property info for each request body type.
     let propertyLookup = ConcurrentDictionary<Type, EntityProperties>()
-
-    /// Gets the parameter type for the endpoint from the endpoint metadata created in Startup.Server.fs.
-    let getBodyType (context: HttpContext) =
-        let path = context.Request.Path.ToString()
-
-        if not <| ValidateIdsDecisions.isIgnoredPath path then
-            let endpoint = context.GetEndpoint()
-
-            if isNull (endpoint) then
-                log.LogDebug("{CurrentInstant}: Path: {path}; Endpoint: null.", getCurrentInstantExtended (), path)
-                None
-            elif endpoint.Metadata.Count > 0 then
-                let requestBodyType = ValidateIdsDecisions.tryGetBodyType path endpoint
-
-                if requestBodyType |> Option.isSome then
-                    log.LogDebug(
-                        "{CurrentInstant}: Path: {path}; Endpoint: {endpoint.DisplayName}; RequestBodyType: {requestBodyType.Value.Name}.",
-                        getCurrentInstantExtended (),
-                        path,
-                        endpoint.DisplayName,
-                        requestBodyType.Value.Name
-                    )
-
-                requestBodyType
-            else
-                log.LogDebug("{CurrentInstant}: Path: {path}; endpoint.Metadata.Count = 0.", getCurrentInstantExtended (), path)
-
-                None
-        else
-            None
 
     /// Validates route identifiers before protected endpoint handlers read actor state.
     member this.Invoke(context: HttpContext) =
@@ -90,17 +60,10 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                 let mutable graceIds = GraceIds.Default
                 let mutable (refusal: ValidateIdsDecisions.ValidateIdsRefusal option) = None
 
-                // Get the parameter type for the endpoint from the cache.
-                // If we don't already have it, get it, and add it to the cache.
-                if
-                    not
-                    <| typeLookup.TryGetValue(path, &requestBodyType)
-                then
-                    match getBodyType context with
-                    | Some t ->
-                        requestBodyType <- t
-                        typeLookup.TryAdd(path, requestBodyType) |> ignore
-                    | None -> typeLookup.TryAdd(path, null) |> ignore
+                // Get the parameter type for the endpoint this request matched, from the cache.
+                match bodyTypes.Resolve(path, context.GetEndpoint()) with
+                | Some bodyType -> requestBodyType <- bodyType
+                | None -> ()
 
                 // If we have a request body type for the endpoint, parse the body of the request to get the Ids and Names.
                 // If the request body type is null, it's an endpoint (like /healthz) where we don't take these parameters.

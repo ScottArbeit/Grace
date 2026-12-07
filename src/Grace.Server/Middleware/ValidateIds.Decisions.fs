@@ -89,6 +89,20 @@ module ValidateIdsDecisions =
                 | :? Type as requestBodyType -> Some requestBodyType
                 | _ -> None)
 
+    /// The request body types ValidateIds has read from endpoint metadata, cached by the endpoint each request matched.
+    /// A path isn't a route: a POST and a GET can share one, and a route with a token in it matches many. Keying by
+    /// endpoint gives every route its own metadata and keeps one entry per route. Ignored paths are checked on each
+    /// request, not cached.
+    type BodyTypeCache() =
+        let bodyTypes = System.Collections.Concurrent.ConcurrentDictionary<Endpoint, Type option>()
+
+        /// The request body type for the endpoint this request matched, or None for an ignored path or no endpoint.
+        member _.Resolve(path: string, endpoint: Endpoint) =
+            if isIgnoredPath path || isNull endpoint then
+                None
+            else
+                bodyTypes.GetOrAdd(endpoint, (fun endpoint -> tryGetBodyType path endpoint))
+
     /// Discovers entity properties used by request validation.
     let discoverEntityProperties (requestBodyType: Type) =
         let properties = requestBodyType.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)

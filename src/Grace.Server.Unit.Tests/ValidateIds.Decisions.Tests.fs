@@ -42,6 +42,23 @@ type ValidateIdsDecisionsTests() =
     let endpointWithMetadata (metadata: obj array) =
         Endpoint(RequestDelegate(fun _ -> Task.CompletedTask), EndpointMetadataCollection(metadata), "test endpoint")
 
+    /// A POST and a GET on the same path are different routes: each resolves its own body type, whichever ValidateIds
+    /// saw first, and a route with a token in it resolves its own type for every token.
+    [<Test>]
+    member _.BodyTypeCacheResolvesEachRoutesOwnBodyType() =
+        let post = endpointWithMetadata [| typeof<BodyWithAllEntityProperties> |]
+        let get = endpointWithMetadata [||]
+        let cache = ValidateIdsDecisions.BodyTypeCache()
+
+        Assert.That(cache.Resolve("/libraries/content/read", post), Is.EqualTo(Some typeof<BodyWithAllEntityProperties>))
+        Assert.That(cache.Resolve("/libraries/content/read", get), Is.EqualTo(None), "The GET has no body type of its own.")
+        Assert.That(cache.Resolve("/libraries/content/another-token", get), Is.EqualTo(None))
+        Assert.That(cache.Resolve("/libraries/content/read", post), Is.EqualTo(Some typeof<BodyWithAllEntityProperties>))
+
+        let getFirst = ValidateIdsDecisions.BodyTypeCache()
+        Assert.That(getFirst.Resolve("/libraries/content/read", get), Is.EqualTo(None))
+        Assert.That(getFirst.Resolve("/libraries/content/read", post), Is.EqualTo(Some typeof<BodyWithAllEntityProperties>), "The POST has its own body type.")
+
     /// Verifies that ignored Paths Return No Body Type.
     [<Test>]
     member _.IgnoredPathsReturnNoBodyType() =
