@@ -1155,6 +1155,114 @@ module LibraryConflictCopyMoveTests =
             LibraryFilesystem.afterConflictCopyCheck <- previous
             removeFolder folder
 
+    /// A working root reached through a junction above it: `link` leads to `first`, which holds root/Library. `second`
+    /// holds another root/Library a swap can lead to instead. Returns the base folder, the link, the two Library folders
+    /// and the root as the caller names it, through the link.
+    let private rootBehindJunction () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let baseFolder =
+            Directory
+                .CreateDirectory(
+                    Path.Combine(Path.GetTempPath(), $"grace-conflict-move-{Guid.NewGuid():N}")
+                )
+                .FullName
+
+        let library side =
+            Directory
+                .CreateDirectory(
+                    Path.Combine(baseFolder, side, "root", "Library")
+                )
+                .FullName
+
+        let first = library "first"
+        let second = library "second"
+        let link = Path.Combine(baseFolder, "link")
+        junction link (Path.Combine(baseFolder, "first"))
+        baseFolder, link, first, second, Path.Combine(link, "root")
+
+    /// Points the junction above the root somewhere else, as a same-user script could after the last check.
+    let private retarget (link: string) (target: string) =
+        Directory.Delete(link)
+        junction link target
+
+    /// Removes a rootBehindJunction folder, taking the junction down first without following it.
+    let private removeBehindJunction (baseFolder: string) (link: string) =
+        if Directory.Exists(link) then Directory.Delete(link)
+
+        Directory.Delete(baseFolder, true)
+
+    /// Review P1 (round 4): a junction above the working root, pointed elsewhere after the last check, can't redirect
+    /// the rename. The entry and its new name are looked up only from the folders already held, so B's own file moves
+    /// and the file the junction leads to afterwards stays as it is.
+    [<Test>]
+    [<NonParallelizable>]
+    let ``a junction above the root pointed elsewhere after the last check can't redirect the move`` () =
+        let baseFolder, link, first, second, root = rootBehindJunction ()
+        let previous = LibraryFilesystem.afterConflictCopyCheck
+
+        try
+            File.WriteAllText(Path.Combine(first, "Photos"), "mine")
+            File.WriteAllText(Path.Combine(second, "Photos"), "elsewhere")
+            let copy = conflictName "Photos" (Guid.NewGuid()) 0
+            let source = Path.Combine(root, "Library", "Photos")
+            LibraryFilesystem.afterConflictCopyCheck <- fun _ -> retarget link (Path.Combine(baseFolder, "second"))
+
+            let moved =
+                try
+                    Some(LibraryFilesystem.moveToConflictCopy root fileKind source (Path.Combine(root, "Library", copy)))
+                with
+                | :? IOException
+                | :? InvalidOperationException -> None
+
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        Directory.GetFileSystemEntries(second)
+                        |> Array.map Path.GetFileName,
+                        Is.EqualTo [| "Photos" |],
+                        "Nothing changes where the junction leads now."
+                    )
+
+                    Assert.That(File.ReadAllText(Path.Combine(second, "Photos")), Is.EqualTo "elsewhere")
+                    Assert.That(moved, Is.EqualTo(Some true))
+                    Assert.That(File.ReadAllText(Path.Combine(first, copy)), Is.EqualTo "mine", "B's own file moved."))
+            )
+        finally
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            removeBehindJunction baseFolder link
+
+    /// Review P1 (round 4), the move decision: a junction above the working root, pointed elsewhere after the last check,
+    /// can't change what the probe reads. It reads B's own file, not the folder the junction leads to afterwards.
+    [<Test>]
+    [<NonParallelizable>]
+    let ``a junction above the root pointed elsewhere after the last check can't change what the decision reads`` () =
+        let baseFolder, link, first, second, root = rootBehindJunction ()
+        let previous = LibraryFilesystem.afterConflictCopyCheck
+
+        try
+            File.WriteAllText(Path.Combine(first, "Photos"), "mine")
+
+            Directory.CreateDirectory(Path.Combine(second, "Photos"))
+            |> ignore
+
+            LibraryFilesystem.afterConflictCopyCheck <- fun _ -> retarget link (Path.Combine(baseFolder, "second"))
+
+            let kind =
+                try
+                    LibraryFilesystem.conflictCopyEntryKind root (Path.Combine(root, "Library", "Photos"))
+                with
+                | :? InvalidOperationException -> None
+
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            Assert.That(kind, Is.EqualTo(Some fileKind))
+        finally
+            LibraryFilesystem.afterConflictCopyCheck <- previous
+            removeBehindJunction baseFolder link
+
     /// S2 and S4: B's file moves to its conflict-copy name with its own bytes, and nothing stays at the original name.
     [<Test>]
     let ``a file moves to its conflict-copy name with its bytes`` () =
