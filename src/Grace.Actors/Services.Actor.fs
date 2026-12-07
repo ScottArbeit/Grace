@@ -3952,20 +3952,123 @@ module Services =
                     (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Blake3Hash)
         }
 
-    /// Returns root directory version resolution by hash query data from Services storage or actor state.
+    /// True when every candidate carries the same full, non-empty SHA-256 and BLAKE3 hashes.
+    let private shareOneFullHashPair (candidates: DirectoryVersion array) =
+        candidates.Length > 1
+        && candidates
+           |> Array.forall (fun candidate ->
+               not (String.IsNullOrWhiteSpace(string candidate.Sha256Hash))
+               && not (String.IsNullOrWhiteSpace(string candidate.Blake3Hash))
+               && String.Equals(string candidate.Sha256Hash, string candidates[0].Sha256Hash, StringComparison.OrdinalIgnoreCase)
+               && String.Equals(string candidate.Blake3Hash, string candidates[0].Blake3Hash, StringComparison.OrdinalIgnoreCase))
+
+    /// Settles a root hash lookup that found several DirectoryVersions with the same full hash pair: the one a live
+    /// Reference points to is chosen when it is the only such DirectoryVersionId. Several live References to that same id
+    /// count as one target. No target, more than one, or a target outside the lookup's candidates leaves the ambiguity
+    /// unchanged. A live Reference is one whose projected events leave DeletedAt unset.
+    ///
+    /// `openLiveReferenceQuery` runs the single Reference query for the candidates; it is opened only on this ambiguous
+    /// path, and its pages are read only until a second distinct target is seen.
+    let internal preferUniqueLiveReferenceTarget
+        (openLiveReferenceQuery: DirectoryVersion array -> ReferencePageSource)
+        (resolution: VersionHashPrefixResolution<DirectoryVersion>)
+        =
+        task {
+            match resolution with
+            | AmbiguousMatches candidates when shareOneFullHashPair candidates ->
+                let targets = HashSet<DirectoryVersionId>()
+                let source = openLiveReferenceQuery candidates
+
+                while targets.Count < 2 && source.HasMoreResults() do
+                    let! page = source.ReadNextAsync()
+
+                    for referenceDto in page do
+                        if isNotDeletedReference referenceDto then
+                            targets.Add referenceDto.DirectoryId |> ignore
+
+                if targets.Count = 1 then
+                    match candidates
+                          |> Array.tryFind (fun candidate -> targets.Contains candidate.DirectoryVersionId)
+                        with
+                    | Some target -> return UniqueMatch target
+                    | None -> return resolution
+                else
+                    return resolution
+            | _ -> return resolution
+        }
+
+    /// Opens the one Reference query `preferUniqueLiveReferenceTarget` runs: References in the Repository's partition that
+    /// point to one of the candidates, or that carry the candidates' full hash pair.
+    let private openLiveReferenceTargetQuery (repositoryId: RepositoryId) correlationId (candidates: DirectoryVersion array) =
+        match actorStateStorageProvider with
+        | AzureCosmosDb ->
+            let queryText = stringBuilderPool.Get()
+
+            try
+                queryText.Append(
+                    """
+                    SELECT c.State
+                    FROM c
+                    WHERE c.GrainType = @grainType
+                        AND c.PartitionKey = @partitionKey
+                        AND (
+                            (STRINGEQUALS(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
+                                AND STRINGEQUALS(c.State[0].Event.created.Blake3Hash, @blake3Hash, true))
+                            OR c.State[0].Event.created.DirectoryId IN ("""
+                )
+                |> ignore
+
+                candidates
+                |> Array.iteri (fun index _ ->
+                    queryText.Append(if index = 0 then $"@directoryId{index}" else $", @directoryId{index}")
+                    |> ignore)
+
+                queryText.Append("))") |> ignore
+
+                let queryDefinition =
+                    QueryDefinition(queryText.ToString())
+                        .WithParameter("@grainType", StateName.Reference)
+                        .WithParameter("@partitionKey", repositoryId)
+                        .WithParameter("@sha256Hash", candidates[0].Sha256Hash)
+                        .WithParameter("@blake3Hash", candidates[0].Blake3Hash)
+
+                candidates
+                |> Array.iteri (fun index candidate ->
+                    queryDefinition.WithParameter($"@directoryId{index}", $"{candidate.DirectoryVersionId}")
+                    |> ignore)
+
+                let readPage (iterator: FeedIterator<ReferenceEventValue>) =
+                    task {
+                        addTiming TimingFlag.BeforeStorageQuery "getLiveReferenceTargets" correlationId
+                        let! results = iterator.ReadNextAsync()
+                        addTiming TimingFlag.AfterStorageQuery "getLiveReferenceTargets" correlationId
+                        return results
+                    }
+
+                openReferenceQuery readPage queryDefinition
+            finally
+                stringBuilderPool.Return(queryText)
+        | Unknown
+        | MongoDB -> { HasMoreResults = (fun () -> false); ReadNextAsync = (fun () -> Task.FromResult(Array.empty<ReferenceDto>)) }
+
+    /// Returns root directory version resolution by hash query data from Services storage or actor state. When several
+    /// root DirectoryVersions share the full hash pair, the unique live Reference target among them is chosen.
     let getRootDirectoryVersionResolutionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
         task {
-            if
-                not (String.IsNullOrEmpty(string blake3Hash))
-                && not (String.IsNullOrEmpty(string sha256Hash))
-            then
-                return! getRootDirectoryVersionResolutionByHashPrefixes repositoryId sha256Hash blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string blake3Hash)) then
-                return! getRootDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string sha256Hash)) then
-                return! getRootDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            else
-                return NoMatches
+            let! resolution =
+                if
+                    not (String.IsNullOrEmpty(string blake3Hash))
+                    && not (String.IsNullOrEmpty(string sha256Hash))
+                then
+                    getRootDirectoryVersionResolutionByHashPrefixes repositoryId sha256Hash blake3Hash correlationId
+                elif not (String.IsNullOrEmpty(string blake3Hash)) then
+                    getRootDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
+                elif not (String.IsNullOrEmpty(string sha256Hash)) then
+                    getRootDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
+                else
+                    Task.FromResult NoMatches
+
+            return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) resolution
         }
 
     /// Returns root directory version by hash query data from Services storage or actor state.
