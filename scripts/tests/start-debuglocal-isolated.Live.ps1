@@ -94,12 +94,13 @@ function Wait-OwnedStacks([object[]] $Launches) {
 
 <#
   Stops a launch the gate owns, and forgets it once the stop finished. When the launcher state no longer records that
-  launch, someone relaunched the stack while the gate ran, so the gate fails instead of stopping it.
+  launch, or can't be read, the gate fails instead of stopping it.
 #>
 function Stop-OwnedStack($Launch, [string] $Label) {
   $stack = $Launch.Stack
-  if (-not (Test-GateLaunchCurrent -Identity $Launch.Identity -State (Read-IsolatedLauncherState -Path $stack.Paths.LauncherState))) {
-    return [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = "stack $($stack.RunId) was relaunched outside the gate, so the gate leaves it running"; Identity = $null }
+  $refusal = Get-GateStopRefusal -Identity $Launch.Identity -LauncherStatePath $stack.Paths.LauncherState
+  if ($null -ne $refusal) {
+    return [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = $refusal; Identity = $null }
   }
   $result = (Wait-Launchers @(Start-Launcher $stack @('-Isolated', '-Stop') $Label))[0]
   if ($result.Ok) { Unregister-GateStack -Ledger $script:owned -Stack $stack }
@@ -231,9 +232,8 @@ try {
   $containersA2 = Get-ContainerIds $a
   Assert-That 'stack A''s containers survive B''s stop' (@($containersA2.Values | Where-Object { $_ -ne '' }).Count -eq 3)
 } finally {
-  foreach ($launch in (Get-GateOwnedLaunches -Ledger $script:owned)) {
-    $final = Stop-OwnedStack $launch "final-stop-$($launch.Stack.RunId)"
-    Assert-That "the final stop of stack $($launch.Stack.RunId) finishes" ($final.Ok) "incomplete: $($final.Error)"
+  foreach ($final in (Invoke-GateFinalStops -Ledger $script:owned -StopLaunch { param($Launch) Stop-OwnedStack $Launch "final-stop-$($Launch.Stack.RunId)" })) {
+    Assert-That "the final stop of stack $($final.RunId) finishes" ($final.Ok) "incomplete: $($final.Error)"
   }
 
   Assert-That 'whatever held port 1234 still holds it' ((Get-ListenerOwner 1234) -eq $port1234Owner) "before '$port1234Owner', after '$(Get-ListenerOwner 1234)'"

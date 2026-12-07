@@ -47,10 +47,35 @@ foreach ($case in $notOwned.GetEnumerator()) {
 
 $identity = Get-LaunchIdentity -RunId $runA -State (New-State) -ProcessTable (New-Table) -JobProcessId $jobId -JobStartedTicks $t0.Ticks
 Assert-That 'a launch whose marked process the job started, and which the state records, is the gate''s' ($null -ne $identity -and $identity.StartedTicks -eq $t0.AddMinutes(1).Ticks -and $identity.LauncherProcessId -eq 4200)
-$parsedState = New-State -StartedAtUtc $t0.AddMinutes(1)
-Assert-That 'a recorded start time read back as a DateTime names the same launch' (Test-GateLaunchCurrent -Identity $identity -State $parsedState)
-Assert-That 'a relaunch from the same worktree is no longer the gate''s launch' (-not (Test-GateLaunchCurrent -Identity $identity -State (New-State -StartedAtUtc $t0.AddMinutes(30).ToString('o'))))
-Assert-That 'a launch with no launcher state left can''t be confirmed' (-not (Test-GateLaunchCurrent -Identity $identity -State $null))
+# Before a stop, the gate reads the launcher state from disk. A state it can't read or that is gone leaves the launch
+# unverifiable, and a new start time means a relaunch; either way the gate refuses that stop.
+$stateFiles = Join-Path $scratch 'state-files'
+New-Item -ItemType Directory -Path $stateFiles -Force | Out-Null
+$sameState = Join-Path $stateFiles 'same.json'
+Write-IsolatedLauncherState -Path $sameState -State (New-State)
+$relaunchedState = Join-Path $stateFiles 'relaunched.json'
+Write-IsolatedLauncherState -Path $relaunchedState -State (New-State -StartedAtUtc $t0.AddMinutes(30).ToString('o'))
+$tornState = Join-Path $stateFiles 'torn.json'
+Set-Content -LiteralPath $tornState -Value '{ "RunId": "' -Encoding utf8NoBOM
+Assert-That 'the gate may stop a launch its launcher state still records, read back from disk' ($null -eq (Get-GateStopRefusal -Identity $identity -LauncherStatePath $sameState))
+Assert-That 'the gate refuses to stop a stack relaunched from the same worktree' ((Get-GateStopRefusal -Identity $identity -LauncherStatePath $relaunchedState) -match 'was relaunched outside the gate')
+Assert-That 'the gate refuses to stop a launch with no launcher state left, and says it can''t verify it' ((Get-GateStopRefusal -Identity $identity -LauncherStatePath (Join-Path $stateFiles 'missing.json')) -match 'has no launcher state, so the gate can''t verify its launch')
+$tornRefusal = try { Get-GateStopRefusal -Identity $identity -LauncherStatePath $tornState } catch { "threw: $($_.Exception.Message)" }
+Assert-That 'a launcher state the gate can''t read is a refusal, not an error' ($tornRefusal -match 'couldn''t be read, so the gate can''t verify its launch') "got: $tornRefusal"
+
+# The final stops run one launch at a time; one that throws becomes that launch's failed result, and the next still stops.
+$finalLedger = New-GateLedger
+foreach ($runId in 'wt-00000000000a', 'wt-00000000000b') {
+  [void] (Register-GateLaunch -Ledger $finalLedger -Stack ([pscustomobject]@{ RunId = $runId }) -Identity ([pscustomobject]@{ RunId = $runId; StartedTicks = 1 }))
+}
+$stopCalls = [Collections.Generic.List[string]]::new()
+$finalResults = try { @(Invoke-GateFinalStops -Ledger $finalLedger -StopLaunch {
+    param($Launch)
+    $stopCalls.Add($Launch.Stack.RunId)
+    if ($Launch.Stack.RunId -eq 'wt-00000000000a') { throw 'the launcher state read failed mid-write' }
+    [pscustomobject]@{ Ok = $true; Error = $null }
+  }.GetNewClosure()) } catch { @([pscustomobject]@{ RunId = $null; Ok = $false; Error = "threw: $($_.Exception.Message)" }) }
+Assert-That 'a final stop that throws doesn''t keep the other stack from its final stop' (($stopCalls -join ',') -eq 'wt-00000000000a,wt-00000000000b' -and $finalResults.Count -eq 2 -and -not $finalResults[0].Ok -and $finalResults[0].Error -eq 'the launcher state read failed mid-write' -and $finalResults[1].Ok) "calls: $($stopCalls -join ','); results: $($finalResults | ConvertTo-Json -Compress)"
 
 $ledger = New-GateLedger
 $stackA = [pscustomobject]@{ RunId = $runA }
@@ -59,7 +84,75 @@ Assert-That 'a launch with an identity is recorded' ((Register-GateLaunch -Ledge
 Unregister-GateStack -Ledger $ledger -Stack $stackA
 Assert-That 'the gate forgets a launch once it stopped it' (@(Get-GateOwnedLaunches -Ledger $ledger).Count -eq 0)
 
+# ----- The gate's exit status comes from its own final stops -----
+
+<#
+  Runs the gate's own final block and closing statements, taken from start-debuglocal-isolated.Live.ps1's syntax tree,
+  with one owned launch per entry of $Outcomes ('ok', 'fail', or 'throw') and stub stops and port checks, and nothing
+  failed before it. Returns the exit code, the output, and the stops it made.
+#>
+function Invoke-GateExitCheck([string[]] $Outcomes) {
+  $livePath = Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'
+  $ast = [Management.Automation.Language.Parser]::ParseFile($livePath, [ref] $null, [ref] $null)
+  $statements = @($ast.EndBlock.Statements)
+  $main = @($statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })[-1]
+  $after = @($statements | Where-Object { $_.Extent.StartOffset -gt $main.Extent.EndOffset } | ForEach-Object { $_.Extent.Text })
+  $assert = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-That' }, $false))[0].Extent.Text
+  $calls = Join-Path $scratch "exit-check-$([guid]::NewGuid().ToString('N')).calls"
+  $outcomeTable = @(for ($i = 0; $i -lt $Outcomes.Count; $i++) { "'wt-exitcheck$i' = '$($Outcomes[$i])'" }) -join '; '
+  $check = Join-Path $scratch "exit-check-$([guid]::NewGuid().ToString('N')).ps1"
+  Set-Content -LiteralPath $check -Encoding utf8NoBOM -Value @(
+    'Set-StrictMode -Version 3.0'
+    '$ErrorActionPreference = ''Stop'''
+    "Import-Module '$(Join-Path $PSScriptRoot 'IsolatedLiveGate.psm1')'"
+    $assert
+    '$script:failures = [Collections.Generic.List[string]]::new()'
+    '$script:owned = New-GateLedger'
+    "`$outcomes = [ordered]@{ $outcomeTable }"
+    'foreach ($runId in $outcomes.Keys) { [void] (Register-GateLaunch -Ledger $script:owned -Stack ([pscustomobject]@{ RunId = $runId }) -Identity ([pscustomobject]@{ RunId = $runId; StartedTicks = 1 })) }'
+    '$port1234Owner = ''stub''; $port5000Owner = ''stub''; $logRoot = ''stub'''
+    'function Get-ListenerOwner($Port) { ''stub'' }'
+    "function Stop-OwnedStack(`$Launch, `$Label) { Add-Content -LiteralPath '$calls' -Value `$Launch.Stack.RunId; `$outcome = `$outcomes[`$Launch.Stack.RunId]; if (`$outcome -eq 'throw') { throw 'the launcher state read failed mid-write' }; [pscustomobject]@{ Ok = (`$outcome -eq 'ok'); Error = 'the stub stop did not finish' } }"
+    "try { } finally $($main.Finally.Extent.Text)"
+    $after
+  )
+  $output = & pwsh -NoProfile -NonInteractive -File $check 2>&1 | Out-String
+  return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Stops = (@(Get-Content -LiteralPath $calls -ErrorAction SilentlyContinue) -join ',') }
+}
+
+$exitOk = Invoke-GateExitCheck @('ok')
+$exitFail = Invoke-GateExitCheck @('fail')
+Assert-That 'with nothing else failed, a final stop that finishes lets the gate exit 0' ($exitOk.ExitCode -eq 0 -and $exitOk.Output -match 'All live isolated DebugLocal checks passed') "exit $($exitOk.ExitCode); output: $($exitOk.Output)"
+Assert-That 'with nothing else failed, a final stop that doesn''t finish makes the gate exit nonzero' ($exitFail.ExitCode -ne 0 -and $exitFail.Output -match 'FAIL: the final stop of stack wt-exitcheck0 finishes incomplete: the stub stop did not finish') "exit $($exitFail.ExitCode); output: $($exitFail.Output)"
+$exitThrow = Invoke-GateExitCheck @('throw', 'ok')
+Assert-That 'a final stop that throws fails the gate, and the other stack still gets its final stop' ($exitThrow.ExitCode -ne 0 -and $exitThrow.Stops -eq 'wt-exitcheck0,wt-exitcheck1' -and $exitThrow.Output -match 'FAIL: the final stop of stack wt-exitcheck0 finishes incomplete: the launcher state read failed mid-write' -and $exitThrow.Output -match 'PASS: the final stop of stack wt-exitcheck1 finishes') "exit $($exitThrow.ExitCode); stops: $($exitThrow.Stops); output: $($exitThrow.Output)"
+
 # ----- The gate, with stub launchers -----
+
+<# Ends a stub's marked process, but only while its recorded id still names the process with its recorded start time. #>
+function Stop-StubAppHost([string] $Root) {
+  $recordPath = Join-Path $Root 'apphost.json'
+  if (-not (Test-Path -LiteralPath $recordPath)) { return }
+  $record = Get-Content -Raw -LiteralPath $recordPath | ConvertFrom-Json
+  $null = Stop-OwnedProcess -Process ([pscustomobject]@{ ProcessId = [int] $record.ProcessId; CreationDate = [datetime]::new([long] $record.CreatedTicks, [DateTimeKind]::Utc) })
+}
+
+# The checks end a stub's process only while its recorded id still names that process: never one that reused the id.
+$sleeper = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden
+try {
+  $reusedRoot = Join-Path $scratch 'reused-id'
+  New-Item -ItemType Directory -Path $reusedRoot -Force | Out-Null
+  $sleeperTicks = $sleeper.StartTime.ToUniversalTime().Ticks
+  [pscustomobject]@{ ProcessId = $sleeper.Id; CreatedTicks = $sleeperTicks - [TimeSpan]::FromMinutes(3).Ticks } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $reusedRoot 'apphost.json')
+  Stop-StubAppHost -Root $reusedRoot
+  Assert-That 'the checks leave a process that reused a stub''s process id' (-not $sleeper.HasExited)
+  [pscustomobject]@{ ProcessId = $sleeper.Id; CreatedTicks = $sleeperTicks } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $reusedRoot 'apphost.json')
+  Stop-StubAppHost -Root $reusedRoot
+  $sleeper.WaitForExit(10000) | Out-Null
+  Assert-That 'the checks end a stub''s own process' ($sleeper.HasExited)
+} finally {
+  if (-not $sleeper.HasExited) { $sleeper.Kill() }
+}
 
 <#
   Returns a stub start-debuglocal.ps1. -Start is 'fail' or 'ok'; an 'ok' start launches a process carrying the run's
@@ -71,7 +164,7 @@ function New-StubLauncher([string] $Start, [string] $Stop, [int] $AppHostSeconds
   $startBody = if ($Start -eq 'fail') { 'throw ''Another start or stop of this worktree is running.''' } else {
 @"
 `$apphost = Start-Process -FilePath (Get-Process -Id `$PID).Path -ArgumentList "-NoProfile -NonInteractive -Command ```"Start-Sleep -Seconds $AppHostSeconds # `$(Get-IsolatedRunMarker -RunId `$runId)```"" -WindowStyle Hidden -PassThru
-Set-Content -LiteralPath (Join-Path `$root 'apphost.pid') -Value `$apphost.Id
+[pscustomobject]@{ ProcessId = `$apphost.Id; CreatedTicks = `$apphost.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path `$root 'apphost.json')
 `$process = Get-ProcessTable | Where-Object { `$_.ProcessId -eq `$apphost.Id }
 Write-IsolatedLauncherState -Path (Get-IsolatedRunPaths -RunId `$runId).LauncherState -State ([pscustomobject]@{ RunId = `$runId; StartedAtUtc = (Get-Date).ToUniversalTime().ToString('o'); Processes = @(ConvertTo-ProcessRecord -Process `$process) })
 `$env:GRACE_SERVER_URI = 'http://127.0.0.1:9'
@@ -96,7 +189,7 @@ $startBody
 "@
 }
 
-<# Runs the gate against two stub worktrees and returns its exit code, output, failed-check count, and launcher calls. #>
+<# Runs the gate against two stub worktrees and returns its exit code, output, run ids, and launcher calls. #>
 function Invoke-StubGate([string] $Name, [string] $LauncherA, [string] $LauncherB) {
   $roots = @((Join-Path $scratch "$Name a"), (Join-Path $scratch "$Name-b"))
   foreach ($pair in @(@($roots[0], $LauncherA), @($roots[1], $LauncherB))) {
@@ -111,20 +204,15 @@ function Invoke-StubGate([string] $Name, [string] $LauncherA, [string] $Launcher
       -Environment @{ GRACE_TEST_SERVICEBUS_CONNECTION_STRING = 'Endpoint=sb://grace-1258-fake.servicebus.windows.net/;SharedAccessKeyName=fake-policy;SharedAccessKey=ZmFrZQ==' } `
       -RedirectStandardOutput $outputFile -RedirectStandardError "$outputFile.err"
     $output = (Get-Content -Raw -LiteralPath $outputFile) + (Get-Content -Raw -LiteralPath "$outputFile.err")
-    $failed = if ($output -match 'Failed live checks: (\d+)') { [int] $Matches[1] } else { -1 }
     return [pscustomobject]@{
-      ExitCode = $gate.ExitCode; Output = $output; Failed = $failed
+      ExitCode = $gate.ExitCode; Output = $output
       RunA = Get-IsolatedRunId -RepoRoot $roots[0]; RunB = Get-IsolatedRunId -RepoRoot $roots[1]
       CallsA = (@(Get-Content -LiteralPath (Join-Path $roots[0] 'calls.log') -ErrorAction SilentlyContinue) -join ',')
       CallsB = (@(Get-Content -LiteralPath (Join-Path $roots[1] 'calls.log') -ErrorAction SilentlyContinue) -join ',')
     }
   } finally {
     foreach ($root in $roots) {
-      $apphostPid = Join-Path $root 'apphost.pid'
-      if (Test-Path -LiteralPath $apphostPid) {
-        $stub = Get-Process -Id ([int] (Get-Content -LiteralPath $apphostPid)) -ErrorAction SilentlyContinue
-        if ($null -ne $stub -and $stub.Path -eq (Get-Process -Id $PID).Path) { $stub.Kill() }
-      }
+      Stop-StubAppHost -Root $root
       $stateRoot = (Get-IsolatedRunPaths -RunId (Get-IsolatedRunId -RepoRoot $root)).StateRoot
       if (Test-Path -LiteralPath $stateRoot) { Remove-Item -LiteralPath $stateRoot -Recurse -Force }
     }
@@ -132,14 +220,12 @@ function Invoke-StubGate([string] $Name, [string] $LauncherA, [string] $Launcher
 }
 
 try {
-  # A's launch fails, as when another start of that worktree holds its lock; B starts. The gate leaves A alone and stops
-  # B. The same run twice, with B's final stop failing once, shows that the stop's result alone adds a failed check.
+  # A's launch fails, as when another start of that worktree holds its lock; B starts. The gate leaves A alone, stops B,
+  # and fails on B's final stop.
   $stopFails = Invoke-StubGate 'own-stop-fails' (New-StubLauncher 'fail' 'ok') (New-StubLauncher 'ok' 'fail')
-  $stopWorks = Invoke-StubGate 'own-stop-works' (New-StubLauncher 'fail' 'ok') (New-StubLauncher 'ok' 'ok')
-  Assert-That 'the gate never stops a stack its launcher didn''t start' ($stopFails.CallsA -eq 'start' -and $stopWorks.CallsA -eq 'start') "stack A's launcher calls: $($stopFails.CallsA) / $($stopWorks.CallsA)"
-  Assert-That 'the gate stops the stack it started' ($stopFails.CallsB -eq 'start,stop' -and $stopWorks.CallsB -eq 'start,stop') "stack B's launcher calls: $($stopFails.CallsB) / $($stopWorks.CallsB)"
+  Assert-That 'the gate never stops a stack its launcher didn''t start' ($stopFails.CallsA -eq 'start') "stack A's launcher calls: $($stopFails.CallsA)"
+  Assert-That 'the gate stops the stack it started' ($stopFails.CallsB -eq 'start,stop') "stack B's launcher calls: $($stopFails.CallsB)"
   Assert-That 'a final stop that doesn''t finish is a failed check of the gate' ($stopFails.Output -match "FAIL: the final stop of stack $($stopFails.RunB) finishes incomplete: Stopping isolated DebugLocal stack didn't finish" -and $stopFails.ExitCode -ne 0) "exit $($stopFails.ExitCode); output: $($stopFails.Output)"
-  Assert-That 'the final stop''s result alone decides that failed check' ($stopWorks.Output -notmatch 'FAIL: the final stop' -and $stopWorks.Failed -ge 0 -and $stopFails.Failed -eq $stopWorks.Failed + 1) "failed checks: $($stopFails.Failed) when the stop fails, $($stopWorks.Failed) when it works"
 
   # A starts, and its AppHost exits while B is still starting; B's launch then fails. The gate still owns A's launch and
   # stops it.

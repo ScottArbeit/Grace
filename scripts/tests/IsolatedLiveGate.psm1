@@ -58,11 +58,44 @@ function Register-GateLaunch {
   return $true
 }
 
-<# Reports whether the launcher state still records the gate's launch, so a stop would reach only what the gate started. #>
-function Test-GateLaunchCurrent {
-  param([Parameter(Mandatory)] $Identity, $State)
-  if ($null -eq $State -or [string] $State.RunId -ne $Identity.RunId) { return $false }
-  return (Get-LaunchStartedTicks -State $State) -eq $Identity.StartedTicks
+<#
+  Returns why the gate must not stop its launch now, or $null when the launcher state still records that launch. A
+  state the gate can't read, or one that is gone, leaves the launch unverifiable; a state with another start time means
+  someone relaunched the stack while the gate ran. Either way the gate leaves the stack running.
+#>
+function Get-GateStopRefusal {
+  param([Parameter(Mandatory)] $Identity, [Parameter(Mandatory)][string] $LauncherStatePath)
+
+  try {
+    $state = Read-IsolatedLauncherState -Path $LauncherStatePath
+    $startedTicks = Get-LaunchStartedTicks -State $state
+  } catch {
+    return "stack $($Identity.RunId)'s launcher state couldn't be read, so the gate can't verify its launch and leaves it running: $($_.Exception.Message)"
+  }
+  if ($null -eq $state) {
+    return "stack $($Identity.RunId) has no launcher state, so the gate can't verify its launch and leaves it running"
+  }
+  if ([string] $state.RunId -ne $Identity.RunId -or $startedTicks -ne $Identity.StartedTicks) {
+    return "stack $($Identity.RunId) was relaunched outside the gate, so the gate leaves it running"
+  }
+  return $null
+}
+
+<#
+  Runs the gate's final stop of every launch it still owns, one at a time, and returns one result per launch: RunId,
+  Ok, and Error. A stop that throws becomes a failed result, so it never keeps the other launches from their stop.
+#>
+function Invoke-GateFinalStops {
+  param([Parameter(Mandatory)] $Ledger, [Parameter(Mandatory)][scriptblock] $StopLaunch)
+
+  foreach ($launch in @(Get-GateOwnedLaunches -Ledger $Ledger)) {
+    try {
+      $result = & $StopLaunch $launch
+      [pscustomobject]@{ RunId = $launch.Stack.RunId; Ok = [bool] $result.Ok; Error = $result.Error }
+    } catch {
+      [pscustomobject]@{ RunId = $launch.Stack.RunId; Ok = $false; Error = $_.Exception.Message }
+    }
+  }
 }
 
 <# Forgets $Stack once the gate stopped it. #>
