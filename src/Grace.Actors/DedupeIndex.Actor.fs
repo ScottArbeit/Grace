@@ -581,27 +581,52 @@ module DedupeIndexActor =
         let log = loggerFactory.CreateLogger("DedupeTokenPosting.Actor")
         let mutable current = DedupeIndex.DedupeTokenPostingState.Empty
 
+        // True after a write threw: it may have committed with its reply lost, leaving `current` and the ETag stale.
+        let mutable writeOutcomeUnknown = false
+
+        let storedOrEmpty () =
+            if
+                state.RecordExists
+                && not (isNull (box state.State))
+            then
+                state.State
+            else
+                DedupeIndex.DedupeTokenPostingState.Empty
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             logActorActivation log this.IdentityString (getCurrentInstant ()) (getActorActivationMessage state.RecordExists)
-
-            if
-                state.RecordExists
-                && not (isNull (box state.State))
-            then
-                current <- state.State
-
+            current <- storedOrEmpty ()
             Task.CompletedTask
 
-        /// Stores a changed posting.
-        member private this.Store(next: DedupeIndex.DedupeTokenPostingState option) =
+        /// Reloads the stored posting with one point read when the last write's outcome is unknown, so the next change
+        /// starts from what storage holds and its ETag. Every other call reads nothing.
+        member private this.Reload() =
             task {
-                match next with
+                if writeOutcomeUnknown then
+                    do! state.ReadStateAsync()
+                    current <- storedOrEmpty ()
+                    writeOutcomeUnknown <- false
+            }
+
+        /// Stores a changed posting computed from the reloaded one.
+        member private this.Change(change: DedupeIndex.DedupeTokenPostingState -> DedupeIndex.DedupeTokenPostingState option) =
+            task {
+                do! this.Reload()
+
+                match change current with
                 | Some next ->
                     state.State <- next
-                    do! state.WriteStateAsync()
+
+                    try
+                        do! state.WriteStateAsync()
+                    with
+                    | ex ->
+                        writeOutcomeUnknown <- true
+                        ExceptionDispatchInfo.Capture(ex).Throw()
+
                     current <- next
                 | None -> ()
             }
@@ -610,16 +635,17 @@ module DedupeIndexActor =
             /// Adds a window reference unless the posting already holds it.
             member this.AddReference reference correlationId =
                 this.correlationId <- correlationId
-                this.Store(DedupeIndex.addPostingReference current reference) :> Task
+                this.Change(fun posting -> DedupeIndex.addPostingReference posting reference) :> Task
 
             /// Drops stale references.
             member this.RemoveReferences references correlationId =
                 this.correlationId <- correlationId
-                this.Store(DedupeIndex.removePostingReferences current references) :> Task
+                this.Change(fun posting -> DedupeIndex.removePostingReferences posting references) :> Task
 
             /// Returns the posting's references.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
-                (if isNull current.References then Array.empty else Array.copy current.References)
-                |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.Reload()
+                    return (if isNull current.References then Array.empty else Array.copy current.References)
+                }

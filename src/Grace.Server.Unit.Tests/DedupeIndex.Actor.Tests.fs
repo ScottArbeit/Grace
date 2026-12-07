@@ -204,6 +204,15 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
 
         unbox<StoredGrainDocument<DedupeIndex.DedupeBlockWindowsState>> documents[(BlockWindows, key)]
 
+    /// A protected token's stored posting document.
+    member this.PostingDocument(protectedToken: string) : StoredGrainDocument<DedupeIndex.DedupeTokenPostingState> =
+        let key = DedupeIndex.tokenPostingKey storagePoolId protectedToken
+
+        this.Resolve typeof<IDedupeTokenPostingActor> key
+        |> ignore
+
+        unbox<StoredGrainDocument<DedupeIndex.DedupeTokenPostingState>> documents[(Posting, key)]
+
     /// Replaces a block's block-window grain with a fresh activation over its stored record, as a silo restart would.
     member this.RestartBlockWindows(contentBlockAddress: ContentBlockAddress) =
         let key = DedupeIndex.blockWindowsKey storagePoolId contentBlockAddress
@@ -1204,6 +1213,67 @@ type DedupeIndexActorTests() =
                 Assert.That(document.Writes, Is.EqualTo writes, "A further retry writes nothing")
                 Assert.That(reloads.Value, Is.EqualTo 1, "A further retry reads nothing")
                 Assert.That(cluster.Retries, Has.Count.EqualTo 1)
+            })
+
+    /// A posting write that commits but loses its reply leaves the posting activation's references and ETag stale. The
+    /// block-window retry's next call reloads the stored posting with one point read, finds the reference committed, and
+    /// writes nothing from the stale ETag.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.APostingWriteWhoseReplyIsLostIsReloadedNotRewritten() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let file = distinctFile "posting reply lost" 1
+                let! actor = upload cluster file
+                let! _ = handle actor (finalizeCommand file) "finalize"
+                let! _ = cluster.DrainHints()
+
+                let token = DedupeIndex.protectedChunkToken storagePoolId file.Blocks[0].Chunks[0].Address
+                let document = cluster.PostingDocument token
+                document.EnforceEtag <- true
+                let lost = ref false
+                let reloads = ref 0
+
+                document.AfterCommit <-
+                    fun _ ->
+                        if not lost.Value then
+                            lost.Value <- true
+                            failwith "The posting write's reply was lost."
+
+                let countRead = document.BeforeRead
+
+                document.BeforeRead <-
+                    fun () ->
+                        reloads.Value <- reloads.Value + 1
+                        countRead ()
+
+                do! adjustSavedManifests cluster file 1
+                let! _ = cluster.DrainHints()
+
+                Assert.That(document.Writes, Is.EqualTo 1, "The posting's write committed")
+                Assert.That(cluster.Retries, Has.Count.EqualTo 1, "The lost reply asked for a retry")
+                Assert.That(reloads.Value, Is.Zero, "No reload until the retry")
+
+                let grain = cluster.BlockWindowsGrain file.Blocks[0].Address
+                do! grain.CompleteUpkeep()
+
+                Assert.That(document.RejectedWrites, Is.Zero, "Nothing is written from the stale ETag")
+                Assert.That(cluster.Retries, Has.Count.EqualTo 1, "The retry finished the upkeep")
+                Assert.That(reloads.Value, Is.EqualTo 1, "The retry reloads the posting once")
+                Assert.That(document.Writes, Is.EqualTo 1, "The reloaded posting already holds the reference")
+                Assert.That(cluster.PostingReferences token, Has.Length.EqualTo 1)
+
+                let! finished = (grain :> IDedupeBlockWindowsActor).Get "finished"
+                Assert.That(DedupeIndex.hasPendingPostings finished, Is.False)
+
+                let! found = discover file
+                Assert.That(found.CandidateContentBlocks, Has.Length.EqualTo 1)
+
+                do! grain.CompleteUpkeep()
+                Assert.That(document.Writes, Is.EqualTo 1, "A further retry writes nothing")
+                Assert.That(reloads.Value, Is.EqualTo 1, "A further retry reads nothing")
             })
 
     /// A prune that discovery decided before a restart cannot erase a posting the restarted record still names. Upkeep
