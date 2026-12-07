@@ -4054,109 +4054,139 @@ module WatchTests =
             (fun (_: GraceStatus) -> task { processed.Add(label, Watch.signalRAutomationEventTargetsWatchedParentBranchForWatchTests parentId) })
             (promotionAppliedEnvelope parentId terminalReferenceId)
 
-    /// #1244: of the promotions of the parent that arrive while the hub has not yet granted the parent registration, Watch
-    /// holds the latest; once the hub grants it, Watch sets trust and then processes that one promotion once.
+    /// #1244: a promotion of the parent that arrives while the hub has not yet granted the parent registration finds no
+    /// trusted parent and starts no auto-rebase, even after the grant succeeds; the next promotion after the grant does.
     [<Test>]
-    let ``signalr promotion during a pending parent grant that succeeds is processed once after trust`` () =
+    let ``signalr promotion during a pending parent grant starts no auto rebase`` () =
         withTempRepo (fun root ->
             let repositoryId = Guid.NewGuid()
             let branchId = Guid.NewGuid()
             let parentId = Guid.NewGuid()
 
             try
-                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-pending-parent-granted-repo"
+                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-pending-parent-dropped-repo"
                 let connection = FakeSignalRConnection("connection-1")
-                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "pending-parent-granted-test"))
+                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "pending-parent-dropped-test"))
                 let processed = ResizeArray<string * bool>()
-                let firstTerminalReferenceId = Guid.NewGuid()
-                let latestTerminalReferenceId = Guid.NewGuid()
-                let mutable processedWhilePending = -1
 
                 connection.BeforeNextParentBranch <-
                     Some (fun () ->
-                        (deliverPromotionRecording processed parentId "first" firstTerminalReferenceId)
+                        (deliverPromotionRecording processed parentId "pending" (Guid.NewGuid()))
                             .GetAwaiter()
-                            .GetResult()
-
-                        (deliverPromotionRecording processed parentId "latest" latestTerminalReferenceId)
-                            .GetAwaiter()
-                            .GetResult()
-
-                        processedWhilePending <- processed.Count)
+                            .GetResult())
 
                 match registerWithoutExit connection getParentBranch with
                 | Ok (Watch.Registered (_, Some parentBranch)) -> parentBranch.BranchId |> should equal parentId
                 | Ok other -> Assert.Fail($"Expected the parent branch to be registered, but got {other}.")
                 | Error error -> Assert.Fail($"Expected the parent branch registration to succeed: {error}")
 
-                let registration = Watch.signalRRegistrationForWatchTests ()
+                let processedAfterGrant = processed.Count
 
-                processedWhilePending |> should equal 0
+                (deliverPromotionRecording processed parentId "after-grant" (Guid.NewGuid()))
+                    .GetAwaiter()
+                    .GetResult()
+
+                processedAfterGrant |> should equal 0
 
                 processed.ToArray()
-                |> should equal [| ("latest", true) |]
-
-                registration.HeldPromotion.IsNone
-                |> should equal true
-
-                registration.LastProcessedTerminalReferenceId
-                |> should equal (Some latestTerminalReferenceId)
+                |> should equal [| ("after-grant", true) |]
             finally
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
-    /// #1244: the hub's refusal of a parent registration itself discards the promotion held while it was pending, and a
-    /// later registration that succeeds does not process it.
-    [<Test>]
-    let ``signalr promotion during a pending parent grant that fails is discarded`` () =
+    /// #1244: against a hub that admits a parent registration only on a connection that registered that branch as its
+    /// current branch, Watch registers through the normal sequence and receives parent promotions; after a reconnect and
+    /// after a branch change it registers again and resumes, and a promotion while disconnected or of the old parent starts
+    /// no auto-rebase.
+    [<Test; Category("CurrentBranchReferenceReplay")>]
+    let ``signalr watch registers and resumes parent promotions across reconnect and branch change`` () =
         withTempRepo (fun root ->
             let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let parentId = Guid.NewGuid()
+            let branchAId = Guid.NewGuid()
+            let parentAId = Guid.NewGuid()
+            let branchBId = Guid.NewGuid()
+            let parentBId = Guid.NewGuid()
+            let repositoryName = "signalr-compatibility-repo"
 
             try
-                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-pending-parent-refused-repo"
+                let parentADto = configureBranchRegistration root repositoryId branchAId parentAId repositoryName
+
+                let parentBDto =
+                    { Grace.Types.Branch.BranchDto.Default with RepositoryId = repositoryId; BranchId = parentBId; BranchName = BranchName "release" }
+
                 let connection = FakeSignalRConnection("connection-1")
-                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "pending-parent-refused-test"))
+
+                /// Answers the parent of whichever branch Watch is on.
+                let getParentBranch (parameters: GetBranchParameters) =
+                    let parent = if parameters.BranchId = $"{branchBId}" then parentBDto else parentADto
+                    Task.FromResult(Ok(GraceReturnValue.Create parent "compatibility-test"))
+
                 let processed = ResizeArray<string * bool>()
-                let mutable heldWhilePending = false
+                let mutable replays = 0
 
-                connection.RefuseEveryParent <- true
+                let deliver parentId label =
+                    (deliverPromotionRecording processed parentId label (Guid.NewGuid()))
+                        .GetAwaiter()
+                        .GetResult()
 
-                connection.BeforeNextParentBranch <-
-                    Some (fun () ->
-                        (deliverPromotionRecording processed parentId "refused" (Guid.NewGuid()))
-                            .GetAwaiter()
-                            .GetResult()
+                /// Runs the reconnect or transition recovery Watch runs: register again, then wake cursor replay.
+                let recover () =
+                    (Watch.completeSignalRReconnectWithReplayForWatchTests
+                        (fun () ->
+                            Watch.refreshSignalRSubscriptionsForActiveConnectionForWatchTests (startRegistrationOnFakeConnection connection getParentBranch))
+                        (fun () -> Watch.replayAfterCompletedBranchRegistrationForWatchTests (fun _ -> task { replays <- replays + 1 })))
+                        .GetAwaiter()
+                        .GetResult()
 
-                        heldWhilePending <-
-                            (Watch.signalRRegistrationForWatchTests ())
-                                .HeldPromotion
-                                .IsSome)
-
-                match registerOnFakeConnection connection getParentBranch with
-                | Error ex -> ex |> should be instanceOfType<HubException>
-                | Ok result -> Assert.Fail($"Expected the hub refusal to fail registration, but it returned {result}.")
-
-                let afterRefusal = Watch.signalRRegistrationForWatchTests ()
-
-                heldWhilePending |> should equal true
-
-                afterRefusal.HeldPromotion.IsNone
-                |> should equal true
-
-                afterRefusal.PendingParentBranchId
-                |> should equal BranchId.Empty
-
-                processed.Count |> should equal 0
-
-                connection.RefuseEveryParent <- false
-
+                // Normal startup sequence.
                 match registerWithoutExit connection getParentBranch with
-                | Ok (Watch.Registered (_, Some parentBranch)) -> parentBranch.BranchId |> should equal parentId
-                | Ok other -> Assert.Fail($"Expected the later parent registration to succeed, but got {other}.")
-                | Error error -> Assert.Fail($"Expected the later parent registration to succeed: {error}")
+                | Ok (Watch.Registered (_, Some parentBranch)) -> parentBranch.BranchId |> should equal parentAId
+                | Ok other -> Assert.Fail($"Expected the startup registration to complete, but got {other}.")
+                | Error error -> Assert.Fail($"Expected the startup registration to complete: {error}")
 
-                processed.Count |> should equal 0
+                deliver parentAId "startup"
+
+                // The connection drops; the Reconnecting handler ends the registration, so a promotion now is not trusted.
+                connection.Drop()
+                Watch.invalidateSignalRRegistrationForConnectionLossForWatchTests ()
+                deliver parentAId "disconnected"
+
+                connection.Reconnect "connection-2"
+                let reconnected = recover ()
+                deliver parentAId "reconnected"
+
+                // The branch changes to B, whose parent is a different branch.
+                writeRepositoryConfiguration root repositoryId repositoryName branchBId "feature/b"
+                resetConfiguration ()
+                Current() |> ignore
+                Watch.clearSignalRBranchSubscriptionForTransitionForWatchTests ()
+                let transitioned = recover ()
+                deliver parentAId "old-parent"
+                deliver parentBId "new-parent"
+
+                reconnected |> should equal true
+                transitioned |> should equal true
+                replays |> should equal 2
+
+                connection.Calls
+                |> should
+                    equal
+                    [|
+                        "current", "connection-1", branchAId
+                        "parent", "connection-1", parentAId
+                        "current", "connection-2", branchAId
+                        "parent", "connection-2", parentAId
+                        "current", "connection-2", branchBId
+                        "parent", "connection-2", parentBId
+                    |]
+
+                processed.ToArray()
+                |> should
+                    equal
+                    [|
+                        ("startup", true)
+                        ("reconnected", true)
+                        ("new-parent", true)
+                    |]
             finally
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
@@ -4204,7 +4234,7 @@ module WatchTests =
                         (fun () -> Task.FromResult(()))
                         (fun () -> pendingWork)
                         (fun () -> false)
-                        (fun () -> task { replays <- replays + 1 }))
+                        (fun _ -> task { replays <- replays + 1 }))
                         .GetAwaiter()
                         .GetResult()
 
@@ -4240,7 +4270,7 @@ module WatchTests =
                 let mutable replays = 0
 
                 let replay () =
-                    (Watch.replayAfterCompletedBranchRegistrationForWatchTests (fun () -> task { replays <- replays + 1 }))
+                    (Watch.replayAfterCompletedBranchRegistrationForWatchTests (fun _ -> task { replays <- replays + 1 }))
                         .GetAwaiter()
                         .GetResult()
 
@@ -4309,112 +4339,6 @@ module WatchTests =
             finally
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
-    /// #1244: a branch change after a promotion is held invalidates the pending parent registration and discards the
-    /// held promotion, which no later registration processes.
-    [<Test>]
-    let ``signalr branch change after a promotion is held discards it`` () =
-        withTempRepo (fun root ->
-            let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let parentId = Guid.NewGuid()
-
-            try
-                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-held-then-invalidated-repo"
-                let connection = FakeSignalRConnection("connection-1")
-                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "held-then-invalidated-test"))
-                let processed = ResizeArray<string * bool>()
-                let mutable heldBeforeBranchChange = false
-
-                connection.BeforeNextParentBranch <-
-                    Some (fun () ->
-                        (deliverPromotionRecording processed parentId "held" (Guid.NewGuid()))
-                            .GetAwaiter()
-                            .GetResult()
-
-                        heldBeforeBranchChange <-
-                            (Watch.signalRRegistrationForWatchTests ())
-                                .HeldPromotion
-                                .IsSome
-
-                        Watch.clearSignalRBranchSubscriptionForTransitionForWatchTests ())
-
-                match registerWithoutExit connection getParentBranch with
-                | Ok (Watch.InvalidatedByBranchChange _) -> ()
-                | Ok other -> Assert.Fail($"Expected the branch change to invalidate the registration, but got {other}.")
-                | Error error -> Assert.Fail($"Expected the branch change to invalidate the registration: {error}")
-
-                let afterInvalidation = Watch.signalRRegistrationForWatchTests ()
-
-                match registerWithoutExit connection getParentBranch with
-                | Ok (Watch.Registered (_, Some parentBranch)) -> parentBranch.BranchId |> should equal parentId
-                | Ok other -> Assert.Fail($"Expected the later parent registration to succeed, but got {other}.")
-                | Error error -> Assert.Fail($"Expected the later parent registration to succeed: {error}")
-
-                heldBeforeBranchChange |> should equal true
-
-                afterInvalidation.HeldPromotion.IsNone
-                |> should equal true
-
-                processed.Count |> should equal 0
-            finally
-                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
-
-    /// #1244: a promotion whose handler observed the parent as untrusted, with its grant pending, and that the grant then
-    /// completes before the handler acts, is processed once instead of lost: the handler decides again from the state,
-    /// not from what it observed.
-    [<Test>]
-    let ``signalr promotion that races the parent grant is processed once`` () =
-        withTempRepo (fun root ->
-            let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let parentId = Guid.NewGuid()
-
-            use handlerObservedPendingGrant = new ManualResetEventSlim(false)
-            use releaseHandler = new ManualResetEventSlim(false)
-
-            try
-                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-grant-race-repo"
-                let connection = FakeSignalRConnection("connection-1")
-                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "grant-race-test"))
-                let processed = ResizeArray<string * bool>()
-                let mutable handler: Task = Task.CompletedTask
-
-                // The handler stops after it observed the pending grant and before it acts, until the grant has completed.
-                Watch.setBeforeParentPromotionDecisionForWatchTests (fun observed ->
-                    match observed with
-                    | Watch.HeldForPendingGrant when not handlerObservedPendingGrant.IsSet ->
-                        handlerObservedPendingGrant.Set()
-
-                        releaseHandler.Wait(TimeSpan.FromSeconds(30.0))
-                        |> should equal true
-                    | _ -> ())
-
-                connection.BeforeNextParentBranch <-
-                    Some (fun () ->
-                        handler <- Task.Run(fun () -> deliverPromotionRecording processed parentId "raced" (Guid.NewGuid()) :> Task)
-
-                        handlerObservedPendingGrant.Wait(TimeSpan.FromSeconds(30.0))
-                        |> should equal true)
-
-                match registerWithoutExit connection getParentBranch with
-                | Ok (Watch.Registered (_, Some parentBranch)) -> parentBranch.BranchId |> should equal parentId
-                | Ok other -> Assert.Fail($"Expected the parent branch to be registered, but got {other}.")
-                | Error error -> Assert.Fail($"Expected the parent branch registration to succeed: {error}")
-
-                let processedBeforeRelease = processed.Count
-                releaseHandler.Set()
-
-                handler.Wait(TimeSpan.FromSeconds(30.0))
-                |> should equal true
-
-                processedBeforeRelease |> should equal 0
-
-                processed.ToArray()
-                |> should equal [| ("raced", true) |]
-            finally
-                releaseHandler.Set()
-                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
-
     /// #1244: a live current-branch notification that arrives after Watch joined the current-branch group, but before the
     /// parent registration completed, wakes no cursor replay; one after the registration completed does.
     [<Test; Category("CurrentBranchReferenceReplay")>]
@@ -4431,7 +4355,7 @@ module WatchTests =
                 let mutable replays = 0
 
                 let deliverNotification () =
-                    (Watch.handleCurrentBranchReferenceNotificationForWatchTests (fun () -> task { replays <- replays + 1 }))
+                    (Watch.handleCurrentBranchReferenceNotificationForWatchTests (fun _ -> task { replays <- replays + 1 }))
                         .GetAwaiter()
                         .GetResult()
 
@@ -4488,119 +4412,6 @@ module WatchTests =
 
                 Watch.signalRBranchSubscriptionRefreshNeededForTransitionForWatchTests ()
                 |> should equal true
-            finally
-                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
-
-    /// #1244: a held promotion whose processing fails is logged as the promotion's failure; the registration the hub
-    /// granted still reports `Registered` and stays completed.
-    [<Test>]
-    let ``signalr held promotion failure does not fail the registration`` () =
-        withTempRepo (fun root ->
-            let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let parentId = Guid.NewGuid()
-
-            try
-                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-held-failure-repo"
-                let connection = FakeSignalRConnection("connection-1")
-                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "held-failure-test"))
-                let mutable statusReads = 0
-
-                /// A status read that fails, as a held promotion's processing can.
-                let failingStatusRead () : Task<GraceStatus> =
-                    statusReads <- statusReads + 1
-                    Task.FromException<GraceStatus>(IOException("status read failed"))
-
-                connection.BeforeNextParentBranch <-
-                    Some (fun () ->
-                        (Watch.handleSignalRAutomationEventForWatchTests
-                            failingStatusRead
-                            (fun (_: GraceStatus) -> Task.FromResult(()))
-                            (promotionAppliedEnvelope parentId (Guid.NewGuid())))
-                            .GetAwaiter()
-                            .GetResult())
-
-                match registerOnFakeConnection connection getParentBranch with
-                | Ok (Ok (Watch.Registered (_, Some parentBranch))) -> parentBranch.BranchId |> should equal parentId
-                | Ok other -> Assert.Fail($"Expected the granted registration to report Registered, but got {other}.")
-                | Error ex -> Assert.Fail($"Expected the held promotion's failure to stay out of the registration, but it threw {ex.Message}")
-
-                statusReads |> should equal 1
-
-                (Watch.signalRRegistrationForWatchTests ())
-                    .RegistrationCompleted
-                |> should equal true
-            finally
-                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
-
-    /// #1244: a held promotion runs after the registration released its semaphore, so the auto-rebase it starts does not
-    /// block the next registration.
-    [<Test>]
-    let ``signalr held promotion runs after the registration releases its semaphore`` () =
-        withTempRepo (fun root ->
-            let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let parentId = Guid.NewGuid()
-
-            try
-                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-held-after-release-repo"
-                let connection = FakeSignalRConnection("connection-1")
-                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "held-after-release-test"))
-                let status = graceStatusTracking Array.empty<string> Array.empty<string>
-                let semaphoreFreeDuringRebase = ResizeArray<bool>()
-
-                connection.BeforeNextParentBranch <-
-                    Some (fun () ->
-                        (Watch.handleSignalRAutomationEventForWatchTests
-                            (fun () -> Task.FromResult status)
-                            (fun (_: GraceStatus) -> task { semaphoreFreeDuringRebase.Add(Watch.signalRRegistrationSemaphoreFreeForWatchTests ()) })
-                            (promotionAppliedEnvelope parentId (Guid.NewGuid())))
-                            .GetAwaiter()
-                            .GetResult())
-
-                match registerWithoutExit connection getParentBranch with
-                | Ok (Watch.Registered (_, Some parentBranch)) -> parentBranch.BranchId |> should equal parentId
-                | Ok other -> Assert.Fail($"Expected the parent branch to be registered, but got {other}.")
-                | Error error -> Assert.Fail($"Expected the parent branch registration to succeed: {error}")
-
-                semaphoreFreeDuringRebase.ToArray()
-                |> should equal [| true |]
-            finally
-                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
-
-    /// #1244: a broker redelivery of the promotion Watch held and then processed starts no second auto-rebase, while a
-    /// different promotion of the same parent still does.
-    [<Test>]
-    let ``signalr redelivery of a processed held promotion starts no second rebase`` () =
-        withTempRepo (fun root ->
-            let repositoryId = Guid.NewGuid()
-            let branchId = Guid.NewGuid()
-            let parentId = Guid.NewGuid()
-
-            try
-                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-held-redelivery-repo"
-                let connection = FakeSignalRConnection("connection-1")
-                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "held-redelivery-test"))
-                let processed = ResizeArray<string * bool>()
-                let heldTerminalReferenceId = Guid.NewGuid()
-
-                let deliver label terminalReferenceId =
-                    (deliverPromotionRecording processed parentId label terminalReferenceId)
-                        .GetAwaiter()
-                        .GetResult()
-
-                connection.BeforeNextParentBranch <- Some(fun () -> deliver "held" heldTerminalReferenceId)
-
-                match registerWithoutExit connection getParentBranch with
-                | Ok (Watch.Registered (_, Some parentBranch)) -> parentBranch.BranchId |> should equal parentId
-                | Ok other -> Assert.Fail($"Expected the parent branch to be registered, but got {other}.")
-                | Error error -> Assert.Fail($"Expected the parent branch registration to succeed: {error}")
-
-                deliver "redelivered" heldTerminalReferenceId
-                deliver "next" (Guid.NewGuid())
-
-                processed.ToArray()
-                |> should equal [| ("held", true); ("next", true) |]
             finally
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
@@ -25650,6 +25461,103 @@ module WatchTests =
     /// Creates a non-terminal safe-point outcome that must keep the matching event cursor replayable.
     let private waitingReplayOutcome referenceId : Watch.CurrentBranchMaterializationCoordinatorOutcome =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint; Decision = None }: Watch.CurrentBranchMaterializationCoordinatorOutcome)
+
+    /// #1244: a cursor-replay wake admitted by a completed SignalR registration, whose registration a disconnect replaced
+    /// while the wake waited for the replay gate, calls no replay SDK; a wake from the registration after the reconnect
+    /// replays.
+    [<Test; Category("CurrentBranchCursorReplay")>]
+    let ``signalr replay wake invalidated during the replay gate wait does not replay`` () =
+        withTempRepo (fun root ->
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+            let parentId = Guid.NewGuid()
+            use replayGate = new SemaphoreSlim(1, 1)
+
+            try
+                let parentBranchDto = configureBranchRegistration root repositoryId branchId parentId "signalr-replay-wake-gate-wait-repo"
+                let connection = FakeSignalRConnection("connection-1")
+                let getParentBranch (_: GetBranchParameters) = Task.FromResult(Ok(GraceReturnValue.Create parentBranchDto "replay-wake-gate-wait-test"))
+                let boundary = replayBoundary "opaque-replay-wake-boundary"
+                let mutable boundaryReads = 0
+                let mutable replayCalls = 0
+                let outcomes = ResizeArray<Watch.CurrentBranchReferenceReplayOutcome>()
+
+                let clients: Watch.CurrentBranchReferenceReplayClients =
+                    {
+                        ReadBoundary =
+                            fun () ->
+                                boundaryReads <- boundaryReads + 1
+                                Task.FromResult(Some boundary)
+                        ResolveMissingBoundary = fun _ -> Task.FromResult(None)
+                        Replay =
+                            fun replayFrom ->
+                                replayCalls <- replayCalls + 1
+                                Task.FromResult(Ok(replayReturnValue replayFrom Array.empty replayFrom.EventCursor))
+                        ProcessReference = fun payload _ -> Task.FromResult(appliedReplayOutcome payload.ReferenceId)
+                        AcknowledgeCursor = fun expected _ cursor _ -> Task.FromResult({ expected with EventCursor = cursor })
+                    }
+
+                /// Wakes replay the way every Watch trigger does: through the completed-registration gate.
+                let wake () =
+                    Watch.replayAfterCompletedBranchRegistrationForWatchTests (fun registrationWake ->
+                        task {
+                            let! outcome =
+                                Watch.replayCurrentBranchReferenceEventsForRegistrationWakeForWatchTests
+                                    replayGate
+                                    registrationWake
+                                    clients
+                                    CancellationToken.None
+
+                            outcomes.Add outcome
+                        })
+
+                match registerWithoutExit connection getParentBranch with
+                | Ok (Watch.Registered _) -> ()
+                | Ok other -> Assert.Fail($"Expected the registration to complete, but got {other}.")
+                | Error error -> Assert.Fail($"Expected the registration to complete: {error}")
+
+                // Another replay owns the gate, as a timer replay does, so the wake waits for it.
+                replayGate.Wait()
+                let waitingWake = wake ()
+                let wakeWaited = not waitingWake.IsCompleted
+
+                // The connection drops while the wake waits; the Reconnecting handler ends the registration.
+                connection.Drop()
+                Watch.invalidateSignalRRegistrationForConnectionLossForWatchTests ()
+                replayGate.Release() |> ignore
+
+                waitingWake.Wait(TimeSpan.FromSeconds(30.0))
+                |> should equal true
+
+                let staleBoundaryReads = boundaryReads
+                let staleReplayCalls = replayCalls
+
+                connection.Reconnect "connection-2"
+
+                match registerWithoutExit connection getParentBranch with
+                | Ok (Watch.Registered _) -> ()
+                | Ok other -> Assert.Fail($"Expected the registration after the reconnect to complete, but got {other}.")
+                | Error error -> Assert.Fail($"Expected the registration after the reconnect to complete: {error}")
+
+                (wake ()).Wait(TimeSpan.FromSeconds(30.0))
+                |> should equal true
+
+                wakeWaited |> should equal true
+                staleBoundaryReads |> should equal 0
+                staleReplayCalls |> should equal 0
+                replayCalls |> should equal 1
+
+                outcomes
+                |> Seq.map (fun outcome -> outcome.Reason)
+                |> Seq.toArray
+                |> should
+                    equal
+                    [|
+                        Watch.CurrentBranchReferenceReplayOutcomeReason.WakeNoLongerCurrent
+                        Watch.CurrentBranchReferenceReplayOutcomeReason.IntervalAcknowledged
+                    |]
+            finally
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
     /// A DB-reset root matching ordered history starts at that event and applies only the later eligible event.
     [<Test; Category("CurrentBranchCursorReplay")>]
