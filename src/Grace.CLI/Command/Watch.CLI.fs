@@ -8478,7 +8478,9 @@ module Watch =
         }
 
     /// Copies a file from the working directory to the object directory, with its SHA-256 hash, and then uploads it to
-    /// storage, asking `stillAllowed` immediately before each file upload, blob write and Grace Server request.
+    /// storage, asking `stillAllowed` in the CLI before each SDK call that uploads a file or writes a blob or manifest
+    /// step. An SDK call may await authentication, a signed URL or a blob existence check before it writes, and does
+    /// not ask again.
     let copyFileToObjectDirectoryAndUploadToStorageWhile
         (stillAllowed: unit -> bool)
         (getUploadMetadataForFilesParameters: GetUploadMetadataForFilesParameters)
@@ -8692,8 +8694,8 @@ module Watch =
                     then
                         retryPendingFileStabilization pendingFile now "the final path was absent"
                     else
-                        // The upload awaits the copy, upload metadata, blob existence checks, signed URLs and
-                        // authentication, so the uploader asks this again before each write it starts.
+                        // The upload awaits the copy and earlier uploads, so the uploader asks this again in the CLI
+                        // before each SDK call that writes.
                         let pendingUploadStillAllowed () =
                             pendingFileWorkMatchesCurrentScope pendingFile
                             && (match resyncAttempt with

@@ -2136,8 +2136,9 @@ module Services =
     /// The error an upload returns when the caller stopped trusting it before a write.
     let private uploadConfidenceLostError correlationId = GraceError.Create "Watch confidence lost before file-content upload." correlationId
 
-    /// Uploads whole files to Azure Blob Storage through `getUploadMetadata` and `saveFile`. `stillAllowed` is asked
-    /// immediately before each blob write; a refusal skips that write and fails the upload.
+    /// Uploads whole files to Azure Blob Storage through `getUploadMetadata` and `saveFile`. `stillAllowed` is asked in
+    /// the CLI before each `saveFile` call; a refusal skips that call and fails the upload. `saveFile` may await a blob
+    /// existence check before it writes, and is not asked again.
     let internal uploadWholeFilesToAzureBlobStorageWithClients
         (stillAllowed: unit -> bool)
         (getUploadMetadata: GetUploadMetadataForFilesParameters -> Task<GraceResult<List<UploadMetadata>>>)
@@ -2309,8 +2310,9 @@ module Services =
     let internal uploadFilesToObjectStorageWithClients manifestUpload wholeFileUpload parameters =
         uploadFilesToObjectStorageWithClientsWhile (fun () -> true) manifestUpload wholeFileUpload parameters
 
-    /// Wraps the write calls of a manifest upload client so each asks `stillAllowed` first and fails without writing
-    /// on a refusal. ContentBlock discovery is a read and is left alone.
+    /// Wraps the write calls of a manifest upload client so each asks `stillAllowed` before calling the client and
+    /// fails without calling it on a refusal. The client may await authentication or a signed URL before it writes,
+    /// and is not asked again. ContentBlock discovery is a read and is left alone.
     let internal guardManifestUploadClient (stillAllowed: unit -> bool) (client: ManifestUpload.ManifestUploadClient) : ManifestUpload.ManifestUploadClient =
         let guarded (correlationId: CorrelationId) (write: unit -> Task<GraceResult<'T>>) =
             if stillAllowed () then
@@ -2329,8 +2331,9 @@ module Services =
             FinalizeManifest = fun parameters -> guarded parameters.CorrelationId (fun () -> client.FinalizeManifest parameters)
         }
 
-    /// Uploads files through the given storage clients, asking `stillAllowed` immediately before each file's upload,
-    /// each manifest write, and each whole-file blob write.
+    /// Uploads files through the given storage clients, asking `stillAllowed` in the CLI before each file's upload,
+    /// each manifest write call, and each whole-file save call. The SDK calls may await authentication, a signed URL or
+    /// a blob existence check before they write, and do not ask again.
     let internal uploadFilesToObjectStorageWithStorageClientsWhile
         (stillAllowed: unit -> bool)
         (manifestClient: ManifestUpload.ManifestUploadClient)
@@ -2345,8 +2348,8 @@ module Services =
             (wholeFileUpload stillAllowed)
             parameters
 
-    /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it immediately before each
-    /// file upload and each blob write.
+    /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it in the CLI before each
+    /// SDK call that uploads a file or writes a blob or manifest step.
     let internal uploadFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
         uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
 
@@ -5269,7 +5272,7 @@ module Services =
 
     /// Builds the server calls a save outside the capture path, such as `grace watch`'s, uses to recover from
     /// DirectoryVersions the server no longer has, scoped to the current repository configuration. File-content
-    /// uploads ask `stillAllowed` immediately before each file upload and each blob write.
+    /// uploads ask `stillAllowed` in the CLI before each SDK call that uploads a file or writes a blob.
     let defaultMissingDirectoryVersionRecoveryOperations (stillAllowed: unit -> bool) (correlationId: CorrelationId) =
         { captureRecoveryOperations (defaultCliCurrentStateCaptureOperations correlationId) with
             UploadFileVersions = uploadLocalFileVersionsWith (uploadFilesToObjectStorageWhile stillAllowed) correlationId
