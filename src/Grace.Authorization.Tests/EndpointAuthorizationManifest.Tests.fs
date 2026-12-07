@@ -454,6 +454,30 @@ type EndpointAuthorizationManifestTests() =
 
         assertRouteDoesNotRequireSecurity "POST" "/branch/save" (Authorized(Operation.RepositoryWrite, ResourceKind.Repository))
 
+    /// Verifies that deleting a branch and changing its settings or parent require BranchAdmin on that branch.
+    [<Test>]
+    member _.BranchDeleteAndSettingsRoutesRequireBranchAdmin() =
+        Assert.Multiple(
+            Action (fun () ->
+                [
+                    "POST", "/branch/delete"
+                    "POST", "/branch/enableAssign"
+                    "POST", "/branch/enableAutoRebase"
+                    "POST", "/branch/enableCheckpoint"
+                    "POST", "/branch/enableExternal"
+                    "POST", "/branch/enablePromotion"
+                    "POST", "/branch/enableSave"
+                    "POST", "/branch/enableTag"
+                    "POST", "/branch/setPromotionMode"
+                    "POST", "/branch/updateParentBranch"
+                ]
+                |> assertRoutesUseSecurity (Authorized(Operation.BranchAdmin, ResourceKind.Branch)))
+        )
+
+    /// Verifies that rebase checks BranchWrite once. Every role that grants BranchAdmin also grants BranchWrite.
+    [<Test>]
+    member _.BranchRebaseRequiresOneBranchWriteCheck() = assertRouteSecurity "POST" "/branch/rebase" (Authorized(Operation.BranchWrite, ResourceKind.Branch))
+
     /// Verifies that repository contained creation routes require repository write or admin operations.
     [<Test>]
     member _.RepositoryContainedCreationRoutesRequireRepositoryWriteOrAdminOperations() =

@@ -115,15 +115,15 @@ module EndpointAuthorizationManifest =
                 "/branch/createExternal"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
-            endpoint "POST" "/branch/delete" Authenticated
-            endpoint "POST" "/branch/enableAssign" Authenticated
-            endpoint "POST" "/branch/enableAutoRebase" Authenticated
-            endpoint "POST" "/branch/enableCheckpoint" Authenticated
+            endpoint "POST" "/branch/delete" (Authorized(BranchAdmin, Branch))
+            endpoint "POST" "/branch/enableAssign" (Authorized(BranchAdmin, Branch))
+            endpoint "POST" "/branch/enableAutoRebase" (Authorized(BranchAdmin, Branch))
+            endpoint "POST" "/branch/enableCheckpoint" (Authorized(BranchAdmin, Branch))
             endpoint "POST" "/branch/enableCommit" (Authorized(BranchAdmin, Branch))
-            endpoint "POST" "/branch/enableExternal" Authenticated
-            endpoint "POST" "/branch/enablePromotion" Authenticated
-            endpoint "POST" "/branch/enableSave" Authenticated
-            endpoint "POST" "/branch/enableTag" Authenticated
+            endpoint "POST" "/branch/enableExternal" (Authorized(BranchAdmin, Branch))
+            endpoint "POST" "/branch/enablePromotion" (Authorized(BranchAdmin, Branch))
+            endpoint "POST" "/branch/enableSave" (Authorized(BranchAdmin, Branch))
+            endpoint "POST" "/branch/enableTag" (Authorized(BranchAdmin, Branch))
             endpoint "POST" "/branch/get" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/getCheckpoints" Authenticated
             endpoint "POST" "/branch/getCommits" Authenticated
@@ -147,19 +147,19 @@ module EndpointAuthorizationManifest =
                 "/branch/promote"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
-            endpoint "POST" "/branch/rebase" Authenticated
+            endpoint "POST" "/branch/rebase" (Authorized(BranchWrite, Branch))
             endpoint
                 "POST"
                 "/branch/save"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
-            endpoint "POST" "/branch/setPromotionMode" Authenticated
+            endpoint "POST" "/branch/setPromotionMode" (Authorized(BranchAdmin, Branch))
             endpoint
                 "POST"
                 "/branch/tag"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
-            endpoint "POST" "/branch/updateParentBranch" Authenticated
+            endpoint "POST" "/branch/updateParentBranch" (Authorized(BranchAdmin, Branch))
             endpoint "GET" "/cache/artifact-grant-validation-key" AllowAnonymous
             endpoint "POST" "/cache/prepareDirectoryVersionZip" Authenticated
             endpoint "POST" "/cache/redeemDirectoryVersionZipFill" AllowAnonymous
