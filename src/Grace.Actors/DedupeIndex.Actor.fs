@@ -106,6 +106,14 @@ module DedupeIndexActor =
                         correlationId
         }
 
+    /// Sends each block a rejected reuse claim proves stale the metadata the claim already read, one-way, so its
+    /// block-window record catches up and the next discovery serves its current windows. It reads nothing.
+    let repairStaleClaimedWindows correlationId (ranges: ClaimReuseRange array) =
+        task {
+            for metadata in DedupeIndex.staleClaimedMetadata ranges do
+                do! hintMetadataChanged correlationId metadata
+        }
+
     /// Returns each block's authoritative metadata when the repository finalized the manifest under exactly this scope and
     /// the manifest contains the block, in the order asked. It reads the manifest record once, then each authorized
     /// block's ContentBlockMetadata, in parallel. A block the record does not authorize reads as None without a read.

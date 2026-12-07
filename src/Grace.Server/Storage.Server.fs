@@ -1909,7 +1909,11 @@ module Storage =
 
                                         match result with
                                         | Ok returnValue -> return! context |> result200Ok returnValue
-                                        | Error error -> return! context |> result400BadRequest error
+                                        | Error error ->
+                                            // A rejected claim may prove a served window stale; repair it one-way from the
+                                            // metadata read above, so the next discovery serves current windows.
+                                            do! DedupeIndexActor.repairStaleClaimedWindows correlationId (ranges.ToArray())
+                                            return! context |> result400BadRequest error
                 with
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex

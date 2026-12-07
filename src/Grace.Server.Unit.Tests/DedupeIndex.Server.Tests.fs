@@ -850,6 +850,76 @@ type DedupeIndexServerTests() =
 
         Assert.That(candidate.MatchingKeyChunkCount, Is.EqualTo(12))
 
+    /// A claimed range proves its block stale only when the server-read metadata for that same block and pool is newer
+    /// than the hint; each such block is repaired once, from its newest metadata.
+    [<Test>]
+    member _.OnlyNewerMetadataForTheClaimedBlockProvesItStale() =
+        let block = encodedBlock "stale-claim" 1
+
+        let hint: ContentBlockReuseRangeHint =
+            { StoragePoolId = storagePoolId; ContentBlockAddress = block.Address; OrdinalStart = 0; OrdinalCount = 1; MetadataVersion = 3L }
+
+        let metadata version = { ContentBlockMetadata.Empty with StoragePoolId = storagePoolId; ContentBlockAddress = block.Address; MetadataVersion = version }
+
+        let stale (ranges: ClaimReuseRange array) = DedupeIndex.staleClaimedMetadata ranges
+
+        Assert.That(stale [| { Hint = hint; Metadata = metadata 5L } |], Is.EqualTo [| metadata 5L |])
+
+        Assert.That(
+            stale [| { Hint = hint; Metadata = metadata 4L }
+                     { Hint = hint; Metadata = metadata 5L } |],
+            Is.EqualTo [| metadata 5L |],
+            "One repair per block, from its newest metadata"
+        )
+
+        Assert.That(stale [| { Hint = hint; Metadata = metadata 3L } |], Is.Empty, "Current metadata")
+        Assert.That(stale [| { Hint = hint; Metadata = metadata 2L } |], Is.Empty, "Older metadata")
+
+        Assert.That(
+            stale [| { Hint = hint; Metadata = { metadata 5L with ContentBlockAddress = (encodedBlock "stale-claim-other" 1).Address } } |],
+            Is.Empty,
+            "Another block's metadata"
+        )
+
+        Assert.That(
+            stale [| { Hint = hint; Metadata = { metadata 5L with StoragePoolId = StoragePoolId "pool-other" } } |],
+            Is.Empty,
+            "Another pool's metadata"
+        )
+
+        Assert.That(stale [| { Hint = hint; Metadata = Unchecked.defaultof<_> } |], Is.Empty)
+        Assert.That(stale null, Is.Empty)
+
+    /// The server repairs a stale claim only after the UploadSession rejects it, from the ranges whose metadata it read
+    /// for that claim.
+    [<Test>]
+    member _.TheServerRepairsOnlyARejectedClaim() =
+        let source = IO.File.ReadAllText(IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Storage.Server.fs")))
+        let normalized = Text.RegularExpressions.Regex.Replace(source, @"\s+", " ")
+
+        Assert.That(
+            normalized,
+            Does.Contain(
+                "match result with | Ok returnValue -> return! context |> result200Ok returnValue | Error error -> "
+                + "// A rejected claim may prove a served window stale; repair it one-way from the "
+                + "// metadata read above, so the next discovery serves current windows. "
+                + "do! DedupeIndexActor.repairStaleClaimedWindows correlationId (ranges.ToArray())"
+            )
+        )
+
+        Assert.That(
+            Text
+                .RegularExpressions
+                .Regex
+                .Matches(
+                    source,
+                    "repairStaleClaimedWindows"
+                )
+                .Count,
+            Is.EqualTo 1,
+            "Only the claim handler sends repairs"
+        )
+
     /// Every index path reads and writes keyed grain state only: nothing runs a Cosmos query, so nothing crosses
     /// partitions.
     [<Test>]
