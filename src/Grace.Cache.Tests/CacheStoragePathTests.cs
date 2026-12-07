@@ -9,6 +9,10 @@ public sealed class CacheStoragePathTests
 {
     private static readonly string LocalApplicationData = Path.Combine(Path.GetTempPath(), "grace-cache-local-app-data");
 
+    /// <summary>The profile name in Grace.Cache's launchSettings.json, which dotnet run puts in DOTNET_LAUNCH_PROFILE.
+    /// Written out here, not read from Host, so the tests fail if the code stops matching the real profile.</summary>
+    private const string LaunchProfileName = "Grace.Cache";
+
     private static FSharpResult<Tuple<string, string>, string> Resolve(
         IReadOnlyDictionary<string, string> configured,
         string? launchProfile,
@@ -22,7 +26,7 @@ public sealed class CacheStoragePathTests
     [Test]
     public void LaunchProfileDefaultsMissingPathsUnderLocalApplicationData()
     {
-        var result = Resolve(new Dictionary<string, string>(), Host.LocalLaunchProfile, LocalApplicationData);
+        var result = Resolve(new Dictionary<string, string>(), LaunchProfileName, LocalApplicationData);
 
         Assert.That(result.IsOk, Is.True, result.IsError ? result.ErrorValue : string.Empty);
         Assert.That(
@@ -39,7 +43,7 @@ public sealed class CacheStoragePathTests
         var configuredDatabase = Path.Combine(Path.GetTempPath(), "grace-cache-configured", "cache.db");
         var result = Resolve(
             new Dictionary<string, string> { ["Cache:DatabasePath"] = configuredDatabase },
-            Host.LocalLaunchProfile,
+            LaunchProfileName,
             LocalApplicationData);
 
         Assert.That(result.IsOk, Is.True);
@@ -66,7 +70,7 @@ public sealed class CacheStoragePathTests
     [TestCase("relative-folder")]
     public void LaunchProfileWithoutAnAbsoluteLocalApplicationDataFolderFails(string localApplicationData)
     {
-        var result = Resolve(new Dictionary<string, string>(), Host.LocalLaunchProfile, localApplicationData);
+        var result = Resolve(new Dictionary<string, string>(), LaunchProfileName, localApplicationData);
 
         Assert.That(result.IsError, Is.True, result.IsOk ? result.ResultValue.ToString() : string.Empty);
         Assert.That(result.ErrorValue, Does.Contain("local application data folder is unavailable"));
