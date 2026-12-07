@@ -2,6 +2,7 @@ namespace Grace.Server.Unit.Tests
 
 open Giraffe
 open Grace.Server
+open Grace.Server.Middleware
 open Grace.Server.Security
 open Grace.Shared
 open Grace.Shared.Utilities
@@ -120,8 +121,9 @@ module internal EntityNotFoundAnswers =
             return { Status = context.Response.StatusCode; Headers = headers; Body = withoutEventTime body }
         }
 
-    /// What a missing Organization, Repository or Branch gets: the shared answer, written by its one writer.
-    let missingEntityAnswer () = run (fun _ context -> EntityNotFound.respond context) (createContext [])
+    /// What ValidateIds writes when an Organization, Repository or Branch named in the request doesn't resolve.
+    let missingEntityAnswer () =
+        run (fun _ context -> ValidateIdsDecisions.respondToRefusal ValidateIdsDecisions.ValidateIdsRefusal.NotFound context) (createContext [])
 
     /// Marks that the protected handler ran.
     let reached: HttpHandler =
@@ -235,6 +237,45 @@ type EntityNotFoundAnswerTests() =
             Assert.That(visible.Status, Is.EqualTo 403, visible.Body)
             Assert.That(EntityNotFoundAnswers.messageOf visible.Body, Is.Not.EqualTo EntityNotFound.Message)
             Assert.That(visible.Body, Does.Not.Contain "reached")
+        }
+
+    /// ValidateIds answers an unresolved Organization, Repository or Branch with the shared not-found answer, whichever
+    /// kind it is and whether it was named by Id or by name.
+    [<TestCase(ValidateIdsDecisions.EntityKind.Organization, true)>]
+    [<TestCase(ValidateIdsDecisions.EntityKind.Organization, false)>]
+    [<TestCase(ValidateIdsDecisions.EntityKind.Repository, true)>]
+    [<TestCase(ValidateIdsDecisions.EntityKind.Repository, false)>]
+    [<TestCase(ValidateIdsDecisions.EntityKind.Branch, true)>]
+    [<TestCase(ValidateIdsDecisions.EntityKind.Branch, false)>]
+    member _.``an unresolved entity in ValidateIds is the shared not-found answer``(entityKind: ValidateIdsDecisions.EntityKind, hasId: bool) =
+        task {
+            let id = if hasId then $"{EntityNotFoundAnswers.repositoryId}" else ""
+
+            let refusal = ValidateIdsDecisions.unresolvedEntityRefusal entityKind id EntityNotFoundAnswers.correlationId
+
+            let! unresolved =
+                EntityNotFoundAnswers.run (fun _ context -> ValidateIdsDecisions.respondToRefusal refusal context) (EntityNotFoundAnswers.createContext [])
+
+            let! shared = EntityNotFoundAnswers.run (fun _ context -> EntityNotFound.respond context) (EntityNotFoundAnswers.createContext [])
+
+            Assert.That(unresolved.Status, Is.EqualTo 404, unresolved.Body)
+            Assert.That(unresolved, Is.EqualTo shared)
+        }
+
+    /// An unresolved Owner keeps its 400 with the precise message: owner names are public.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.``an unresolved owner in ValidateIds keeps its 400``(hasId: bool) =
+        task {
+            let id = if hasId then $"{EntityNotFoundAnswers.ownerId}" else ""
+
+            let refusal = ValidateIdsDecisions.unresolvedEntityRefusal ValidateIdsDecisions.EntityKind.Owner id EntityNotFoundAnswers.correlationId
+
+            let! owner =
+                EntityNotFoundAnswers.run (fun _ context -> ValidateIdsDecisions.respondToRefusal refusal context) (EntityNotFoundAnswers.createContext [])
+
+            Assert.That(owner.Status, Is.EqualTo 400, owner.Body)
+            Assert.That(EntityNotFoundAnswers.messageOf owner.Body, Is.EqualTo(ValidateIdsDecisions.ownerNotFoundErrorMessage id))
         }
 
     /// Owner names are public: a caller with no role on an owner still gets 403 there.

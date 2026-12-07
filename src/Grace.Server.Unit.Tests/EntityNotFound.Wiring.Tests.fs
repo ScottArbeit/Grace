@@ -117,3 +117,48 @@ type EntityNotFoundWiringTests() =
 
             let definition = String.Join("\n", lines[start .. finish - 1])
             Assert.That(definition, Does.Contain "AuthorizationMiddleware.requires", definition)
+
+    /// ValidateIds checks every Id and Name's format before it resolves any entity, and answers an unresolved
+    /// Organization, Repository or Branch only through `unresolvedEntityRefusal` and `respondToRefusal`.
+    [<Test>]
+    member _.``ValidateIds checks formats first and answers an unresolved entity through the shared refusal``() =
+        let middleware = serverSource "Middleware/ValidateIds.Middleware.fs"
+
+        assertInOrder
+            middleware
+            [
+                "ValidateIdsDecisions.firstFormatError path entityProperties requestBody"
+                "resolveOwnerId "
+                "resolveOrganizationId "
+                "resolveRepositoryId "
+                "resolveBranchId "
+                "ValidateIdsDecisions.respondToRefusal refusal.Value context"
+            ]
+
+        Assert.That(middleware, Does.Not.Contain "getEntityValidationErrorMessage", "No format check may wait until after a lookup.")
+        Assert.That(middleware, Does.Not.Contain "result400BadRequest", "ValidateIds answers a refusal only through respondToRefusal.")
+
+        // Fantomas wraps long calls, so compare the source with its whitespace collapsed.
+        let compact =
+            Text
+                .RegularExpressions
+                .Regex
+                .Replace(middleware, @"\s+", " ")
+                .Replace("( ", "(")
+
+        for kind in
+            [
+                "Owner"
+                "Organization"
+                "Repository"
+                "Branch"
+            ] do
+            Assert.That(
+                compact,
+                Does.Contain $"refusal <- Some(ValidateIdsDecisions.unresolvedEntityRefusal ValidateIdsDecisions.EntityKind.{kind} ",
+                $"An unresolved {kind} must be refused through unresolvedEntityRefusal."
+            )
+
+        let decisions = serverSource "Middleware/ValidateIds.Decisions.fs"
+        let respond = declaration decisions "    let respondToRefusal "
+        Assert.That(respond, Does.Contain "ValidateIdsRefusal.NotFound -> EntityNotFound.respond context")

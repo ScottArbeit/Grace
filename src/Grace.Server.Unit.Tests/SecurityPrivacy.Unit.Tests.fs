@@ -141,19 +141,13 @@ type SecurityPrivacyUnitTests() =
 
         Assert.That(correlationId, Is.EqualTo("correlation-1"))
 
-    /// Verifies that validate Ids Not Found Contract Is Bad Request With Original Correlation.
-    [<TestCase(ValidateIdsDecisions.EntityKind.Owner, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Owner, false)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Organization, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Organization, false)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Repository, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Repository, false)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Branch, true)>]
-    [<TestCase(ValidateIdsDecisions.EntityKind.Branch, false)>]
-    member _.ValidateIdsNotFoundContractIsBadRequestWithOriginalCorrelation(entityKind: ValidateIdsDecisions.EntityKind, hasId: bool) =
+    /// Verifies that ValidateIds answers an unresolved Owner with a bad request that keeps the original correlation.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.ValidateIdsOwnerNotFoundContractIsBadRequestWithOriginalCorrelation(hasId: bool) =
         let correlationId = "corr-validate-1"
         let id = if hasId then Guid.NewGuid().ToString() else ""
-        let message = ValidateIdsDecisions.notFoundErrorMessage entityKind id
+        let message = ValidateIdsDecisions.ownerNotFoundErrorMessage id
         let error = GraceError.Create message correlationId
 
         let contract = ValidateIdsDecisions.badRequestResponse error

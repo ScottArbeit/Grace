@@ -1,5 +1,7 @@
 namespace Grace.Server.Middleware
 
+open Grace.Server.Security
+open Grace.Server.Services
 open Grace.Types.Common
 open Grace.Shared.Validation
 open Grace.Shared.Validation.Errors
@@ -53,6 +55,14 @@ module ValidateIdsDecisions =
 
     /// Implements bad request response for the server request pipeline.
     let badRequestResponse error = { StatusCode = StatusCodes.Status400BadRequest; Error = error }
+
+    /// Why ValidateIds stops a request before its route runs.
+    [<RequireQualifiedAccess>]
+    type ValidateIdsRefusal =
+        /// A malformed Id or Name, or an Owner that doesn't exist: 400 with the precise message. Owner names are public.
+        | BadRequest of GraceError
+        /// An Organization, Repository or Branch that doesn't resolve: the not-found answer a hidden one gets (#1117).
+        | NotFound
 
     /// Paths that we want to ignore, because they won't have Ids and Names in the body.
     let ignoredPaths =
@@ -220,20 +230,54 @@ module ValidateIdsDecisions =
             | _ -> return invalidArg (nameof entityKind) $"Unknown entity validation decision: {entityKind}/{validationMode}."
         }
 
-    /// Implements not found error message for the server request pipeline.
-    let notFoundErrorMessage entityKind id =
-        let byId = not <| String.IsNullOrEmpty(id)
+    /// The message for an Owner that doesn't exist, by Id or by name. Owner names are public, so it stays precise.
+    let ownerNotFoundErrorMessage id =
+        if String.IsNullOrEmpty(id) then
+            OwnerError.getErrorMessage OwnerError.OwnerDoesNotExist
+        else
+            OwnerError.getErrorMessage OwnerError.OwnerIdDoesNotExist
 
-        match entityKind, byId with
-        | EntityKind.Owner, true -> OwnerError.getErrorMessage OwnerError.OwnerIdDoesNotExist
-        | EntityKind.Owner, false -> OwnerError.getErrorMessage OwnerError.OwnerDoesNotExist
-        | EntityKind.Organization, true -> OrganizationError.getErrorMessage OrganizationError.OrganizationIdDoesNotExist
-        | EntityKind.Organization, false -> OrganizationError.getErrorMessage OrganizationError.OrganizationDoesNotExist
-        | EntityKind.Repository, true -> RepositoryError.getErrorMessage RepositoryError.RepositoryIdDoesNotExist
-        | EntityKind.Repository, false -> RepositoryError.getErrorMessage RepositoryError.RepositoryDoesNotExist
-        | EntityKind.Branch, true -> BranchError.getErrorMessage BranchError.BranchIdDoesNotExist
-        | EntityKind.Branch, false -> BranchError.getErrorMessage BranchError.BranchDoesNotExist
+    /// The refusal for an entity that didn't resolve. An Owner keeps its precise 400. An Organization, Repository or Branch
+    /// gets the not-found answer that a route guard gives one the caller can't see, so a missing entity and a hidden one
+    /// can't be told apart (#1117).
+    let unresolvedEntityRefusal entityKind id correlationId =
+        match entityKind with
+        | EntityKind.Owner -> ValidateIdsRefusal.BadRequest(GraceError.Create (ownerNotFoundErrorMessage id) correlationId)
+        | EntityKind.Organization
+        | EntityKind.Repository
+        | EntityKind.Branch -> ValidateIdsRefusal.NotFound
         | _ -> invalidArg (nameof entityKind) $"Unknown entity kind: {entityKind}."
+
+    /// Checks the format of every Owner, Organization, Repository and Branch Id and Name the request body carries, in that
+    /// order, before any of them is resolved. A malformed Branch name must fail the same way whether the Repository before
+    /// it exists, is hidden, or is missing, so no format check may wait until after a lookup (#1117).
+    let firstFormatError path (entityProperties: EntityProperties) (requestBody: obj) =
+        task {
+            let entities =
+                [
+                    EntityKind.Owner, entityProperties.OwnerId, entityProperties.OwnerName
+                    EntityKind.Organization, entityProperties.OrganizationId, entityProperties.OrganizationName
+                    EntityKind.Repository, entityProperties.RepositoryId, entityProperties.RepositoryName
+                    EntityKind.Branch, entityProperties.BranchId, entityProperties.BranchName
+                ]
+
+            let mutable firstError = None
+
+            for entityKind, idProperty, nameProperty in entities do
+                if shouldValidateEntity firstError idProperty nameProperty then
+                    let id = idProperty.Value.GetValue(requestBody) :?> string
+                    let name = nameProperty.Value.GetValue(requestBody) :?> string
+                    let! error = getEntityValidationErrorMessage entityKind (validationModeForPath entityKind path) id name
+                    firstError <- error
+
+            return firstError
+        }
+
+    /// Writes a refusal: 400 with its error, or the shared not-found answer.
+    let respondToRefusal (refusal: ValidateIdsRefusal) (context: HttpContext) =
+        match refusal with
+        | ValidateIdsRefusal.BadRequest error -> context |> result400BadRequest error
+        | ValidateIdsRefusal.NotFound -> EntityNotFound.respond context
 
     /// Adds entity id to the server request model.
     let withEntityId entityKind (id: string) graceIds =
