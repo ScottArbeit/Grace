@@ -444,14 +444,6 @@ type PhysicalDeletionAspireTests() =
             Validation.Errors.BranchError.getErrorMessage Validation.Errors.BranchError.BranchAlreadyExists
         ]
 
-    /// A failed initial DirectoryVersion step: the repository ID's empty root DirectoryVersion survives physical deletion
-    /// and doesn't match the one the new create builds.
-    let initialDirectoryVersionConflicts =
-        [
-            Validation.Errors.RepositoryError.getErrorMessage Validation.Errors.RepositoryError.FailedCreatingEmptyDirectoryVersion
-            "The deterministic initial DirectoryVersion identity already contains conflicting data."
-        ]
-
     /// Counts the events in each stored Repository record whose Created event has this ID, owner, organization, and
     /// name. Reads storage directly, so it doesn't depend on what `POST /repository/get` answers.
     let createdRecordEventCountsAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) =
@@ -465,20 +457,24 @@ type PhysicalDeletionAspireTests() =
             .WithParameter("@repositoryName", repositoryName)
         |> fun query -> (queryAsync state query: Task<int list>)
 
+    /// Calls `POST /repository/create` with the given ID and name in the given organization, and returns its answer.
+    let tryCreateRepositoryAsync (organization: string) (repositoryId: string) (repositoryName: string) =
+        let correlationId = generateCorrelationId ()
+        let parameters = Parameters.Repository.CreateRepositoryParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organization
+        parameters.RepositoryId <- repositoryId
+        parameters.RepositoryName <- repositoryName
+        parameters.CorrelationId <- correlationId
+        postAsync "/repository/create" parameters correlationId
+
     /// Partial initialization: reusing an erased repository's ID through `POST /repository/create` answers 400 at an
     /// initialization step after the Repository grain has already persisted its Created event, which nothing rolls
     /// back. Requires that failure, naming the failed step, and requires storage to hold exactly one record for the new
     /// repository whose only event is that Created event, so later reads exercise the record it left.
     let createRepositoryPartiallyAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) (failedStep: string list) =
         task {
-            let correlationId = generateCorrelationId ()
-            let parameters = Parameters.Repository.CreateRepositoryParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organization
-            parameters.RepositoryId <- repositoryId
-            parameters.RepositoryName <- repositoryName
-            parameters.CorrelationId <- correlationId
-            let! status, body = postAsync "/repository/create" parameters correlationId
+            let! status, body = tryCreateRepositoryAsync organization repositoryId repositoryName
 
             Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, $"Partial initialization: the reusing create fails. Body: {body}")
 
@@ -494,18 +490,44 @@ type PhysicalDeletionAspireTests() =
             )
         }
 
+    /// Reuses an erased repository's ID through `POST /repository/create` and requires neither answer. #1219 decides
+    /// that Grace refuses this create until permanent deletion has removed everything the erased repository left; until
+    /// then the answer depends on what was left. Requires only that storage holds exactly one record whose Created event
+    /// names the new repository, so later reads exercise the record the create left.
+    let reuseRepositoryIdAsync (state: TestHostState) (organization: string) (repositoryId: string) (repositoryName: string) =
+        task {
+            let! status, body = tryCreateRepositoryAsync organization repositoryId repositoryName
+            TestContext.Progress.WriteLine($"#1155 create reusing an erased repository's ID -> {int status} {body}")
+
+            let! created = createdRecordEventCountsAsync state organization repositoryId repositoryName
+
+            Assert.That(
+                List.length created,
+                Is.EqualTo 1,
+                $"Reused ID: storage holds one record created under the new name. The create answered {int status}: {body}"
+            )
+        }
+
+    /// Creates a repository named `name`, warms the server's name cache with a by-name read, and erases it. Returns its
+    /// ID.
+    let createWarmByNameAndEraseAsync (state: TestHostState) (name: string) =
+        task {
+            let repositoryId = $"{Guid.NewGuid()}"
+            do! createRepositoryAsync organizationId repositoryId name
+
+            let! warm = getRepositoryAsync organizationId String.Empty name (generateCorrelationId ())
+            assertRepositoryNamed organizationId repositoryId name warm "A by-name read before the deletion"
+
+            do! eraseRepositoryAsync state repositoryId
+            return repositoryId
+        }
+
     /// Creates a repository named `oldName`, warms the server's name cache with a by-name read, erases it, and reuses
     /// its ID for `newName` in `newOrganization`, which leaves a partially initialized record (see
     /// createRepositoryPartiallyAsync).
     let eraseAndPartiallyReuseIdAsync (state: TestHostState) (oldName: string) (newOrganization: string) (newName: string) (failedStep: string list) =
         task {
-            let repositoryId = $"{Guid.NewGuid()}"
-            do! createRepositoryAsync organizationId repositoryId oldName
-
-            let! warm = getRepositoryAsync organizationId String.Empty oldName (generateCorrelationId ())
-            assertRepositoryNamed organizationId repositoryId oldName warm "A by-name read before the deletion"
-
-            do! eraseRepositoryAsync state repositoryId
+            let! repositoryId = createWarmByNameAndEraseAsync state oldName
             do! createRepositoryPartiallyAsync state newOrganization repositoryId newName failedStep
         }
 
@@ -597,28 +619,29 @@ type PhysicalDeletionAspireTests() =
                 "created 200; get 200; deleted 200; reminder erased the record; created again in another organization 400 at the initial branch step with its Created event stored; old organization get answers 400 like a missing ID"
         }
 
-    /// Done when (#1155, review), partial initialization: reusing an erased repository's ID under another name in the
-    /// same organization fails at the initial DirectoryVersion step but leaves a Created record with the new name. The
-    /// old name answers like a missing name, as a cold lookup would.
+    /// Done when (#1155, review): reusing an erased repository's ID under another name in the same organization leaves
+    /// a Created record with the new name. The old name answers like a missing name, as a cold lookup would. Whether
+    /// that create should succeed is #1219's question, so this test doesn't require either answer from it.
     [<Test>]
-    member _.``partial initialization: an erased repository's cached name can't answer for a record left by reusing its ID under another name``() =
+    member _.``an erased repository's cached name can't answer for a record left by reusing its ID under another name``() =
         task {
             let! state = AspireTestHost.startAsync testUserId
             let oldName = $"erased-{Guid.NewGuid():N}"
             let newName = $"reused-{Guid.NewGuid():N}"
-            do! eraseAndPartiallyReuseIdAsync state oldName organizationId newName initialDirectoryVersionConflicts
+            let! repositoryId = createWarmByNameAndEraseAsync state oldName
+            do! reuseRepositoryIdAsync state organizationId repositoryId newName
 
             do!
                 assertAnswersLikeMissingAsync
                     (fun name correlationId -> getRepositoryAsync organizationId String.Empty name correlationId)
                     oldName
                     $"erased-{Guid.NewGuid():N}"
-                    "partial initialization: old name, ID reused under another name, cache warm"
+                    "old name, ID reused under another name, cache warm"
 
             writeReceipt
-                "partial-initialization-reused-id-other-name"
+                "reused-id-other-name"
                 "repository"
-                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name 400 at the initial DirectoryVersion step with its Created event stored; old name answers 400 like a missing name"
+                "created 200; get by name 200; deleted 200; reminder erased the record; created again with the ID under another name, its Created event stored; old name answers 400 like a missing name"
         }
 
     /// Done when (#1155, review), partial initialization: a by-name answer stays inside the organization the caller
