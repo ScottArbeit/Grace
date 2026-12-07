@@ -1503,6 +1503,65 @@ module UploadSession =
         let events = decision.Events |> List.map stamp
         { decision with Events = events; Session = applyEvents events session }
 
+    /// How long an open upload session may go without genuine progress before it may expire (#1276).
+    let internal inactivityWindow = Duration.FromHours 1.0
+
+    /// When an upload session's inactivity window closes: one hour after the latest genuine progress its recorded
+    /// events show. Genuine progress is the Start, the first confirmation of each ContentBlock address, a claim that
+    /// adds a reuse range not claimed before, and the first Finalized. Confirming an already-confirmed address again,
+    /// under any operation ID, is not progress. None when no Start is recorded. It reads no clock and does no I/O.
+    let internal inactivityDeadline (events: seq<UploadSessionEvent>) =
+        let confirmedAddresses = HashSet<ContentBlockAddress>(StringComparer.Ordinal)
+        let claimedRangeKeys = HashSet<string>(StringComparer.Ordinal)
+        let mutable started = false
+        let mutable finalized = false
+        let mutable latestProgress: Instant option = None
+
+        for uploadSessionEvent in events do
+            let isProgress =
+                match uploadSessionEvent.Event with
+                | UploadSessionEventType.Started _ when not started ->
+                    started <- true
+                    true
+                | UploadSessionEventType.BlockUploadConfirmed (_, confirmedBlock) -> confirmedAddresses.Add(confirmedBlock.ContentBlockAddress)
+                | UploadSessionEventType.ReuseRangesClaimed (_, claimedRanges) ->
+                    claimedRanges
+                    |> Array.fold
+                        (fun addedRange claimedRange ->
+                            claimedRangeKeys.Add(claimedRangeKey claimedRange)
+                            || addedRange)
+                        false
+                | UploadSessionEventType.Finalized _ when not finalized ->
+                    finalized <- true
+                    true
+                | _ -> false
+
+            if isProgress then
+                let progressAt = uploadSessionEvent.Metadata.Timestamp
+
+                match latestProgress with
+                | Some latest when latest >= progressAt -> ()
+                | _ -> latestProgress <- Some progressAt
+
+        if started then
+            latestProgress
+            |> Option.map (fun latest -> latest.Plus(inactivityWindow))
+        else
+            None
+
+    /// Whether an upload session may expire for inactivity at `now`: only a started session that is still open, at or
+    /// after `effectiveDeadline`. A session that never started, or that already finalized, expired, was abandoned, or
+    /// had its state deleted, is never due, so a check after Expire is recorded changes nothing. The caller reads its
+    /// clock once and passes `now`; this reads no clock and does no I/O.
+    let internal isDueForInactivityExpiry (session: UploadSessionDto) (effectiveDeadline: Instant option) (now: Instant) =
+        match session.LifecycleState, effectiveDeadline with
+        | (UploadSessionLifecycleState.Started
+          | UploadSessionLifecycleState.Discovering
+          | UploadSessionLifecycleState.UploadingBlocks
+          | UploadSessionLifecycleState.ClaimingRanges),
+          Some deadline -> now >= deadline
+        | _ -> false
+
     /// Implements the Orleans grain for session actor.
     type UploadSessionActor([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
         inherit Grain()
