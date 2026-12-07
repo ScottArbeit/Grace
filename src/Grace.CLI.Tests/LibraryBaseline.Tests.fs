@@ -677,9 +677,9 @@ module LibraryBaselineTests =
             )
         }
 
-    /// Answers the one route a Library apply calls, the catalog read, from a loopback listener, so apply runs here
-    /// without a server. Every other route gets 404, which fails the apply.
-    let internal withCatalogServer (catalog: unit -> LibraryCatalogDto) (action: unit -> Task) =
+    /// Answers Library requests from a loopback listener on a free port, so sync runs here without a server. `respond`
+    /// gets each request line and gives the response body; a route it doesn't answer gets 404, which fails the caller.
+    let internal withLibraryServer (respond: string -> string option) (action: unit -> Task) =
         task {
             use listener = new TcpListener(IPAddress.Loopback, 0)
             listener.Start()
@@ -739,10 +739,9 @@ module LibraryBaselineTests =
                             let line = readRequest stream
 
                             let status, body =
-                                if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
-                                    "200 OK", serialize (GraceReturnValue.Create (catalog ()) "library-apply-test")
-                                else
-                                    "404 Not Found", line
+                                match respond line with
+                                | Some body -> "200 OK", body
+                                | None -> "404 Not Found", line
 
                             let bytes = Encoding.UTF8.GetBytes(body)
 
@@ -768,6 +767,16 @@ module LibraryBaselineTests =
                 listener.Stop()
                 serve.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
         }
+
+    /// Answers the one route a Library apply calls, the catalog read, so apply runs here without a server.
+    let private withCatalogServer (catalog: unit -> LibraryCatalogDto) (action: unit -> Task) =
+        withLibraryServer
+            (fun line ->
+                if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
+                    Some(serialize (GraceReturnValue.Create (catalog ()) "library-apply-test"))
+                else
+                    None)
+            action
 
     /// #1144: this copy saves a file, then pulls the file's delete and its folder's delete before the save reaches the
     /// server. The file's delete keeps the save (#1143). The folder's delete now keeps the folder that holds it, completes,
