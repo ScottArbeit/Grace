@@ -70,10 +70,26 @@ module RepositoryContentCounter =
         | RepositoryContentCounterCommand.AddReference (_, repositoryId, storagePoolId, manifestAddress, _)
         | RepositoryContentCounterCommand.RemoveReference (_, repositoryId, storagePoolId, manifestAddress) -> repositoryId, storagePoolId, manifestAddress
 
-    /// Attempts to find the bounded completed change for one operation.
+    /// Attempts to find the completed change for one operation: the latest change, or a removal still awaiting its
+    /// caller's confirmation, so a retry replays even after another operation on the manifest.
     let private tryFindCompletedChange (counter: RepositoryContentCounterDto) operationId =
         counter.LastCompletedChange
         |> Option.filter (fun change -> change.OperationId = operationId)
+        |> Option.orElse (
+            counter.PendingRemovals
+            |> List.tryFind (fun change -> change.OperationId = operationId)
+        )
+
+    /// Reports whether this operation would be a new removal that the full pending list cannot hold. Replays of an
+    /// operation the counter already knows are never at capacity.
+    let private removalAtCapacity (counter: RepositoryContentCounterDto) command =
+        match command with
+        | RepositoryContentCounterCommand.RemoveReference (operationId, _, _, _) ->
+            counter.PendingRemovals.Length
+            >= MaximumPendingRemovals
+            && (tryFindCompletedChange counter operationId)
+                .IsNone
+        | RepositoryContentCounterCommand.AddReference _ -> false
 
     /// Returns whether the completed change matches the requested counter direction.
     let private changeMatchesCommand change command =
@@ -209,7 +225,14 @@ module RepositoryContentCounter =
 
                     okDecision counter operationId [ counterEvent ] intents false "Repository content reference added."
                 | RepositoryContentCounterCommand.RemoveReference _ ->
-                    if counter.ReferenceCount = 0L then
+                    if removalAtCapacity counter command then
+                        Error(
+                            (graceError
+                                metadata.CorrelationId
+                                $"RepositoryContentCounter already holds {counter.PendingRemovals.Length} unconfirmed removals; retry after they are confirmed.")
+                                .enhance ("IsRetryable", "true")
+                        )
+                    elif counter.ReferenceCount = 0L then
                         Error(graceError metadata.CorrelationId "RepositoryContentCounter cannot remove a reference when the local count is already zero.")
                     else
                         let counterEvent = { Event = RepositoryContentCounterEventType.ReferenceRemoved operationId; Metadata = metadata }
@@ -421,7 +444,213 @@ module RepositoryContentCounter =
                 return Ok decision
         }
 
-    /// Resolves Redis replay, bounded persistence, and safe removal gating for one normal counter command.
+    /// Decides one removal confirmation. A pending removal is pruned by a completed event; an id that is unknown or
+    /// already confirmed changes nothing and still succeeds, so a retried confirmation is always safe.
+    let decideCompleteRelationshipChangeForKey expectedPrimaryKey (counter: RepositoryContentCounterDto) operationId (metadata: EventMetadata) =
+        if String.IsNullOrWhiteSpace operationId then
+            Error(graceError metadata.CorrelationId "RepositoryContentCounter removal confirmation requires an operation id.")
+        // A counter that was never initialized holds nothing to confirm, so only an initialized one can mismatch its key.
+        elif counter.RepositoryId <> RepositoryId.Empty
+             && expectedPrimaryKeyMismatch expectedPrimaryKey counter.RepositoryId counter.StoragePoolId counter.ManifestAddress then
+            Error(graceError metadata.CorrelationId "RepositoryContentCounter removal confirmation does not match the grain key.")
+        elif counter.PendingRemovals
+             |> List.exists (fun pending -> pending.OperationId = operationId) then
+            okDecision
+                counter
+                operationId
+                [
+                    { Event = RepositoryContentCounterEventType.ReferenceRemovalCompleted operationId; Metadata = metadata }
+                ]
+                []
+                false
+                "Repository content counter removal confirmed."
+        else
+            okDecision counter operationId [] [] true "Repository content counter removal was already confirmed or is unknown."
+
+    /// Persists one removal confirmation only when it prunes a pending removal.
+    let completeRelationshipChange (persistSnapshot: RepositoryContentCounterDto -> Task) expectedPrimaryKey counter operationId metadata =
+        task {
+            match decideCompleteRelationshipChangeForKey expectedPrimaryKey counter operationId metadata with
+            | Error error -> return Error error
+            | Ok decision when decision.Events.IsEmpty -> return Ok decision
+            | Ok decision ->
+                do! persistSnapshot decision.Counter
+                return Ok decision
+        }
+
+    /// Reports a failed advisory recent-result write. A logger that is missing or throws falls back to the console, so
+    /// the failure is always reported and never escapes as an unobserved task exception.
+    let private reportAdvisoryCacheFailure (operationId: string) (failure: exn) =
+        try
+            match loggerFactory with
+            | null -> logToConsole $"Advisory recent-result write for operation {operationId} failed; replay stays durable in the counter: {failure}"
+            | factory ->
+                factory
+                    .CreateLogger("RepositoryContentCounter.Actor")
+                    .LogWarning(
+                        failure,
+                        "{CurrentInstant}: Node: {HostName}; Advisory recent-result write for operation {OperationId} failed; replay stays durable in the counter.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        operationId
+                    )
+        with
+        | loggingFailure ->
+            try
+                logToConsole
+                    $"Advisory recent-result write for operation {operationId} failed ({failure.Message}), and logging that failure also failed: {loggingFailure.Message}"
+            with
+            | _ -> ()
+
+    /// The most advisory recent-result writes this process keeps in flight. It is an internal resource budget, not a
+    /// delivery promise: a write that finds no free slot is skipped, never queued, and nothing waits for a slot.
+    [<Literal>]
+    let internal MaximumAdvisoryCacheWritesInFlight = 64
+
+    /// Owns this process's advisory recent-result writes: at most `MaximumAdvisoryCacheWritesInFlight` run at once,
+    /// each is tracked until it finishes, and all of them can be cancelled and drained. Retained state is bounded: the
+    /// in-flight writes, a count of skipped writes, and one flag that limits saturation warnings to one per episode.
+    type internal AdvisoryCacheWrites() =
+        let slots = new SemaphoreSlim(MaximumAdvisoryCacheWritesInFlight, MaximumAdvisoryCacheWritesInFlight)
+        let inFlight = System.Collections.Concurrent.ConcurrentDictionary<int64, Task>()
+        let mutable cancellation = new CancellationTokenSource()
+        let mutable nextWrite = 0L
+        let mutable skipped = 0L
+        let mutable saturationReported = 0
+
+        /// Reports the start of a saturation episode once; the episode ends when a write finishes.
+        let reportSaturation () =
+            if Interlocked.Exchange(&saturationReported, 1) = 0 then
+                try
+                    let message =
+                        $"Advisory recent-result writes are at their limit of {MaximumAdvisoryCacheWritesInFlight} in flight; further writes are skipped until one finishes. Counter state stays durable."
+
+                    match loggerFactory with
+                    | null -> logToConsole message
+                    | factory ->
+                        factory
+                            .CreateLogger("RepositoryContentCounter.Actor")
+                            .LogWarning("{CurrentInstant}: Node: {HostName}; {Message}", getCurrentInstantExtended (), getMachineName, message)
+                with
+                | _ -> ()
+
+        /// How many writes are running now.
+        member _.InFlight = inFlight.Count
+
+        /// How many writes were skipped because every slot was taken.
+        member _.Skipped = Interlocked.Read(&skipped)
+
+        /// Starts `write` away from the caller when a slot is free and returns immediately either way. The write gets
+        /// this owner's cancellation token, and every failure goes to `report`, so its task always completes cleanly.
+        member _.TryStart(write: CancellationToken -> Task, report: exn -> unit) =
+            if slots.Wait 0 then
+                let id = Interlocked.Increment(&nextWrite)
+                let token = cancellation.Token
+                let registered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let work =
+                    Task.Run(
+                        Func<Task> (fun () ->
+                            task {
+                                // Starts only once the write is registered, so it is never removed before it is added.
+                                do! registered.Task
+
+                                try
+                                    try
+                                        do! write token
+                                    with
+                                    | ex -> report ex
+                                finally
+                                    inFlight.TryRemove id |> ignore
+                                    Volatile.Write(&saturationReported, 0)
+                                    slots.Release() |> ignore
+                            }
+                            :> Task)
+                    )
+
+                inFlight[id] <- work
+                registered.SetResult()
+                true
+            else
+                Interlocked.Increment(&skipped) |> ignore
+                reportSaturation ()
+                false
+
+        /// Cancels every write in flight; writes started afterward get a fresh token.
+        member _.Cancel() =
+            let previous = Interlocked.Exchange(&cancellation, new CancellationTokenSource())
+            previous.Cancel()
+
+        /// Waits up to `timeout` for every write in flight to finish, and reports whether they all did.
+        member _.DrainAsync(timeout: TimeSpan) =
+            task {
+                let pending = inFlight.Values |> Seq.toArray
+
+                try
+                    do! Task.WhenAll(pending).WaitAsync(timeout)
+                    return true
+                with
+                | :? TimeoutException -> return false
+            }
+
+    /// This process's advisory recent-result writes. A silo hosts counter grains for its whole life, so the process owns
+    /// them; tests and the host can cancel and drain them through it.
+    let internal advisoryCacheWrites = AdvisoryCacheWrites()
+
+    /// Starts one advisory recent-result write away from the grain's turn, when the process has a free slot for it.
+    /// Redis only accelerates replay, so neither a slow nor a failed write may hold back a durable answer. The adapter
+    /// logs its own Redis failures and timeouts; anything else, thrown or faulted, is reported here.
+    let private cacheRecentResultInBackground (recentResult: IRepositoryCounterRecentResult) repositoryId storagePoolId manifestAddress change =
+        advisoryCacheWrites.TryStart(
+            (fun cancellationToken ->
+                task {
+                    let! _ = recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, change, cancellationToken)
+                    ()
+                }
+                :> Task),
+            reportAdvisoryCacheFailure change.OperationId
+        )
+        |> ignore
+
+    /// Applies or replays one removal from the counter's own durable state. Every applied removal stays in the pending
+    /// list until its caller confirms the manifest edge is gone, so the durable answer always comes first: Redis is
+    /// never read here, and its writes run in the background.
+    let private handleDurableRemoval
+        (recentResult: IRepositoryCounterRecentResult)
+        (persistSnapshot: RepositoryContentCounterDto -> Task)
+        expectedPrimaryKey
+        (counter: RepositoryContentCounterDto)
+        command
+        (metadata: EventMetadata)
+        =
+        task {
+            let repositoryId, storagePoolId, manifestAddress = commandTarget command
+            let operationId = operationId command
+
+            match decideCommandForKey expectedPrimaryKey Seq.empty counter command metadata with
+            | Error error -> return Error error
+            | Ok decision when decision.Events.IsEmpty -> return Ok decision
+            | Ok decision ->
+                // Best effort: the previous change is about to leave the counter's one-slot memory, and Redis is the
+                // only replay an untracked add has once it does.
+                match counter.LastCompletedChange with
+                | Some previousChange when previousChange.OperationId <> operationId ->
+                    cacheRecentResultInBackground recentResult repositoryId storagePoolId manifestAddress previousChange
+                | Some _
+                | None -> ()
+
+                do! persistSnapshot decision.Counter
+
+                match decision.Counter.LastCompletedChange with
+                | Some completedChange -> cacheRecentResultInBackground recentResult repositoryId storagePoolId manifestAddress completedChange
+                | None -> ()
+
+                return Ok decision
+        }
+
+    /// Resolves replay and bounded persistence for one normal counter command. A removal answers from the counter's
+    /// durable state alone. An untracked add still consults Redis, its only replay once its change leaves the
+    /// one-slot memory; Redis failures never pause or fail either command.
     let handleWithRecentResult
         (recentResult: IRepositoryCounterRecentResult)
         (persistSnapshot: RepositoryContentCounterDto -> Task)
@@ -434,6 +663,12 @@ module RepositoryContentCounter =
         task {
             match validateCommandTarget expectedPrimaryKey counter command metadata with
             | Some error -> return Error error
+            | None when
+                (match command with
+                 | RepositoryContentCounterCommand.RemoveReference _ -> true
+                 | RepositoryContentCounterCommand.AddReference _ -> false)
+                ->
+                return! handleDurableRemoval recentResult persistSnapshot expectedPrimaryKey counter command metadata
             | None ->
                 let repositoryId, storagePoolId, manifestAddress = commandTarget command
                 let operationId = operationId command
@@ -457,44 +692,48 @@ module RepositoryContentCounter =
                     match decideCommandForKey expectedPrimaryKey Seq.empty counter command metadata with
                     | Error error -> return Error error
                     | Ok localDecision ->
-                        let isRemoval =
-                            match command with
-                            | RepositoryContentCounterCommand.RemoveReference _ -> true
-                            | RepositoryContentCounterCommand.AddReference _ -> false
-
-                        let! previousResultCached =
+                        // Best effort: the previous change leaves the counter's one-slot memory here, and Redis is the
+                        // only replay an untracked add has once it does.
+                        let! _ =
                             match counter.LastCompletedChange with
                             | Some previousChange when previousChange.OperationId <> operationId ->
                                 recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, previousChange, cancellationToken)
                             | Some _
                             | None -> Task.FromResult true
 
-                        if isRemoval && not previousResultCached then
-                            return
-                                Error(
-                                    graceError
-                                        metadata.CorrelationId
-                                        "RepositoryContentCounter removal paused because Redis could not preserve the previous completed result."
-                                )
-                        else
-                            if not localDecision.Events.IsEmpty then
-                                do! persistSnapshot localDecision.Counter
+                        if not localDecision.Events.IsEmpty then
+                            do! persistSnapshot localDecision.Counter
 
-                            match localDecision.Counter.LastCompletedChange with
-                            | None -> return Error(graceError metadata.CorrelationId "RepositoryContentCounter completed without a bounded result.")
-                            | Some completedChange ->
-                                let! completedResultCached =
-                                    recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, completedChange, cancellationToken)
+                        match localDecision.Counter.LastCompletedChange with
+                        | None -> return Error(graceError metadata.CorrelationId "RepositoryContentCounter completed without a bounded result.")
+                        | Some completedChange ->
+                            let! _ = recentResult.TrySetAsync(repositoryId, storagePoolId, manifestAddress, completedChange, cancellationToken)
+                            return Ok localDecision
+        }
 
-                                if isRemoval && not completedResultCached then
-                                    return
-                                        Error(
-                                            graceError
-                                                metadata.CorrelationId
-                                                "RepositoryContentCounter removal was retained safely because Redis did not confirm the completed result."
-                                        )
-                                else
-                                    return Ok localDecision
+    /// Applies or replays one removal the counter keeps until its caller confirms the manifest edge is gone. A new
+    /// removal against a full pending list answers `AtCapacity` before any change; replays continue at capacity.
+    let handleTrackedRemoval
+        (recentResult: IRepositoryCounterRecentResult)
+        (persistSnapshot: RepositoryContentCounterDto -> Task)
+        expectedPrimaryKey
+        (counter: RepositoryContentCounterDto)
+        command
+        (metadata: EventMetadata)
+        cancellationToken
+        =
+        task {
+            match command with
+            | RepositoryContentCounterCommand.AddReference _ ->
+                return Error(graceError metadata.CorrelationId "RepositoryContentCounter tracked removal requires a RemoveReference command.")
+            | RepositoryContentCounterCommand.RemoveReference _ ->
+                match validateCommandTarget expectedPrimaryKey counter command metadata with
+                | Some error -> return Error error
+                | None when removalAtCapacity counter command -> return Ok(RepositoryContentCounterRemoval.AtCapacity counter.PendingRemovals.Length)
+                | None ->
+                    match! handleWithRecentResult recentResult persistSnapshot expectedPrimaryKey counter command metadata cancellationToken with
+                    | Ok decision -> return Ok(RepositoryContentCounterRemoval.Removed decision)
+                    | Error error -> return Error error
         }
 
     /// Removes the meter changes the repository's storage meter has applied; unknown revisions are already gone.
@@ -554,7 +793,7 @@ module RepositoryContentCounter =
     /// Implements the Orleans grain for repository content counter actor.
     type RepositoryContentCounterActor
         (
-            [<PersistentState(StateName.RepositoryContentCounter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryContentCounterDto>,
+            [<PersistentState(StateName.RepositoryContentCounter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryContentCounterState>,
             recentResult: IRepositoryCounterRecentResult
         ) =
         inherit Grain()
@@ -568,7 +807,11 @@ module RepositoryContentCounter =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
-            counter <- if state.RecordExists then state.State else RepositoryContentCounterDto.Default
+            counter <-
+                if state.RecordExists then
+                    state.State.Counter
+                else
+                    RepositoryContentCounterDto.Default
 
             Task.CompletedTask
 
@@ -585,13 +828,14 @@ module RepositoryContentCounter =
                 log
                 (fun next ->
                     task {
-                        state.State <- next
+                        let previousState = state.State
+                        state.State <- RepositoryContentCounterState(next)
 
                         try
                             do! state.WriteStateAsync()
                         with
                         | ex ->
-                            state.State <- previous
+                            state.State <- previousState
                             raise ex
 
                         counter <- next
@@ -707,6 +951,33 @@ module RepositoryContentCounter =
                     RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, "CompleteTrackedReference")
 
                     match! completeTrackedAdd this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter operationId metadata with
+                    | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
+                    | Error error -> return Error error
+                }
+
+            /// Applies or replays one removal that stays pending until `CompleteRelationshipChange`, or reports that the
+            /// pending list is full without changing anything.
+            member this.RemoveTrackedReference operationId repositoryId storagePoolId manifestAddress metadata =
+                task {
+                    this.correlationId <- metadata.CorrelationId
+                    RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, "RemoveTrackedReference")
+
+                    let command = RepositoryContentCounterCommand.RemoveReference(operationId, repositoryId, storagePoolId, manifestAddress)
+
+                    match!
+                        handleTrackedRemoval recentResult this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter command metadata CancellationToken.None
+                        with
+                    | Ok removal -> return Ok(GraceReturnValue.Create removal metadata.CorrelationId)
+                    | Error error -> return Error error
+                }
+
+            /// Drops one confirmed removal's pending entry; an unknown or already confirmed id succeeds unchanged.
+            member this.CompleteRelationshipChange operationId metadata =
+                task {
+                    this.correlationId <- metadata.CorrelationId
+                    RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, "CompleteRelationshipChange")
+
+                    match! completeRelationshipChange this.ApplySnapshot (Some(this.GetPrimaryKeyString())) counter operationId metadata with
                     | Ok decision -> return Ok(GraceReturnValue.Create decision metadata.CorrelationId)
                     | Error error -> return Error error
                 }

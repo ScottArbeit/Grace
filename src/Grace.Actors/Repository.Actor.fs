@@ -72,6 +72,14 @@ module Repository =
             | _ -> None)
         |> Option.exists (fun createdEvent -> createCommandMatchesCreationEvent createdEvent command)
 
+    /// Reports whether a repository's first event created it with `repositoryName`, ignoring case. This is the test the
+    /// cold by-name lookup applies to `c.State[0].Event.created.repositoryName` in Services.resolveRepositoryId, so a
+    /// renamed repository still matches its created name and not its current one, as it does today (#1155).
+    let internal createdWithName (repositoryEventTypes: RepositoryEventType seq) (repositoryName: string) =
+        match Seq.tryHead repositoryEventTypes with
+        | Some (Created (createdRepositoryName, _, _, _, _)) -> String.Equals(createdRepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase)
+        | _ -> false
+
     /// Reports whether a persisted deterministic bootstrap directory matches the Repository workflow's immutable empty-root contract.
     let internal initialDirectoryMatches (expected: DirectoryVersion) (persisted: DirectoryVersion) =
         persisted.DirectoryVersionId = expected.DirectoryVersionId
@@ -578,6 +586,19 @@ module Repository =
             member this.Get correlationId =
                 this.correlationId <- correlationId
                 repositoryDto |> returnTask
+
+            /// Returns the current state when the repository was created with this name; reads only loaded events.
+            member this.GetIfCreatedAs repositoryName correlationId =
+                this.correlationId <- correlationId
+
+                let repositoryEventTypes =
+                    state.State
+                    |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
+
+                if createdWithName repositoryEventTypes repositoryName then
+                    repositoryDto |> returnTask
+                else
+                    RepositoryDto.Default |> returnTask
 
             /// Returns object storage provider data from the Repository actor state or related storage.
             member this.GetObjectStorageProvider correlationId =

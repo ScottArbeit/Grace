@@ -575,10 +575,33 @@ module ManifestContributionWorkflow =
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
                 task {
-                    this.correlationId <- metadata.CorrelationId
-                    RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, commandName command)
+                    // A command written by a build that still used the generated command codec carries none of its
+                    // fields, and this build reads it as null; over RPC its EventMetadata then arrives as null too. That
+                    // build refused such a command as having no operation id, so refuse it the same way, writing nothing.
+                    let unreadable = isNull (box command)
 
-                    match decideCommandForKey (Some(this.GetPrimaryKeyString())) Seq.empty workflow command metadata with
+                    let correlationId =
+                        if unreadable && isNull (box metadata) then
+                            getCorrelationId ()
+                        else
+                            metadata.CorrelationId
+
+                    let currentCommand =
+                        if unreadable then
+                            nameof ManifestContributionWorkflowCommand
+                        else
+                            commandName command
+
+                    this.correlationId <- correlationId
+                    RequestContext.Set(Grace.Shared.Constants.CurrentCommandProperty, currentCommand)
+
+                    let decided =
+                        if unreadable then
+                            Error(graceError correlationId "ManifestContributionWorkflow command requires a non-empty operation id.")
+                        else
+                            decideCommandForKey (Some(this.GetPrimaryKeyString())) Seq.empty workflow command metadata
+
+                    match decided with
                     | Ok decision ->
                         if not decision.Events.IsEmpty then do! this.ApplySnapshot decision.Workflow
 
@@ -595,8 +618,8 @@ module ManifestContributionWorkflow =
                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Rejected ManifestContributionWorkflow command {Command}. Error: {Error}",
                             getCurrentInstantExtended (),
                             getMachineName,
-                            metadata.CorrelationId,
-                            commandName command,
+                            correlationId,
+                            currentCommand,
                             error.Error
                         )
 

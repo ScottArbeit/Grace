@@ -19,6 +19,11 @@ module LibraryDecision =
         value[8] <- (value[8] &&& 0x3Fuy) ||| 0x80uy
         Guid value
 
+    /// #1144: the operation that brings one deleted folder back for an edit. It names the delete it undoes as well as the
+    /// edit, so a folder deleted again before a resubmit comes back again under a new operation.
+    let restoreFolderOperationId repositoryId operationId (folderId: Guid) (deleteCursor: string) =
+        deterministicGuid repositoryId operationId $"restore-folder:{folderId:D}:{deleteCursor}"
+
     /// Derives the stable public identity of one immutable byte value.
     let contentVersionId blake3Hash = deterministicGuid Guid.Empty Guid.Empty blake3Hash
 
