@@ -927,6 +927,87 @@ type UploadSessionActorTests() =
             Assert.That(decision.Session.CleanupReminderOperationId, Is.EqualTo(Some "op-finalize:cleanup"))
         | Error error -> Assert.Fail($"Expected finalize to succeed, got {error.Error}.")
 
+    /// #1145: a first finalize is stamped when its evidence is verified, not when its request arrived. Its request
+    /// arrived 16 minutes before verification ended, as a slow hydration of a large manifest leaves it. The Finalized
+    /// event, CompletedAt and the cleanup schedule all carry the verified instant, and nothing else about the decision
+    /// changes. A replay later decides nothing new, so the stamp stays.
+    [<Test>]
+    member _.AFinalizeIsStampedWhenItsEvidenceIsVerifiedNotWhenItsRequestArrived() =
+        let fileBytes = Text.Encoding.UTF8.GetBytes("hello slow hydration")
+        let block = encodedBlock fileBytes
+        let manifest = manifestFor fileBytes [| block |]
+
+        let decided events dto command =
+            match UploadSessionActor.decideCommand events dto command (metadata "corr-step") with
+            | Ok decision -> decision.Session, events @ decision.Events
+            | Error error ->
+                Assert.Fail($"Expected the step to succeed, got {error.Error}.")
+                UploadSessionDto.Default, []
+
+        let started, startEvents = decided [] UploadSessionDto.Default (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
+
+        let intended, intentEvents = decided startEvents started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
+
+        let confirmed, confirmedEvents =
+            decided intentEvents intended (UploadSessionCommand.ConfirmBlockUploaded(confirm "op-block-confirm" block.Address block.Payload))
+
+        let requestArrived = metadata "corr-finalize"
+
+        let verifiedAt =
+            requestArrived.Timestamp
+            + Duration.FromMinutes 16L
+
+        let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
+
+        match UploadSessionActor.decideCommand confirmedEvents confirmed finalizeCommand requestArrived with
+        | Error error -> Assert.Fail($"Expected finalize to succeed, got {error.Error}.")
+        | Ok decided ->
+            let decision = UploadSessionActor.stampFinalizeAtVerification confirmed decided verifiedAt
+
+            let finalizedAt =
+                decision.Events
+                |> List.pick (fun event ->
+                    match event.Event with
+                    | UploadSessionEventType.Finalized _ -> Some event.Metadata.Timestamp
+                    | _ -> None)
+
+            let replayed =
+                UploadSessionActor.decideCommand (confirmedEvents @ decision.Events) decision.Session finalizeCommand requestArrived
+                |> Result.map (fun replay -> UploadSessionActor.stampFinalizeAtVerification decision.Session replay (verifiedAt + Duration.FromHours 1))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(finalizedAt, Is.EqualTo verifiedAt, "Finalized event")
+                    Assert.That(decision.Session.CompletedAt, Is.EqualTo(Some verifiedAt), "CompletedAt")
+
+                    Assert.That(
+                        decision.Session.CleanupReminderScheduledAt,
+                        Is.EqualTo(
+                            Some(
+                                verifiedAt
+                                + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
+                            )
+                        ),
+                        "Cleanup schedule"
+                    )
+
+                    Assert.That(
+                        { decision.Session with
+                            CompletedAt = decided.Session.CompletedAt
+                            CleanupReminderScheduledAt = decided.Session.CleanupReminderScheduledAt
+                        },
+                        Is.EqualTo decided.Session,
+                        "Only the instants change"
+                    )
+
+                    match replayed with
+                    | Ok replay ->
+                        Assert.That(replay.WasIdempotentReplay, Is.True)
+                        Assert.That(replay.Events, Is.Empty)
+                        Assert.That(replay.Session.CompletedAt, Is.EqualTo(Some verifiedAt), "Replay keeps the first stamp")
+                    | Error error -> Assert.Fail($"Expected the replay to succeed, got {error.Error}."))
+            )
+
     /// Verifies that finalize Manifest Creates Repository Pool Metadata For Uploaded Blocks.
     [<Test>]
     member _.FinalizeManifestCreatesRepositoryPoolMetadataForUploadedBlocks() =
