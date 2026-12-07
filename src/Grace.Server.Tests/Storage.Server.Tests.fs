@@ -1750,6 +1750,21 @@ module private StorageManifestUploadHelpers =
             return Uri body
         }
 
+    /// The number of entries in the first array property named References, wherever it sits in the item.
+    let rec referenceCount (node: Nodes.JsonNode) =
+        match node with
+        | :? Nodes.JsonObject as item ->
+            item
+            |> Seq.tryPick (fun property ->
+                match property.Value with
+                | :? Nodes.JsonArray as references when property.Key.Equals("References", StringComparison.OrdinalIgnoreCase) -> Some references.Count
+                | null -> None
+                | value -> referenceCount value)
+        | :? Nodes.JsonArray as items ->
+            items
+            |> Seq.tryPick (fun value -> if isNull value then None else referenceCount value)
+        | _ -> None
+
     /// Downloads file with SAS through storage test infrastructure.
     let downloadFileWithSas (downloadUri: Uri) =
         task {
@@ -3248,7 +3263,43 @@ type StorageManifestUploadSessionRoutes() =
     /// so this test charges each index request again through its own Cosmos client. A read is a point read of the stored
     /// item. A write is a create of a copy of the stored item under a scratch id in the same partition (the same size and
     /// indexing policy), deleted at once. The lookups that find each item's id are test-only queries and are not counted.
-    /// Explicit: it runs only when a test filter selects it.
+    ///
+    /// RUN PROCEDURE. Nothing runs this test today: it is Explicit, and `Validate` runs `validate.ps1 -Full` with no
+    /// filter. A real run needs Docker, `GRACE_TEST_SERVICEBUS_CONNECTION_STRING` for a Standard Service Bus namespace with
+    /// a namespace-scoped Manage, Send, and Listen policy (src/docs/ENVIRONMENT.md), and Scott's approval of a credentialed
+    /// run: a maintainer's local run, or a change that makes `Validate` select this test. From the repository root:
+    ///
+    ///     dotnet build src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release
+    ///     dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build --filter "FullyQualifiedName=Grace.Server.Tests.StorageManifestUploadSessionRoutes.MeasureDedupeIndexRequestUnits" --logger "console;verbosity=detailed"
+    ///
+    /// Inputs: one file of N = MaxDiscoveryKeyChunkAddresses = 256 single-chunk blocks of 64 B each, finalized and saved
+    /// under one scope in repository 0. Then one discovery from repository 1 with all 256 key chunks: 256 distinct
+    /// protected tokens whose postings name 256 distinct blocks.
+    ///
+    /// Output: a Markdown table between the MEASURE-TABLE-BEGIN and MEASURE-TABLE-END lines, ready to paste. Each row is
+    /// one kind of index request:
+    /// - Requests: how many requests of that kind the operation makes.
+    /// - Total RU, Max RU: the sum and the largest of their request charges.
+    /// - Largest item: the largest stored item they touch, in bytes.
+    /// - Hard limit: the Cosmos limit the row is checked against.
+    /// - Proposed budget: an advisory figure Scott has not confirmed.
+    /// - Verdict: PASS or FAIL against the hard limit, and "within" or "over" the budget.
+    /// The table ends with the Finalize, upkeep, and discovery totals and the posting fan-out.
+    ///
+    /// Thresholds. The test fails only on a hard limit; budgets are printed, never asserted.
+    /// - Item size: every index item must be under 2,097,152 B, the Cosmos item limit.
+    /// - Posting fan-out: no posting may hold more than DedupeIndex.MaxPostingReferences (8) references.
+    /// - RU per operation: every request must cost under 10,000 RU. That is one logical partition's throughput per
+    ///   second, so a request above it could never finish within a second.
+    /// - Proposed budgets: at most 10 RU per point read, at most 20 RU per block-window or posting write, and at most
+    ///   200 RU for the one manifest write that Finalize awaits.
+    ///
+    /// Caveats:
+    /// - Aspire runs the Cosmos emulator, so these are emulator charges, which approximate the service's.
+    /// - Writes are charged as creates. Grain storage replaces an existing item, at about the same charge.
+    /// - Block-window writes are charged at three per block. That is the case where upkeep finishes before Save: one
+    ///   write at index time, then two when Save opens the window (store it, write the postings, store it as posted).
+    ///   When Save comes first it is two per block.
     [<Test; Explicit("Measurement: run only by selecting MeasureDedupeIndexRequestUnits.")>]
     member _.MeasureDedupeIndexRequestUnits() =
         task {
@@ -3330,9 +3381,21 @@ type StorageManifestUploadSessionRoutes() =
 
             let! _ = waitForPartitionItemSizeAsync state manifestKey "manifest record"
 
-            for postingKey in postingKeys do
-                let! _ = waitForPartitionItemSizeAsync state postingKey "token posting"
-                ()
+            // Upkeep runs after Save returns. Wait for every posting, under one deadline for all of them.
+            let postingDeadline = DateTime.UtcNow.AddSeconds(120.0)
+            let missingPostings = HashSet<string>(postingKeys)
+
+            while missingPostings.Count > 0
+                  && DateTime.UtcNow < postingDeadline do
+                for postingKey in Seq.toArray missingPostings do
+                    let! sizes = partitionItemSizesAsync state postingKey
+
+                    if sizes.Length = 1 then missingPostings.Remove postingKey |> ignore
+
+                if missingPostings.Count > 0 then
+                    do! Threading.Tasks.Task.Delay(TimeSpan.FromMilliseconds(500.0))
+
+            Assert.That(missingPostings, Is.Empty, "Every block's posting is written within 120 seconds of Save.")
 
             let! discoveryResponse = postDiscoveryAsync Client repositoryIds[1] keyChunkAddresses
             let! discoveryBody = discoveryResponse.Content.ReadAsStringAsync()
@@ -3361,14 +3424,18 @@ type StorageManifestUploadSessionRoutes() =
                     return ids[0]
                 }
 
+            /// One point read: its request charge, the item's stored bytes, and the item.
             let readChargeAsync (partitionKey: string) =
                 task {
                     let! id = itemIdAsync partitionKey
                     use! response = container.ReadItemStreamAsync(id, PartitionKey partitionKey)
                     Assert.That(response.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {response.StatusCode}.")
-                    return response.Headers.RequestCharge
+                    use reader = new StreamReader(response.Content)
+                    let! json = reader.ReadToEndAsync()
+                    return response.Headers.RequestCharge, int64 (Encoding.UTF8.GetByteCount json), Nodes.JsonNode.Parse json
                 }
 
+            /// One write, charged as a create of a scratch copy: its request charge and the copy's bytes.
             let writeChargeAsync (partitionKey: string) =
                 task {
                     let! id = itemIdAsync partitionKey
@@ -3388,56 +3455,96 @@ type StorageManifestUploadSessionRoutes() =
 
                     let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
                     copy["id"] <- Nodes.JsonValue.Create scratchId
-                    use content = new MemoryStream(Encoding.UTF8.GetBytes(copy.ToJsonString()))
+                    let json = copy.ToJsonString()
+                    use content = new MemoryStream(Encoding.UTF8.GetBytes json)
                     use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
                     use! deleted = container.DeleteItemStreamAsync(scratchId, PartitionKey partitionKey)
                     Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch create in {partitionKey} returned {created.StatusCode}.")
                     Assert.That(deleted.IsSuccessStatusCode, Is.True, $"Scratch delete in {partitionKey} returned {deleted.StatusCode}.")
-                    return created.Headers.RequestCharge
+                    return created.Headers.RequestCharge, int64 (Encoding.UTF8.GetByteCount json), (copy :> Nodes.JsonNode)
                 }
 
-            let sumAsync (charge: string -> Threading.Tasks.Task<float>) (partitionKeys: string array) =
+            /// Charges `request` once per partition key, in order: each charge, the largest item, and each item.
+            let measureAsync (request: string -> Threading.Tasks.Task<float * int64 * Nodes.JsonNode>) (partitionKeys: string array) =
                 task {
-                    let mutable total = 0.0
+                    let charges = ResizeArray<float>()
+                    let items = ResizeArray<Nodes.JsonNode>()
+                    let mutable largest = 0L
 
                     for partitionKey in partitionKeys do
-                        let! requestCharge = charge partitionKey
-                        total <- total + requestCharge
+                        let! charge, bytes, item = request partitionKey
+                        charges.Add charge
+                        items.Add item
+                        largest <- max largest bytes
 
-                    return total
+                    return charges.ToArray(), largest, items.ToArray()
                 }
 
-            // Finalize: the manifest grain's activation read and its one awaited write.
-            let! manifestRead = readChargeAsync manifestKey
-            let! manifestWrite = writeChargeAsync manifestKey
+            // Finalize: the manifest grain's activation read and its one awaited write. The activation read is an upper
+            // bound: during Finalize the record does not exist yet, and a read of a missing item costs less.
+            let! manifestRead, manifestBytes, _ = measureAsync readChargeAsync [| manifestKey |]
+            let! manifestWrite, _, _ = measureAsync writeChargeAsync [| manifestKey |]
 
-            // Upkeep after Finalize and Save: each block-window record is written twice (IndexBlock, then the metadata
-            // change that posts its window) and each posting once.
-            let! blockWindowWrite = sumAsync writeChargeAsync blockWindowKeys
-            let! postingWrite = sumAsync writeChargeAsync postingKeys
+            // Upkeep after Finalize returns: block-window and posting writes.
+            let! blockWindowWrite, blockWindowBytes, _ = measureAsync writeChargeAsync blockWindowKeys
+            let! postingWrite, postingBytes, _ = measureAsync writeChargeAsync postingKeys
 
-            // Discovery: one posting read and one block-window read per key chunk.
-            let! postingRead = sumAsync readChargeAsync postingKeys
-            let! blockWindowRead = sumAsync readChargeAsync blockWindowKeys
+            // Discovery: one posting read per distinct token, one block-window read per distinct block its postings name.
+            let! postingRead, _, postings = measureAsync readChargeAsync postingKeys
+            let! blockWindowRead, _, _ = measureAsync readChargeAsync blockWindowKeys
 
-            let finalizeCharge = manifestRead + manifestWrite
-            let upkeepCharge = 2.0 * blockWindowWrite + postingWrite
-            let discoveryCharge = postingRead + blockWindowRead
+            let itemLimit = 2L * 1024L * 1024L
+            let requestLimit = 10000.0
+            let hardLimit = "item < 2,097,152 B; request < 10,000 RU"
+            let failures = ResizeArray<string>()
 
-            TestContext.Out.WriteLine(
-                $"MEASURE dedupe index RU for one manifest of {blockCount} one-chunk blocks: "
-                + $"Finalize {finalizeCharge:F2} RU (manifest read {manifestRead:F2} + write {manifestWrite:F2}); "
-                + $"upkeep {upkeepCharge:F2} RU (2 x {blockWindowWrite:F2} block-window writes + {postingWrite:F2} posting writes); "
-                + $"discovery of {keyChunkAddresses.Length} key chunks {discoveryCharge:F2} RU "
-                + $"({postingRead:F2} posting reads + {blockWindowRead:F2} block-window reads); "
-                + $"{discovery.ReturnValue.CandidateContentBlocks.Length} candidates"
-            )
+            let row (operation: string) (multiplier: int) (charges: float array) (largest: int64) (budget: float) =
+                let maxCharge = Array.max charges
+                let passes = largest < itemLimit && maxCharge < requestLimit
+                let withinBudget = if maxCharge <= budget then "within budget" else "over budget"
+                let verdict = if passes then "PASS" else "FAIL"
+
+                if not passes then failures.Add operation
+
+                $"| {operation} | {multiplier * charges.Length} | {float multiplier * Array.sum charges:F2} | {maxCharge:F2} | {largest} | {hardLimit} | {budget:F0} RU per request | {verdict}, {withinBudget} |"
+
+            let total (charges: float array) multiplier = float multiplier * Array.sum charges
+
+            let postingReferences =
+                postings
+                |> Array.map (fun posting -> referenceCount posting |> Option.defaultValue 0)
+
+            let maxReferences = Array.max postingReferences
+            let fanOutPasses = maxReferences <= DedupeIndex.MaxPostingReferences
+            let fanOutVerdict = if fanOutPasses then "PASS" else "FAIL"
+
+            if not fanOutPasses then failures.Add "Posting fan-out"
+
+            let rows =
+                [
+                    "MEASURE-TABLE-BEGIN"
+                    $"Dedupe index request units: one manifest of {blockCount} one-chunk blocks; discovery of {keyChunkAddresses.Length} key chunks from another repository; {discovery.ReturnValue.CandidateContentBlocks.Length} candidates."
+                    ""
+                    "| Operation | Requests | Total RU | Max RU per request | Largest item (B) | Hard limit | Proposed budget | Verdict |"
+                    "|---|---|---|---|---|---|---|---|"
+                    row "Finalize: manifest record activation read (awaited)" 1 manifestRead manifestBytes 10.0
+                    row "Finalize: manifest record write (awaited)" 1 manifestWrite manifestBytes 200.0
+                    row "Upkeep: block-window record writes (3 per block)" 3 blockWindowWrite blockWindowBytes 20.0
+                    row "Upkeep: posting writes" 1 postingWrite postingBytes 20.0
+                    row "Discovery: posting point reads" 1 postingRead postingBytes 10.0
+                    row "Discovery: block-window point reads" 1 blockWindowRead blockWindowBytes 10.0
+                    $"| Total: Finalize, awaited | 2 | {total manifestRead 1 + total manifestWrite 1:F2} | | | | | |"
+                    $"| Total: upkeep, after Finalize and Save return | {3 * blockWindowWrite.Length + postingWrite.Length} | {total blockWindowWrite 3 + total postingWrite 1:F2} | | | | | |"
+                    $"| Total: one discovery | {postingRead.Length + blockWindowRead.Length} | {total postingRead 1 + total blockWindowRead 1:F2} | | | | | |"
+                    $"| Posting fan-out: references per posting | {postings.Length} postings | | | | at most {DedupeIndex.MaxPostingReferences} references | | {fanOutVerdict}, {maxReferences} max |"
+                    "MEASURE-TABLE-END"
+                ]
+
+            for line in rows do
+                TestContext.Out.WriteLine line
 
             Assert.That(discovery.ReturnValue.CandidateContentBlocks, Is.Not.Empty, "Discovery finds the saved manifest's blocks.")
-            Assert.That(manifestWrite, Is.GreaterThan(0.0))
-            Assert.That(blockWindowWrite, Is.GreaterThan(0.0))
-            Assert.That(postingWrite, Is.GreaterThan(0.0))
-            Assert.That(discoveryCharge, Is.GreaterThan(0.0))
+            Assert.That(failures, Is.Empty, "Every dedupe index request stays inside the Cosmos limits in the table.")
         }
 
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.
