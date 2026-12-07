@@ -334,7 +334,9 @@ module DedupeIndexActor =
                             // on the next call. A retried Finalize then decides from what that activation reads: it writes
                             // nothing when the reloaded record already lists the scope, and writes the scope otherwise. A
                             // read that misses a committed write, as Session consistency allows on another silo, makes
-                            // that write fail its ETag check, and the retry fails the same way until a read sees it.
+                            // Cosmos reject the attempted write: a create over a record read as missing conflicts, and a
+                            // replace from an older version fails its ETag check. The retry fails the same way until a
+                            // read sees the commit.
                             state.State <- previous
                             this.DeactivateActorOnIdle()
                             ExceptionDispatchInfo.Capture(ex).Throw()
