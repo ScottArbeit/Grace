@@ -445,17 +445,14 @@ module internal AnnotationMaterialization =
         _
         =
         task {
-            let dedupeIndexActor = Grace.Actors.DedupeIndexActor.CreateActorProxy correlationId
-
             let! metadata =
-                dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata(
-                    manifest.StoragePoolId,
-                    repositoryDto.RepositoryId,
-                    authorizedScope,
-                    manifest.ManifestAddress,
-                    contentBlockAddress,
+                Grace.Actors.DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
                     correlationId
-                )
+                    manifest.StoragePoolId
+                    repositoryDto.RepositoryId
+                    authorizedScope
+                    manifest.ManifestAddress
+                    contentBlockAddress
 
             match metadata with
             | Some metadata -> return Ok metadata

@@ -481,10 +481,9 @@ module Storage =
         storagePoolId
         (keyChunkAddresses: ChunkAddress array)
         (hints: ContentBlockReuseRangeHint array)
-        (records: DedupeIndex.DedupeIndexRecord array)
+        (discovery: DiscoverContentBlocksResult)
         =
         let boundHints = ResizeArray<ContentBlockReuseRangeHint>()
-        let discovery = DedupeIndex.discover storagePoolId keyChunkAddresses (getCurrentInstant ()) records
 
         let discoveredHints =
             discovery.CandidateContentBlocks
@@ -1486,10 +1485,6 @@ module Storage =
                     else
                         Ok()
 
-    /// Attempts to find finalized scoped content block metadata and returns an option or result instead of throwing.
-    let internal tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state =
-        DedupeIndex.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state
-
     /// Validates validate manifest for content block download inputs before server processing continues.
     let private validateManifestForContentBlockDownload repositoryId (parameters: GetContentBlockDownloadUriParameters) correlationId =
         task {
@@ -1502,18 +1497,14 @@ module Storage =
                     if String.IsNullOrWhiteSpace parameters.StoragePoolId then
                         return Error(GraceError.Create "StoragePoolId is required for ContentBlock manifest download authorization." correlationId)
                     else
-                        let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-
                         match!
-                            dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                                (
-                                    parameters.StoragePoolId,
-                                    repositoryId,
-                                    parameters.AuthorizedScope,
-                                    parameters.ManifestAddress,
-                                    parameters.ContentBlockAddress,
-                                    correlationId
-                                )
+                            DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
+                                correlationId
+                                parameters.StoragePoolId
+                                repositoryId
+                                parameters.AuthorizedScope
+                                parameters.ManifestAddress
+                                parameters.ContentBlockAddress
                             with
                         | Some metadata -> return Ok metadata.StoragePlacement
                         | None ->
@@ -1692,9 +1683,7 @@ module Storage =
                             match resolveRepositoryDedupeStoragePoolId repositoryDto correlationId with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok storagePoolId ->
-                                let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-                                let! snapshot = dedupeIndexActor.Snapshot correlationId
-                                let result = DedupeIndex.discover storagePoolId keyChunkAddresses (getCurrentInstant ()) snapshot
+                                let! result = DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses
 
                                 return!
                                     context
@@ -1806,10 +1795,9 @@ module Storage =
                         | Error error -> return! context |> result400BadRequest error
                         | Ok requestContext ->
                             let storagePoolId = requestContext.SessionForScope.StoragePoolId
-                            let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-                            let! records = dedupeIndexActor.Snapshot correlationId
+                            let! discovery = DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses
 
-                            match validateIssuedDedupeDiscoveryHints correlationId storagePoolId keyChunkAddresses hints records with
+                            match validateIssuedDedupeDiscoveryHints correlationId storagePoolId keyChunkAddresses hints discovery with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok boundHints ->
                                 let command =

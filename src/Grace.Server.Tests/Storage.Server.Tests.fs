@@ -1324,6 +1324,67 @@ module private StorageManifestUploadHelpers =
             return deserialize<GraceReturnValue<Parameters.Storage.DiscoverContentBlocksResult>> body
         }
 
+    /// Discovers `block` until `isReady` holds. Index upkeep runs after Finalize and Save return, so discovery can lag
+    /// them briefly.
+    let discoverContentBlocksUntil
+        repositoryId
+        (block: ContentBlockFormat.EncodedContentBlock)
+        (isReady: Parameters.Storage.DiscoverContentBlocksResult -> bool)
+        =
+        task {
+            let timeoutAt = DateTime.UtcNow.AddSeconds(30.0)
+            let! first = discoverContentBlocks repositoryId block
+            let mutable discovery = first
+
+            while not (isReady discovery.ReturnValue)
+                  && DateTime.UtcNow < timeoutAt do
+                do! Threading.Tasks.Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                let! next = discoverContentBlocks repositoryId block
+                discovery <- next
+
+            return discovery
+        }
+
+    /// The stored size of every Cosmos item in one partition. Each dedupe index record is its own partition, so this is a
+    /// single-partition read.
+    let partitionItemSizesAsync (state: TestHostState) (partitionKey: string) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            use iterator =
+                container.GetItemQueryIterator<JsonElement>(
+                    QueryDefinition("SELECT * FROM c"),
+                    requestOptions = QueryRequestOptions(PartitionKey = PartitionKey partitionKey)
+                )
+
+            let sizes = ResizeArray<int>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for document in page do
+                    sizes.Add(Encoding.UTF8.GetByteCount(document.GetRawText()))
+
+            return sizes.ToArray()
+        }
+
+    /// Waits until one partition holds exactly one item, written after the request returned, and returns its size.
+    let waitForPartitionItemSizeAsync state partitionKey (description: string) =
+        task {
+            let timeoutAt = DateTime.UtcNow.AddSeconds(30.0)
+            let! first = partitionItemSizesAsync state partitionKey
+            let mutable sizes = first
+
+            while sizes.Length = 0 && DateTime.UtcNow < timeoutAt do
+                do! Threading.Tasks.Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                let! next = partitionItemSizesAsync state partitionKey
+                sizes <- next
+
+            Assert.That(sizes, Has.Length.EqualTo(1), $"Expected one stored {description} in partition {partitionKey}.")
+            return sizes[0]
+        }
+
     /// Defines query parameter behavior for the surrounding tests used by the server integration storage scenario.
     let queryParameter (name: string) (uri: Uri) =
         uri
@@ -2028,7 +2089,11 @@ type StorageManifestUploadSessionRoutes() =
                             DirectoryVersionId = firstRoot.DirectoryVersionId
                         })
 
-            let! discovery = discoverContentBlocks secondRepositoryId block
+            let! discovery =
+                discoverContentBlocksUntil secondRepositoryId block (fun result ->
+                    result.CandidateContentBlocks
+                    |> Array.exists (fun candidate -> candidate.ContentBlockAddress = block.Address))
+
             let candidates = discovery.ReturnValue.CandidateContentBlocks
 
             Assert.That(candidates, Has.Length.GreaterThanOrEqualTo(1))
@@ -3041,6 +3106,143 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(deniedBody, Does.Not.Contain("cas/content/"))
         }
 
+    /// No dedupe index item grows with the number of finalized manifests (#1175). Every manifest shares one block, so the
+    /// shared block's block-window record and its chunk's posting are the items the singleton's growth would show in.
+    [<Test>]
+    member _.DedupeIndexItemsStayBoundedAsFinalizedManifestsAccumulate() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = repositoryIds[0]
+            let tag = Guid.NewGuid().ToString("N")
+            let sharedPayload = pseudoRandomBytes 4096
+            let sharedBlock = encodeBlock sharedPayload
+            let manifestCount = 12
+            let manifestRecordSizes = ResizeArray<int>()
+            let sharedBlockWindowSizes = ResizeArray<int>()
+            let mutable lastSaved = None
+
+            for index in 1..manifestCount do
+                let correlationId = generateCorrelationId ()
+                let sessionId = Guid.NewGuid()
+                let scope = exactUploadScope sessionId
+                let ownPayload = Encoding.UTF8.GetBytes $"dedupe-bound-{tag}-own-block-{index}"
+                let ownBlock = encodeBlock ownPayload
+                let payload = Array.append sharedPayload ownPayload
+
+                let blocks =
+                    [|
+                        sharedBlock, 0L, int64 sharedPayload.Length
+                        ownBlock, int64 sharedPayload.Length, int64 ownPayload.Length
+                    |]
+
+                let! start =
+                    startManifestUploadSession
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        $"start-dedupe-bound-{index}"
+                        (manifestForBlocks (StoragePoolId Constants.DefaultStoragePoolId) payload blocks)
+                        "sdk-dedupe-bound"
+
+                let storagePoolId = start.ReturnValue.Session.StoragePoolId
+                let manifest = manifestForBlocks storagePoolId payload blocks
+
+                let! _ =
+                    confirmUploadedBlock
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        sharedBlock
+                        0L
+                        (int64 sharedPayload.Length)
+                        "register-dedupe-bound-0"
+                        "confirm-dedupe-bound-0"
+
+                let! _ =
+                    confirmUploadedBlock
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        ownBlock
+                        (int64 sharedPayload.Length)
+                        (int64 ownPayload.Length)
+                        "register-dedupe-bound-1"
+                        "confirm-dedupe-bound-1"
+
+                let! finalized = finalizeManifestUpload repositoryId correlationId sessionId scope $"finalize-dedupe-bound-{index}" manifest
+                Assert.That(finalized.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
+
+                let! manifestRecordSize =
+                    waitForPartitionItemSizeAsync
+                        state
+                        (DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) scope manifest.ManifestAddress)
+                        "manifest record"
+
+                let! sharedBlockWindowSize =
+                    waitForPartitionItemSizeAsync state (DedupeIndex.blockWindowsKey storagePoolId sharedBlock.Address) "block-window record"
+
+                manifestRecordSizes.Add manifestRecordSize
+                sharedBlockWindowSizes.Add sharedBlockWindowSize
+                lastSaved <- Some(scope, payload, manifest)
+
+            // Save the last manifest so the shared block's range is active and its chunk gets a posting.
+            let scope, payload, manifest = lastSaved.Value
+            let fileVersion = manifestBackedFileVersion (RelativePath scope) payload manifest
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DedupeBound{tag}"
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+
+            let! discovery =
+                discoverContentBlocksUntil repositoryIds[1] sharedBlock (fun result ->
+                    result.CandidateContentBlocks
+                    |> Array.exists (fun candidate -> candidate.ContentBlockAddress = sharedBlock.Address))
+
+            Assert.That(
+                discovery.ReturnValue.CandidateContentBlocks
+                |> Array.exists (fun candidate -> candidate.ContentBlockAddress = sharedBlock.Address),
+                Is.True,
+                "Discovery finds the shared block from another repository in the same storage pool."
+            )
+
+            let sharedToken = DedupeIndex.protectedChunkToken manifest.StoragePoolId sharedBlock.Chunks[0].Address
+            let! postingSize = waitForPartitionItemSizeAsync state (DedupeIndex.tokenPostingKey manifest.StoragePoolId sharedToken) "token posting"
+
+            let! finalBlockWindowSize =
+                waitForPartitionItemSizeAsync state (DedupeIndex.blockWindowsKey manifest.StoragePoolId sharedBlock.Address) "block-window record"
+
+            TestContext.Out.WriteLine(
+                $"MEASURE {manifestCount} manifests sharing one block: manifest records {Seq.min manifestRecordSizes}-{Seq.max manifestRecordSizes} B; "
+                + $"shared block-window {sharedBlockWindowSizes[0]} B after the first, {sharedBlockWindowSizes[manifestCount - 1]} B after the last, {finalBlockWindowSize} B after Save; "
+                + $"shared posting {postingSize} B"
+            )
+
+            Assert.That(Seq.max manifestRecordSizes, Is.LessThan(4096), "Each manifest record holds only its own manifest's blocks.")
+
+            Assert.That(
+                Seq.max manifestRecordSizes
+                - Seq.min manifestRecordSizes,
+                Is.LessThanOrEqualTo(16),
+                "Manifest records do not grow."
+            )
+
+            Assert.That(
+                sharedBlockWindowSizes[manifestCount - 1]
+                - sharedBlockWindowSizes[0],
+                Is.LessThanOrEqualTo(16),
+                "The shared block-window record does not grow with the manifests that contain the block."
+            )
+
+            Assert.That(finalBlockWindowSize, Is.LessThan(4096))
+            Assert.That(postingSize, Is.LessThan(4096))
+        }
+
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.
     [<Test>]
     member _.ContentBlockDownloadUriRejectsManifestFinalizedForDifferentAuthorizedScope() =
@@ -3135,6 +3337,32 @@ type StorageManifestUploadSessionRoutes() =
             assertJsonContent downloadUriResponse
             Assert.That(downloadUriBody, Does.Contain("authorized scope"))
             Assert.That(downloadUriBody, Does.Not.Contain("cas/content/"))
+
+            // The manifest's own repository and scope still authorize the block, so the refusals above and below come
+            // from the scope and repository, not from a missing record.
+            let ownScopeParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
+            setStorageParameters ownScopeParameters repositoryId correlationId
+            ownScopeParameters.AuthorizedScope <- pathB
+            ownScopeParameters.ContentBlockAddress <- block.Address
+            ownScopeParameters.StoragePoolId <- manifest.StoragePoolId
+            ownScopeParameters.ManifestAddress <- manifest.ManifestAddress
+
+            let! ownScopeResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent ownScopeParameters)
+            let! ownScopeBody = ownScopeResponse.Content.ReadAsStringAsync()
+            Assert.That(ownScopeResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), ownScopeBody)
+
+            let otherRepositoryParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
+            setStorageParameters otherRepositoryParameters repositoryIds[1] correlationId
+            otherRepositoryParameters.AuthorizedScope <- pathB
+            otherRepositoryParameters.ContentBlockAddress <- block.Address
+            otherRepositoryParameters.StoragePoolId <- manifest.StoragePoolId
+            otherRepositoryParameters.ManifestAddress <- manifest.ManifestAddress
+
+            let! otherRepositoryResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent otherRepositoryParameters)
+            let! otherRepositoryBody = otherRepositoryResponse.Content.ReadAsStringAsync()
+            Assert.That(otherRepositoryResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), otherRepositoryBody)
+            Assert.That(otherRepositoryBody, Does.Contain("authorized scope"))
+            Assert.That(otherRepositoryBody, Does.Not.Contain("cas/content/"))
         }
 
     /// Verifies the storage routes lock raw and JSON response contracts scenario.

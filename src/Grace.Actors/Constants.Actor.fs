@@ -194,7 +194,13 @@ module Constants =
         let ContentBlockMetadata = "ContentBlockMetadata"
 
         [<Literal>]
-        let DedupeIndex = "DedupeIndex"
+        let DedupeManifest = "DedupeManifest"
+
+        [<Literal>]
+        let DedupeBlockWindows = "DedupeBlockWindows"
+
+        [<Literal>]
+        let DedupeTokenPosting = "DedupeTokenPosting"
 
         [<Literal>]
         let UploadSession = "UploadSession"

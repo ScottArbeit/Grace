@@ -519,7 +519,6 @@ module internal NormalFileMaterialization =
         _
         =
         task {
-            let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
             let metadata = ResizeArray<ContentBlockMetadata>()
             let mutable firstError = None
             let mutable index = 0
@@ -529,15 +528,13 @@ module internal NormalFileMaterialization =
                 let contentBlockAddress = contentBlockAddresses[index]
 
                 match!
-                    dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                        (
-                            manifest.StoragePoolId,
-                            repositoryDto.RepositoryId,
-                            authorizedScope,
-                            manifest.ManifestAddress,
-                            contentBlockAddress,
-                            correlationId
-                        )
+                    DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
+                        correlationId
+                        manifest.StoragePoolId
+                        repositoryDto.RepositoryId
+                        authorizedScope
+                        manifest.ManifestAddress
+                        contentBlockAddress
                     with
                 | Some record -> metadata.Add record
                 | None ->

@@ -15,12 +15,6 @@ open System
 open System.Collections.Generic
 open System.Threading.Tasks
 
-/// Groups Orleans actor helpers for content block metadata actor key keys, proxies, state, or workflow transitions.
-module ContentBlockMetadataActorKey =
-
-    /// Builds the stable Orleans grain key used to address a ContentBlockMetadata actor.
-    let Create (storagePoolId: StoragePoolId) (contentBlockAddress: ContentBlockAddress) = $"{storagePoolId}|{contentBlockAddress}"
-
 /// Groups Orleans actor helpers for content block metadata keys, proxies, state, or workflow transitions.
 module ContentBlockMetadata =
 
@@ -809,9 +803,8 @@ module ContentBlockMetadata =
                 | Ok decision ->
                     if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
 
-                    let dedupeIndexActor = DedupeIndexActor.CreateActorProxy eventMetadata.CorrelationId
-
-                    do! dedupeIndexActor.WriteAfterAuthoritativeMetadata decision.Metadata eventMetadata.CorrelationId :> Task
+                    // One-way: the block-window record catches up after this command returns.
+                    do! DedupeIndexActor.hintMetadataChanged eventMetadata.CorrelationId decision.Metadata
 
                     let returnValue =
                         (GraceReturnValue.Create decision eventMetadata.CorrelationId)

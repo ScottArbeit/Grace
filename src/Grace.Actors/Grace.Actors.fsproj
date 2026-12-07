@@ -44,6 +44,7 @@
         <Compile Include="OrganizationName.Actor.fs" />
         <Compile Include="NamedSection.Actor.fs" />
         <Compile Include="ManifestContributionAccounting.Actor.fs" />
+        <Compile Include="DedupeIndex.Actor.fs" />
         <Compile Include="DirectoryVersion.Actor.fs" />
         <Compile Include="Reference.Actor.fs" />
         <Compile Include="Branch.Actor.fs" />
@@ -59,7 +60,6 @@
         <Compile Include="ValidationResult.Actor.fs" />
         <Compile Include="Artifact.Actor.fs" />
         <Compile Include="ApprovalRequest.Actor.fs" />
-        <Compile Include="DedupeIndex.Actor.fs" />
         <Compile Include="ContentBlockMetadata.Actor.fs" />
         <Compile Include="UploadSession.Actor.fs" />
         <Compile Include="RepositoryContentCounter.Actor.fs" />

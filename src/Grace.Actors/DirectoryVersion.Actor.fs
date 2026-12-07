@@ -531,18 +531,14 @@ module DirectoryVersion =
         /// Returns scoped range presence data from the DirectoryVersion actor state or related storage.
         let getScopedRangePresence storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress query =
             task {
-                let dedupeIndexActor = orleansClient.CreateActorProxyWithCorrelationId<IDedupeIndexActor>("dedupe-index:v1", correlationId)
-
                 match!
-                    dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                        (
-                            storagePoolId,
-                            repositoryId,
-                            authorizedScope,
-                            manifestAddress,
-                            contentBlockAddress,
-                            correlationId
-                        )
+                    DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
+                        correlationId
+                        storagePoolId
+                        repositoryId
+                        authorizedScope
+                        manifestAddress
+                        contentBlockAddress
                     with
                 | Some metadata -> return Grace.Types.ContentBlockMetadata.rangePresence metadata query
                 | None -> return ContentBlockRangePresence.Absent

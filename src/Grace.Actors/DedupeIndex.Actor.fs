@@ -1,6 +1,7 @@
 namespace Grace.Actors
 
 open Grace.Actors.Constants
+open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
@@ -8,135 +9,488 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.ContentBlockMetadata
 open Grace.Types.Common
+open Grace.Types.UploadSession
 open Microsoft.Extensions.Logging
 open Orleans
 open Orleans.Runtime
 open System
+open System.Threading
 open System.Threading.Tasks
 
-/// Groups Orleans actor helpers for dedupe index actor keys, proxies, state, or workflow transitions.
+/// Groups Orleans actor helpers for content block metadata actor key keys, proxies, state, or workflow transitions.
+/// It compiles here, ahead of the ContentBlockMetadata grain, because the dedupe index reads that grain and
+/// DirectoryVersion, which compiles before the grain, reads the dedupe index.
+module ContentBlockMetadataActorKey =
+
+    /// Builds the stable Orleans grain key used to address a ContentBlockMetadata actor.
+    let Create (storagePoolId: StoragePoolId) (contentBlockAddress: ContentBlockAddress) = $"{storagePoolId}|{contentBlockAddress}"
+
+/// Groups the dedupe index grains and the reads and writes Grace makes through them. Every call addresses one keyed
+/// record; nothing here queries across partitions.
 module DedupeIndexActor =
 
-    [<Literal>]
-    let GrainKey = "dedupe-index:v1"
+    /// How long a block-window record waits before retrying upkeep that failed.
+    let RetryDelay = TimeSpan.FromSeconds 30.0
 
-    /// Creates the typed Orleans proxy for the DedupeIndex actor key.
-    let CreateActorProxy correlationId = Context.orleansClient.CreateActorProxyWithCorrelationId<IDedupeIndexActor>(GrainKey, correlationId)
+    /// Returns the manifest record grain for a key.
+    let private manifestActor correlationId (key: string) = orleansClient.CreateActorProxyWithCorrelationId<IDedupeManifestActor>(key, correlationId)
 
-    /// Implements the Orleans grain for dedupe index actor.
-    type DedupeIndexActor
+    /// Returns a block's block-window grain.
+    let private blockWindowsActor correlationId storagePoolId contentBlockAddress =
+        orleansClient.CreateActorProxyWithCorrelationId<IDedupeBlockWindowsActor>(DedupeIndex.blockWindowsKey storagePoolId contentBlockAddress, correlationId)
+
+    /// Returns a protected token's posting grain.
+    let private postingActor correlationId storagePoolId protectedToken =
+        orleansClient.CreateActorProxyWithCorrelationId<IDedupeTokenPostingActor>(DedupeIndex.tokenPostingKey storagePoolId protectedToken, correlationId)
+
+    /// Returns a block's authoritative ContentBlockMetadata grain.
+    let private metadataActor correlationId storagePoolId contentBlockAddress =
+        orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(
+            ContentBlockMetadataActorKey.Create storagePoolId contentBlockAddress,
+            correlationId
+        )
+
+    /// Writes the manifest record a finalized upload session proves. Finalize awaits it before returning, because Save
+    /// and downloads read it. A session that did not finalize this manifest proves no record and writes nothing.
+    let registerFinalizedManifest correlationId (storagePoolId: StoragePoolId) (session: UploadSessionDto) (manifest: FileManifest) =
+        task {
+            match DedupeIndex.tryCreateManifestRecord storagePoolId session manifest with
+            | None -> ()
+            | Some record ->
+                let key = DedupeIndex.manifestRecordKey storagePoolId record.RepositoryId record.AuthorizedScope record.ManifestAddress
+                do! (manifestActor correlationId key).Register record correlationId
+        }
+
+    /// Hints each finalized block's chunk addresses to its block-window record. The hints are one-way, so the upkeep
+    /// they start runs after Finalize returns. A payload whose trailer does not derive its address is skipped.
+    let hintFinalizedBlocks
+        correlationId
+        (storagePoolId: StoragePoolId)
+        (manifestAddress: ManifestAddress)
+        (blockPayloads: FinalizeManifestBlockPayload array)
+        =
+        task {
+            let payloads =
+                (if isNull blockPayloads then Array.empty else blockPayloads)
+                |> Array.filter (fun payload ->
+                    not (isNull (box payload))
+                    && not (String.IsNullOrWhiteSpace payload.Address)
+                    && not (isNull payload.Payload))
+                |> Array.distinctBy (fun payload -> payload.Address)
+
+            for payload in payloads do
+                match ContentBlockFormat.readChunkAddresses payload.Payload with
+                | Ok (address, chunkAddresses) when address = payload.Address ->
+                    do!
+                        (blockWindowsActor correlationId storagePoolId address)
+                            .IndexBlock
+                            manifestAddress
+                            chunkAddresses
+                            correlationId
+                | _ -> ()
+        }
+
+    /// Hints that a block's authoritative metadata changed. One-way, so the metadata write never waits for index upkeep.
+    let hintMetadataChanged correlationId (metadata: ContentBlockMetadata) =
+        task {
+            if
+                not (isNull (box metadata))
+                && not (String.IsNullOrWhiteSpace metadata.StoragePoolId)
+                && not (String.IsNullOrWhiteSpace metadata.ContentBlockAddress)
+            then
+                do!
+                    (blockWindowsActor correlationId metadata.StoragePoolId metadata.ContentBlockAddress)
+                        .MetadataChanged
+                        metadata
+                        correlationId
+        }
+
+    /// Returns a block's authoritative metadata when the repository finalized the manifest under exactly this scope and
+    /// the manifest contains the block: a point read of the manifest record, then of the block's ContentBlockMetadata.
+    let tryGetFinalizedScopedContentBlockMetadata
+        correlationId
+        (storagePoolId: StoragePoolId)
+        (repositoryId: RepositoryId)
+        (authorizedScope: RelativePath)
+        (manifestAddress: ManifestAddress)
+        (contentBlockAddress: ContentBlockAddress)
+        =
+        task {
+            if String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
+               || String.IsNullOrWhiteSpace storagePoolId
+               || String.IsNullOrWhiteSpace manifestAddress
+               || String.IsNullOrWhiteSpace contentBlockAddress then
+                return None
+            else
+                let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId authorizedScope manifestAddress
+
+                let! record =
+                    (manifestActor correlationId key)
+                        .Get correlationId
+
+                match record with
+                | Some found when DedupeIndex.manifestRecordAuthorizesBlock storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress found ->
+                    let! metadata =
+                        (metadataActor correlationId storagePoolId contentBlockAddress)
+                            .Get correlationId
+
+                    return
+                        DedupeIndex.tryFindFinalizedScopedContentBlockMetadata
+                            storagePoolId
+                            repositoryId
+                            authorizedScope
+                            manifestAddress
+                            contentBlockAddress
+                            record
+                            metadata
+                | _ -> return None
+        }
+
+    /// Answers discovery with point reads only: one posting per accepted key chunk, in parallel, then each block-window
+    /// record they name, once, in parallel. References whose window is gone are dropped from their postings, one-way. A
+    /// record that cannot be read is left out, since discovery is non-authoritative.
+    let discover correlationId (storagePoolId: StoragePoolId) (keyChunkAddresses: ChunkAddress array) =
+        task {
+            let log = loggerFactory.CreateLogger("DedupeIndex.Actor")
+
+            let tokens =
+                DedupeIndex.acceptedKeyChunkAddresses keyChunkAddresses
+                |> Array.map (DedupeIndex.protectedChunkToken storagePoolId)
+                |> Array.distinct
+
+            let readOrSkip (description: string) (read: unit -> Task<'T>) =
+                task {
+                    try
+                        let! value = read ()
+                        return Some value
+                    with
+                    | ex ->
+                        log.LogWarning(
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Dedupe discovery skipped {Record}. Error: {Error}",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            correlationId,
+                            description,
+                            ex.Message
+                        )
+
+                        return None
+                }
+
+            let! postings =
+                tokens
+                |> Array.map (fun token ->
+                    readOrSkip "a token posting" (fun () ->
+                        task {
+                            let! references =
+                                (postingActor correlationId storagePoolId token)
+                                    .Get correlationId
+
+                            return token, references
+                        }))
+                |> Task.WhenAll
+
+            let postings = postings |> Array.choose id
+
+            let blockAddresses =
+                postings
+                |> Array.collect (fun (_, references) ->
+                    references
+                    |> Array.map (fun reference -> reference.ContentBlockAddress))
+                |> Array.distinct
+
+            let! blocks =
+                blockAddresses
+                |> Array.map (fun address ->
+                    readOrSkip "a block-window record" (fun () ->
+                        task {
+                            let! block =
+                                (blockWindowsActor correlationId storagePoolId address)
+                                    .Get correlationId
+
+                            return address, block
+                        }))
+                |> Task.WhenAll
+
+            let result, stale = DedupeIndex.discoverFromIndex storagePoolId keyChunkAddresses (getCurrentInstant ()) postings (blocks |> Array.choose id)
+
+            for token, references in stale do
+                do!
+                    (postingActor correlationId storagePoolId token)
+                        .RemoveReferences
+                        references
+                        correlationId
+
+            return result
+        }
+
+    /// Implements the Orleans grain for one manifest record.
+    type DedupeManifestActor
         (
-            loggerFactory: ILoggerFactory,
-            [<PersistentState(StateName.DedupeIndex, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeIndexState>
+            [<PersistentState(StateName.DedupeManifest, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeManifestRecord>
         ) =
         inherit Grain()
 
-        let log = loggerFactory.CreateLogger("DedupeIndex.Actor")
-        let mutable currentState = DedupeIndex.DedupeIndexState.Empty
+        let log = loggerFactory.CreateLogger("DedupeManifest.Actor")
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
-            let activateStartTime = getCurrentInstant ()
+            logActorActivation log this.IdentityString (getCurrentInstant ()) (getActorActivationMessage state.RecordExists)
+            Task.CompletedTask
 
-            logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
+        interface IDedupeManifestActor with
+            /// Stores the record unless the same record is already stored.
+            member this.Register record correlationId =
+                task {
+                    this.correlationId <- correlationId
 
-            currentState <-
+                    if
+                        not
+                            (
+                                state.RecordExists
+                                && not (isNull (box state.State))
+                                && state.State = record
+                            )
+                    then
+                        state.State <- record
+                        do! state.WriteStateAsync()
+                }
+                :> Task
+
+            /// Returns the stored record.
+            member this.Get correlationId =
+                this.correlationId <- correlationId
+
                 if
                     state.RecordExists
                     && not (isNull (box state.State))
                 then
-                    state.State
+                    Some state.State
                 else
-                    DedupeIndex.DedupeIndexState.Empty
+                    None
+                |> returnTask
+
+    /// Implements the Orleans grain for one block's block-window record. Hints update it in memory first, then upkeep
+    /// writes the token postings new windows need and stores the record. Every step repeats safely, so a failed step is
+    /// retried by a grain timer, by the next hint, or by the next activation.
+    type DedupeBlockWindowsActor
+        (
+            [<PersistentState(StateName.DedupeBlockWindows, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeBlockWindowsState>
+        ) =
+        inherit Grain()
+
+        let log = loggerFactory.CreateLogger("DedupeBlockWindows.Actor")
+        let mutable current = DedupeIndex.DedupeBlockWindowsState.Empty
+        let mutable stored = DedupeIndex.DedupeBlockWindowsState.Empty
+        let mutable retryTimer: IGrainTimer = null
+
+        /// Stores the correlation id used by this actor while reporting timings and errors.
+        member val private correlationId: CorrelationId = String.Empty with get, set
+
+        /// Replaces how a retry is scheduled. Unset, a retry is a one-shot grain timer.
+        member val ScheduleRetry: (TimeSpan -> unit) option = None with get, set
+
+        /// The StoragePool id and block address in this grain's key.
+        member private this.Identity =
+            let key = this.GetPrimaryKeyString()
+            let separator = key.LastIndexOf('|')
+            StoragePoolId(key.Substring(0, separator)), ContentBlockAddress(key.Substring(separator + 1))
+
+        /// Whether upkeep has work left: unread metadata, unwritten postings, or an unstored change.
+        member private this.HasUnfinishedUpkeep =
+            (current.ChunkAddresses.Length > 0
+             && current.MetadataVersion = 0L)
+            || DedupeIndex.hasPendingPostings current
+            || current <> stored
+
+        override this.OnActivateAsync(ct) =
+            logActorActivation log this.IdentityString (getCurrentInstant ()) (getActorActivationMessage state.RecordExists)
+
+            if
+                state.RecordExists
+                && not (isNull (box state.State))
+            then
+                current <- state.State
+                stored <- state.State
+
+            if this.HasUnfinishedUpkeep then this.RequestRetry()
+            Task.CompletedTask
+
+        /// Schedules one retry of unfinished upkeep, unless one is already scheduled.
+        member private this.RequestRetry() =
+            match this.ScheduleRetry with
+            | Some schedule -> schedule RetryDelay
+            | None ->
+                if isNull retryTimer then
+                    retryTimer <-
+                        (this :> IGrainBase)
+                            .RegisterGrainTimer((fun (_: CancellationToken) -> this.OnRetryTimer()), RetryDelay, Timeout.InfiniteTimeSpan)
+
+        /// Runs upkeep again after a failure.
+        member private this.OnRetryTimer() : Task =
+            task {
+                if not (isNull retryTimer) then
+                    retryTimer.Dispose()
+                    retryTimer <- null
+
+                do! this.CompleteUpkeep()
+            }
+
+        /// Finishes upkeep for the current state: reads metadata the record has not seen, writes the postings unposted
+        /// windows need, then stores the record if it changed. Any failure schedules a retry.
+        member this.CompleteUpkeep() : Task =
+            task {
+                let storagePoolId, contentBlockAddress = this.Identity
+                let mutable failed = false
+
+                if current.ChunkAddresses.Length > 0
+                   && current.MetadataVersion = 0L then
+                    try
+                        let! metadata =
+                            (metadataActor this.correlationId storagePoolId contentBlockAddress)
+                                .Get this.correlationId
+
+                        match metadata with
+                        | Some metadata -> current <- DedupeIndex.applyMetadata current metadata
+                        | None -> ()
+                    with
+                    | ex ->
+                        failed <- true
+                        this.LogUpkeepFailure "read ContentBlockMetadata" ex
+
+                let pending = DedupeIndex.pendingPostings current
+
+                if pending.Length > 0 then
+                    try
+                        do!
+                            pending
+                            |> Array.map (fun (token, reference) ->
+                                (postingActor this.correlationId storagePoolId token)
+                                    .AddReference
+                                    reference
+                                    this.correlationId)
+                            |> Task.WhenAll
+
+                        current <- DedupeIndex.markPosted current (pending |> Array.map snd |> Array.distinct)
+                    with
+                    | ex ->
+                        failed <- true
+                        this.LogUpkeepFailure "write token postings" ex
+
+                if current <> stored then
+                    try
+                        state.State <- current
+                        do! state.WriteStateAsync()
+                        stored <- current
+                    with
+                    | ex ->
+                        failed <- true
+                        this.LogUpkeepFailure "store the block-window record" ex
+
+                if failed then this.RequestRetry()
+            }
+
+        /// Logs an upkeep step that failed and will be retried.
+        member private this.LogUpkeepFailure (step: string) (ex: exn) =
+            log.LogWarning(
+                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Grain: {Grain}; Dedupe block-window upkeep could not {Step} and will retry. Error: {Error}",
+                getCurrentInstantExtended (),
+                getMachineName,
+                this.correlationId,
+                this.IdentityString,
+                step,
+                ex.Message
+            )
+
+        interface IDedupeBlockWindowsActor with
+            /// Records the block's chunk addresses the first time, then finishes upkeep. A repeated hint changes nothing.
+            member this.IndexBlock manifestAddress chunkAddresses correlationId =
+                task {
+                    this.correlationId <- correlationId
+                    let storagePoolId, contentBlockAddress = this.Identity
+
+                    match DedupeIndex.indexBlock current storagePoolId contentBlockAddress manifestAddress chunkAddresses with
+                    | Error message ->
+                        log.LogWarning(
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Grain: {Grain}; Dedupe index ignored a block hint. {Message}",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            correlationId,
+                            this.IdentityString,
+                            message
+                        )
+                    | Ok indexed ->
+                        current <- indexed
+                        do! this.CompleteUpkeep()
+                }
+                :> Task
+
+            /// Recomputes windows from newer metadata, then finishes upkeep. Older metadata changes nothing.
+            member this.MetadataChanged metadata correlationId =
+                task {
+                    this.correlationId <- correlationId
+                    current <- DedupeIndex.applyMetadata current metadata
+
+                    if this.HasUnfinishedUpkeep then do! this.CompleteUpkeep()
+                }
+                :> Task
+
+            /// Returns the block's current windows.
+            member this.Get correlationId =
+                this.correlationId <- correlationId
+                current |> returnTask
+
+    /// Implements the Orleans grain for one protected token's posting.
+    type DedupeTokenPostingActor
+        (
+            [<PersistentState(StateName.DedupeTokenPosting, Constants.GraceActorStorage)>] state: IPersistentState<DedupeIndex.DedupeTokenPostingState>
+        ) =
+        inherit Grain()
+
+        let log = loggerFactory.CreateLogger("DedupeTokenPosting.Actor")
+        let mutable current = DedupeIndex.DedupeTokenPostingState.Empty
+
+        /// Stores the correlation id used by this actor while reporting timings and errors.
+        member val private correlationId: CorrelationId = String.Empty with get, set
+
+        override this.OnActivateAsync(ct) =
+            logActorActivation log this.IdentityString (getCurrentInstant ()) (getActorActivationMessage state.RecordExists)
+
+            if
+                state.RecordExists
+                && not (isNull (box state.State))
+            then
+                current <- state.State
 
             Task.CompletedTask
 
-        /// Writes the dedupe index state only when the registration changed persisted records.
-        member private this.Save(nextState: DedupeIndex.DedupeIndexState) =
+        /// Stores a changed posting.
+        member private this.Store(next: DedupeIndex.DedupeTokenPostingState option) =
             task {
-                state.State <- nextState
-                do! state.WriteStateAsync()
-                currentState <- nextState
+                match next with
+                | Some next ->
+                    state.State <- next
+                    do! state.WriteStateAsync()
+                    current <- next
+                | None -> ()
             }
 
-        interface IDedupeIndexActor with
-            /// Adds finalized manifest block records to the dedupe index for future reuse discovery.
-            member this.RegisterFinalizedManifest registration correlationId =
-                task {
-                    this.correlationId <- correlationId
-                    /// Coordinates next state logic for the DedupeIndex actor.
-                    let nextState, newRecords = DedupeIndex.registerFinalizedManifestInState currentState registration
-                    do! this.Save nextState
-                    return newRecords
-                }
+        interface IDedupeTokenPostingActor with
+            /// Adds a window reference unless the posting already holds it.
+            member this.AddReference reference correlationId =
+                this.correlationId <- correlationId
+                this.Store(DedupeIndex.addPostingReference current reference) :> Task
 
-            /// Updates dedupe records after authoritative content-block metadata is loaded.
-            member this.WriteAfterAuthoritativeMetadata metadata correlationId =
-                task {
-                    this.correlationId <- correlationId
-                    /// Coordinates next state logic for the DedupeIndex actor.
-                    let nextState, newRecords = DedupeIndex.writeAfterAuthoritativeMetadataInState currentState metadata
-                    do! this.Save nextState
-                    return newRecords
-                }
+            /// Drops stale references.
+            member this.RemoveReferences references correlationId =
+                this.correlationId <- correlationId
+                this.Store(DedupeIndex.removePostingReferences current references) :> Task
 
-            /// Returns the dedupe index records used for diagnostics and reuse planning.
-            member this.Snapshot correlationId =
+            /// Returns the posting's references.
+            member this.Get correlationId =
                 this.correlationId <- correlationId
 
-                if
-                    isNull (box currentState)
-                    || isNull currentState.Records
-                then
-                    Array.empty
-                else
-                    Array.copy currentState.Records
-                |> returnTask
-
-            /// Returns the full persisted dedupe index state for tests and diagnostics.
-            member this.SnapshotState correlationId =
-                this.correlationId <- correlationId
-
-                if isNull (box currentState) then
-                    DedupeIndex.DedupeIndexState.Empty
-                else
-                    {
-                        Records =
-                            if isNull currentState.Records then
-                                Array.empty
-                            else
-                                Array.copy currentState.Records
-                        FinalizedManifests =
-                            if isNull currentState.FinalizedManifests then
-                                Array.empty
-                            else
-                                Array.copy currentState.FinalizedManifests
-                        MetadataRecords =
-                            if isNull currentState.MetadataRecords then
-                                Array.empty
-                            else
-                                Array.copy currentState.MetadataRecords
-                    }
-                |> returnTask
-
-            /// Looks up finalized metadata for a repository-scoped content block address.
-            member this.TryGetFinalizedScopedContentBlockMetadata
-                (
-                    storagePoolId,
-                    repositoryId,
-                    authorizedScope,
-                    manifestAddress,
-                    contentBlockAddress,
-                    correlationId
-                ) =
-                this.correlationId <- correlationId
-
-                DedupeIndex.tryFindFinalizedScopedContentBlockMetadata
-                    storagePoolId
-                    repositoryId
-                    authorizedScope
-                    manifestAddress
-                    contentBlockAddress
-                    currentState
+                (if isNull current.References then Array.empty else Array.copy current.References)
                 |> returnTask
