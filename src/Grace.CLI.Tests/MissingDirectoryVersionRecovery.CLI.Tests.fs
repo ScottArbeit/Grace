@@ -2103,6 +2103,28 @@ module MissingDirectoryVersionSdkTests =
             trusted.Value <- false
             Task.FromResult(Some "test-token")
 
+    /// A token provider that genuinely suspends, resuming on the thread pool, as a token refresh would. When `dropTrust`
+    /// is set, Watch loses confidence while it is suspended.
+    let private suspendingTokenProvider (trusted: bool ref) (dropTrust: bool) : Auth.TokenProvider =
+        fun () ->
+            task {
+                do! Task.Yield()
+
+                do!
+                    Task
+                        .Delay(TimeSpan.FromMilliseconds(25.0))
+                        .ConfigureAwait(false)
+
+                if dropTrust then trusted.Value <- false
+
+                do!
+                    Task
+                        .Delay(TimeSpan.FromMilliseconds(5.0))
+                        .ConfigureAwait(false)
+
+                return Some "test-token"
+            }
+
     /// The GraceError body Grace Server writes for a save that names missing DirectoryVersions.
     let private missingAnswer (missingIds: DirectoryVersionId list) =
         GraceError.Create "DirectoryVersion 'a' references missing child DirectoryVersionIds." correlationId
@@ -2222,3 +2244,66 @@ module MissingDirectoryVersionSdkTests =
         | Error error ->
             error.Error
             |> should haveSubstring "was not sent because the caller no longer allows it"
+
+    /// A guarded DirectoryVersion upload and manifest finalize whose token request genuinely suspends, and during which
+    /// Watch loses confidence, send no request; when trust holds through the suspension, each sends its one request.
+    [<Test>]
+    let ``guarded writes send nothing when confidence is lost while authentication is suspended`` () =
+        let rejected = serialize (GraceError.Create "Rejected." correlationId)
+
+        let saveRequests (dropTrust: bool) =
+            let trusted = ref true
+            let requests = ref 0
+            let mutable result = Unchecked.defaultof<GraceResult<string>>
+
+            withLoopbackServer 400 "Bad Request" rejected (suspendingTokenProvider trusted dropTrust) requests (fun () ->
+                let parameters = SaveDirectoryVersionsParameters(CorrelationId = correlationId)
+                parameters.DirectoryVersions <- List<Grace.Types.Common.DirectoryVersion>()
+
+                result <-
+                    (Grace.CLI.Services.runWriteWhileAllowed
+                        (fun () -> trusted.Value)
+                        (fun () -> GraceError.Create "Refused before the write started." correlationId)
+                        (fun () -> DirectoryVersion.SaveDirectoryVersions(parameters)))
+                        .GetAwaiter()
+                        .GetResult())
+
+            result, requests.Value
+
+        let finalizeRequests (dropTrust: bool) =
+            let trusted = ref true
+            let requests = ref 0
+            let mutable result = Unchecked.defaultof<GraceResult<Grace.Types.UploadSession.UploadSessionDecision>>
+
+            withLoopbackServer 400 "Bad Request" rejected (suspendingTokenProvider trusted dropTrust) requests (fun () ->
+                let client = Grace.CLI.Services.guardManifestUploadClient (fun () -> trusted.Value) ManifestUpload.serverClient
+                let parameters = Grace.Shared.Parameters.Storage.FinalizeManifestUploadParameters()
+                parameters.CorrelationId <- correlationId
+
+                result <-
+                    (client.FinalizeManifest parameters)
+                        .GetAwaiter()
+                        .GetResult())
+
+            result, requests.Value
+
+        let expectNotSent (result: GraceResult<'T>) =
+            match result with
+            | Ok _ -> Assert.Fail("A write without confidence must fail.")
+            | Error error ->
+                error.Error
+                |> should haveSubstring "was not sent because the caller no longer allows it"
+
+        let lostSave, lostSaveRequests = saveRequests true
+        lostSaveRequests |> should equal 0
+        expectNotSent lostSave
+
+        let lostFinalize, lostFinalizeRequests = finalizeRequests true
+        lostFinalizeRequests |> should equal 0
+        expectNotSent lostFinalize
+
+        let _, keptSaveRequests = saveRequests false
+        keptSaveRequests |> should equal 1
+
+        let _, keptFinalizeRequests = finalizeRequests false
+        keptFinalizeRequests |> should equal 1
