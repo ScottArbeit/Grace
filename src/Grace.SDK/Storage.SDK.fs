@@ -307,7 +307,7 @@ module Storage =
     /// `exists` reports present is not uploaded, and Conflict is returned. Text files are gzipped first, after
     /// `markCompressed` runs. `beforeUpload` is asked immediately before the upload starts, after the existence check and
     /// compression; when it refuses, nothing is written and None is returned. Otherwise returns the upload's HTTP status.
-    let uploadWholeFileContent
+    let internal uploadWholeFileContent
         (beforeUpload: unit -> bool)
         (exists: unit -> Task<bool>)
         (upload: Stream -> Task<int>)
@@ -360,7 +360,7 @@ module Storage =
 
     /// Saves a file to object storage with the specified metadata, asking `beforeUpload` immediately before the blob
     /// upload starts. A refusal writes nothing and returns an error.
-    let SaveFileToObjectStorageWithMetadataWhile
+    let internal SaveFileToObjectStorageWithMetadataWhile
         (beforeUpload: unit -> bool)
         (repositoryId: RepositoryId)
         (fileVersion: FileVersion)

@@ -437,7 +437,7 @@ module ManifestUpload =
     /// Requests a signed upload URI for one ContentBlock through `getUploadUri`, then writes its payload through
     /// `saveContentBlock`. `beforeUpload` is asked after the URI comes back and immediately before the write starts;
     /// when it refuses, nothing is written and an error is returned.
-    let uploadContentBlockWith
+    let internal uploadContentBlockWith
         (beforeUpload: unit -> bool)
         (getUploadUri: GetContentBlockUploadUriParameters -> Task<GraceResult<string>>)
         (saveContentBlock: ContentBlockAddress -> byte array -> Uri -> CorrelationId -> Task<GraceResult<ContentBlockStoragePlacement>>)
