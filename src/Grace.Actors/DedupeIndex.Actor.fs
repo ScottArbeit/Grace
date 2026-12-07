@@ -371,6 +371,10 @@ module DedupeIndexActor =
         let mutable stored = DedupeIndex.DedupeBlockWindowsState.Empty
         let mutable retryTimer: IGrainTimer = null
 
+        // True after a block-window write that threw: storage may have committed it without its reply, which leaves this
+        // activation's ETag stale, so the next upkeep reloads the stored record before it writes again.
+        let mutable writeOutcomeUnknown = false
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
@@ -423,14 +427,41 @@ module DedupeIndexActor =
                 do! this.CompleteUpkeep()
             }
 
-        /// Finishes upkeep for the current state: reads metadata the record has not seen, stores the record, writes the
-        /// postings unposted windows need, then stores the windows as posted. Any failure schedules a retry.
+        /// Finishes upkeep for the current state: reloads the stored record after a write that threw, reads metadata the
+        /// record has not seen, stores the record, writes the postings unposted windows need, then stores the windows as
+        /// posted. Any failure schedules a retry.
         member this.CompleteUpkeep() : Task =
             task {
                 let storagePoolId, contentBlockAddress = this.Identity
                 let mutable failed = false
 
-                if current.ChunkAddresses.Length > 0
+                // One point read, only after a write that threw: adopt what storage holds, so a write that committed is
+                // not written again from a stale ETag, and a newer stored record is not overwritten.
+                if writeOutcomeUnknown then
+                    try
+                        do! state.ReadStateAsync()
+
+                        let reloaded =
+                            if
+                                state.RecordExists
+                                && not (isNull (box state.State))
+                            then
+                                state.State
+                            else
+                                DedupeIndex.DedupeBlockWindowsState.Empty
+
+                        stored <- reloaded
+
+                        if reloaded.MetadataVersion > current.MetadataVersion then current <- reloaded
+
+                        writeOutcomeUnknown <- false
+                    with
+                    | ex ->
+                        failed <- true
+                        this.LogUpkeepFailure "reload the block-window record" ex
+
+                if not failed
+                   && current.ChunkAddresses.Length > 0
                    && current.MetadataVersion = 0L then
                     try
                         let! metadata =
@@ -454,6 +485,7 @@ module DedupeIndexActor =
                     with
                     | ex ->
                         failed <- true
+                        writeOutcomeUnknown <- true
                         this.LogUpkeepFailure "store the block-window record" ex
 
                 let pending = if failed then Array.empty else DedupeIndex.pendingPostings current
@@ -475,7 +507,7 @@ module DedupeIndexActor =
                         failed <- true
                         this.LogUpkeepFailure "write token postings" ex
 
-                if current <> stored then
+                if not writeOutcomeUnknown && current <> stored then
                     try
                         state.State <- current
                         do! state.WriteStateAsync()
@@ -483,6 +515,7 @@ module DedupeIndexActor =
                     with
                     | ex ->
                         failed <- true
+                        writeOutcomeUnknown <- true
                         this.LogUpkeepFailure "store the block-window record" ex
 
                 if failed then this.RequestRetry()

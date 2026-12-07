@@ -1035,6 +1035,65 @@ type DedupeIndexActorTests() =
                 Assert.That(cluster.Retries, Has.Count.EqualTo 1)
             })
 
+    /// A block-window write that commits but loses its reply leaves the activation's ETag stale. The retry reloads the
+    /// stored record with one point read, finds the write committed, and finishes the postings without writing the record
+    /// again from the stale ETag.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ABlockWindowWriteWhoseReplyIsLostIsReloadedNotRewritten() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let file = distinctFile "block-window reply lost" 1
+                let! actor = upload cluster file
+                let! _ = handle actor (finalizeCommand file) "finalize"
+                let! _ = cluster.DrainHints()
+
+                let address = file.Blocks[0].Address
+                let document = cluster.BlockWindowsDocument address
+                document.EnforceEtag <- true
+                let lost = ref false
+                let reloads = ref 0
+
+                document.AfterCommit <-
+                    fun _ ->
+                        if not lost.Value then
+                            lost.Value <- true
+                            failwith "The block-window write's reply was lost."
+
+                document.BeforeRead <- fun () -> reloads.Value <- reloads.Value + 1
+                let committedBefore = document.Writes
+
+                do! adjustSavedManifests cluster file 1
+                let! _ = cluster.DrainHints()
+
+                Assert.That(document.Writes, Is.EqualTo(committedBefore + 1), "The windows' write committed")
+                Assert.That(cluster.Retries, Has.Count.EqualTo 1, "The lost reply asked for a retry")
+                Assert.That(cluster.Writes Posting, Is.Zero, "No posting before the record is known to be stored")
+                Assert.That(reloads.Value, Is.Zero, "No reload until the retry")
+
+                let grain = cluster.BlockWindowsGrain address
+                do! grain.CompleteUpkeep()
+
+                Assert.That(reloads.Value, Is.EqualTo 1, "The retry reloads the record once")
+                Assert.That(document.RejectedWrites, Is.Zero, "Nothing is written from the stale ETag")
+                Assert.That(cluster.Writes Posting, Is.EqualTo 1, "The retry writes the posting")
+                Assert.That(document.Writes, Is.EqualTo(committedBefore + 2), "Then it stores the window as posted")
+
+                let! finished = (grain :> IDedupeBlockWindowsActor).Get "finished"
+                Assert.That(DedupeIndex.hasPendingPostings finished, Is.False)
+
+                let! found = discover file
+                Assert.That(found.CandidateContentBlocks, Has.Length.EqualTo 1)
+
+                let writes = document.Writes
+                do! grain.CompleteUpkeep()
+                Assert.That(document.Writes, Is.EqualTo writes, "A further retry writes nothing")
+                Assert.That(reloads.Value, Is.EqualTo 1, "A further retry reads nothing")
+                Assert.That(cluster.Retries, Has.Count.EqualTo 1)
+            })
+
     /// A prune that discovery decided before a restart cannot erase a posting the restarted record still names. Upkeep
     /// writes the posting, then the silo stops before it stores the window as posted. After the restart, discovery reads
     /// that posting and the stored record, the workflow replays the committed metadata command, and only then does any
