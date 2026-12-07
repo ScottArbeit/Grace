@@ -250,8 +250,8 @@ function Get-ReportableName([string]$Name) {
 }
 
 # Names, from the blame collector's sequence files, each test that started and didn't finish, with its project. Prints
-# a bounded list of names, never the files' contents. A folder it can't read is counted and skipped, so the tests it can
-# find are still named.
+# a bounded list of names, never the files' contents. A folder or file it can't read is counted and skipped, so the tests
+# it can find are still named; when it finds none, the phase is unknown, since what it couldn't read may name one.
 function Write-FullTestHangReport([string]$ResultsDirectory) {
     $maxReported = 10
     $folderErrors = @()
@@ -261,17 +261,6 @@ function Write-FullTestHangReport([string]$ResultsDirectory) {
                 -ErrorAction SilentlyContinue -ErrorVariable folderErrors
         }
     )
-
-    Write-Host ""
-    if ($folderErrors.Count -gt 0) {
-        Write-Host ("Hang diagnostic: {0} item(s) in the results folder could not be read." -f $folderErrors.Count)
-    }
-
-    if ($sequenceFiles.Count -eq 0) {
-        Write-Host "Hang diagnostic: no test was left running; the blame collector wrote no sequence file."
-        Write-Host "Hang diagnostic: phase: outside any test (a failing test, or test host startup, fixture setup or teardown, or shutdown). The project summaries above show which project did not pass."
-        return
-    }
 
     $incomplete = @()
     $unreadable = 0
@@ -303,10 +292,7 @@ function Write-FullTestHangReport([string]$ResultsDirectory) {
         }
     }
 
-    if ($incomplete.Count -eq 0) {
-        Write-Host ("Hang diagnostic: {0} sequence file(s) named no incomplete test." -f $sequenceFiles.Count)
-    }
-
+    Write-Host ""
     foreach ($test in $incomplete | Select-Object -First $maxReported) {
         Write-Host ("Hang diagnostic: incomplete test: {0} (project {1})" -f (Get-ReportableName $test.Name), (Get-ReportableName $test.Project))
     }
@@ -315,8 +301,25 @@ function Write-FullTestHangReport([string]$ResultsDirectory) {
         Write-Host ("Hang diagnostic: {0} more incomplete test(s) not listed." -f ($incomplete.Count - $maxReported))
     }
 
+    if ($folderErrors.Count -gt 0) {
+        Write-Host ("Hang diagnostic: {0} item(s) in the results folder could not be read." -f $folderErrors.Count)
+    }
+
     if ($unreadable -gt 0) {
         Write-Host ("Hang diagnostic: {0} sequence file(s) could not be read." -f $unreadable)
+    }
+
+    if ($incomplete.Count -gt 0) {
+        return
+    }
+
+    if ($folderErrors.Count -gt 0 -or $unreadable -gt 0) {
+        Write-Host "Hang diagnostic: phase: unknown (results incomplete). What could not be read may name a test that was left running."
+    } elseif ($sequenceFiles.Count -eq 0) {
+        Write-Host "Hang diagnostic: no test was left running; the blame collector wrote no sequence file."
+        Write-Host "Hang diagnostic: phase: outside any test (a failing test, or test host startup, fixture setup or teardown, or shutdown). The project summaries above show which project did not pass."
+    } else {
+        Write-Host ("Hang diagnostic: {0} sequence file(s) named no incomplete test." -f $sequenceFiles.Count)
     }
 }
 

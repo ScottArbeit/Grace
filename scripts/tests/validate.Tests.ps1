@@ -7,17 +7,19 @@ $ErrorActionPreference = 'Stop'
 # an executable dotnet script elsewhere) that runs dotnet-shim.ps1 in its own pwsh. The shim records the arguments
 # validate.ps1 passed, then runs the real dotnet test against the small fixture project in validate-hang-fixture instead
 # of src/Grace.slnx, with a 3-second hang timeout instead of 10 minutes, and turns a failure into exit code 42. After
-# the run it can leave a hidden file or a folder no one may read in the results folder. The fixture is not in
-# Grace.slnx, so no suite runs it. Nothing here needs credentials, Aspire, or hosted resources.
+# the run it can leave a hidden file, or a folder holding a file that no one may read, in the results folder. The
+# fixture is not in Grace.slnx, so no suite runs it. Nothing here needs credentials, Aspire, or hosted resources.
+#
+# Everything lives under one work folder this script creates, and every child process gets its temp folder there, so
+# the work folder is all there is to clean up. Each case runs in its own folder, removed when the case ends; a cleanup
+# that fails, or finds a reparse point, fails the case and leaves the folder alone.
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $validateScript = Join-Path $repoRoot 'scripts/validate.ps1'
 $work = Join-Path ([IO.Path]::GetTempPath()) "grace-validate-hang-$([guid]::NewGuid().ToString('N'))"
 $fixture = Join-Path $work 'fixture'
 $shimDirectory = Join-Path $work 'shim'
-$runDirectory = Join-Path $work 'run'
-$argumentsPath = Join-Path $work 'arguments.txt'
-$nativeExitPath = Join-Path $work 'native-exit.txt'
+$lockedListPath = Join-Path $work 'locked.txt'
 $realDotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
 $fixtureProject = Join-Path $fixture 'Grace.ValidateHangFixture.fsproj'
 $fixtureName = 'Grace.ValidateHangFixture'
@@ -28,6 +30,9 @@ $longTestName = "$fixtureName.LongName.waits past the hang timeout with a name l
     'until it is safely past the limit, and the report has to cut it off and mark the cut with three dots at the ' +
     'very end of its line'
 $savedEnvironment = @{}
+$script:runDirectory = $null
+$script:argumentsPath = $null
+$script:nativeExitPath = $null
 
 $shim = @'
 $received = [string[]]$args
@@ -60,8 +65,11 @@ if ($env:GRACE_VALIDATE_TEST_AFTER_RUN -ceq 'hidden-file') {
     [IO.File]::WriteAllText($kept, 'kept')
     if ($IsWindows) { [IO.File]::SetAttributes($kept, [IO.FileAttributes]::Hidden) }
 } elseif ($env:GRACE_VALIDATE_TEST_AFTER_RUN -ceq 'locked-folder') {
+    # The file inside means the folder is never empty, so no cleanup can remove it even where the lock doesn't hold.
     $locked = Join-Path $resultsDirectory 'locked'
     New-Item -ItemType Directory -Path $locked | Out-Null
+    [IO.File]::WriteAllText((Join-Path $locked 'inside.txt'), 'inside')
+    [IO.File]::AppendAllLines($env:GRACE_VALIDATE_TEST_LOCKED_LIST, [string[]]@($locked))
     if ($IsWindows) { icacls $locked /deny '*S-1-1-0:(OI)(CI)(RD)' | Out-Null } else { chmod 000 $locked }
 }
 # dotnet test fails with 1, the same code validate.ps1 uses for its own failures, so a failure leaves as a distinct code.
@@ -88,10 +96,9 @@ function Set-TestEnvironment([string]$Name, [string]$Value) {
 # Runs validate.ps1 -Full against the fixture tests that match $Filter. $AfterRun tells the shim what to leave in the
 # results folder; -StrictNative runs validate.ps1 from a caller that turns native failures into errors.
 function Invoke-FullValidate([string]$Filter, [string]$AfterRun = '', [switch]$StrictNative) {
-    Remove-Item -LiteralPath $argumentsPath, $nativeExitPath -Force -ErrorAction SilentlyContinue
     Set-TestEnvironment 'GRACE_VALIDATE_TEST_FILTER' $Filter
     Set-TestEnvironment 'GRACE_VALIDATE_TEST_AFTER_RUN' $AfterRun
-    Push-Location $runDirectory
+    Push-Location $script:runDirectory
     try {
         $output =
             if ($StrictNative) {
@@ -105,9 +112,27 @@ function Invoke-FullValidate([string]$Filter, [string]$AfterRun = '', [switch]$S
         Pop-Location
     }
 
-    $nativeExit = if (Test-Path -LiteralPath $nativeExitPath) { [int](Get-Content -LiteralPath $nativeExitPath -Raw) } else { $null }
-    $arguments = if (Test-Path -LiteralPath $argumentsPath) { @(Get-Content -LiteralPath $argumentsPath) } else { @() }
+    $nativeExit =
+        if (Test-Path -LiteralPath $script:nativeExitPath) { [int](Get-Content -LiteralPath $script:nativeExitPath -Raw) } else { $null }
+    $arguments = if (Test-Path -LiteralPath $script:argumentsPath) { @(Get-Content -LiteralPath $script:argumentsPath) } else { @() }
     [pscustomobject]@{ Output = $output; Exit = $exit; NativeExit = $nativeExit; Arguments = $arguments }
+}
+
+# Gives each case its own folder: validate.ps1's working folder, a temp folder for every child process, and the files
+# the shim writes.
+function Enter-TestCase([string]$CaseDirectory) {
+    $script:runDirectory = Join-Path $CaseDirectory 'run'
+    $script:argumentsPath = Join-Path $CaseDirectory 'arguments.txt'
+    $script:nativeExitPath = Join-Path $CaseDirectory 'native-exit.txt'
+    $caseTemp = Join-Path $CaseDirectory 'tmp'
+    New-Item -ItemType Directory -Path $script:runDirectory, $caseTemp | Out-Null
+    Set-TestEnvironment 'GRACE_VALIDATE_TEST_ARGUMENTS' $script:argumentsPath
+    Set-TestEnvironment 'GRACE_VALIDATE_TEST_NATIVE_EXIT' $script:nativeExitPath
+    Set-ChildTemp $caseTemp
+}
+
+function Set-ChildTemp([string]$Path) {
+    foreach ($name in 'TEMP', 'TMP', 'TMPDIR') { Set-TestEnvironment $name $Path }
 }
 
 # Requires the Full test command to carry the hang flags with no dump, and returns its results directory.
@@ -122,7 +147,7 @@ function Assert-HangArguments([string]$Case, $Run) {
     }
 
     $resultsDirectory = $actual[-1]
-    $expectedRoot = Join-Path $runDirectory 'TestResults'
+    $expectedRoot = Join-Path $script:runDirectory 'TestResults'
     if (-not [IO.Path]::IsPathRooted($resultsDirectory) -or -not $resultsDirectory.StartsWith($expectedRoot)) {
         throw "${Case}: the results directory '$resultsDirectory' is not under '$expectedRoot'."
     }
@@ -132,7 +157,8 @@ function Assert-HangArguments([string]$Case, $Run) {
 
 function Assert-NoRawOrDumpOutput([string]$Case, $Run) {
     if (($Run.Output -join "`n") -match '<TestSequence|<Test |Completed=') { throw "${Case}: raw sequence XML was printed." }
-    $dumps = @(Get-ChildItem -LiteralPath $runDirectory -Recurse -Force -File -Filter '*.dmp' -ErrorAction SilentlyContinue)
+    # A locked folder is expected to be unreadable here, so read errors are ignored; the folder holds no dump.
+    $dumps = @(Get-ChildItem -LiteralPath $script:runDirectory -Recurse -Force -File -Filter '*.dmp' -ErrorAction SilentlyContinue)
     if ($dumps.Count -ne 0) { throw "${Case}: a dump was written." }
 }
 
@@ -141,11 +167,61 @@ function Assert-Named([string]$Case, $Run, [string]$Name) {
     if ($Run.Output -cnotcontains $named) { throw "${Case}: the output did not contain '$named'." }
 }
 
-# Gives back read access to any folder the shim locked, so the work folder can be removed.
-function Unlock-TestFolders {
-    $lockedFolders = @(Get-ChildItem -LiteralPath $runDirectory -Recurse -Force -Directory -Filter 'locked' -ErrorAction SilentlyContinue)
-    foreach ($folder in $lockedFolders) {
-        if ($IsWindows) { icacls $folder.FullName /remove:d '*S-1-1-0' | Out-Null } else { chmod 700 $folder.FullName }
+function Lock-TestFolder([string]$Folder) {
+    if ($IsWindows) { icacls $Folder /deny '*S-1-1-0:(OI)(CI)(RD)' | Out-Null } else { chmod 000 $Folder }
+    if ($LASTEXITCODE -ne 0) { throw "Could not lock '$Folder' (exit $LASTEXITCODE)." }
+}
+
+function Unlock-TestFolder([string]$Folder) {
+    if ($IsWindows) { icacls $Folder /remove:d '*S-1-1-0' | Out-Null } else { chmod 700 $Folder }
+    if ($LASTEXITCODE -ne 0) { throw "Could not unlock '$Folder' (exit $LASTEXITCODE)." }
+}
+
+# Removes a folder this script created. Unlocks the folders under it that were locked, refuses a tree that holds a
+# reparse point, and throws when anything goes wrong or the folder is still there.
+function Remove-HarnessDirectory([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+
+    $prefix = $Path.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if (Test-Path -LiteralPath $lockedListPath) {
+        foreach ($folder in [IO.File]::ReadAllLines($lockedListPath)) {
+            if (($folder -eq $Path -or $folder.StartsWith($prefix)) -and (Test-Path -LiteralPath $folder)) {
+                Unlock-TestFolder $folder
+            }
+        }
+    }
+
+    $reparsePoints = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop)
+    if ($reparsePoints.Count -gt 0) {
+        throw "Cleanup refused: '$Path' holds $($reparsePoints.Count) reparse point(s)."
+    }
+
+    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $Path) {
+        throw "Cleanup failed: '$Path' is still there."
+    }
+}
+
+# Returns $null when a locked folder can't be read here, or the reason the lock cases can't be proven. A process that
+# bypasses permissions, such as root with CAP_DAC_OVERRIDE, can still read a folder locked with chmod 000.
+function Test-FolderLock {
+    $probe = Join-Path $work 'lock-probe'
+    New-Item -ItemType Directory -Path $probe | Out-Null
+    [IO.File]::WriteAllText((Join-Path $probe 'inside.txt'), 'inside')
+    [IO.File]::AppendAllLines($lockedListPath, [string[]]@($probe))
+    Lock-TestFolder $probe
+    $readable = $true
+    try {
+        $null = Get-ChildItem -LiteralPath $probe -Force -ErrorAction Stop
+    } catch {
+        $readable = $false
+    }
+
+    Remove-HarnessDirectory $probe
+    if ($readable) {
+        'this account can still read a locked folder (for example, root with CAP_DAC_OVERRIDE), so an unreadable results folder cannot be made here'
     }
 }
 
@@ -154,8 +230,12 @@ function Assert-NativeFailure([string]$Case, $Run) {
     if ($Run.Exit -ne $failureExit) { throw "${Case}: validate.ps1 exited $($Run.Exit), not the native exit $failureExit." }
 }
 
+$passed = 0
+$failed = 0
+$skipped = 0
 try {
-    New-Item -ItemType Directory -Path $shimDirectory, $runDirectory | Out-Null
+    New-Item -ItemType Directory -Path $work, $shimDirectory | Out-Null
+    [IO.File]::WriteAllText($lockedListPath, '')
     Copy-Item -Path (Join-Path $PSScriptRoot 'validate-hang-fixture') -Destination $fixture -Recurse
     [IO.File]::WriteAllText((Join-Path $shimDirectory 'dotnet-shim.ps1'), $shim)
     if ($IsWindows) {
@@ -165,27 +245,33 @@ try {
         $launcher = Join-Path $shimDirectory 'dotnet'
         [IO.File]::WriteAllText($launcher, "#!/bin/sh`nexec pwsh -NoProfile -File `"`$(dirname `"`$0`")/dotnet-shim.ps1`" `"`$@`"`n")
         chmod +x $launcher
+        if ($LASTEXITCODE -ne 0) { throw "Could not make the dotnet shim executable (exit $LASTEXITCODE)." }
     }
     [IO.File]::WriteAllText($strictNativeWrapper, $strictNative)
 
+    # No MSBuild node or build server outlives a build, so nothing holds the work folder open.
+    Set-TestEnvironment 'MSBUILDDISABLENODEREUSE' '1'
+    $buildTemp = Join-Path $work 'build-tmp'
+    New-Item -ItemType Directory -Path $buildTemp | Out-Null
+    Set-ChildTemp $buildTemp
     Push-Location $repoRoot
     try {
-        & $realDotnet build $fixtureProject -c Release --nologo -v quiet | Out-Null
+        & $realDotnet build $fixtureProject -c Release --nologo -v quiet --disable-build-servers | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "The hang fixture failed to build (exit $LASTEXITCODE)." }
     } finally {
         Pop-Location
     }
 
+    $lockSkipReason = Test-FolderLock
+
     Set-TestEnvironment 'PATH' ($shimDirectory + [IO.Path]::PathSeparator + $env:PATH)
-    Set-TestEnvironment 'GRACE_VALIDATE_TEST_ARGUMENTS' $argumentsPath
-    Set-TestEnvironment 'GRACE_VALIDATE_TEST_NATIVE_EXIT' $nativeExitPath
     Set-TestEnvironment 'GRACE_VALIDATE_TEST_PROJECT' $fixtureProject
     Set-TestEnvironment 'GRACE_VALIDATE_TEST_HANG_TIMEOUT' '3s'
     Set-TestEnvironment 'GRACE_VALIDATE_TEST_REPO' $repoRoot
     Set-TestEnvironment 'GRACE_VALIDATE_TEST_DOTNET' $realDotnet
     Set-TestEnvironment 'GRACE_VALIDATE_TEST_FAILURE_EXIT' "$failureExit"
+    Set-TestEnvironment 'GRACE_VALIDATE_TEST_LOCKED_LIST' $lockedListPath
 
-    $failures = 0
     $cases = [ordered]@{
         'a test that waits past the hang timeout is stopped and named' = {
             param($Case)
@@ -230,6 +316,20 @@ try {
             if ($run.Output -cnotcontains $phase) { throw "${Case}: the output did not contain '$phase'." }
             if ($run.Output -match 'incomplete test:') { throw "${Case}: an incomplete test was named." }
         }
+        'an unreadable results folder with no sequence file found reports an unknown phase' = {
+            param($Case)
+            $run = Invoke-FullValidate "FullyQualifiedName~$fixtureName.InSetup" 'locked-folder'
+            $null = Assert-HangArguments $Case $run
+            Assert-NativeFailure $Case $run
+            Assert-NoRawOrDumpOutput $Case $run
+            foreach ($line in @(
+                    'Hang diagnostic: 1 item(s) in the results folder could not be read.',
+                    'Hang diagnostic: phase: unknown (results incomplete). What could not be read may name a test that was left running.')) {
+                if ($run.Output -cnotcontains $line) { throw "${Case}: the output did not contain '$line'." }
+            }
+
+            if ($run.Output -match 'no test was left running|outside any test') { throw "${Case}: the phase was reported as known." }
+        }
         'a passing run reports no hang and leaves no results folder' = {
             param($Case)
             $run = Invoke-FullValidate "FullyQualifiedName~$fixtureName.Quick"
@@ -258,22 +358,62 @@ try {
         }
     }
 
+    # These cases need a results folder this account cannot read.
+    $lockCases = @(
+        'an unreadable results folder still names the test and keeps the native exit code',
+        'an unreadable results folder with no sequence file found reports an unknown phase',
+        'a results folder that cannot be read leaves a passing run at exit 0'
+    )
+
+    $caseNumber = 0
     foreach ($case in $cases.Keys) {
+        $caseNumber++
+        if ($null -ne $lockSkipReason -and $lockCases -contains $case) {
+            $skipped++
+            Write-Output "SKIP: ${case}: $lockSkipReason."
+            continue
+        }
+
+        $caseDirectory = Join-Path $work "case-$caseNumber"
+        $problems = @()
         try {
+            Enter-TestCase $caseDirectory
             & $cases[$case] $case
-            Write-Output "PASS: $case"
         } catch {
-            $failures++
-            Write-Output "FAIL: $($_.Exception.Message)"
+            $problems += $_.Exception.Message
+        }
+
+        try {
+            Remove-HarnessDirectory $caseDirectory
+        } catch {
+            $problems += "${case}: cleanup failed: $($_.Exception.Message)"
+        }
+
+        if ($problems.Count -eq 0) {
+            $passed++
+            Write-Output "PASS: $case"
+        } else {
+            $failed++
+            Write-Output "FAIL: $($problems -join ' ')"
         }
     }
-
-    if ($failures -gt 0) { throw "$failures of $($cases.Count) validate.ps1 hang cases failed." }
+} catch {
+    $failed++
+    Write-Output "FAIL: setup: $($_.Exception.Message)"
 } finally {
     foreach ($name in $savedEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
     }
 
-    Unlock-TestFolders
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        Remove-HarnessDirectory $work
+    } catch {
+        $failed++
+        Write-Output "FAIL: cleanup: $($_.Exception.Message)"
+    }
+}
+
+Write-Output ("Passed: {0}, Failed: {1}, Skipped: {2}" -f $passed, $failed, $skipped)
+if ($failed -gt 0) {
+    exit 1
 }
