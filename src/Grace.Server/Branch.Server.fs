@@ -391,6 +391,61 @@ module Branch =
                 EventCursor = referenceEventCursor candidate.EventPosition
             })
 
+    /// Reports whether Connect asked for its default root instead of naming a DirectoryVersion, Reference, or Reference type.
+    let private isDefaultMaterializationSelection (parameters: GetReferenceMaterializationBoundaryParameters) =
+        parameters.DirectoryVersionId = DirectoryVersionId.Empty
+        && String.IsNullOrWhiteSpace parameters.ReferenceId
+        && String.IsNullOrWhiteSpace parameters.ReferenceType
+
+    /// Reports whether a default request found nothing in a non-empty snapshot that carries no Reference at all, which is
+    /// where a new repository's branch stands: the Reference actor records its initial Promotion outside the Branch stream.
+    let internal isInitialPromotionRequest
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        (branchEventCount: int)
+        (candidates: ReferenceMaterializationBoundaryCandidate array)
+        =
+        isDefaultMaterializationSelection parameters
+        && Array.isEmpty candidates
+        && branchEventCount > 0
+
+    /// Pairs the Branch's Promotion with the snapshot tail, but only when it is the Promotion Repository creation recorded
+    /// and that same Branch read shows no Save, Checkpoint, or Commit. Repository creation records that Promotion before
+    /// any other Reference on the branch, so every Reference Watch replays after the tail came after it. The caller must
+    /// still confirm the Promotion's durable root is empty, as a new repository's is.
+    let internal tryCreateInitialPromotionBoundary repositoryId branchId (branchEventCount: int) (branchDto: BranchDto) =
+        let promotion = branchDto.LatestPromotion
+
+        if branchEventCount > 0
+           && branchDto.RepositoryId = repositoryId
+           && branchDto.BranchId = branchId
+           && branchDto.LatestSave.ReferenceId = ReferenceId.Empty
+           && branchDto.LatestCheckpoint.ReferenceId = ReferenceId.Empty
+           && branchDto.LatestCommit.ReferenceId = ReferenceId.Empty
+           && promotion.ReferenceId = Grace.Actors.Repository.initialPromotionReferenceId repositoryId
+           && promotion.RepositoryId = repositoryId
+           && promotion.BranchId = branchId
+           && promotion.ReferenceType = ReferenceType.Promotion
+           && promotion.DeletedAt.IsNone
+           && promotion.DirectoryId <> DirectoryVersionId.Empty then
+            Some
+                { Reference.ReferenceMaterializationBoundaryDto.Default with
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    DirectoryId = promotion.DirectoryId
+                    Sha256Hash = promotion.Sha256Hash
+                    Blake3Hash = promotion.Blake3Hash
+                    EventCursor = referenceEventCursor (int64 branchEventCount - 1L)
+                }
+        else
+            None
+
+    /// Reports whether a durable root DirectoryVersion holds no directories and no files, like a new repository's first root.
+    let internal isEmptyRootDirectoryVersion (directoryVersion: DirectoryVersion) =
+        not (isNull directoryVersion.Directories)
+        && directoryVersion.Directories.Count = 0
+        && not (isNull directoryVersion.Files)
+        && directoryVersion.Files.Count = 0
+
     /// Rebuilds a selected Reference boundary from the current durable root DirectoryVersion while retaining its event cursor.
     let internal tryCreateCanonicalReferenceMaterializationBoundary
         (selectedBoundary: Reference.ReferenceMaterializationBoundaryDto)
@@ -2185,13 +2240,51 @@ module Branch =
 
                     let! candidates = getReferenceMaterializationBoundaryCandidates repositoryId branchId correlationId branchEvents
 
-                    match trySelectReferenceMaterializationBoundary parameters candidates with
-                    | Some selectedBoundary ->
+                    let noOrderedBoundary () =
+                        let error =
+                            (GraceError.Create "The selected root has no ordered Reference event boundary in this branch." correlationId)
+                                .enhance(getParametersAsDictionary parameters)
+                                .enhance(nameof RepositoryId, repositoryId)
+                                .enhance(nameof BranchId, branchId)
+                                .enhance ("Path", context.Request.Path.Value)
+
+                        context |> result400BadRequest error
+
+                    // The second value says the boundary is a new repository's initial Promotion, whose root must be empty.
+                    let! selected =
+                        match trySelectReferenceMaterializationBoundary parameters candidates with
+                        | Some selectedBoundary -> Task.FromResult(Some(selectedBoundary, false))
+                        | None when isInitialPromotionRequest parameters branchEvents.Count candidates ->
+                            task {
+                                // A Branch whose projection can't be returned has no initial Promotion to offer.
+                                let! branchDto =
+                                    task {
+                                        try
+                                            let! branchDto = actorProxy.Get correlationId
+                                            return Some branchDto
+                                        with
+                                        | :? InvalidOperationException -> return None
+                                    }
+
+                                return
+                                    branchDto
+                                    |> Option.bind (tryCreateInitialPromotionBoundary repositoryId branchId branchEvents.Count)
+                                    |> Option.map (fun boundary -> boundary, true)
+                            }
+                        | None -> Task.FromResult None
+
+                    match selected with
+                    | Some (selectedBoundary, requiresEmptyRoot) ->
                         let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
 
                         let! directoryVersionDto = directoryVersionActor.Get correlationId
 
                         match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
+                        | Some _ when
+                            requiresEmptyRoot
+                            && not (isEmptyRootDirectoryVersion directoryVersionDto.DirectoryVersion)
+                            ->
+                            return! noOrderedBoundary ()
                         | Some boundary ->
                             let returnValue =
                                 (GraceReturnValue.Create boundary correlationId)
@@ -2211,15 +2304,7 @@ module Branch =
                                     .enhance ("Path", context.Request.Path.Value)
 
                             return! context |> result400BadRequest error
-                    | None ->
-                        let error =
-                            (GraceError.Create "The selected root has no ordered Reference event boundary in this branch." correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof RepositoryId, repositoryId)
-                                .enhance(nameof BranchId, branchId)
-                                .enhance ("Path", context.Request.Path.Value)
-
-                        return! context |> result400BadRequest error
+                    | None -> return! noOrderedBoundary ()
                 with
                 | ex ->
                     return!

@@ -51,6 +51,9 @@ module Repository =
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         Guid(guidBytes)
 
+    /// The ReferenceId of the Promotion that Repository creation records on the new repository's first branch.
+    let initialPromotionReferenceId (repositoryId: RepositoryId) : ReferenceId = buildInitialWorkflowId "promotion-reference" repositoryId
+
     /// Compares a Repository Create command with the immutable facts in its durable Created event.
     let internal createCommandMatchesCreationEvent repositoryEventType command =
         match repositoryEventType, command with
@@ -191,7 +194,7 @@ module Repository =
 
                                 // Create the default branch.
                                 let branchId = buildInitialWorkflowId "branch" repositoryId
-                                let initialPromotionReferenceId = buildInitialWorkflowId "promotion-reference" repositoryId
+                                let initialPromotionReferenceId = initialPromotionReferenceId repositoryId
                                 let branchActor = Branch.CreateActorProxy branchId repositoryDto.RepositoryId this.correlationId
 
                                 // Only allow promotions and tags on the initial branch.

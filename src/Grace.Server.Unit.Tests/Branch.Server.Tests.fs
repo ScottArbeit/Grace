@@ -2894,3 +2894,447 @@ type ReferenceLibraryAnchorProofTests() =
                     Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
             )
         }
+
+/// #1191 through the real connect boundary route. A new repository's main branch keeps only Created in its durable
+/// Branch stream, because the Reference actor records the initial Promotion. Default Connect selects that Promotion only
+/// when the Branch's latest Promotion is the one Repository creation recorded, the same Branch read shows nothing
+/// replayable, and its durable root is empty. The route reaches the Branch and
+/// DirectoryVersion grains through the process-wide grain factory, so these run in the grain test process.
+[<NonParallelizable>]
+type FreshRepositoryDefaultConnectTests() =
+    let repositoryId = Guid.Parse("11111111-1191-4000-8000-0000000000f1")
+    let ownerId = Guid.Parse("22222222-1191-4000-8000-0000000000f1")
+    let organizationId = Guid.Parse("33333333-1191-4000-8000-0000000000f1")
+    let branchId = Grace.Actors.Repository.buildInitialWorkflowId "branch" repositoryId
+    let emptyRootId = Grace.Actors.Repository.buildInitialWorkflowId "directory-version" repositoryId
+    let laterRootId = Guid.Parse("55555555-1191-4000-8000-0000000000f1")
+    let savedRootId = Guid.Parse("66666666-1191-4000-8000-0000000000f1")
+    let olderRootId = Guid.Parse("77777777-1191-4000-8000-0000000000f1")
+    let noOrderedBoundary = "The selected root has no ordered Reference event boundary in this branch."
+
+    /// A durable root DirectoryVersion with the given files.
+    let root directoryVersionId (sha256Hash: string) (blake3Hash: string) (files: FileVersion list) =
+        DirectoryVersion.CreateWithHashes
+            directoryVersionId
+            ownerId
+            organizationId
+            repositoryId
+            RootDirectoryPath
+            (Sha256Hash sha256Hash)
+            (Blake3Hash blake3Hash)
+            (List<DirectoryVersionId>())
+            (List<FileVersion>(files))
+            0L
+
+    let oneFile (name: string) =
+        [
+            FileVersion.CreateWithHashes (RelativePath name) (Sha256Hash $"{name}-sha256") (Blake3Hash $"{name}-blake3") String.Empty false 1L
+        ]
+
+    let emptyRoot = root emptyRootId "empty-root-sha256" "empty-root-blake3" []
+    let laterRoot = root laterRootId "later-root-sha256" "later-root-blake3" (oneFile "later.txt")
+    let savedRoot = root savedRootId "saved-root-sha256" "saved-root-blake3" (oneFile "saved.txt")
+    let olderRoot = root olderRootId "older-root-sha256" "older-root-blake3" (oneFile "older.txt")
+
+    /// A Reference on this branch whose root and hashes are the given DirectoryVersion's.
+    let reference referenceId referenceType (directoryVersion: DirectoryVersion) =
+        { ReferenceDto.Default with
+            ReferenceId = referenceId
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = directoryVersion.DirectoryVersionId
+            Sha256Hash = directoryVersion.Sha256Hash
+            Blake3Hash = directoryVersion.Blake3Hash
+            ReferenceType = referenceType
+        }
+
+    let initialPromotion = reference (Grace.Actors.Repository.buildInitialWorkflowId "promotion-reference" repositoryId) ReferenceType.Promotion emptyRoot
+
+    let laterPromotion = reference (Guid.Parse("44444444-1191-4000-8000-0000000000f1")) ReferenceType.Promotion laterRoot
+    let olderPromotion = reference (Guid.Parse("88888888-1191-4000-8000-0000000000f1")) ReferenceType.Promotion olderRoot
+    let save = reference (Guid.Parse("99999999-1191-4000-8000-0000000000f1")) ReferenceType.Save savedRoot
+
+    let created =
+        BranchEventType.Created(
+            branchId,
+            BranchName InitialBranchName,
+            DefaultParentBranchId,
+            ReferenceId.Empty,
+            ownerId,
+            organizationId,
+            repositoryId,
+            [|
+                ReferenceType.Promotion
+                ReferenceType.Tag
+                ReferenceType.External
+            |]
+        )
+
+    let promoted (referenceDto: ReferenceDto) =
+        BranchEventType.Promoted(referenceDto, referenceDto.DirectoryId, referenceDto.Sha256Hash, referenceDto.Blake3Hash, referenceDto.ReferenceText)
+
+    let saved (referenceDto: ReferenceDto) =
+        BranchEventType.Saved(referenceDto, referenceDto.DirectoryId, referenceDto.Sha256Hash, referenceDto.Blake3Hash, referenceDto.ReferenceText)
+
+    let branchEvent eventType =
+        let metadata = EventMetadata.New "fresh-connect-1191" GraceSystemUser
+
+        // Branch.Actor.ApplyEvent records the BasedOn Reference on Created before the event is applied or persisted.
+        match eventType with
+        | BranchEventType.Created _ -> metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
+        | _ -> ()
+
+        ({ Event = eventType; Metadata = metadata }: BranchEvent)
+
+    /// The durable Branch stream: only what shouldPersistBranchEvent admits.
+    let persisted (emitted: BranchEventType list) =
+        emitted
+        |> List.filter shouldPersistBranchEvent
+        |> List.map branchEvent
+        |> List<BranchEvent>
+        :> IReadOnlyList<BranchEvent>
+
+    /// The Branch projection after every emitted event is applied in grain order.
+    let projection (emitted: BranchEventType list) =
+        emitted
+        |> List.fold (fun dto eventType -> BranchDto.UpdateDto (branchEvent eventType) dto) BranchDto.Default
+
+    let defaultParameters () = GetReferenceMaterializationBoundaryParameters()
+
+    /// Runs the real GetReferenceMaterializationBoundary handler over these Branch and DirectoryVersion grains and returns
+    /// the status, the body, and how many times the route read the Branch.
+    let runRoute
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        (durableEvents: IReadOnlyList<BranchEvent>)
+        (branchGet: unit -> Task<BranchDto>)
+        (roots: DirectoryVersion list)
+        =
+        task {
+            let branchGets = ref 0
+
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetEvents" -> box (Task.FromResult durableEvents)
+                    | "Get" ->
+                        branchGets.Value <- branchGets.Value + 1
+                        box (branchGet ())
+                    | name -> failwith $"Unexpected Branch call {name}.")
+
+            let directoryVersion (directoryVersionId: DirectoryVersionId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        let dto =
+                            match roots
+                                  |> List.tryFind (fun root -> root.DirectoryVersionId = directoryVersionId)
+                                with
+                            | Some root -> { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+                            | None -> Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
+
+                        box (Task.FromResult dto)
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
+            let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> branchTurns branchGrainId branch)
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        let directoryVersionId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns grainId (directoryVersion directoryVersionId))
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "fresh-connect-1191"
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            parameters.BranchId <- string branchId
+            parameters.CorrelationId <- "fresh-connect-1191"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            use activity = (new Activity("fresh-connect-1191")).Start()
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let! _ = Grace.Server.Branch.GetReferenceMaterializationBoundary (fun context -> Task.FromResult(Some context)) context
+                            ()
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+
+            return context.Response.StatusCode, Encoding.UTF8.GetString(response.ToArray()), branchGets.Value
+        }
+
+    let decodeBoundary body =
+        (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceMaterializationBoundaryDto>> body)
+            .ReturnValue
+
+    /// A new repository's main branch: Repository creation emits Created then the initial Promotion, and only Created is
+    /// durable. Default Connect gets the empty root with the snapshot's only position as its cursor, and replay accepts it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FreshRepositoryDefaultConnectRouteSelectsTheInitialPromotion() =
+        task {
+            let emitted = [ created; promoted initialPromotion ]
+            let durableEvents = persisted emitted
+            let live = projection emitted
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) durableEvents (fun () -> Task.FromResult live) [ emptyRoot ]
+
+            Assert.That(durableEvents.Count, Is.EqualTo(1), "Only Created is durable.")
+            Assert.That(BranchDto.IsValidPublicProjection live, Is.True, "The live Branch can return its projection.")
+            Assert.That(status, Is.EqualTo(200), body)
+            Assert.That(branchGets, Is.EqualTo(1))
+
+            let boundary = decodeBoundary body
+            Assert.That(boundary.RepositoryId, Is.EqualTo(repositoryId))
+            Assert.That(boundary.BranchId, Is.EqualTo(branchId))
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.Sha256Hash, Is.EqualTo(emptyRoot.Sha256Hash))
+            Assert.That(boundary.Blake3Hash, Is.EqualTo(emptyRoot.Blake3Hash))
+            Assert.That(boundary.EventCursor, Is.EqualTo("branch-event-v1:0"))
+
+            match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId boundary.EventCursor durableEvents with
+            | Ok replay ->
+                Assert.That(replay.Events, Is.Empty)
+                Assert.That(replay.ScannedThroughCursor, Is.EqualTo(boundary.EventCursor))
+            | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
+        }
+
+    /// Connect read the Branch stream while it held only Created; then, before it read the Branch's Promotion, a Save,
+    /// a later Promotion, or both landed. None of them is paired with cursor 0, so Watch can never replay a Save that
+    /// predates the root the client materialized.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SnapshotGapNeverPairsALaterPromotionOrASaveWithTheOldCursor() =
+        task {
+            let snapshot =
+                persisted [ created
+                            promoted initialPromotion ]
+
+            let cases =
+                [
+                    "Save then later Promotion",
+                    [
+                        created
+                        promoted initialPromotion
+                        saved save
+                        promoted laterPromotion
+                    ]
+                    "later Promotion only",
+                    [
+                        created
+                        promoted initialPromotion
+                        promoted laterPromotion
+                    ]
+                    "Save only",
+                    [
+                        created
+                        promoted initialPromotion
+                        saved save
+                    ]
+                ]
+
+            for caseName, emittedByGetTime in cases do
+                let atGet = projection emittedByGetTime
+
+                let! status, body, branchGets = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult atGet) [ emptyRoot; laterRoot; savedRoot ]
+
+                Assert.That(status, Is.EqualTo(400), $"{caseName}: {body}")
+                Assert.That(body, Does.Contain(noOrderedBoundary), caseName)
+                Assert.That(branchGets, Is.EqualTo(1), caseName)
+        }
+
+    /// After reactivation the Branch rebuilds its Promotion from Reference queries, which can name an older Promotion
+    /// than the newest. A non-empty Promotion is never the new repository's initial one, so it is refused.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReactivatedBranchOfferingAnOlderPromotionIsRefused() =
+        task {
+            let snapshot = persisted [ created ]
+
+            let rebuilt =
+                { projection [ created ] with
+                    BasedOn = olderPromotion
+                    LatestReference = olderPromotion
+                    LatestPromotion = olderPromotion
+                    ShouldRecomputeLatestReferences = false
+                }
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult rebuilt) [ olderRoot; emptyRoot ]
+
+            Assert.That(BranchDto.IsValidPublicProjection rebuilt, Is.True, "The rebuilt Branch can return its projection.")
+            Assert.That(status, Is.EqualTo(400), body)
+            Assert.That(body, Does.Contain(noOrderedBoundary))
+            Assert.That(branchGets, Is.EqualTo(1))
+        }
+
+    /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.
+    /// The route answers "no boundary", not a server error.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.IncompleteBranchProjectionGivesNoBoundary() =
+        task {
+            let snapshot = persisted [ created ]
+            let incomplete = projection [ created ]
+
+            let refuse () =
+                Task.FromException<BranchDto>(InvalidOperationException($"Branch '{branchId}' cannot be returned with incomplete or mismatched References."))
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) snapshot refuse [ emptyRoot ]
+
+            Assert.That(BranchDto.IsValidPublicProjection incomplete, Is.False, "Branch.Get refuses this projection.")
+            Assert.That(status, Is.EqualTo(400), body)
+            Assert.That(body, Does.Contain(noOrderedBoundary))
+            Assert.That(branchGets, Is.EqualTo(1))
+        }
+
+    /// Where today's selection finds a boundary, the route returns it unchanged and never reads the Branch; a default
+    /// request on a branch whose snapshot holds a Reference but no default root still fails, also without a Branch read.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PopulatedBranchSelectionIsUnchangedAndNeverReadsTheBranch() =
+        task {
+            let firstSave = reference (Guid.Parse("aaaaaaaa-1191-4000-8000-0000000000f1")) ReferenceType.Save olderRoot
+
+            let snapshot =
+                persisted [ created
+                            saved firstSave
+                            saved save ]
+
+            let unexpected () = failwith "The route read the Branch."
+
+            let bySave = defaultParameters ()
+            bySave.ReferenceType <- "Save"
+
+            let! status, body, branchGets = runRoute bySave snapshot unexpected [ olderRoot; savedRoot ]
+
+            Assert.That(status, Is.EqualTo(200), body)
+            Assert.That(branchGets, Is.EqualTo(0))
+
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(savedRootId))
+            Assert.That(boundary.Sha256Hash, Is.EqualTo(savedRoot.Sha256Hash))
+            Assert.That(boundary.Blake3Hash, Is.EqualTo(savedRoot.Blake3Hash))
+            Assert.That(boundary.EventCursor, Is.EqualTo("branch-event-v1:2"))
+
+            let! defaultStatus, defaultBody, defaultBranchGets = runRoute (defaultParameters ()) snapshot unexpected [ olderRoot; savedRoot ]
+
+            Assert.That(defaultStatus, Is.EqualTo(400), defaultBody)
+            Assert.That(defaultBody, Does.Contain(noOrderedBoundary))
+            Assert.That(defaultBranchGets, Is.EqualTo(0))
+        }
+
+    /// A later Promotion of the same empty root, under a new ReferenceId, is not the Promotion Repository creation
+    /// recorded, so default Connect refuses it even though its root, its hashes, and the Branch's slots all look fresh.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LaterPromotionOfTheInitialEmptyRootIsRefused() =
+        task {
+            let laterEmptyPromotion = reference (Guid.Parse("bbbbbbbb-1191-4000-8000-0000000000f1")) ReferenceType.Promotion emptyRoot
+
+            let emitted =
+                [
+                    created
+                    promoted initialPromotion
+                    promoted laterEmptyPromotion
+                ]
+
+            let atGet = projection emitted
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) (persisted emitted) (fun () -> Task.FromResult atGet) [ emptyRoot ]
+
+            Assert.That(atGet.LatestPromotion.ReferenceId, Is.EqualTo(laterEmptyPromotion.ReferenceId))
+            Assert.That(atGet.LatestPromotion.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(BranchDto.IsValidPublicProjection atGet, Is.True, "The Branch can return its projection.")
+            Assert.That(status, Is.EqualTo(400), body)
+            Assert.That(body, Does.Contain(noOrderedBoundary))
+            Assert.That(branchGets, Is.EqualTo(1))
+        }
+
+    /// Connect read the Branch stream before Save A existed. A then persisted and expired before Connect read the Branch,
+    /// so the Branch's Save slot is empty while A's durable Saved event follows cursor 0. A later empty-root Promotion is
+    /// refused. The initial Promotion is accepted, and replaying A after it is correct, because Repository creation
+    /// recorded that Promotion before A could exist.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExpiredSaveAfterTheCursorNeverReplaysOverALaterPromotion() =
+        task {
+            let snapshot = persisted [ created ]
+            let laterEmptyPromotion = reference (Guid.Parse("cccccccc-1191-4000-8000-0000000000f1")) ReferenceType.Promotion emptyRoot
+
+            let expired (emitted: BranchEventType list) = { projection emitted with LatestSave = ReferenceDto.Default }
+
+            let laterPromotionAtGet =
+                expired [ created
+                          promoted initialPromotion
+                          saved save
+                          promoted laterEmptyPromotion ]
+
+            let initialPromotionAtGet =
+                expired [ created
+                          promoted initialPromotion
+                          saved save ]
+
+            let! refusedStatus, refusedBody, _ = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult laterPromotionAtGet) [ emptyRoot ]
+
+            let! acceptedStatus, acceptedBody, _ = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult initialPromotionAtGet) [ emptyRoot ]
+
+            Assert.That(laterPromotionAtGet.LatestSave.ReferenceId, Is.EqualTo(ReferenceId.Empty), "A has expired from the Save slot.")
+            Assert.That(refusedStatus, Is.EqualTo(400), refusedBody)
+            Assert.That(refusedBody, Does.Contain(noOrderedBoundary))
+            Assert.That(acceptedStatus, Is.EqualTo(200), acceptedBody)
+
+            let boundary = decodeBoundary acceptedBody
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo("branch-event-v1:0"))
+
+            // Watch later reads the stream with A's Saved event after the cursor and replays A after the empty root.
+            match
+                Grace.Server.Branch.replayReferenceEventsAfterCursor
+                    repositoryId
+                    branchId
+                    repositoryId
+                    branchId
+                    boundary.EventCursor
+                    (persisted [ created; saved save ])
+                with
+            | Ok replay ->
+                Assert.That(
+                    replay.Events
+                    |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
+                    Is.EqualTo([| save.ReferenceId |])
+                )
+            | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
+        }
