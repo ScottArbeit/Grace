@@ -9,7 +9,9 @@
   worktree's isolated stack is already running. It owns a stack only once its own launcher job started it, stops only
   the stacks it owns, and fails when a final stop doesn't finish. Each PAT stays in
   memory: a launch runs in a background job, which hands back the endpoint and PAT it set, and the gate passes them to
-  the CLI's process environment. It never prints or writes a PAT.
+  the CLI's process environment. It never prints or writes a PAT. Once both stacks start, and again at the end, it fails
+  if any file of either run or of the gate holds a PAT it was handed or the test namespace's key: the run folder,
+  Grace.Server's log folder, and the launcher's AppHost logs for the run.
 
     pwsh ./scripts/tests/start-debuglocal-isolated.Live.ps1 -WorktreeA <path> -WorktreeB <path>
 #>
@@ -37,6 +39,10 @@ $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $ownerNotFound = 'The owner was not found.'
 $script:failures = [Collections.Generic.List[string]]::new()
 $script:owned = New-GateLedger
+# What no file may hold: every PAT a launch hands back, and the test namespace's key. They stay in memory.
+$script:secrets = [Collections.Generic.List[string]]::new()
+$serviceBusKey = [regex]::Match($env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING, '(?i)SharedAccessKey=([^;]+)').Groups[1].Value
+$script:secrets.Add($(if ([string]::IsNullOrEmpty($serviceBusKey)) { $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING } else { $serviceBusKey }))
 
 function Assert-That([string] $Case, [bool] $Condition, [string] $Detail = '') {
   if ($Condition) { Write-Host "PASS: $Case" -ForegroundColor Green } else { $script:failures.Add("$Case $Detail"); Write-Host "FAIL: $Case $Detail" -ForegroundColor Red }
@@ -112,7 +118,11 @@ function Wait-Launchers([object[]] $Jobs) {
     $result = Receive-Job -Job $job -Wait -AutoRemoveJob | Select-Object -Last 1
     if ($null -eq $result) { [pscustomobject]@{ Ok = $false; Uri = $null; Token = $null; Error = 'the launcher job returned nothing' } } else { $result }
   }
-  foreach ($result in @($results)) { if (-not $result.Ok) { Write-Host "Launcher failed: $($result.Error)" -ForegroundColor Yellow } }
+  foreach ($result in @($results)) {
+    $token = $result.PSObject.Properties['Token']
+    if ($null -ne $token -and -not [string]::IsNullOrEmpty([string] $token.Value)) { $script:secrets.Add([string] $token.Value) }
+    if (-not $result.Ok) { Write-Host "Launcher failed: $($result.Error)" -ForegroundColor Yellow }
+  }
   return @($results)
 }
 
@@ -145,6 +155,16 @@ function Get-ContainerIds($Stack) {
 
 function Get-ListenerOwner([int] $Port) {
   @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | ForEach-Object OwningProcess | Sort-Object -Unique) -join ','
+}
+
+<#
+  Checks that no file of $Stack's run, and no file of this gate, holds a PAT a launch handed back or the test namespace's
+  key. The failure names the files, never a secret.
+#>
+function Assert-NoSecretInFiles($Stack, [string] $When) {
+  $files = @(Get-GateStackFiles -Stack $Stack) + @(Get-ChildItem -LiteralPath $logRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
+  $holding = @(Find-GateFilesHoldingSecrets -Path $files -Secrets $script:secrets.ToArray())
+  Assert-That "no file of stack $($Stack.RunId) or of this gate holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
 }
 
 function Get-RunningProcesses($Stack) {
@@ -184,12 +204,7 @@ try {
   $containersA = Get-ContainerIds $a
   $containersB = Get-ContainerIds $b
   Assert-That 'each stack runs its own three containers' (@($containersA.Values + $containersB.Values | Where-Object { $_ -ne '' }).Count -eq 6)
-  foreach ($stack in $a, $b) {
-    $holding = @(Get-ChildItem -LiteralPath $stack.Paths.StateRoot, $logRoot -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $text = Get-Content -Raw -LiteralPath $_.FullName -ErrorAction SilentlyContinue; $null -ne $text -and ($text.Contains($accessA.Token) -or $text.Contains($accessB.Token)) } |
-        ForEach-Object FullName)
-    Assert-That "no file of stack $($stack.RunId) or of this gate holds a PAT" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
-  }
+  foreach ($stack in $a, $b) { Assert-NoSecretInFiles $stack 'once both stacks start' }
 
   # 2. Each stack takes a distinct owner through the real CLI and sees only its own.
   $ownerA = "fixture-a-$suffix"
@@ -235,6 +250,8 @@ try {
   foreach ($final in (Invoke-GateFinalStops -Ledger $script:owned -StopLaunch { param($Launch) Stop-OwnedStack $Launch "final-stop-$($Launch.Stack.RunId)" })) {
     Assert-That "the final stop of stack $($final.RunId) finishes" ($final.Ok) "incomplete: $($final.Error)"
   }
+  # Files written later in the run, by a restart, a stop, or a log flushed at exit, are checked too.
+  foreach ($stack in $a, $b) { Assert-NoSecretInFiles $stack 'at the end of the run' }
 
   Assert-That 'whatever held port 1234 still holds it' ((Get-ListenerOwner 1234) -eq $port1234Owner) "before '$port1234Owner', after '$(Get-ListenerOwner 1234)'"
   Assert-That 'whatever held port 5000 still holds it' ((Get-ListenerOwner 5000) -eq $port5000Owner) "before '$port5000Owner', after '$(Get-ListenerOwner 5000)'"

@@ -157,6 +157,49 @@ Assert-That 'a launch with an identity is recorded' ((Register-GateLaunch -Ledge
 Unregister-GateStack -Ledger $ledger -Stack $stackA
 Assert-That 'the gate forgets a launch once it stopped it' (@(Get-GateOwnedLaunches -Ledger $ledger).Count -eq 0)
 
+# ----- No file of a run holds a secret -----
+
+$scanRoot = Join-Path $scratch 'scan worktree'
+$scanRun = Get-IsolatedRunId -RepoRoot $scanRoot
+$scanStack = [pscustomobject]@{ Root = $scanRoot; RunId = $scanRun; Paths = Get-IsolatedRunPaths -RunId $scanRun -UserProfile (Join-Path $scratch 'profile') }
+$scanPat = 'grace-pat-1258-scan-synthetic'
+$serverLog = Join-Path $scanStack.Paths.LogDirectory 'grace-server.log'
+$appHostLog = Join-Path $scanRoot ".grace/logs/start-debuglocal-$scanRun-20261206-120000.stdout.log"
+$otherRunLog = Join-Path $scanRoot '.grace/logs/start-debuglocal-wt-000000000000-20261206-120000.stdout.log'
+$requestLog = Join-Path $scanStack.Paths.StateRoot 'temp/u_ex261206.log'
+$openLog = Join-Path $scanStack.Paths.LogDirectory 'grace-server-open.log'
+$cleanFile = Join-Path $scanStack.Paths.StateRoot 'clean.json'
+foreach ($file in $serverLog, $appHostLog, $requestLog, $cleanFile) { New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force | Out-Null }
+Set-Content -LiteralPath $serverLog -Value "Authorization: Bearer $scanPat" -Encoding utf8NoBOM
+Set-Content -LiteralPath $appHostLog -Value "token $scanPat" -Encoding utf8NoBOM
+Set-Content -LiteralPath $otherRunLog -Value "token $scanPat" -Encoding utf8NoBOM
+[IO.File]::WriteAllText($requestLog, "GET /owner token=$scanPat", [Text.Encoding]::Unicode)
+Set-Content -LiteralPath $cleanFile -Value '{ "nothing": "secret" }' -Encoding utf8NoBOM
+
+$scanFiles = @(Get-GateStackFiles -Stack $scanStack)
+Assert-That 'the gate''s secret scan covers Grace.Server''s log folder' ($scanFiles -contains $serverLog) "files: $($scanFiles -join ', ')"
+Assert-That 'the gate''s secret scan covers the launcher''s AppHost logs for the run' ($scanFiles -contains $appHostLog) "files: $($scanFiles -join ', ')"
+Assert-That 'the gate''s secret scan leaves another run''s launcher logs to that run' ($scanFiles -notcontains $otherRunLog) "files: $($scanFiles -join ', ')"
+$hits = @(Find-GateFilesHoldingSecrets -Path $scanFiles -Secrets @($scanPat))
+Assert-That 'the gate''s secret scan finds a PAT in Grace.Server''s log, the AppHost''s log, and a UTF-16 request log, and nowhere else' ((($hits | Sort-Object) -join '|') -ceq ((@($serverLog, $appHostLog, $requestLog) | Sort-Object) -join '|')) "found: $($hits -join ', ')"
+
+# A running Grace.Server keeps its log open for writing while the gate reads it.
+$writer = [IO.File]::Open($openLog, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+try {
+  $bytes = [Text.Encoding]::UTF8.GetBytes("Bearer $scanPat")
+  $writer.Write($bytes, 0, $bytes.Length)
+  $writer.Flush()
+  $openHits = @(Find-GateFilesHoldingSecrets -Path @($openLog) -Secrets @($scanPat))
+} finally {
+  $writer.Dispose()
+}
+Assert-That 'the gate''s secret scan reads a log another process still has open for writing' ($openHits.Count -eq 1 -and $openHits[0] -ceq $openLog) "found: $($openHits -join ', ')"
+
+$lockedFile = Join-Path $scanStack.Paths.StateRoot 'locked.log'
+$lock = [IO.File]::Open($lockedFile, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+try { $lockedHits = @(Find-GateFilesHoldingSecrets -Path @($lockedFile) -Secrets @($scanPat)) } finally { $lock.Dispose() }
+Assert-That 'the gate''s secret scan reports a file it can''t read, since it can''t show that file holds no secret' ($lockedHits.Count -eq 1 -and $lockedHits[0].StartsWith("$lockedFile (unreadable: ", [StringComparison]::Ordinal)) "found: $($lockedHits -join ', ')"
+
 # ----- The gate's exit status comes from its own final stops -----
 
 <#
@@ -183,8 +226,9 @@ function Invoke-GateExitCheck([string[]] $Outcomes) {
     '$script:owned = New-GateLedger'
     "`$outcomes = [ordered]@{ $outcomeTable }"
     'foreach ($runId in $outcomes.Keys) { [void] (Register-GateLaunch -Ledger $script:owned -Stack ([pscustomobject]@{ RunId = $runId }) -Identity ([pscustomobject]@{ RunId = $runId; StartedTicks = 1 })) }'
-    '$port1234Owner = ''stub''; $port5000Owner = ''stub''; $logRoot = ''stub'''
+    '$port1234Owner = ''stub''; $port5000Owner = ''stub''; $logRoot = ''stub''; $a = $null; $b = $null'
     'function Get-ListenerOwner($Port) { ''stub'' }'
+    'function Assert-NoSecretInFiles($Stack, $When) { }'
     "function Stop-OwnedStack(`$Launch, `$Label) { Add-Content -LiteralPath '$calls' -Value `$Launch.Stack.RunId; `$outcome = `$outcomes[`$Launch.Stack.RunId]; if (`$outcome -eq 'throw') { throw 'the launcher state read failed mid-write' }; [pscustomobject]@{ Ok = (`$outcome -eq 'ok'); Error = 'the stub stop did not finish' } }"
     "try { } finally $($main.Finally.Extent.Text)"
     $after
@@ -230,10 +274,15 @@ try {
 <#
   Returns a stub start-debuglocal.ps1. -Start is 'fail' or 'ok'; an 'ok' start launches a process carrying the run's
   marker that lives -AppHostSeconds, records the launch in the run's launcher state, and hands back a synthetic endpoint
-  and PAT. -Stop is 'ok' or 'fail'. -BeforeStart runs first, as script text.
+  and PAT. -Stop is 'ok', 'fail', or 'leak', an ok stop that writes the PAT to a log in Grace.Server's log folder.
+  -BeforeStart runs first, as script text.
 #>
 function New-StubLauncher([string] $Start, [string] $Stop, [int] $AppHostSeconds = 120, [string] $BeforeStart = '') {
-  $stopBody = if ($Stop -eq 'fail') { 'throw "Stopping isolated DebugLocal stack didn''t finish; the steps above say what''s left."' } else { '' }
+  $stopBody = switch ($Stop) {
+    'fail' { 'throw "Stopping isolated DebugLocal stack didn''t finish; the steps above say what''s left."' }
+    'leak' { '$logs = (Get-IsolatedRunPaths -RunId $runId).LogDirectory; New-Item -ItemType Directory -Path $logs -Force | Out-Null; Set-Content -LiteralPath (Join-Path $logs ''grace-server-shutdown.log'') -Value ''Bearer grace-pat-1258-synthetic''' }
+    default { '' }
+  }
   $startBody = if ($Start -eq 'fail') { 'throw ''Another start or stop of this worktree is running.''' } else {
 @"
 `$apphost = Start-Process -FilePath (Get-Process -Id `$PID).Path -ArgumentList "-NoProfile -NonInteractive -Command ```"Start-Sleep -Seconds $AppHostSeconds # `$(Get-IsolatedRunMarker -RunId `$runId)```"" -WindowStyle Hidden -PassThru
@@ -286,8 +335,10 @@ function Invoke-StubGate([string] $Name, [string] $LauncherA, [string] $Launcher
   } finally {
     foreach ($root in $roots) {
       Stop-StubAppHost -Root $root
-      $stateRoot = (Get-IsolatedRunPaths -RunId (Get-IsolatedRunId -RepoRoot $root)).StateRoot
-      if (Test-Path -LiteralPath $stateRoot) { Remove-Item -LiteralPath $stateRoot -Recurse -Force }
+      $runPaths = Get-IsolatedRunPaths -RunId (Get-IsolatedRunId -RepoRoot $root)
+      foreach ($runFolder in $runPaths.StateRoot, $runPaths.LogDirectory) {
+        if (Test-Path -LiteralPath $runFolder) { Remove-Item -LiteralPath $runFolder -Recurse -Force }
+      }
     }
   }
 }
@@ -321,6 +372,14 @@ Write-IsolatedLauncherState -Path `$otherState -State `$state
   $relaunched = Invoke-StubGate 'relaunch' (New-StubLauncher 'ok' 'ok') (New-StubLauncher 'fail' 'ok' -BeforeStart $relaunchA)
   Assert-That 'the gate never stops a stack relaunched outside it' ($relaunched.CallsA -eq 'start') "stack A's launcher calls: $($relaunched.CallsA)"
   Assert-That 'the gate fails when it can''t stop its launch because the stack was relaunched' ($relaunched.Output -match "FAIL: the final stop of stack $($relaunched.RunA) finishes incomplete: stack $($relaunched.RunA) was relaunched outside the gate") "output: $($relaunched.Output)"
+
+  # A starts and hands back its PAT; B's launch fails. A's final stop writes that PAT to a Grace.Server log, after the
+  # gate's first scan would have run. The gate's last scan finds it and fails, naming the file and never the PAT.
+  $leaked = Invoke-StubGate 'late-leak' (New-StubLauncher 'ok' 'leak') (New-StubLauncher 'fail' 'ok')
+  $leakPattern = "FAIL: no file of stack $($leaked.RunA) or of this gate holds a PAT or the Service Bus key at the end of the run found in: \S*grace-server-shutdown\.log"
+  Assert-That 'a PAT a stop writes to Grace.Server''s log folder fails the gate''s last scan' ($leaked.CallsA -eq 'start,stop' -and $leaked.Output -match $leakPattern -and $leaked.ExitCode -ne 0) "calls: $($leaked.CallsA); exit $($leaked.ExitCode); output: $($leaked.Output)"
+  Assert-That 'the gate''s output never holds a PAT' (-not $leaked.Output.Contains('grace-pat-1258-synthetic', [StringComparison]::Ordinal)) "output: $($leaked.Output)"
+  Assert-That 'a stack whose files hold no secret passes the gate''s last scan' ($stopFails.Output -match "PASS: no file of stack $($stopFails.RunB) or of this gate holds a PAT or the Service Bus key at the end of the run") "output: $($stopFails.Output)"
 } finally {
   if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 }

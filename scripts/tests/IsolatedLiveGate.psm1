@@ -175,6 +175,65 @@ function Invoke-GateFinalStops {
   }
 }
 
+# ----- Files that must not hold a secret -----
+
+<#
+  Returns the files a stack's run left on disk: everything under its run folder and Grace.Server's log folder, and the
+  launcher's AppHost logs for that run in its worktree's .grace/logs.
+#>
+function Get-GateStackFiles {
+  param([Parameter(Mandatory)] $Stack)
+  $files = [Collections.Generic.List[string]]::new()
+  foreach ($directory in $Stack.Paths.StateRoot, $Stack.Paths.LogDirectory) {
+    if (Test-Path -LiteralPath $directory -PathType Container) {
+      foreach ($file in Get-ChildItem -LiteralPath $directory -Recurse -File -Force) { $files.Add($file.FullName) }
+    }
+  }
+  $launcherLogs = Join-Path $Stack.Root '.grace/logs'
+  if (Test-Path -LiteralPath $launcherLogs -PathType Container) {
+    foreach ($file in Get-ChildItem -LiteralPath $launcherLogs -File -Force) {
+      if ($file.Name.Contains($Stack.RunId, [StringComparison]::Ordinal)) { $files.Add($file.FullName) }
+    }
+  }
+  return $files.ToArray()
+}
+
+<#
+  Returns each of $Path's files that holds one of $Secrets, read as UTF-8 and as UTF-16, and each file it couldn't read,
+  since the gate can't show that file holds none. It reads files that running processes still have open for writing. A
+  file that is gone by the time it is read holds nothing.
+#>
+function Find-GateFilesHoldingSecrets {
+  param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets)
+  $wanted = @($Secrets | Where-Object { -not [string]::IsNullOrEmpty($_) })
+  $found = [Collections.Generic.List[string]]::new()
+  if ($wanted.Count -eq 0) { return $found.ToArray() }
+  foreach ($file in $Path) {
+    try {
+      $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+      try {
+        $memory = [IO.MemoryStream]::new()
+        $stream.CopyTo($memory)
+        $bytes = $memory.ToArray()
+      } finally {
+        $stream.Dispose()
+      }
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+      continue
+    } catch {
+      $found.Add("$file (unreadable: $($_.Exception.Message))")
+      continue
+    }
+    $texts = @([Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes))
+    $holds = $false
+    foreach ($secret in $wanted) {
+      foreach ($text in $texts) { if ($text.Contains($secret, [StringComparison]::Ordinal)) { $holds = $true } }
+    }
+    if ($holds) { $found.Add($file) }
+  }
+  return $found.ToArray()
+}
+
 <# Forgets $Stack once the gate stopped it. #>
 function Unregister-GateStack {
   param([Parameter(Mandatory)] $Ledger, [Parameter(Mandatory)] $Stack)
