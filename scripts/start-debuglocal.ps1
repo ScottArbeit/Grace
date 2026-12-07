@@ -870,7 +870,6 @@ if ($Isolated) {
         -WorkingDirectory $repoRoot `
         -Environment $plan.Environment `
         -ConnectionString $serviceBusConnection `
-        -StdinFile (Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stdin") `
         -StdoutLog $isolatedStdoutLog `
         -StderrLog $isolatedStderrLog
 

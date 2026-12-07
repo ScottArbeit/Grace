@@ -157,66 +157,104 @@ try {
   Assert-That 'the MSBuild that finds the AppHost inherits neither connection string name and reads nothing on its standard input' ($msbuildInherited -eq '') "inherited: $msbuildInherited"
 
   # A directly started executable finds the runtime of the dotnet that built it by the rule `dotnet run` uses: for an
-  # app with no runtime identifier, DOTNET_ROOT_<that dotnet's architecture> names its folder, unless that name or
-  # DOTNET_ROOT is already set. Stand-ins for a private install's dotnet.exe sit in folders with spaces.
-  foreach ($name in $dotnetRootNames) { $savedConnections[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $null) }
+  # app with no runtime identifier, DOTNET_ROOT_<that dotnet's architecture> names its folder, unless that one name
+  # already has a value that isn't empty. Plain DOTNET_ROOT doesn't count. Stand-ins for a private install's dotnet.exe
+  # sit in folders with spaces.
+  foreach ($name in $dotnetRootNames) { $savedConnections[$name] = [Environment]::GetEnvironmentVariable($name); Set-IsolatedEnvironmentValue -Name $name -Value $null }
   $privateDotnet = Join-Path $scratch 'private dotnet x64'
   $fakeMuxer = New-FakeMuxer $privateDotnet 0x8664
   $fakeArmMuxer = New-FakeMuxer (Join-Path $scratch 'private dotnet arm64') 0xAA64
+  $privateRoot = @{ DOTNET_ROOT_X64 = $privateDotnet } | ConvertTo-Json -Compress
   Assert-That 'the dotnet on PATH is a Windows executable of an architecture .NET runs on' ((Get-IsolatedExecutableArchitecture -Path (Get-IsolatedDotnetPath)) -cmatch '^(X86|X64|ARM|ARM64)$')
-  Assert-That 'an x64 dotnet''s folder becomes DOTNET_ROOT_X64' (((Get-IsolatedDotnetRootSettings -DotnetPath $fakeMuxer) | ConvertTo-Json -Compress) -ceq (@{ DOTNET_ROOT_X64 = $privateDotnet } | ConvertTo-Json -Compress))
+  Assert-That 'an x64 dotnet''s folder becomes DOTNET_ROOT_X64' (((Get-IsolatedDotnetRootSettings -DotnetPath $fakeMuxer) | ConvertTo-Json -Compress) -ceq $privateRoot)
   Assert-That 'an ARM64 dotnet''s folder becomes DOTNET_ROOT_ARM64' (((Get-IsolatedDotnetRootSettings -DotnetPath $fakeArmMuxer) | ConvertTo-Json -Compress) -ceq (@{ DOTNET_ROOT_ARM64 = (Split-Path -Parent $fakeArmMuxer) } | ConvertTo-Json -Compress))
   Assert-That 'a DOTNET_ROOT_X64 the settings already set wins' ((Get-IsolatedDotnetRootSettings -DotnetPath $fakeMuxer -Environment @{ DOTNET_ROOT_X64 = 'C:\explicit dotnet' }).Count -eq 0)
-  [Environment]::SetEnvironmentVariable('DOTNET_ROOT', 'C:\explicit dotnet')
-  Assert-That 'a DOTNET_ROOT the launcher already has wins' ((Get-IsolatedDotnetRootSettings -DotnetPath $fakeMuxer).Count -eq 0)
-  [Environment]::SetEnvironmentVariable('DOTNET_ROOT', $null)
+  Assert-That 'an empty DOTNET_ROOT_X64 in the settings counts as unset' (((Get-IsolatedDotnetRootSettings -DotnetPath $fakeMuxer -Environment @{ DOTNET_ROOT_X64 = '' }) | ConvertTo-Json -Compress) -ceq $privateRoot)
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT_X64' -Value 'C:\explicit dotnet'
+  Assert-That 'a DOTNET_ROOT_X64 the launcher already has wins' ((Get-IsolatedDotnetRootSettings -DotnetPath $fakeMuxer).Count -eq 0)
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT_X64' -Value $null
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value 'C:\machine-wide dotnet'
+  Assert-That 'a machine-wide DOTNET_ROOT doesn''t stop DOTNET_ROOT_X64' (((Get-IsolatedDotnetRootSettings -DotnetPath $fakeMuxer) | ConvertTo-Json -Compress) -ceq $privateRoot)
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value $null
   Assert-Throws 'a file that isn''t an executable names no architecture' { Get-IsolatedExecutableArchitecture -Path $recorder } "isn't a Windows executable"
 
   # The AppHost process alone gets the string, under Grace.Server's name, with the plan's settings and the run marker.
   # The settings handed over leave out the plan's own clearing of the test namespace name, so the start itself must
-  # keep the name the launcher's environment has from the AppHost. The AppHost gets the runtime root of the dotnet
-  # that built it, or the one already set, and reads nothing on its standard input.
+  # keep the name the launcher's environment has from the AppHost. The AppHost gets the runtime root of the dotnet that
+  # built it, or the one already set.
+  #
+  # A dummy AppHost waits until the launcher that started it has exited. Then it, and a child it starts with its own
+  # standard input, read end of input; its standard input handle takes no writes; and its output and errors reach the
+  # launch's logs. The launcher's own standard input holds text, which an AppHost that inherited it would read.
   $appHostSettings = @{}
   foreach ($key in $planA.Environment.Keys) { if ($key -ne 'GRACE_TEST_SERVICEBUS_CONNECTION_STRING') { $appHostSettings[$key] = $planA.Environment[$key] } }
   $appHostRecorder = Join-Path $scratch 'apphost-recorder.ps1'
   $appHostRecorded = Join-Path $scratch 'apphost-recorder.out'
+  $appHostStarted = Join-Path $scratch 'apphost-started.out'
+  $appHostStdout = Join-Path $scratch 'apphost.out'
+  $appHostStderr = Join-Path $scratch 'apphost.err'
   Set-Content -LiteralPath $appHostRecorder -Encoding utf8NoBOM -Value @(
+    '$launcherPid = [int] $args[0]'
+    '$deadline = (Get-Date).AddSeconds(30)'
+    'while ($null -ne (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }'
+    '$launcherExited = $null -eq (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue)'
     "`$server = `$env:grace__azure_service_bus__connectionstring -ceq 'grace-1258-fake-apphost-connection'"
     '$testName = $null -ne [Environment]::GetEnvironmentVariable(''GRACE_TEST_SERVICEBUS_CONNECTION_STRING'')'
     '$stdin = [Console]::In.ReadToEnd().Length'
-    "Set-Content -LiteralPath '$appHostRecorded' -Value (""server: `$server; test name: `$testName; run: `$env:GRACE_TEST_RUN_ID; stdin: `$stdin; root x64: `$env:DOTNET_ROOT_X64; root: `$env:DOTNET_ROOT; args: `$(`$args -join '|')"")"
+    '$childStart = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)'
+    'foreach ($argument in ''-NoProfile'', ''-NonInteractive'', ''-Command'', ''[Console]::In.ReadToEnd().Length'') { $childStart.ArgumentList.Add($argument) }'
+    '$childStart.UseShellExecute = $false'
+    '$childStart.RedirectStandardOutput = $true'
+    '$child = [Diagnostics.Process]::Start($childStart)'
+    '$childStdin = $child.StandardOutput.ReadToEnd().Trim()'
+    '$child.WaitForExit()'
+    '$writable = try { $stream = [IO.FileStream]::new([Console]::OpenStandardInputHandle(), [IO.FileAccess]::Write, 1); $stream.WriteByte(0); $stream.Flush(); ''yes'' } catch { "no ($($_.Exception.GetBaseException().GetType().Name))" }'
+    'Write-Output ''dummy AppHost output'''
+    '[Console]::Error.WriteLine(''dummy AppHost errors'')'
+    "Set-Content -LiteralPath '$appHostRecorded' -Value (""pid: `$PID; launcher exited: `$launcherExited; server: `$server; test name: `$testName; run: `$env:GRACE_TEST_RUN_ID; stdin: `$stdin; child stdin: `$childStdin; stdin writable: `$writable; root x64: `$env:DOTNET_ROOT_X64; root: `$env:DOTNET_ROOT; args: `$(`$args[1..(`$args.Count - 1)] -join '|')"")"
   )
-  # The start runs in a launcher process whose own standard input holds text, so an AppHost that inherited it would
-  # read that text.
   $appHostSettingsFile = Join-Path $scratch 'apphost-settings.xml'
   $appHostSettings | Export-Clixml -LiteralPath $appHostSettingsFile
   $appHostStarter = Join-Path $scratch 'apphost-starter.ps1'
   Set-Content -LiteralPath $appHostStarter -Encoding utf8NoBOM -Value @(
     "Import-Module '$(Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1')'"
-    "`$appHost = Start-IsolatedAppHost -FilePath '$((Get-Process -Id $PID).Path)' -Arguments @('-NoProfile', '-NonInteractive', '-File', '$appHostRecorder', '$($planA.AppHostArgs[0])') ``"
+    "`$appHost = Start-IsolatedAppHost -FilePath '$((Get-Process -Id $PID).Path)' -Arguments @('-NoProfile', '-NonInteractive', '-File', '$appHostRecorder', [string] `$PID, '$($planA.AppHostArgs[0])') ``"
     "  -WorkingDirectory '$scratch' -Environment (Import-Clixml -LiteralPath '$appHostSettingsFile') -ConnectionString 'grace-1258-fake-apphost-connection' -DotnetPath '$fakeMuxer' ``"
-    "  -StdinFile '$(Join-Path $scratch 'apphost.stdin')' -StdoutLog '$(Join-Path $scratch 'apphost.out')' -StderrLog '$(Join-Path $scratch 'apphost.err')'"
-    'if (-not $appHost.WaitForExit(30000)) { $appHost.Kill(); exit 3 }'
+    "  -StdoutLog '$appHostStdout' -StderrLog '$appHostStderr'"
+    "Set-Content -LiteralPath '$appHostStarted' -Value `$appHost.Id"
   )
+  <# Runs the starter, which exits right after it starts the dummy AppHost, and returns what the dummy recorded. #>
   function Invoke-AppHostRecorder {
-    if (Test-Path -LiteralPath $appHostRecorded) { Remove-Item -LiteralPath $appHostRecorded }
+    foreach ($file in $appHostRecorded, $appHostStarted) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file } }
     $null = 'launcher standard input text, synthetic' | & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $appHostStarter
-    if ($LASTEXITCODE -eq 3) { return 'the recorder was still reading its standard input after 30 seconds' }
-    if (-not (Test-Path -LiteralPath $appHostRecorded)) { return "the start exited with code $LASTEXITCODE and the recorder recorded nothing" }
-    return (Get-Content -Raw -LiteralPath $appHostRecorded).Trim()
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $appHostRecorded) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if (-not (Test-Path -LiteralPath $appHostRecorded)) { return [pscustomobject]@{ Saw = 'the dummy AppHost recorded nothing within 60 seconds'; StartedId = $null } }
+    Start-Sleep -Milliseconds 200
+    return [pscustomobject]@{ Saw = (Get-Content -Raw -LiteralPath $appHostRecorded).Trim(); StartedId = (Get-Content -Raw -LiteralPath $appHostStarted -ErrorAction SilentlyContinue) }
   }
-  $appHostSaw = Invoke-AppHostRecorder
-  Assert-That 'the started AppHost gets the string under Grace.Server''s name only, with the plan''s settings and the run marker' ($appHostSaw -clike "server: True; test name: False; run: $idA; *; args: --grace-isolated-run-id=$idA") "recorder: $appHostSaw"
-  Assert-That 'the started AppHost reads nothing on its standard input' ($appHostSaw -clike '*; stdin: 0; *') "recorder: $appHostSaw"
+  $run = Invoke-AppHostRecorder
+  $appHostSaw = $run.Saw
+  Assert-That 'the started AppHost gets the string under Grace.Server''s name only, with the plan''s settings and the run marker' ($appHostSaw -clike "*; server: True; test name: False; run: $idA; *; args: --grace-isolated-run-id=$idA") "recorder: $appHostSaw"
+  Assert-That 'the launcher gets the AppHost process itself' ($null -ne $run.StartedId -and $appHostSaw -clike "pid: $("$($run.StartedId)".Trim()); *") "started: $($run.StartedId); recorder: $appHostSaw"
+  Assert-That 'the started AppHost, and a child it starts, read end of input after the launcher has exited' ($appHostSaw -clike '*; launcher exited: True; *; stdin: 0; child stdin: 0; *') "recorder: $appHostSaw"
+  Assert-That 'the started AppHost''s standard input handle takes no writes' ($appHostSaw -clike '*; stdin writable: no (*') "recorder: $appHostSaw"
+  $appHostLogged = "$(Get-Content -Raw -LiteralPath $appHostStdout)".Trim()
+  $appHostErrorLogged = "$(Get-Content -Raw -LiteralPath $appHostStderr)".Trim()
+  Assert-That 'the started AppHost''s output and errors reach the launch''s logs' ($appHostLogged -ceq 'dummy AppHost output' -and $appHostErrorLogged -ceq 'dummy AppHost errors') "output log: '$appHostLogged'; error log: '$appHostErrorLogged'"
   Assert-That 'the started AppHost finds the runtime of the dotnet that built it' ($appHostSaw -clike "*; root x64: $privateDotnet; root: ; *") "recorder: $appHostSaw"
-  [Environment]::SetEnvironmentVariable('DOTNET_ROOT_X64', 'C:\explicit dotnet')
-  $explicitSaw = Invoke-AppHostRecorder
-  [Environment]::SetEnvironmentVariable('DOTNET_ROOT_X64', $null)
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value 'C:\machine-wide dotnet'
+  $machineWideSaw = (Invoke-AppHostRecorder).Saw
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value $null
+  Assert-That 'the started AppHost gets DOTNET_ROOT_X64 beside a machine-wide DOTNET_ROOT' ($machineWideSaw -clike "*; root x64: $privateDotnet; root: C:\machine-wide dotnet; *") "recorder: $machineWideSaw"
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT_X64' -Value 'C:\explicit dotnet'
+  $explicitSaw = (Invoke-AppHostRecorder).Saw
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT_X64' -Value $null
   Assert-That 'the started AppHost keeps a DOTNET_ROOT_X64 the launcher already has' ($explicitSaw -clike '*; root x64: C:\explicit dotnet; root: ; *') "recorder: $explicitSaw"
   Assert-That 'starting the AppHost leaves the plan without the string' (-not $planA.Environment.Contains('grace__azure_service_bus__connectionstring'))
-  Assert-That 'starting the AppHost leaves the launcher without a runtime root' (@($dotnetRootNames | Where-Object { [Environment]::GetEnvironmentVariable($_) }).Count -eq 0)
+  Assert-That 'starting the AppHost leaves no runtime root name in the launcher''s environment' (@($dotnetRootNames | Where-Object { [Environment]::GetEnvironmentVariables().Contains($_) }).Count -eq 0)
 } finally {
-  foreach ($name in $savedConnections.Keys) { [Environment]::SetEnvironmentVariable($name, $savedConnections[$name]) }
+  foreach ($name in $savedConnections.Keys) { Set-IsolatedEnvironmentValue -Name $name -Value $savedConnections[$name] }
 }
 
 # ----- Command lines keep paths with spaces whole -----
@@ -504,7 +542,7 @@ $savedConnections = @{}
 foreach ($name in $connectionNames + $dotnetRootNames) { $savedConnections[$name] = [Environment]::GetEnvironmentVariable($name) }
 try {
   foreach ($name in $connectionNames) { [Environment]::SetEnvironmentVariable($name, $syntheticConnection) }
-  foreach ($name in $dotnetRootNames) { [Environment]::SetEnvironmentVariable($name, $null) }
+  foreach ($name in $dotnetRootNames) { Set-IsolatedEnvironmentValue -Name $name -Value $null }
 
   # The helper is built as a build step, from a session that has both names set. The real build runs first; then a fake
   # dotnet records which names the build inherited, whether its standard input held anything, and what it was asked to
@@ -552,23 +590,38 @@ try {
     "'inherited: ' + (`$seen -join ',')"
     "'arguments: ' + (`$args -join ' ')"
     "'root x64: ' + `$env:DOTNET_ROOT_X64 + '; root: ' + `$env:DOTNET_ROOT"
+    'if ($args[0] -ceq ''fail'') { exit 7 }'
   )
   $privateDotnet = Join-Path $scratch 'private dotnet for the helper'
   $fakeMuxer = New-FakeMuxer $privateDotnet 0x8664
-  $helperRun = Invoke-IsolatedServiceBusProcess -FilePath (Get-Process -Id $PID).Path -Prefix @('-NoProfile', '-NonInteractive', '-File', $helperRecorder) -Arguments @('create', $planA.ServiceBusTopic) -ConnectionString $fakeConnection -DotnetPath $fakeMuxer
+  function Invoke-HelperRecorder([string[]] $Arguments) {
+    return Invoke-IsolatedServiceBusProcess -FilePath (Get-Process -Id $PID).Path -Prefix @('-NoProfile', '-NonInteractive', '-File', $helperRecorder) -Arguments $Arguments -ConnectionString $fakeConnection -DotnetPath $fakeMuxer
+  }
+  <# Names the runtime root variables in this process's environment, empty ones included. #>
+  function Get-PresentRootNames { return @($dotnetRootNames | Where-Object { [Environment]::GetEnvironmentVariables().Contains($_) }) -join ',' }
+  $helperRun = Invoke-HelperRecorder @('create', $planA.ServiceBusTopic)
   $helperSaw = @($helperRun.Output) -join ' | '
   Assert-That 'the helper finds the runtime of the dotnet that built it' (@($helperRun.Output) -ccontains "root x64: $privateDotnet; root: ") "recorder: $helperSaw"
-  Assert-That 'running the helper leaves the launcher without a runtime root' (@($dotnetRootNames | Where-Object { [Environment]::GetEnvironmentVariable($_) }).Count -eq 0)
-  [Environment]::SetEnvironmentVariable('DOTNET_ROOT', 'C:\explicit dotnet')
-  $explicitRun = Invoke-IsolatedServiceBusProcess -FilePath (Get-Process -Id $PID).Path -Prefix @('-NoProfile', '-NonInteractive', '-File', $helperRecorder) -Arguments @('describe') -ConnectionString $fakeConnection -DotnetPath $fakeMuxer
-  [Environment]::SetEnvironmentVariable('DOTNET_ROOT', $null)
-  Assert-That 'the helper keeps a DOTNET_ROOT the launcher already has' (@($explicitRun.Output) -ccontains 'root x64: ; root: C:\explicit dotnet') "recorder: $(@($explicitRun.Output) -join ' | ')"
+  $afterSuccess = Get-PresentRootNames
+  Assert-That 'a helper run that succeeds leaves no runtime root name in the launcher''s environment' ($afterSuccess -ceq '') "present: $afterSuccess"
+  $failedRun = Invoke-HelperRecorder @('fail')
+  $afterFailure = Get-PresentRootNames
+  Assert-That 'a helper run that fails leaves no runtime root name in the launcher''s environment' ($failedRun.ExitCode -eq 7 -and $afterFailure -ceq '') "exit $($failedRun.ExitCode); present: $afterFailure"
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value 'C:\machine-wide dotnet'
+  $machineWideRun = Invoke-HelperRecorder @('describe')
+  Assert-That 'the helper gets DOTNET_ROOT_X64 beside a machine-wide DOTNET_ROOT' (@($machineWideRun.Output) -ccontains "root x64: $privateDotnet; root: C:\machine-wide dotnet") "recorder: $(@($machineWideRun.Output) -join ' | ')"
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT' -Value $null
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT_X64' -Value 'C:\explicit dotnet'
+  $explicitRun = Invoke-HelperRecorder @('describe')
+  $explicitAfter = [Environment]::GetEnvironmentVariable('DOTNET_ROOT_X64')
+  Set-IsolatedEnvironmentValue -Name 'DOTNET_ROOT_X64' -Value $null
+  Assert-That 'the helper keeps a DOTNET_ROOT_X64 the launcher already has, and so does the launcher' (@($explicitRun.Output) -ccontains 'root x64: C:\explicit dotnet; root: ' -and $explicitAfter -ceq 'C:\explicit dotnet') "recorder: $(@($explicitRun.Output) -join ' | '); after: $explicitAfter"
   Assert-That 'the helper gets the connection string on its standard input' ($helperRun.ExitCode -eq 0 -and $helperSaw.Contains('stdin: True')) "recorder: $helperSaw"
   Assert-That 'the helper inherits neither connection string name' (@($helperRun.Output) -ccontains 'inherited: ') "recorder: $helperSaw"
   Assert-That 'the helper gets its arguments, and no argument carries the connection string' ($helperSaw.Contains("arguments: create $($planA.ServiceBusTopic)") -and -not $helperSaw.Contains($fakeKey)) "recorder: $helperSaw"
   Assert-That 'the launcher keeps its own connection strings after the helper runs' (@($connectionNames | Where-Object { [Environment]::GetEnvironmentVariable($_) -cne $syntheticConnection }).Count -eq 0)
 } finally {
-  foreach ($name in $savedConnections.Keys) { [Environment]::SetEnvironmentVariable($name, $savedConnections[$name]) }
+  foreach ($name in $savedConnections.Keys) { Set-IsolatedEnvironmentValue -Name $name -Value $savedConnections[$name] }
 }
 
 # The built helper itself, with a synthetic connection string and no network call.
@@ -610,7 +663,7 @@ function Invoke-StartScript([string[]] $Arguments, [string] $Connection = $null,
     $output = & pwsh -NoProfile -NonInteractive -Command $command 2>&1 | Out-String
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
   } finally {
-    foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+    foreach ($name in $saved.Keys) { Set-IsolatedEnvironmentValue -Name $name -Value $saved[$name] }
   }
 }
 

@@ -334,27 +334,29 @@ function Get-IsolatedExecutableArchitecture {
 <#
   Returns the runtime root setting an executable built here needs to find the .NET runtime of the `dotnet` that built
   it, by the rule `dotnet run` uses for an app with no runtime identifier and a target framework of .NET 6 or later:
-  DOTNET_ROOT_<architecture of that dotnet> names that dotnet's folder. An empty table when $Environment, or the
-  launcher's own environment where $Environment has no entry, already sets that name or DOTNET_ROOT: an explicit
-  setting wins. $DotnetPath is the dotnet that built the executable.
+  DOTNET_ROOT_<architecture of that dotnet> names that dotnet's folder. An empty table when that one name already has a
+  value that isn't empty, in $Environment or, where $Environment has no entry, in the launcher's own environment: that
+  setting wins. Plain DOTNET_ROOT doesn't stop it, as it doesn't stop `dotnet run`. $DotnetPath is the dotnet that
+  built the executable.
 #>
 function Get-IsolatedDotnetRootSettings {
   param([Parameter(Mandatory)][string] $DotnetPath, [Collections.IDictionary] $Environment = @{})
 
   $name = "DOTNET_ROOT_$(Get-IsolatedExecutableArchitecture -Path $DotnetPath)"
-  foreach ($explicit in $name, 'DOTNET_ROOT') {
-    $value = if ($Environment.Contains($explicit)) { $Environment[$explicit] } else { [Environment]::GetEnvironmentVariable($explicit) }
-    if (-not [string]::IsNullOrEmpty($value)) { return @{} }
-  }
+  $value = if ($Environment.Contains($name)) { $Environment[$name] } else { [Environment]::GetEnvironmentVariable($name) }
+  if (-not [string]::IsNullOrEmpty($value)) { return @{} }
   return @{ $name = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($DotnetPath)) }
 }
 
 <#
   Starts the built AppHost executable itself. The test namespace's connection string goes only into this process's
   environment, under the name Grace.Server reads; the AppHost takes it out of its own environment and gives it to
-  Grace.Server alone. $Environment is the plan's. The AppHost finds the runtime of the dotnet that built it, as it would
-  under `dotnet run`. Its standard input is $StdinFile, which this empties first, so the AppHost, and every process it
-  starts that inherits its standard input, reads nothing. $DotnetPath replaces the dotnet on PATH in tests.
+  Grace.Server alone. $Environment is the plan's; a $null entry removes that name. The AppHost finds the runtime of the
+  dotnet that built it, as it would under `dotnet run`. Its standard input is the read end of a pipe whose write end
+  this closes before the AppHost starts and never hands on, so the AppHost, and every process it starts that inherits
+  its standard input, reads end of input for as long as it runs, and nothing can write to it. Its output and errors go
+  to $StdoutLog and $StderrLog. It inherits no other handle of the launcher and has its own console, without a window,
+  so it runs on after the launcher exits. $DotnetPath replaces the dotnet on PATH in tests.
 #>
 function Start-IsolatedAppHost {
   param(
@@ -363,22 +365,51 @@ function Start-IsolatedAppHost {
     [Parameter(Mandatory)][string] $WorkingDirectory,
     [Parameter(Mandatory)][Collections.IDictionary] $Environment,
     [string] $ConnectionString,
-    [Parameter(Mandatory)][string] $StdinFile,
     [Parameter(Mandatory)][string] $StdoutLog,
     [Parameter(Mandatory)][string] $StderrLog,
     [string] $DotnetPath = (Get-IsolatedDotnetPath)
   )
 
-  $appHostEnvironment = @{}
+  $start = [Diagnostics.ProcessStartInfo]::new($FilePath)
+  foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+  $start.WorkingDirectory = $WorkingDirectory
+  $start.UseShellExecute = $false
+  $start.CreateNoWindow = $true
+  $start.InheritedHandles = [Collections.Generic.List[Runtime.InteropServices.SafeHandle]]::new()
+
+  $appHostEnvironment = [ordered]@{}
   foreach ($key in $Environment.Keys) { $appHostEnvironment[$key] = $Environment[$key] }
   $rootSettings = Get-IsolatedDotnetRootSettings -DotnetPath $DotnetPath -Environment $Environment
   foreach ($key in $rootSettings.Keys) { $appHostEnvironment[$key] = $rootSettings[$key] }
   foreach ($name in $script:ServiceBusConnectionSettings) { $appHostEnvironment[$name] = $null }
   $appHostEnvironment['grace__azure_service_bus__connectionstring'] = $ConnectionString
+  foreach ($key in $appHostEnvironment.Keys) {
+    if ($null -eq $appHostEnvironment[$key]) { [void] $start.Environment.Remove($key) } else { $start.Environment[$key] = [string] $appHostEnvironment[$key] }
+  }
 
-  [IO.File]::WriteAllBytes($StdinFile, [byte[]] @())
-  return Start-Process -FilePath $FilePath -ArgumentList (Join-CommandLine -Arguments $Arguments) -WorkingDirectory $WorkingDirectory `
-    -RedirectStandardInput $StdinFile -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -Environment $appHostEnvironment -PassThru
+  $stdinRead = $null
+  $stdinWrite = $null
+  $stdout = $null
+  $stderr = $null
+  try {
+    [Microsoft.Win32.SafeHandles.SafeFileHandle]::CreateAnonymousPipe([ref] $stdinRead, [ref] $stdinWrite, $false, $false)
+    $stdinWrite.Dispose()
+    $stdout = [IO.File]::OpenHandle($StdoutLog, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    $stderr = [IO.File]::OpenHandle($StderrLog, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    $start.StandardInputHandle = $stdinRead
+    $start.StandardOutputHandle = $stdout
+    $start.StandardErrorHandle = $stderr
+    return [Diagnostics.Process]::Start($start)
+  } finally {
+    foreach ($handle in $stdinWrite, $stdinRead, $stdout, $stderr) { if ($null -ne $handle) { $handle.Dispose() } }
+  }
+}
+
+<# Sets a variable in this process's environment, or removes it when $Value is $null, so an absent name stays absent. #>
+function Set-IsolatedEnvironmentValue {
+  # $Value is untyped: a [string] parameter would turn $null into an empty string.
+  param([Parameter(Mandatory)][string] $Name, $Value)
+  if ($null -eq $Value) { [Environment]::SetEnvironmentVariable($Name, [NullString]::Value) } else { [Environment]::SetEnvironmentVariable($Name, [string] $Value) }
 }
 
 <#
@@ -389,15 +420,15 @@ function Remove-IsolatedServiceBusSettings {
   $saved = [ordered]@{}
   foreach ($name in $script:ServiceBusConnectionSettings) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
-    [Environment]::SetEnvironmentVariable($name, $null)
+    Set-IsolatedEnvironmentValue -Name $name -Value $null
   }
   return $saved
 }
 
-<# Puts back what Remove-IsolatedServiceBusSettings removed. #>
+<# Puts back each saved variable: its saved value, or no variable at all when it had none. #>
 function Restore-IsolatedServiceBusSettings {
   param([Parameter(Mandatory)][Collections.IDictionary] $Saved)
-  foreach ($name in $Saved.Keys) { [Environment]::SetEnvironmentVariable($name, $Saved[$name]) }
+  foreach ($name in $Saved.Keys) { Set-IsolatedEnvironmentValue -Name $name -Value $Saved[$name] }
 }
 
 # ----- The stack's endpoint -----
@@ -498,19 +529,20 @@ function Invoke-IsolatedServiceBusProcess {
     [string] $DotnetPath = (Get-IsolatedDotnetPath)
   )
 
-  $errorFile = [IO.Path]::GetTempFileName()
+  # The runtime root is worked out before anything changes; every change after it is undone in the finally block.
   $rootSettings = Get-IsolatedDotnetRootSettings -DotnetPath $DotnetPath
-  $saved = Remove-IsolatedServiceBusSettings
-  foreach ($key in $rootSettings.Keys) {
-    $saved[$key] = [Environment]::GetEnvironmentVariable($key)
-    [Environment]::SetEnvironmentVariable($key, $rootSettings[$key])
-  }
+  $saved = [ordered]@{}
+  $errorFile = $null
   try {
+    foreach ($name in @($script:ServiceBusConnectionSettings) + @($rootSettings.Keys)) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+    foreach ($name in $script:ServiceBusConnectionSettings) { Set-IsolatedEnvironmentValue -Name $name -Value $null }
+    foreach ($key in $rootSettings.Keys) { Set-IsolatedEnvironmentValue -Name $key -Value $rootSettings[$key] }
+    $errorFile = [IO.Path]::GetTempFileName()
     $output = @($ConnectionString | & $FilePath @Prefix @Arguments 2> $errorFile)
     [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Error = (Get-Content -Raw -LiteralPath $errorFile) }
   } finally {
     Restore-IsolatedServiceBusSettings -Saved $saved
-    Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+    if ($null -ne $errorFile) { Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue }
   }
 }
 
