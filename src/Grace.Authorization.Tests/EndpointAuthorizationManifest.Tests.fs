@@ -183,10 +183,23 @@ type EndpointAuthorizationManifestTests() =
 
         Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(unionCase, [||]) :?> Operation
 
+    /// Startup.Server.fs with its comments blanked out, so commented-out code is never read as active. String literals
+    /// are kept whole, so a `//` inside one is not taken for a comment.
+    let activeStartupText () =
+        Regex.Replace(
+            File.ReadAllText(startupPath),
+            "\"(?:[^\"\\\\]|\\\\.)*\"|//[^\\n]*|\\(\\*[\\s\\S]*?\\*\\)",
+            fun token ->
+                if token.Value.StartsWith("\"", StringComparison.Ordinal) then
+                    token.Value
+                else
+                    " "
+        )
+
     /// The Branch guards Startup.Server.fs defines: guard name to the middleware helper it calls and the operations it
     /// checks, in order.
     let parseBranchGuards () =
-        let text = File.ReadAllText(startupPath)
+        let text = activeStartupText ()
 
         let guardRegex =
             Regex(
@@ -217,22 +230,22 @@ type EndpointAuthorizationManifestTests() =
             |> List.map (fun operation -> Authorized(operation, ResourceKind.Branch))
             |> AnyOf
 
-    /// The guard each `/branch` route registers in Startup.Server.fs, or None when the route runs its handler bare.
+    /// Every active `/branch` registration in Startup.Server.fs, as path to the guard of each registration (None when the
+    /// route runs its handler bare). Commented-out code is ignored, and a path registered twice keeps both entries.
     let parseBranchRouteGuards () =
-        let text = File.ReadAllText(startupPath)
-        let start = Regex.Match(text, "subRoute\\s+\"/branch\"").Index
+        let text = activeStartupText ()
+        let start = Regex.Match(text, "subRoute\\s+\"/branch\"")
 
-        let finish =
-            Regex
-                .Match(
-                    text.Substring(start + 1),
-                    "subRoute\\s+\""
-                )
-                .Index
-            + start
-            + 1
+        if not start.Success then
+            invalidOp "Startup.Server.fs has no active /branch subRoute."
 
-        let block = text.Substring(start, finish - start)
+        let next = Regex.Match(text.Substring(start.Index + 1), "subRoute\\s+\"")
+
+        let block =
+            if next.Success then
+                text.Substring(start.Index, next.Index + 1)
+            else
+                text.Substring(start.Index)
 
         Regex.Matches(block, "route\\s+\"(?<path>/\\w+)\"\\s+(?:\\(composeHandlers\\s+(?<guard>\\w+)\\s+Branch\\.\\w+\\)|Branch\\.\\w+)")
         |> Seq.map (fun registration ->
@@ -244,7 +257,17 @@ type EndpointAuthorizationManifestTests() =
 
             let path = registration.Groups["path"].Value
             $"/branch{path}", guard)
+        |> Seq.groupBy fst
+        |> Seq.map (fun (path, registrations) -> path, registrations |> Seq.map snd |> Seq.toList)
         |> Map.ofSeq
+
+    /// The guard of the one active registration of `path`, or a description of why there isn't exactly one.
+    let singleBranchRouteGuard (registrations: Map<string, string option list>) path =
+        match registrations |> Map.tryFind path with
+        | None
+        | Some [] -> Error $"Startup.Server.fs has no active registration of POST {path} in a form this check reads."
+        | Some [ guard ] -> Ok guard
+        | Some guards -> Error $"Startup.Server.fs registers POST {path} {guards.Length} times; it must register it once."
 
     /// The eleven Branch command routes #1242 guards.
     let branchCommandRoutes =
@@ -584,10 +607,10 @@ type EndpointAuthorizationManifestTests() =
         Assert.Multiple(
             Action (fun () ->
                 for path in branchCommandRoutes do
-                    match registrations |> Map.tryFind path with
-                    | None -> Assert.Fail($"Startup.Server.fs does not register POST {path} in a form this check reads.")
-                    | Some None -> Assert.Fail($"POST {path} is registered with no permission guard.")
-                    | Some (Some guardName) ->
+                    match singleBranchRouteGuard registrations path with
+                    | Error problem -> Assert.Fail(problem)
+                    | Ok None -> Assert.Fail($"POST {path} is registered with no permission guard.")
+                    | Ok (Some guardName) ->
                         match guards |> Map.tryFind guardName with
                         | None -> Assert.Fail($"POST {path} uses {guardName}, which is not a Branch permission guard.")
                         | Some guard ->
@@ -602,28 +625,16 @@ type EndpointAuthorizationManifestTests() =
 
     /// Verifies that the guard Startup.Server.fs registers for rebase makes one permission evaluation, and five
     /// assignment reads, for a caller holding BranchWriter or BranchAdmin. Grants are synthetic and the evaluator's
-    /// assignment loader is injected; nothing leaves the process.
+    /// assignment loader is injected; nothing leaves the process. An allowed caller never reaches the middleware's logging,
+    /// so this test sets no environment variable and never initializes ApplicationContext.
     [<Test>]
     member _.BranchRebaseGuardMakesOnePermissionEvaluation() =
         task {
-            // The middleware's logger comes from ApplicationContext, whose first use reads Azure settings. "Local" keeps
-            // that read off managed identity, as Grace.Server.Unit.Tests' PermissionUnavailable fixture does.
-            let debugEnvironment = Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment
-            let originalDebugEnvironment = Environment.GetEnvironmentVariable debugEnvironment
-            Environment.SetEnvironmentVariable(debugEnvironment, "Local")
-
-            try
-                if isNull Grace.Server.ApplicationContext.loggerFactory then
-                    Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
-            finally
-                Environment.SetEnvironmentVariable(debugEnvironment, originalDebugEnvironment)
-
             let guardName =
-                match parseBranchRouteGuards ()
-                      |> Map.tryFind "/branch/rebase"
-                    with
-                | Some (Some guardName) -> guardName
-                | _ -> failwith "POST /branch/rebase is registered with no permission guard."
+                match singleBranchRouteGuard (parseBranchRouteGuards ()) "/branch/rebase" with
+                | Ok (Some guardName) -> guardName
+                | Ok None -> failwith "POST /branch/rebase is registered with no permission guard."
+                | Error problem -> failwith problem
 
             let helper, operations =
                 match parseBranchGuards () |> Map.tryFind guardName with
