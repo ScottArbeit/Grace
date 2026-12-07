@@ -71,8 +71,8 @@ type PermissionEvaluatorTests() =
                     .CheckAsync([ principal ], Set.empty, Operation.RepositoryWrite, resource)
 
             match result with
-            | Allowed _ -> ()
-            | Denied reason -> Assert.Fail($"Expected Allowed but got Denied: {reason}")
+            | Decided (Allowed _) -> ()
+            | other -> Assert.Fail($"Expected Allowed but got {other}")
         }
 
     /// Verifies that fetches path permissions only for path resources.
@@ -121,6 +121,51 @@ type PermissionEvaluatorTests() =
                     .CheckAsync([ principal ], Set.empty, Operation.RepositoryRead, resource)
 
             match result with
-            | Denied _ -> ()
-            | Allowed reason -> Assert.Fail($"Expected Denied but got Allowed: {reason}")
+            | Decided (Denied _) -> ()
+            | other -> Assert.Fail($"Expected Denied but got {other}")
+        }
+
+    /// Any failure to load assignments is "could not evaluate", never a denial, so callers answer retry, not forbidden.
+    [<TestCase("timeout")>]
+    [<TestCase("invalid-operation")>]
+    [<TestCase("canceled")>]
+    member _.AssignmentLoaderFailureCouldNotEvaluate(failure: string) =
+        task {
+            let thrown: exn =
+                match failure with
+                | "timeout" -> TimeoutException "assignment lookup timed out"
+                | "canceled" -> OperationCanceledException "assignment lookup canceled"
+                | _ -> InvalidOperationException "assignment store unavailable"
+
+            let getAssignmentsForScope (_scope: Scope, _correlationId: CorrelationId) = Task.FromException<RoleAssignment list> thrown
+
+            let evaluator = GracePermissionEvaluator(getAssignmentsForScope, emptyPathPermissions)
+            let resource = Resource.Repository(ownerId, organizationId, repositoryId)
+
+            let! result =
+                (evaluator :> IGracePermissionEvaluator)
+                    .CheckAsync([ principal ], Set.empty, Operation.RepositoryRead, resource)
+
+            match result with
+            | CouldNotEvaluate ex -> Assert.That(ex, Is.SameAs thrown)
+            | Decided decision -> Assert.Fail($"Expected CouldNotEvaluate but got {decision}")
+        }
+
+    /// A path-permission lookup that fails is "could not evaluate" too, even when role assignments loaded.
+    [<Test>]
+    member _.PathPermissionLoaderFailureCouldNotEvaluate() =
+        task {
+            let getPathPermissions (_repositoryId: RepositoryId, _correlationId: CorrelationId) =
+                Task.FromException<PathPermission list>(TimeoutException "path permissions timed out")
+
+            let evaluator = GracePermissionEvaluator((fun (scope, _) -> Task.FromResult [ createAssignment scope "RepositoryAdmin" ]), getPathPermissions)
+            let resource = Resource.Path(ownerId, organizationId, repositoryId, "/docs/readme.md")
+
+            let! result =
+                (evaluator :> IGracePermissionEvaluator)
+                    .CheckAsync([ principal ], Set.empty, Operation.PathRead, resource)
+
+            match result with
+            | CouldNotEvaluate ex -> Assert.That(ex, Is.TypeOf<TimeoutException>())
+            | Decided decision -> Assert.Fail($"Expected CouldNotEvaluate but got {decision}")
         }

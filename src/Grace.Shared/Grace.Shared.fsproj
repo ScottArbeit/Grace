@@ -74,6 +74,7 @@
         <Compile Include="Validation\Utilities.Validation.fs" />
         <Compile Include="Validation\Connect.Validation.fs" />
         <Compile Include="Validation\Repository.Validation.fs" />
+        <Compile Include="Validation\LibraryNameIdentityTable.Validation.fs" />
         <Compile Include="Validation\Library.Validation.fs" />
     </ItemGroup>
 

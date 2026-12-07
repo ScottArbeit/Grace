@@ -1,5 +1,6 @@
 namespace Grace.Actors
 
+open Grace.Shared
 open System
 open System.Threading.Tasks
 
@@ -15,7 +16,7 @@ module LibraryWake =
     /// Returns the repository whose wakes a hosted test asked to fail, if any.
     let private faultRepositoryId =
         lazy
-            (if Environment.GetEnvironmentVariable("GRACE_TESTING") = "1" then
+            (if Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1" then
                  match Guid.TryParse(Environment.GetEnvironmentVariable FaultRepositoryIdVariable) with
                  | true, repositoryId -> Some repositoryId
                  | _ -> None

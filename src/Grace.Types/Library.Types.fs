@@ -263,6 +263,27 @@ module Library =
                 PreviousVersion = None
             }
 
+    /// Names the Library state a Reference was created against: the cursor of the last committed change and the
+    /// catalog version in force. A catalog change doesn't advance the cursor, so a Reference needs both.
+    [<CLIMutable; GenerateSerializer>]
+    type LibraryAnchor =
+        {
+            [<Id(0u)>]
+            CommittedCursor: int64
+            [<Id(1u)>]
+            CatalogVersion: LibraryCatalogVersion
+        }
+
+    /// Carries the current catalog and the anchor taken from the same control read.
+    [<CLIMutable; GenerateSerializer>]
+    type LibraryAnchoredCatalogDto =
+        {
+            [<Id(0u)>]
+            Catalog: LibraryCatalogDto
+            [<Id(1u)>]
+            Anchor: LibraryAnchor
+        }
+
     /// Proves the namespace dimension observed by a rename, move, or delete caller.
     [<CLIMutable; GenerateSerializer>]
     type LibraryNamespacePreconditionDto =

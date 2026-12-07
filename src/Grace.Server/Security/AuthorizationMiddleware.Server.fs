@@ -3,6 +3,7 @@ namespace Grace.Server.Security
 open Giraffe
 open Grace.Server.ApplicationContext
 open Grace.Server.Services
+open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Authorization
 open Grace.Types.Common
@@ -18,7 +19,7 @@ module AuthorizationMiddleware =
 
     let private log = loggerFactory.CreateLogger("AuthorizationMiddleware.Server")
 
-    let private includeReason = Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+    let private includeReason = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
 
     /// Handles the Grace Server forbidden request.
     let private forbidden (reason: string) : HttpHandler =
@@ -121,6 +122,28 @@ module AuthorizationMiddleware =
                 context.Request.Path.ToString()
             )
 
+    /// Logs a permission check that could not run. The exception stays in the log; the caller never sees it.
+    let logPermissionUnavailable (context: HttpContext) (operation: Operation) (resourceSummary: string) (ex: exn) =
+        if log.IsEnabled(LogLevel.Warning) then
+            log.LogWarning(
+                ex,
+                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Authorization could not be evaluated for {operation} on {resourceSummary}. Path: {path}.",
+                getCurrentInstantExtended (),
+                getMachineName,
+                getCorrelationId context,
+                operation,
+                resourceSummary,
+                context.Request.Path.ToString()
+            )
+
+    /// Answers a permission check that could not run with a retryable 503 and no exception text, so the caller retries
+    /// instead of looking for a role it already has. The answer is the same whatever the resource, so it reveals nothing
+    /// about whether the resource exists.
+    let permissionUnavailable (context: HttpContext) (operation: Operation) (resource: Resource) (ex: exn) : HttpHandler =
+        logPermissionUnavailable context operation (formatResource resource) ex
+
+        ServerErrors.SERVICE_UNAVAILABLE(GraceError.Create PermissionEvaluation.UnavailableMessage (getCorrelationId context))
+
     /// Handles the Grace Server requires permission request.
     let requiresPermission (operation: Operation) (resourceFromContext: HttpContext -> Task<Resource>) : HttpHandler =
         fun next context ->
@@ -142,10 +165,11 @@ module AuthorizationMiddleware =
                     let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
 
                     match decision with
-                    | Allowed _ -> return! next context
-                    | Denied reason ->
+                    | Decided (Allowed _) -> return! next context
+                    | Decided (Denied reason) ->
                         logDenied context operation principalSummary (formatResource resource) reason
                         return! forbidden reason next context
+                    | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context
             }
 
     /// Handles the Grace Server requires any permission request.
@@ -171,25 +195,31 @@ module AuthorizationMiddleware =
                     let! resource = resourceFromContext context
                     let mutable allowed = false
                     let mutable deniedReason: string option = None
+                    let mutable unavailable: (Operation * exn) option = None
                     let mutable index = 0
 
-                    while not allowed && index < operations.Length do
+                    // A check that cannot run stops the search: a later denial would hide that the answer is unknown.
+                    while not allowed
+                          && unavailable.IsNone
+                          && index < operations.Length do
                         let operation = operations[index]
                         let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
 
                         match decision with
-                        | Allowed _ -> allowed <- true
-                        | Denied reason ->
+                        | Decided (Allowed _) -> allowed <- true
+                        | Decided (Denied reason) ->
                             deniedReason <-
                                 match deniedReason with
                                 | Some existing -> Some $"{existing}; {operation}: {reason}"
                                 | None -> Some $"{operation}: {reason}"
+                        | CouldNotEvaluate ex -> unavailable <- Some(operation, ex)
 
                         index <- index + 1
 
-                    if allowed then
-                        return! next context
-                    else
+                    match allowed, unavailable with
+                    | true, _ -> return! next context
+                    | false, Some (operation, ex) -> return! permissionUnavailable context operation resource ex next context
+                    | false, None ->
                         let reason =
                             deniedReason
                             |> Option.defaultValue "No matching authorization operation was allowed."
@@ -219,20 +249,23 @@ module AuthorizationMiddleware =
                     let! resources = resourcesFromContext context
 
                     let mutable deniedReason: string option = None
+                    let mutable unavailable: (Resource * exn) option = None
 
                     for resource in resources do
-                        if deniedReason.IsNone then
+                        if deniedReason.IsNone && unavailable.IsNone then
                             let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
 
                             match decision with
-                            | Allowed _ -> ()
-                            | Denied reason -> deniedReason <- Some reason
+                            | Decided (Allowed _) -> ()
+                            | Decided (Denied reason) -> deniedReason <- Some reason
+                            | CouldNotEvaluate ex -> unavailable <- Some(resource, ex)
 
-                    match deniedReason with
-                    | None -> return! next context
-                    | Some reason ->
+                    match deniedReason, unavailable with
+                    | Some reason, _ ->
                         logDenied context operation principalSummary (formatResourceSummary resources) reason
                         return! forbidden reason next context
+                    | None, Some (resource, ex) -> return! permissionUnavailable context operation resource ex next context
+                    | None, None -> return! next context
             }
 
     /// Checks the permission a route resolves from its request, giving up at `deadline`. A route with a time budget
@@ -285,10 +318,11 @@ module AuthorizationMiddleware =
                                     (GraceError.Create "Permission could not be checked in time. Retry the request." (getCorrelationId context))
                                     next
                                     context
-                        | Some (Allowed _) -> return! next context
-                        | Some (Denied reason) ->
+                        | Some (Decided (Allowed _)) -> return! next context
+                        | Some (Decided (Denied reason)) ->
                             logDenied context operation principalSummary (formatResource resource) reason
                             return! forbidden reason next context
+                        | Some (CouldNotEvaluate ex) -> return! permissionUnavailable context operation resource ex next context
             }
 
     /// Handles the Grace Server requires permission resolved request.
@@ -321,8 +355,9 @@ module AuthorizationMiddleware =
                         let! decision = evaluator.CheckAsync(principals, claims, operation, resource)
 
                         match decision with
-                        | Allowed _ -> return! next context
-                        | Denied reason ->
+                        | Decided (Allowed _) -> return! next context
+                        | Decided (Denied reason) ->
                             logDenied context operation principalSummary (formatResource resource) reason
                             return! forbidden reason next context
+                        | CouldNotEvaluate ex -> return! permissionUnavailable context operation resource ex next context
             }

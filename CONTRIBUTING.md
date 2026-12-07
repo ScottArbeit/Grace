@@ -20,13 +20,16 @@ pwsh ./scripts/bootstrap.ps1     # checks tools, restores .NET tools and package
 dotnet build ./src/Grace.slnx
 ```
 
-F# is formatted with Fantomas, and CI doesn't check it, so format the files you touch. From `./src`:
+F# is formatted with Fantomas, and `Validate` checks changed F# files in its `lint` job (along with markdownlint,
+`git diff --check`, and OpenAPI/SDK metadata checks). Format the files you touch from `./src`:
 
 ```powershell
 dotnet tool run fantomas <files>
 ```
 
-Build, test, and project-placement rules for source work are in `src/AGENTS.md`.
+Build in Release before running `--no-build` tests; coding, CLI, server, and project-boundary rules are enforced by the
+executable contract tests in `Grace.Types.Tests`, `Grace.CLI.Tests`, `Grace.Server.Unit.Tests`, and
+`Grace.Authorization.Tests`.
 
 ### Running Grace locally
 
@@ -81,7 +84,7 @@ decisions in the issue.
 
 Create issues with `gh issue create --body-file <file>`, copying the sections below the front matter of
 `.github/ISSUE_TEMPLATE/task.md`. One issue owns one outcome. List the surfaces it changes so reviewers can check
-propagation (see `src/AGENTS.md`). Decisions and their reasons live in the issue and its PR.
+propagation. Decisions and their reasons live in the issue and its PR.
 
 ### Epics
 
@@ -180,6 +183,19 @@ integration failures, or when CI is unavailable.
 When `Validate` fails, read the newest run for the current head and separate failures your change caused from unrelated
 ones before fixing anything. Before you re-run a failure your change didn't cause, record it: open an issue titled
 `Flaky: <test name>` with the run link and the failing output, or add the run to the issue that already exists.
+
+On `main`, `Validate` runs hosted tests for one commit at a time, in the `main-hosted` slot. A manual run uses the
+workflow file from the branch you pick in **Use workflow from**, so start a hosted run by hand only on `main` or on a
+branch that already contains the current `.github/workflows/validate.yml`. An older branch runs its older workflow,
+which doesn't wait for that slot. A re-run reuses the original event's commit and ref, so it can't show that a later
+workflow change works. To see one take effect, use a new event: the next push to `main`, or a new manual run on `main`.
+To check what a run used:
+
+- Event, ref, and attempt: `gh run view <run-id> --json event,headBranch,headSha,attempt`. An `attempt` above 1 is a
+  re-run of the original event.
+- Workflow definition: the run page's **Workflow file** view shows the YAML that run used.
+- Tested commit: for a successful hosted run on `main`, the **Hosted validation report** job's pass line names the
+  commit hosted tests ran on, which matches `headSha`.
 
 ## Pull requests
 

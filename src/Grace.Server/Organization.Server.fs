@@ -39,7 +39,7 @@ module Organization =
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<OrganizationCommand>)
-        (postSuccess: unit -> Task<Result<unit, GraceError>>)
+        (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         =
         task {
             let graceIds = getGraceIds context
@@ -74,7 +74,9 @@ module Organization =
 
                             match! postSuccess () with
                             | Ok () -> return! context |> result200Ok graceReturnValue
-                            | Error graceError ->
+                            | Error failure ->
+                                let graceError = failure.GraceError
+
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -83,7 +85,9 @@ module Organization =
                                     .enhance ("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return! context |> result500ServerError graceError
+                                return!
+                                    context
+                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
@@ -169,13 +173,15 @@ module Organization =
         =
         processCommandWithPostSuccess context validations command (fun () -> Task.FromResult(Ok()))
 
-    /// Generic processor for all Organization queries.
-    let processQuery<'T, 'U when 'T :> OrganizationParameters>
+    /// Runs an Organization query after its validations pass and sends `answer`'s body as the response's only body.
+    /// Validation failures answer 400 and exceptions answer 500, each with a GraceError.
+    let private processQueryAnswering<'T, 'U when 'T :> OrganizationParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
         (maxCount: int)
         (query: QueryResult<IOrganizationActor, 'U>)
+        (answer: 'U -> HttpContext -> Task<HttpContext option>)
         =
         task {
             use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
@@ -194,16 +200,7 @@ module Organization =
 
                     // Execute the query.
                     let! queryResult = query context maxCount actorProxy
-
-                    // Wrap the result in a GraceReturnValue.
-                    let graceReturnValue =
-                        (GraceReturnValue.Create queryResult correlationId)
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance ("Path", context.Request.Path.Value)
-
-                    return! context |> result200Ok graceReturnValue
+                    return! answer queryResult context
                 else
                     let! error = validationResults |> getFirstError
 
@@ -226,6 +223,37 @@ module Organization =
 
                 return! context |> result500ServerError graceError
         }
+
+    /// Generic processor for Organization queries that answer with the query's result wrapped in a GraceReturnValue.
+    let processQuery<'T, 'U when 'T :> OrganizationParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        (maxCount: int)
+        (query: QueryResult<IOrganizationActor, 'U>)
+        =
+        processQueryAnswering context parameters validations maxCount query (fun queryResult context ->
+            let graceIds = getGraceIds context
+
+            let graceReturnValue =
+                (GraceReturnValue.Create queryResult (getCorrelationId context))
+                    .enhance(getParametersAsDictionary parameters)
+                    .enhance(nameof OwnerId, graceIds.OwnerId)
+                    .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                    .enhance ("Path", context.Request.Path.Value)
+
+            context |> result200Ok graceReturnValue)
+
+    /// Processor for Organization queries whose documented answer is the query's result itself, with no
+    /// GraceReturnValue around it.
+    let processRawQuery<'T, 'U when 'T :> OrganizationParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        (maxCount: int)
+        (query: QueryResult<IOrganizationActor, 'U>)
+        =
+        processQueryAnswering context parameters validations maxCount query (fun queryResult context -> context |> result200Ok queryResult)
 
     /// Create an organization.
     let Create: HttpHandler =
@@ -383,14 +411,11 @@ module Organization =
                         |]
 
                     /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) (maxCount: int) (actorProxy: IOrganizationActor) =
-                        task {
-                            let! repositories = actorProxy.ListRepositories(getCorrelationId context)
-                            return! context.WriteJsonAsync(repositories)
-                        }
+                    let query (context: HttpContext) (maxCount: int) (actorProxy: IOrganizationActor) = actorProxy.ListRepositories(getCorrelationId context)
 
                     let! parameters = context |> parse<ListRepositoriesParameters>
-                    return! processQuery context parameters validations 1 query
+                    // The documented answer is the RepositoryId -> RepositoryName map itself.
+                    return! processRawQuery context parameters validations 1 query
                 with
                 | ex ->
                     return!

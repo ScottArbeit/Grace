@@ -267,7 +267,7 @@ module internal LibraryFilesystem =
             let name = Environment.GetEnvironmentVariable(SaveBeforeDisplaceNameVariable)
 
             if not used.Value
-               && Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+               && Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
                && (String.IsNullOrEmpty name
                    || String.Equals(Path.GetFileName path, name, StringComparison.OrdinalIgnoreCase)) then
                 match Environment.GetEnvironmentVariable(SaveBeforeDisplaceVariable) with

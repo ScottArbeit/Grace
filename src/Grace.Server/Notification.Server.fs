@@ -109,6 +109,23 @@ module Notification =
         | true -> false
         | false -> items.Remove CurrentBranchGroupItemKey
 
+    /// The answer to a SignalR subscription permission check. `PermissionUnavailable` means the check could not run;
+    /// the hub refuses with a retryable message instead of a permission error.
+    type internal SubscriptionPermission =
+        | Permitted
+        | Refused
+        | PermissionUnavailable of exn
+
+    /// Converts one evaluator answer into a subscription answer.
+    let private subscriptionPermission evaluation =
+        match evaluation with
+        | Decided (Allowed _) -> Permitted
+        | Decided (Denied _) -> Refused
+        | CouldNotEvaluate ex -> PermissionUnavailable ex
+
+    /// The message a client sees when a subscription's permission could not be checked; it says to retry.
+    let internal subscriptionPermissionUnavailableMessage = $"SignalR registration failed: {PermissionEvaluation.UnavailableMessage}"
+
     /// Checks whether the caller can subscribe to same-branch notifications for the stored branch identity.
     let internal canRegisterCurrentBranchSubscription
         (evaluator: IGracePermissionEvaluator)
@@ -121,15 +138,14 @@ module Notification =
             if obj.ReferenceEquals(evaluator, null)
                || branchDto.RepositoryId <> repositoryId
                || branchDto.BranchId <> branchId then
-                return false
+                return Refused
             else
                 let principals = PrincipalMapper.getPrincipals principal
                 let claims = PrincipalMapper.getEffectiveClaims principal
                 let resource = Resource.Branch(branchDto.OwnerId, branchDto.OrganizationId, branchDto.RepositoryId, branchDto.BranchId)
 
-                match! evaluator.CheckAsync(principals, claims, Operation.BranchRead, resource) with
-                | Allowed _ -> return true
-                | Denied _ -> return false
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.BranchRead, resource)
+                return subscriptionPermission evaluation
         }
 
     /// Checks whether the caller can subscribe to library wakes for the stored repository identity.
@@ -144,15 +160,14 @@ module Notification =
                 obj.ReferenceEquals(evaluator, null)
                 || repositoryDto.RepositoryId <> repositoryId
             then
-                return false
+                return Refused
             else
                 let principals = PrincipalMapper.getPrincipals principal
                 let claims = PrincipalMapper.getEffectiveClaims principal
                 let resource = Resource.Repository(repositoryDto.OwnerId, repositoryDto.OrganizationId, repositoryDto.RepositoryId)
 
-                match! evaluator.CheckAsync(principals, claims, Operation.LibraryRead, resource) with
-                | Allowed _ -> return true
-                | Denied _ -> return false
+                let! evaluation = evaluator.CheckAsync(principals, claims, Operation.LibraryRead, resource)
+                return subscriptionPermission evaluation
         }
 
     /// Defines the contract for igrace client connection.
@@ -243,14 +258,22 @@ module Notification =
                             .GetHttpContext()
                             .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
-                    let! allowed = canRegisterLibraryContentSubscription evaluator this.Context.User repositoryId repositoryDto
+                    match! canRegisterLibraryContentSubscription evaluator this.Context.User repositoryId repositoryDto with
+                    | Permitted -> do! this.Groups.AddToGroupAsync(this.Context.ConnectionId, libraryGroupKey repositoryId)
+                    | Refused -> raise (HubException("Library-content SignalR registration requires library read permission."))
+                    | PermissionUnavailable ex ->
+                        log.LogWarning(
+                            ex,
+                            "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} could not check library SignalR registration for RepositoryId: {RepositoryId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            this.Context.ConnectionId,
+                            repositoryId
+                        )
 
-                    if not allowed then
-                        raise (HubException("Library-content SignalR registration requires library read permission."))
-
-                    do! this.Groups.AddToGroupAsync(this.Context.ConnectionId, libraryGroupKey repositoryId)
+                        raise (HubException(subscriptionPermissionUnavailableMessage))
                 with
-                | :? HubException -> return raise (HubException("Library-content SignalR registration requires library read permission."))
+                | :? HubException as hubException -> return raise hubException
                 | ex ->
                     log.LogWarning(
                         ex,
@@ -300,9 +323,23 @@ module Notification =
                         .GetHttpContext()
                         .RequestServices.GetRequiredService<IGracePermissionEvaluator>()
 
-                let! allowed = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
+                let! permission = canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto
 
-                if not allowed then
+                match permission with
+                | Permitted -> ()
+                | PermissionUnavailable ex ->
+                    log.LogWarning(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} could not check current-branch SignalR registration for BranchId: {BranchId} in RepositoryId: {RepositoryId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        this.Context.ConnectionId,
+                        branchId,
+                        repositoryId
+                    )
+
+                    raise (HubException(subscriptionPermissionUnavailableMessage))
+                | Refused ->
                     log.LogWarning(
                         "{CurrentInstant}: Node: {HostName}; ConnectionId: {ConnectionId} denied current-branch SignalR registration for BranchId: {BranchId} in RepositoryId: {RepositoryId}.",
                         getCurrentInstantExtended (),
@@ -616,7 +653,7 @@ module Notification =
             match graceEvent with
             | GraceEvent.ReferenceEvent referenceEvent ->
                 match referenceEvent.Event with
-                | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, directoryVersionId, _, _, referenceType, _, _) ->
+                | ReferenceEventType.Created (referenceId, _, _, repositoryId, _, directoryVersionId, _, _, referenceType, _, _, _) ->
                     ManifestContributionTelemetry.enrichReferenceActivity $"{referenceId:D}" $"{repositoryId:D}" $"{directoryVersionId:D}" $"{referenceType}"
                 | _ -> ()
             | _ -> ()
@@ -960,7 +997,7 @@ module Notification =
                     | _ -> return None
                 | ReferenceEvent referenceEvent ->
                     match referenceEvent.Event with
-                    | ReferenceEventType.Created (_, _, _, repositoryId, branchId, _, _, _, referenceType, _, links) when
+                    | ReferenceEventType.Created (_, _, _, repositoryId, branchId, _, _, _, referenceType, _, links, _) when
                         referenceType = ReferenceType.Promotion
                         ->
                         match tryGetTerminalPromotionSetId links with
@@ -1172,7 +1209,8 @@ module Notification =
                                                   blake3Hash,
                                                   referenceType,
                                                   referenceText,
-                                                  links) ->
+                                                  links,
+                                                  _) ->
                         /// Emits the same-branch notification after Reference replay and branch recomputation complete.
                         let emitCurrentBranchReference branchName =
                             task {

@@ -2,6 +2,7 @@ namespace Grace.Server
 
 open Giraffe
 open Grace.Server.Security
+open Grace.Shared
 open Grace.Shared.Authorization
 open Grace.Shared.Parameters.Approval
 open Grace.Shared.Utilities
@@ -26,7 +27,7 @@ module ApprovalRequest =
         /// Determines whether development.
         let isDevelopment value = String.Equals(value, "Development", StringComparison.OrdinalIgnoreCase)
 
-        Environment.GetEnvironmentVariable("GRACE_TESTING") = "1"
+        Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1"
         || isDevelopment (Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"))
         || isDevelopment (Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT"))
 
@@ -123,7 +124,8 @@ module ApprovalRequest =
             && assignment.Scope = scope
             && assignment.RoleId.Equals(roleId, StringComparison.OrdinalIgnoreCase))
 
-    /// Implements selector matches for the server request pipeline.
+    /// Reports whether the caller matches the stored responder selector. `Error` means the legacy responder permission
+    /// could not be checked, which the caller answers as a retryable 503 rather than a mismatch.
     let private selectorMatches (context: HttpContext) (request: ApprovalRequest) =
         let selector =
             if isNull request.RequiredResponder then
@@ -141,6 +143,7 @@ module ApprovalRequest =
             |> List.exists (fun principal ->
                 principal.PrincipalType = PrincipalType.User
                 && principal.PrincipalId.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            |> Ok
         elif selector.StartsWith("group:", StringComparison.OrdinalIgnoreCase) then
             let expected = selector.Substring("group:".Length)
 
@@ -148,6 +151,7 @@ module ApprovalRequest =
             |> List.exists (fun principal ->
                 principal.PrincipalType = PrincipalType.Group
                 && principal.PrincipalId.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            |> Ok
         else
             match tryGetApprovalResponderRoleSelector selector with
             | Some LegacyApprovalResponder ->
@@ -160,13 +164,14 @@ module ApprovalRequest =
                         .GetResult()
 
                 match decision with
-                | Allowed _ -> true
-                | Denied _ -> false
+                | Decided (Allowed _) -> Ok true
+                | Decided (Denied _) -> Ok false
+                | CouldNotEvaluate ex -> Error ex
             | Some roleSelector ->
                 match splitResponderRoleAssignment roleSelector request.Scope with
-                | Some (scope, roleId) -> hasSplitResponderRole principals scope roleId
-                | None -> false
-            | None -> false
+                | Some (scope, roleId) -> Ok(hasSplitResponderRole principals scope roleId)
+                | None -> Ok false
+            | None -> Ok false
 
     /// Handles the Grace Server respond request.
     let private respond decision approvalRequestId reason clientDecisionId fallbackScope : HttpHandler =
@@ -179,41 +184,52 @@ module ApprovalRequest =
                 | Some requestId ->
                     match! ApprovalStore.tryGetRequestAsync requestId fallbackScope correlationId with
                     | None -> return! Services.result404NotFound context
-                    | Some request when not (selectorMatches context request) ->
-                        return!
-                            context
-                            |> Services.result400BadRequest (error context "Caller does not match the stored approval responder selector.")
                     | Some request ->
-                        let responder = currentUserId context
-
-                        let normalizedClientDecisionId =
-                            if String.IsNullOrWhiteSpace clientDecisionId then
-                                $"{requestId:N}:{decision}:{responder}"
-                            else
-                                clientDecisionId
-
-                        let requestDecision =
-                            { ApprovalRequestDecision.Default with
-                                Decision = decision
-                                DecidedBy = responder
-                                DecidedAt = getCurrentInstant ()
-                                Reason = if String.IsNullOrWhiteSpace reason then None else Some reason
-                                ClientDecisionId = normalizedClientDecisionId
-                            }
-
-                        match!
-                            ApprovalStore.handleRequestCommandAsync
-                                requestId
-                                request.Scope.RepositoryId
-                                (ApprovalRequestCommand.RecordDecision requestDecision)
-                                correlationId
-                                $"{responder}"
-                            with
-                        | Ok result ->
+                        match selectorMatches context request with
+                        | Error ex ->
+                            return!
+                                AuthorizationMiddleware.permissionUnavailable
+                                    context
+                                    Operation.ApprovalRequestRespond
+                                    (resourceFromApprovalScope request.Scope)
+                                    ex
+                                    earlyReturn
+                                    context
+                        | Ok false ->
                             return!
                                 context
-                                |> Services.result200Ok result.ReturnValue.Request
-                        | Error failure -> return! context |> Services.result400BadRequest failure
+                                |> Services.result400BadRequest (error context "Caller does not match the stored approval responder selector.")
+                        | Ok true ->
+                            let responder = currentUserId context
+
+                            let normalizedClientDecisionId =
+                                if String.IsNullOrWhiteSpace clientDecisionId then
+                                    $"{requestId:N}:{decision}:{responder}"
+                                else
+                                    clientDecisionId
+
+                            let requestDecision =
+                                { ApprovalRequestDecision.Default with
+                                    Decision = decision
+                                    DecidedBy = responder
+                                    DecidedAt = getCurrentInstant ()
+                                    Reason = if String.IsNullOrWhiteSpace reason then None else Some reason
+                                    ClientDecisionId = normalizedClientDecisionId
+                                }
+
+                            match!
+                                ApprovalStore.handleRequestCommandAsync
+                                    requestId
+                                    request.Scope.RepositoryId
+                                    (ApprovalRequestCommand.RecordDecision requestDecision)
+                                    correlationId
+                                    $"{responder}"
+                                with
+                            | Ok result ->
+                                return!
+                                    context
+                                    |> Services.result200Ok (GraceReturnValue.Create result.ReturnValue.Request correlationId)
+                            | Error failure -> return! context |> Services.result400BadRequest failure
             }
 
     /// Handles the Grace Server list request.
@@ -223,8 +239,12 @@ module ApprovalRequest =
                 let! parameters = Services.parse<ListApprovalRequestsParameters> context
                 let scope = scopeFromRequestParameters parameters
 
-                let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal (Services.getCorrelationId context)
-                return! context |> Services.result200Ok requests
+                let correlationId = Services.getCorrelationId context
+                let! requests = ApprovalStore.listRequestsAsync scope parameters.IncludeTerminal correlationId
+
+                return!
+                    context
+                    |> Services.result200Ok (GraceReturnValue.Create requests correlationId)
             }
 
     /// Handles the Grace Server seed generated request.
@@ -268,8 +288,13 @@ module ApprovalRequest =
                                 CreatedAt = getCurrentInstant ()
                             }
 
-                        match! ApprovalStore.seedGeneratedRequestAsync request (Services.getCorrelationId context) with
-                        | Ok stored -> return! context |> Services.result200Ok stored
+                        let correlationId = Services.getCorrelationId context
+
+                        match! ApprovalStore.seedGeneratedRequestAsync request correlationId with
+                        | Ok stored ->
+                            return!
+                                context
+                                |> Services.result200Ok (GraceReturnValue.Create stored correlationId)
                         | Error failure -> return! context |> Services.result400BadRequest failure
                 with
                 | ex ->
@@ -290,8 +315,13 @@ module ApprovalRequest =
                 | Some requestId ->
                     let scope = scopeFromRequestParameters parameters
 
-                    match! ApprovalStore.tryGetRequestAsync requestId scope (Services.getCorrelationId context) with
-                    | Some request -> return! context |> Services.result200Ok request
+                    let correlationId = Services.getCorrelationId context
+
+                    match! ApprovalStore.tryGetRequestAsync requestId scope correlationId with
+                    | Some request ->
+                        return!
+                            context
+                            |> Services.result200Ok (GraceReturnValue.Create request correlationId)
                     | None -> return! Services.result404NotFound context
                 | None -> return! Services.result404NotFound context
             }
@@ -323,8 +353,12 @@ module ApprovalRequest =
                 match tryParseGuid parameters.ApprovalRequestId with
                 | Some requestId ->
                     let scope = scopeFromRequestParameters parameters
-                    let! history = ApprovalStore.requestHistoryAsync requestId scope (Services.getCorrelationId context)
-                    return! context |> Services.result200Ok history
+                    let correlationId = Services.getCorrelationId context
+                    let! history = ApprovalStore.requestHistoryAsync requestId scope correlationId
+
+                    return!
+                        context
+                        |> Services.result200Ok (GraceReturnValue.Create history correlationId)
                 | None ->
                     return!
                         context

@@ -488,3 +488,18 @@ module ActorProxy =
             orleansContext.Add(Constants.ActorNameProperty, ActorName.RepositoryPermission)
             memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
             grain
+
+    /// Groups Orleans actor helpers for repository Library proxies.
+    module RepositoryLibrary =
+        /// Creates an ActorProxy for a RepositoryLibrary actor and carries the caller CorrelationId across the grain call.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryLibraryActor>(repositoryId, correlationId)
+
+    /// Groups Orleans actor helpers for repository storage meter keys and proxies.
+    module RepositoryStorageMeter =
+        /// Keys a repository's storage meter in the same "N" format as RepositoryContentCounter, so both share a partition.
+        let GetPrimaryKey (repositoryId: RepositoryId) = $"{repositoryId:N}"
+
+        /// Creates an ActorProxy for a RepositoryStorageMeter actor and carries the caller CorrelationId across the grain call.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryStorageMeterActor>(GetPrimaryKey repositoryId, correlationId)

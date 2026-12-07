@@ -3,6 +3,7 @@ namespace Grace.Server
 open Giraffe
 open Grace.Actors
 open Grace.Actors.Constants
+open Grace.Actors.Extensions
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
@@ -165,7 +166,17 @@ module Services =
             if Seq.isEmpty relativePaths then
                 return None
             else
-                let actor = grainFactory.GetGrain<IRepositoryLibraryActor>(repositoryId)
+                let actor = ActorProxy.RepositoryLibrary.CreateActorProxy repositoryId correlationId
                 let! catalog = actor.GetCatalog correlationId
                 return Grace.Shared.Validation.Library.tryFindOwnedPath catalog relativePaths
+        }
+
+    /// Reads the repository's current Library catalog once for a new Reference. Returns the first of the paths the
+    /// catalog owns, and the Library anchor (committed cursor and catalog version) from that same read, so the
+    /// Reference records the Library state it was created against at no extra read.
+    let tryFindLibraryPathAndAnchor (repositoryId: RepositoryId) correlationId (relativePaths: string seq) =
+        task {
+            let actor = ActorProxy.RepositoryLibrary.CreateActorProxy repositoryId correlationId
+            let! anchoredCatalog = actor.GetAnchoredCatalog correlationId
+            return Grace.Shared.Validation.Library.tryFindOwnedPath anchoredCatalog.Catalog relativePaths, anchoredCatalog.Anchor
         }
