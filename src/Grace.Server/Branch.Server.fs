@@ -2152,70 +2152,56 @@ module Branch =
                         |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
-    /// Reads the References a materialization-boundary selector needs: one Reference read by ID, one single-partition
-    /// branch query by root, or the branch's newest Reference of a type. The default reads nothing here.
-    let private readBoundarySelection repositoryId branchId (parameters: GetReferenceMaterializationBoundaryParameters) correlationId =
+    /// Keeps the References a client may materialize. A Promotion qualifies only by the rule the Branch projection uses,
+    /// so a PromotionSet step written before its set finished applying is never offered.
+    let internal keepMaterializableSelection
+        (readPromotionSetOutcome: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option>)
+        (selected: Reference.ReferenceDto array)
+        =
         task {
+            let kept = List<Reference.ReferenceDto>()
+
+            for referenceDto in selected do
+                if referenceDto.ReferenceType
+                   <> ReferenceType.Promotion then
+                    kept.Add referenceDto
+                else
+                    let! projectable = Grace.Actors.Branch.isProjectablePromotion readPromotionSetOutcome referenceDto
+
+                    if projectable then kept.Add referenceDto
+
+            return kept.ToArray()
+        }
+
+    /// Reads the References a materialization-boundary selector may materialize: one Reference read by ID, one
+    /// single-partition branch query by root, or the branch's newest Reference of a type. The Promotion type pages newest
+    /// first until it finds a Promotion the Branch projection rule accepts. The default reads nothing here.
+    let private readMaterializableSelection repositoryId branchId (parameters: GetReferenceMaterializationBoundaryParameters) correlationId =
+        task {
+            let readPromotionSetOutcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId correlationId
+
             if parameters.DirectoryVersionId
                <> DirectoryVersionId.Empty then
-                return! getReferencesByDirectoryVersionId repositoryId branchId parameters.DirectoryVersionId correlationId
+                let! matches = getReferencesByDirectoryVersionId repositoryId branchId parameters.DirectoryVersionId correlationId
+                return! keepMaterializableSelection readPromotionSetOutcome matches
             elif not (String.IsNullOrWhiteSpace parameters.ReferenceId) then
                 match Guid.TryParse parameters.ReferenceId with
                 | true, referenceId ->
                     let referenceActor = Grace.Actors.Extensions.ActorProxy.Reference.CreateActorProxy referenceId repositoryId correlationId
                     let! referenceDto = referenceActor.Get correlationId
-                    return [| referenceDto |]
+                    return! keepMaterializableSelection readPromotionSetOutcome [| referenceDto |]
                 | _ -> return Array.empty
             elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
                 match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
                 | Some ReferenceType.Promotion ->
-                    // Newest-first candidates, read the way the Branch projection reads them; keepMaterializableSelection
-                    // keeps the first one that may be projected.
-                    let! promotions = getPromotions repositoryId branchId 500 correlationId
-                    let! latestTerminalPromotion = getLatestPromotion repositoryId branchId
-                    return Grace.Actors.Branch.orderPromotionCandidates promotions latestTerminalPromotion None
+                    let! latest = Grace.Actors.Branch.findLatestProjectablePromotion repositoryId branchId correlationId
+                    return latest |> Option.toArray
                 | Some referenceType ->
                     let! latest = getLatestReferenceByType referenceType repositoryId branchId
                     return latest |> Option.toArray
                 | None -> return Array.empty
             else
                 return Array.empty
-        }
-
-    /// Keeps the selected References a client may materialize. A Promotion qualifies only by the rule the Branch
-    /// projection uses, so a PromotionSet step written before its set finished applying is never offered. A Promotion type
-    /// selection receives newest-first candidates and keeps only the first that qualifies.
-    let internal keepMaterializableSelection
-        (readPromotionSetOutcome: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option>)
-        (parameters: GetReferenceMaterializationBoundaryParameters)
-        (selected: Reference.ReferenceDto array)
-        =
-        task {
-            let selectsPromotionType =
-                parameters.DirectoryVersionId = DirectoryVersionId.Empty
-                && String.IsNullOrWhiteSpace parameters.ReferenceId
-                && discriminatedUnionFromString<ReferenceType> parameters.ReferenceType = Some ReferenceType.Promotion
-
-            if selectsPromotionType then
-                let! projectable =
-                    selected
-                    |> Array.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
-                    |> Grace.Actors.Branch.tryFindProjectablePromotion readPromotionSetOutcome
-
-                return projectable |> Option.toArray
-            else
-                let kept = List<Reference.ReferenceDto>()
-
-                for referenceDto in selected do
-                    if referenceDto.ReferenceType
-                       <> ReferenceType.Promotion then
-                        kept.Add referenceDto
-                    else
-                        let! projectable = Grace.Actors.Branch.isProjectablePromotion readPromotionSetOutcome referenceDto
-
-                        if projectable then kept.Add referenceDto
-
-                return kept.ToArray()
         }
 
     /// Returns the selected root together with the opaque cursor of the Reference that supplies it.
@@ -2232,9 +2218,7 @@ module Branch =
 
                     let repositoryId = graceIds.RepositoryId
                     let branchId = graceIds.BranchId
-                    let! candidates = readBoundarySelection repositoryId branchId parameters correlationId
-
-                    let! selected = keepMaterializableSelection (Grace.Actors.Branch.readPromotionSetOutcome repositoryId correlationId) parameters candidates
+                    let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
 
                     let usesDefault =
                         parameters.DirectoryVersionId = DirectoryVersionId.Empty

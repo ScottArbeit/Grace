@@ -2649,7 +2649,9 @@ module Services =
     ///
     /// The first qualifying row fixes the boundary second. Rows from that second can be out of order in the text, so reading
     /// continues through every page until a row from an older second (or the end) shows the boundary second is exhausted.
-    let internal findNewestQualifyingReferenceAsync (qualifies: ReferenceDto -> bool) (source: ReferencePageSource) =
+    /// Pages are read only while no qualifying row has been found or the boundary second may continue, and qualifies runs
+    /// only for a row that would be newer than the current answer.
+    let internal findNewestQualifyingReferenceWithAsync (qualifies: ReferenceDto -> Task<bool>) (source: ReferencePageSource) =
         task {
             let mutable newest: ReferenceDto option = None
             let mutable boundarySecond = Int64.MaxValue
@@ -2665,17 +2667,27 @@ module Services =
                     if newest.IsSome
                        && recordedSecond referenceDto < boundarySecond then
                         finished <- true
-                    elif qualifies referenceDto then
-                        match newest with
-                        | Some current when not (isNewerReference referenceDto current) -> ()
-                        | _ ->
-                            newest <- Some referenceDto
-                            boundarySecond <- min boundarySecond (recordedSecond referenceDto)
+                    else
+                        let couldBeNewest =
+                            match newest with
+                            | Some current -> isNewerReference referenceDto current
+                            | None -> true
+
+                        if couldBeNewest then
+                            let! qualified = qualifies referenceDto
+
+                            if qualified then
+                                newest <- Some referenceDto
+                                boundarySecond <- min boundarySecond (recordedSecond referenceDto)
 
                     index <- index + 1
 
             return newest
         }
+
+    /// Finds the newest Reference that passes a synchronous rule; see findNewestQualifyingReferenceWithAsync.
+    let internal findNewestQualifyingReferenceAsync (qualifies: ReferenceDto -> bool) (source: ReferencePageSource) =
+        findNewestQualifyingReferenceWithAsync (fun referenceDto -> Task.FromResult(qualifies referenceDto)) source
 
     /// Gets a list of references that match a provided SHA-256 hash.
     let getReferencesBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) (maxCount: int) =
@@ -3304,6 +3316,74 @@ module Services =
                                 isNotDeletedReference referenceDto
                                 && hasPromotionSetTerminalLink referenceDto)
                             (openReferenceQuery readPage queryDefinition)
+
+                    if (indexMetrics.Length >= 2)
+                       && (requestCharge.Length >= 2)
+                       && Activity.Current <> null then
+                        Activity
+                            .Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
+
+                    return latestPromotion
+                finally
+                    stringBuilderPool.Return(indexMetrics)
+                    stringBuilderPool.Return(requestCharge)
+            | MongoDB -> return None
+        }
+
+    /// The most Promotion References findLatestPromotion reads in one page.
+    let internal promotionPageSize = 100
+
+    /// Opens a branch's Promotions newest first, in pages of at most promotionPageSize rows from the repository's
+    /// partition, and returns what search finds in them; search reads only the pages it needs.
+    let internal findLatestPromotion (search: ReferencePageSource -> Task<ReferenceDto option>) (repositoryId: RepositoryId) (branchId: BranchId) =
+        task {
+            match actorStateStorageProvider with
+            | Unknown -> return None
+            | AzureCosmosDb ->
+                let indexMetrics = stringBuilderPool.Get()
+                let requestCharge = stringBuilderPool.Get()
+
+                try
+                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
+                        task {
+                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+
+                            indexMetrics.Append($"{results.IndexMetrics}, ")
+                            |> ignore
+
+                            requestCharge.Append($"{results.RequestCharge:F3}, ")
+                            |> ignore
+
+                            return results
+                        }
+
+                    let queryDefinition =
+                        QueryDefinition(
+                            """
+                            SELECT c.State
+                            FROM c
+                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                                AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
+                                AND c.GrainType = @grainType
+                                AND c.PartitionKey = @partitionKey
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
+                            """
+                        )
+                            .WithParameter("@branchId", branchId)
+                            .WithParameter("@referenceType", getDiscriminatedUnionCaseName ReferenceType.Promotion)
+                            .WithParameter("@grainType", StateName.Reference)
+                            .WithParameter("@partitionKey", repositoryId)
+
+                    let requestOptions = QueryRequestOptions(PartitionKey = PartitionKey(string repositoryId), MaxItemCount = promotionPageSize)
+#if DEBUG
+                    requestOptions.PopulateIndexMetrics <- true
+#endif
+                    use iterator = cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(queryDefinition, requestOptions = requestOptions)
+
+                    let! latestPromotion = search (referencePageSource iterator (fun () -> readPage iterator))
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)

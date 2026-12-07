@@ -334,6 +334,33 @@ module Branch =
             return projectable.IsSome
         }
 
+    /// Finds the newest Promotion that passes the Branch projection rule in a newest-first page source, reading pages only
+    /// until it is found. A PromotionSet is read only for a terminal-linked Promotion that would be the answer.
+    let internal findLatestProjectablePromotionIn readPromotionSetOutcome (source: ReferencePageSource) =
+        findNewestQualifyingReferenceWithAsync (isProjectablePromotion readPromotionSetOutcome) source
+
+    /// Finds the branch's newest Promotion that passes the Branch projection rule, paging newest first through its
+    /// Promotions; see findLatestProjectablePromotionIn.
+    let findLatestProjectablePromotion repositoryId branchId correlationId =
+        findLatestPromotion (findLatestProjectablePromotionIn (readPromotionSetOutcome repositoryId correlationId)) repositoryId branchId
+
+    /// Finds the newest projectable Promotion from the reads a Branch actor makes when it rebuilds its projection: its
+    /// newest Promotions, the newest Promotion that names its PromotionSet as terminal (which the list may not reach or may
+    /// not see yet), and the Promotion its durable slot names.
+    let findProjectablePromotionFromBranchReads
+        (readPromotions: unit -> Task<ReferenceDto array>)
+        (readLatestTerminalPromotion: unit -> Task<ReferenceDto option>)
+        (readCurrentDurablePromotion: unit -> Task<ReferenceDto option>)
+        readPromotionSetOutcome
+        =
+        task {
+            let! promotions = readPromotions ()
+            let! latestTerminalPromotion = readLatestTerminalPromotion ()
+            let! currentDurablePromotion = readCurrentDurablePromotion ()
+            let orderedPromotions = orderPromotionCandidates promotions latestTerminalPromotion currentDurablePromotion
+            return! tryFindProjectablePromotion readPromotionSetOutcome orderedPromotions
+        }
+
     /// Reports whether a Commit, Checkpoint, or Save slot names a Reference the latest-Reference query didn't return.
     /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
     /// moments ago yet, or the slot's Reference may have been deleted since.
@@ -532,29 +559,26 @@ module Branch =
 
         /// Finds the newest promotion that can truthfully advance the public Branch projection.
         let getLatestProjectablePromotion (branchDto: BranchDto) correlationId =
-            task {
-                let! promotions = getPromotions branchDto.RepositoryId branchDto.BranchId 500 correlationId
-                let! latestTerminalPromotion = getLatestPromotion branchDto.RepositoryId branchDto.BranchId
+            let readCurrentDurablePromotion () =
+                if branchDto.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                    Task.FromResult<Option<ReferenceDto>> None
+                else
+                    task {
+                        let referenceActor = Reference.CreateActorProxy branchDto.LatestPromotion.ReferenceId branchDto.RepositoryId correlationId
 
-                let! currentDurablePromotion =
-                    if branchDto.LatestPromotion.ReferenceId = ReferenceId.Empty then
-                        Task.FromResult<Option<ReferenceDto>> None
-                    else
-                        task {
-                            let referenceActor = Reference.CreateActorProxy branchDto.LatestPromotion.ReferenceId branchDto.RepositoryId correlationId
+                        let! referenceDto = referenceActor.Get correlationId
 
-                            let! referenceDto = referenceActor.Get correlationId
+                        if referenceDto.ReferenceId = ReferenceId.Empty then
+                            return None
+                        else
+                            return Some referenceDto
+                    }
 
-                            if referenceDto.ReferenceId = ReferenceId.Empty then
-                                return None
-                            else
-                                return Some referenceDto
-                        }
-
-                let orderedPromotions = orderPromotionCandidates promotions latestTerminalPromotion currentDurablePromotion
-
-                return! tryFindProjectablePromotion (readPromotionSetOutcome branchDto.RepositoryId correlationId) orderedPromotions
-            }
+            findProjectablePromotionFromBranchReads
+                (fun () -> getPromotions branchDto.RepositoryId branchDto.BranchId 500 correlationId)
+                (fun () -> getLatestPromotion branchDto.RepositoryId branchDto.BranchId)
+                readCurrentDurablePromotion
+                (readPromotionSetOutcome branchDto.RepositoryId correlationId)
 
         /// Updates the branchDto with the latest reference of each type from the branch.
         let updateLatestReferences (branchDto: BranchDto) correlationId =

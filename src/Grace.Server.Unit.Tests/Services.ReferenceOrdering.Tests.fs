@@ -233,9 +233,15 @@ type ServicesReferenceOrderingTests() =
                     "getLatestReferenceByReferenceTypes"
                     "getLatestReferenceByType"
                     "getLatestPromotion"
+                    "findLatestPromotion"
                 |]
             )
         )
+
+        // The paged Promotion reader reads bounded pages from one partition, so each page it reads costs a bounded amount.
+        let pagedPromotionReader = functionBody "findLatestPromotion"
+        Assert.That(pagedPromotionReader, Does.Contain("PartitionKey = PartitionKey(string repositoryId)"))
+        Assert.That(pagedPromotionReader, Does.Contain("MaxItemCount = promotionPageSize"))
 
         Assert.Multiple(
             Action (fun () ->

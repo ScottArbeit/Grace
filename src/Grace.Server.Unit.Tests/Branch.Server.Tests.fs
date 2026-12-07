@@ -1273,6 +1273,61 @@ type ReferenceMaterializationBoundarySelectionTests() =
     let select parameters selected latestPromotion newestRebase =
         Grace.Server.Branch.trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase
 
+    /// Serves newest-first Promotion pages the way the paged Promotion query does, counting each page read.
+    let promotionPages (pageReads: int ref) (pages: ReferenceDto array list) : Grace.Actors.Services.ReferencePageSource =
+        let remaining = Queue<ReferenceDto array>(pages)
+
+        {
+            HasMoreResults = fun () -> remaining.Count > 0
+            ReadNextAsync =
+                fun () ->
+                    pageReads.Value <- pageReads.Value + 1
+                    Task.FromResult(remaining.Dequeue())
+        }
+
+    /// Splits newest-first Promotions into pages of the size the paged Promotion query reads.
+    let inPromotionPages (newestFirst: ReferenceDto array) =
+        newestFirst
+        |> Array.chunkBySize Grace.Actors.Services.promotionPageSize
+        |> Array.toList
+
+    /// Runs the explicit Promotion selector over newest-first pages, counting page reads and PromotionSet reads.
+    let selectPromotionType (newestFirst: ReferenceDto array) (outcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option) =
+        task {
+            let pageReads = ref 0
+            let promotionSetReads = ref 0
+
+            let readPromotionSetOutcome promotionSetId =
+                promotionSetReads.Value <- promotionSetReads.Value + 1
+                Task.FromResult(outcome promotionSetId)
+
+            let! latest = Grace.Actors.Branch.findLatestProjectablePromotionIn readPromotionSetOutcome (promotionPages pageReads (inPromotionPages newestFirst))
+
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+
+            return select parameters (latest |> Option.toArray) ReferenceDto.Default None, pageReads.Value, promotionSetReads.Value
+        }
+
+    /// A PromotionSet's step Promotions, newest first, created one second apart after the given second. Every step links
+    /// to the set; only the newest, the last step, names the set as terminal.
+    let promotionSetSteps (promotionSetId: PromotionSetId) (afterSecond: int64) (count: int) =
+        [|
+            for step in count .. -1 .. 1 do
+                let links =
+                    if step = count then
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                            ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ]
+                    else
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ]
+
+                { reference (afterSecond + int64 step) ReferenceType.Promotion with Links = links }
+        |]
+
     /// Resolves a missing cursor with the given root matches, Branch slots and latest Reference.
     let resolve (root: ReferenceDto) rootMatches slots latestReference =
         let parameters = ResolveReferenceEventBoundaryParameters()
@@ -1327,7 +1382,17 @@ type ReferenceMaterializationBoundarySelectionTests() =
 
             let materialize readPromotionSetOutcome (parameters: GetReferenceMaterializationBoundaryParameters) candidates =
                 task {
-                    let! kept = Grace.Server.Branch.keepMaterializableSelection readPromotionSetOutcome parameters candidates
+                    let! kept =
+                        if parameters.ReferenceType = "Promotion" then
+                            task {
+                                let! latest =
+                                    Grace.Actors.Branch.findLatestProjectablePromotionIn readPromotionSetOutcome (promotionPages (ref 0) [ candidates ])
+
+                                return latest |> Option.toArray
+                            }
+                        else
+                            Grace.Server.Branch.keepMaterializableSelection readPromotionSetOutcome candidates
+
                     return select parameters kept ReferenceDto.Default None
                 }
 
@@ -1374,6 +1439,81 @@ type ReferenceMaterializationBoundarySelectionTests() =
                         Is.EqualTo(Some terminal.DirectoryId)
                     ))
             )
+        }
+
+    /// A PromotionSet wrote 500 step Promotions and then failed. Its steps fill more than the first page, so the explicit
+    /// Promotion selector keeps paging until it reaches the older ordinary Promotion, reading the failed set once, for its
+    /// terminal-linked step.
+    [<Test>]
+    member _.FailedLargePromotionSetDoesNotHideAnOlderOrdinaryPromotion() =
+        task {
+            let failedSetId = Guid.Parse("77777777-8020-4000-8000-777777777701")
+            let ordinary = reference 100L ReferenceType.Promotion
+            let newestFirst = Array.append (promotionSetSteps failedSetId 100L 500) [| ordinary |]
+
+            let! boundary, pageReads, promotionSetReads = selectPromotionType newestFirst (fun _ -> Grace.Types.PromotionSet.PromotionSetStatus.Failed, None)
+
+            Assert.That(newestFirst.Length, Is.GreaterThan(Grace.Actors.Services.promotionPageSize), "The failed set's steps fill the first page.")
+
+            Assert.That(
+                boundary
+                |> Option.map (fun boundary -> boundary.DirectoryId),
+                Is.EqualTo(Some ordinary.DirectoryId)
+            )
+
+            Assert.That(boundary.Value.EventCursor, Is.EqualTo(cursorOf ordinary))
+            Assert.That(pageReads, Is.EqualTo(6), "501 Promotions at 100 per page: the ordinary Promotion is on page 6.")
+            Assert.That(promotionSetReads, Is.EqualTo(1), "Only the terminal-linked step needs its PromotionSet read.")
+        }
+
+    /// On a branch with only ordinary Promotions, the explicit Promotion selector reads one page and no PromotionSet, however
+    /// many pages the branch's Promotion history fills.
+    [<Test>]
+    member _.OrdinaryPromotionSelectionReadsOnePageAndNoPromotionSet() =
+        task {
+            let newestFirst =
+                [|
+                    for count in 0L .. 249L -> reference (250L - count) ReferenceType.Promotion
+                |]
+
+            let! boundary, pageReads, promotionSetReads = selectPromotionType newestFirst (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            Assert.That(
+                boundary
+                |> Option.map (fun boundary -> boundary.DirectoryId),
+                Is.EqualTo(Some newestFirst[0].DirectoryId)
+            )
+
+            Assert.That(pageReads, Is.EqualTo(1))
+            Assert.That(promotionSetReads, Is.EqualTo(0))
+        }
+
+    /// A PromotionSet succeeded and recorded its terminal step. The explicit Promotion selector offers that step after one
+    /// page and one PromotionSet read, and never an intermediate step.
+    [<Test>]
+    member _.SucceededTerminalPromotionSelectionReadsOnePageAndOnePromotionSet() =
+        task {
+            let succeededSetId = Guid.Parse("77777777-8020-4000-8000-777777777702")
+            let steps = promotionSetSteps succeededSetId 150L 5
+            let terminal = steps[0]
+
+            let ordinaryHistory =
+                [|
+                    for count in 0L .. 149L -> reference (150L - count) ReferenceType.Promotion
+                |]
+
+            let! boundary, pageReads, promotionSetReads =
+                selectPromotionType (Array.append steps ordinaryHistory) (fun _ ->
+                    Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminal.ReferenceId)
+
+            Assert.That(
+                boundary
+                |> Option.map (fun boundary -> boundary.DirectoryId),
+                Is.EqualTo(Some terminal.DirectoryId)
+            )
+
+            Assert.That(pageReads, Is.EqualTo(1))
+            Assert.That(promotionSetReads, Is.EqualTo(1))
         }
 
     /// A root that no live Reference on this branch carries has no boundary.
@@ -3383,20 +3523,44 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(branchGets, Is.EqualTo(1))
         }
 
-    /// A reactivated main branch keeps only Created durably, so it rebuilds its Promotion slot from Reference reads, and
-    /// the Promotion list it reads still lags behind the later Promotion that the newest-Promotion read already sees.
-    /// The rebuild picks the later Promotion by the Branch projection rule, and default Connect offers that root with
-    /// that Promotion's own cursor, never the older initial Promotion.
+    /// A reactivated main branch keeps only Created durably, so it rebuilds its Promotion slot from the Branch actor's
+    /// Reference reads. A PromotionSet succeeded and recorded its terminal Promotion, which the newest-terminal-Promotion
+    /// read sees while the Promotion list still lags behind it. The rebuild picks the terminal Promotion by the Branch
+    /// projection rule, and default Connect offers that root with that Promotion's own cursor, never the older initial
+    /// Promotion.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReactivatedBranchDoesNotOfferAnOlderPromotion() =
         task {
-            let laggingPromotionList = [| initialPromotion |]
-            let newestPromotionRead = Some laterPromotion
-            let noPromotionSet (_: PromotionSetId) = failwith "These Promotions belong to no PromotionSet."
+            let promotionSetId = Guid.Parse("77777777-1191-4000-8000-0000000000f1")
+
+            let terminalPromotion =
+                { laterPromotion with
+                    Links =
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                            ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ]
+                }
+
+            let laggingPromotionList () = Task.FromResult [| initialPromotion |]
+            let newestTerminalPromotionRead () = Task.FromResult(Some terminalPromotion)
+            let noDurableSlot () = Task.FromResult None
+
+            let succeededSet (readSetId: PromotionSetId) =
+                Assert.That(readSetId, Is.EqualTo(promotionSetId))
+                Task.FromResult(Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminalPromotion.ReferenceId)
 
             let! rebuiltPromotion =
-                Grace.Actors.Branch.orderPromotionCandidates laggingPromotionList newestPromotionRead None
-                |> Grace.Actors.Branch.tryFindProjectablePromotion noPromotionSet
+                Grace.Actors.Branch.findProjectablePromotionFromBranchReads laggingPromotionList newestTerminalPromotionRead noDurableSlot succeededSet
+
+            // The Branch actor's rebuild hands this lookup its real newest-terminal-Promotion read.
+            let branchActorSource = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Branch.Actor.fs")))
+
+            Assert.That(
+                branchActorSource,
+                Does.Contain("(fun () -> getLatestPromotion branchDto.RepositoryId branchDto.BranchId)"),
+                "The Branch actor's Promotion rebuild reads the newest terminal Promotion."
+            )
 
             let reactivated =
                 { projection [ created ] with
