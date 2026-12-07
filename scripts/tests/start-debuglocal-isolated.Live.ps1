@@ -9,10 +9,11 @@
   worktree's isolated stack is already running. It owns a stack only once its own launcher job started it, stops only
   the stacks it owns, and fails when a final stop doesn't finish. Each PAT stays in
   memory: a launch runs in a background job, which hands back the endpoint and PAT it set, and the gate passes them to
-  the CLI's process environment. It never prints or writes a PAT. Once both stacks start, and again at the end, it fails
-  if any file of the gate, or anything this run added to a file of a stack it launched, holds a PAT it was handed or
-  the test namespace's key: the run folder, Grace.Server's log folder, and the launcher's AppHost logs for the run. It
-  records those files' contents before it launches anything, so earlier runs' logs in the same folders don't count.
+  the CLI's process environment. It never prints or writes a PAT. It fails if any file of the gate, or anything this run
+  added to a file of a stack it launched, holds a PAT it was handed or the test namespace's key: the run folder,
+  Grace.Server's log folder, and the launcher's AppHost logs for the run. It checks once both stacks start, each stack
+  again right after the gate stops it for the last time, and its own files and any stack it couldn't stop at the end.
+  It records the stacks' files before it launches anything, so earlier runs' logs in the same folders don't count.
 
     pwsh ./scripts/tests/start-debuglocal-isolated.Live.ps1 -WorktreeA <path> -WorktreeB <path>
 #>
@@ -44,8 +45,12 @@ $script:owned = New-GateLedger
 $script:secrets = [Collections.Generic.List[string]]::new([string[]] @(Get-GateServiceBusSecrets -ConnectionString $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING))
 # The stacks this run launched; the gate checks only their files.
 $script:launched = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+# The stacks whose files had their last check, right after the gate stopped them.
+$script:scanned = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 
+<# Reports a check. A detail can carry an error's text, so any secret the gate knows is redacted from it. #>
 function Assert-That([string] $Case, [bool] $Condition, [string] $Detail = '') {
+  $Detail = Hide-GateSecrets -Text $Detail -Secrets $script:secrets.ToArray()
   if ($Condition) { Write-Host "PASS: $Case" -ForegroundColor Green } else { $script:failures.Add("$Case $Detail"); Write-Host "FAIL: $Case $Detail" -ForegroundColor Red }
 }
 
@@ -142,7 +147,7 @@ function Wait-Launchers([object[]] $Jobs) {
   foreach ($result in @($results)) {
     $token = $result.PSObject.Properties['Token']
     if ($null -ne $token -and -not [string]::IsNullOrEmpty([string] $token.Value)) { $script:secrets.Add([string] $token.Value) }
-    if (-not $result.Ok) { Write-Host "Launcher failed: $($result.Error)" -ForegroundColor Yellow }
+    if (-not $result.Ok) { Write-Host "Launcher failed: $(Hide-GateSecrets -Text ([string] $result.Error) -Secrets $script:secrets.ToArray())" -ForegroundColor Yellow }
   }
   return @($results)
 }
@@ -179,20 +184,29 @@ function Get-ListenerOwner([int] $Port) {
 }
 
 <#
-  Checks that no file of this gate, and nothing this run added to a file of a stack it launched, holds a PAT a launch
-  handed back or the test namespace's key. The gate's files are all this run's, so they're checked even when the run
-  stopped before it launched anything. A stack this run never launched isn't checked: nothing in its files is this
-  run's. A failure names the files, never a secret.
+  Checks that nothing this run added to a file of $Stack holds a PAT a launch handed back or the test namespace's key.
+  A stack this run never launched isn't checked: nothing in its files is this run's. With -Last, this is the stack's
+  last check: the gate has just stopped it, and a later launch from its worktree isn't this run's. A failure names the
+  files, never a secret.
+#>
+function Assert-NoSecretInStack($Stack, [string] $When, [switch] $Last) {
+  if (-not $script:launched.Contains($Stack.RunId)) { return }
+  $holding = @(Find-GateFilesHoldingSecrets -Path @(Get-GateStackFiles -Stack $Stack) -Secrets $script:secrets.ToArray() -Before $script:before)
+  Assert-That "no file of stack $($Stack.RunId) holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
+  if ($Last) { [void] $script:scanned.Add($Stack.RunId) }
+}
+
+<#
+  Checks that no file of this gate holds a PAT a launch handed back or the test namespace's key, and does the same for
+  each stack it launched that hasn't had its last check. The gate's files are all this run's, so they're checked even
+  when the run stopped before it launched anything. A failure names the files, never a secret.
 #>
 function Assert-NoSecretInFiles([string] $When) {
-  $secrets = $script:secrets.ToArray()
   $gateFiles = @(Get-ChildItem -LiteralPath $logRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
-  $holding = @(Find-GateFilesHoldingSecrets -Path $gateFiles -Secrets $secrets)
+  $holding = @(Find-GateFilesHoldingSecrets -Path $gateFiles -Secrets $script:secrets.ToArray())
   Assert-That "no file of this gate holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
   foreach ($stack in $a, $b) {
-    if (-not $script:launched.Contains($stack.RunId)) { continue }
-    $holding = @(Find-GateFilesHoldingSecrets -Path @(Get-GateStackFiles -Stack $stack) -Secrets $secrets -Before $script:before)
-    Assert-That "no file of stack $($stack.RunId) holds a PAT or the Service Bus key $When" ($holding.Count -eq 0) "found in: $($holding -join ', ')"
+    if (-not $script:scanned.Contains($stack.RunId)) { Assert-NoSecretInStack $stack $When }
   }
 }
 
@@ -221,7 +235,8 @@ try {
 
   if (-not $NoBuild) {
     foreach ($stack in $a, $b) {
-      & dotnet build (Join-Path $stack.Root 'src/Grace.CLI/Grace.CLI.fsproj') -c Debug -v q -nologo | Out-File (Join-Path $logRoot "build-cli-$($stack.RunId).log")
+      # All of the build's output, its errors too, goes to a log the gate checks, never to the gate's own output.
+      & dotnet build (Join-Path $stack.Root 'src/Grace.CLI/Grace.CLI.fsproj') -c Debug -v q -nologo *> (Join-Path $logRoot "build-cli-$($stack.RunId).log")
       if ($LASTEXITCODE -ne 0) { throw "Grace CLI build failed in $($stack.Root)." }
     }
   }
@@ -268,6 +283,7 @@ try {
   # 4. Stack B stops; A keeps going.
   $stopB = Stop-OwnedStack $script:owned[$b.RunId] 'stop-b'
   Assert-That 'stack B stops' ($stopB.Ok) "$($stopB.Error)"
+  if ($stopB.Ok) { Assert-NoSecretInStack $b 'once the gate stopped it' -Last }
   Assert-That 'stack B is down' (-not (Test-Healthy $accessB.Uri))
   Assert-That 'stack B''s containers are gone' (@((Get-ContainerIds $b).Values | Where-Object { $_ -ne '' }).Count -eq 0)
   Assert-That 'stack B''s processes are gone' (@(Get-RunningProcesses $b).Count -eq 0)
@@ -278,7 +294,15 @@ try {
   $containersA2 = Get-ContainerIds $a
   Assert-That 'stack A''s containers survive B''s stop' (@($containersA2.Values | Where-Object { $_ -ne '' }).Count -eq 3)
 } finally {
-  foreach ($final in (Invoke-GateFinalStops -Ledger $script:owned -StopLaunch { param($Launch) Stop-OwnedStack $Launch "final-stop-$($Launch.Stack.RunId)" })) {
+  # Each stack's files have their last check right after the gate stops it, before the next stop: once stopped, the
+  # stack is free to be launched again from its worktree, and that launch's files aren't this run's.
+  $stopAndCheck = {
+    param($Launch)
+    $result = Stop-OwnedStack $Launch "final-stop-$($Launch.Stack.RunId)"
+    if ($result.Ok) { Assert-NoSecretInStack $Launch.Stack 'once the gate stopped it' -Last }
+    $result
+  }
+  foreach ($final in (Invoke-GateFinalStops -Ledger $script:owned -StopLaunch $stopAndCheck)) {
     Assert-That "the final stop of stack $($final.RunId) finishes" ($final.Ok) "incomplete: $($final.Error)"
   }
   # Files written later in the run, by a restart, a stop, or a log flushed at exit, are checked too.

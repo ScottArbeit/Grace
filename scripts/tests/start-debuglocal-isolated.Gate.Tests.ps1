@@ -18,7 +18,8 @@ $script:failures = [Collections.Generic.List[string]]::new()
 $script:fixtureSecrets = @(
   'grace-pat-1258-synthetic', 'grace-pat-1258-scan-synthetic', 'grace-pat-1258-torn-synthetic', 'grace-pat-1258-first-synthetic',
   'grace-pat-1258-restart-synthetic', 'grace-pat-1258-inherited-synthetic', 'grace-pat-1258-probe-synthetic',
-  'grace-pat-1258-relayed-synthetic', 'grace-pat-1258-sibling-synthetic', 'ZmFrZQ==', 'ZHVtbXkta2V5LTEyNTgvZ2F0ZT0='
+  'grace-pat-1258-relayed-synthetic', 'grace-pat-1258-sibling-synthetic', 'grace-pat-1258-errortext-synthetic', 'ZmFrZQ==',
+  'ZHVtbXkta2V5LTEyNTgvZ2F0ZT0='
 )
 
 function Hide-FixtureSecrets([string] $Text) {
@@ -258,6 +259,58 @@ Assert-That 'the key this run appends to an earlier run''s log fails the scan wh
 Assert-That 'the key in a log this run rewrote fails the scan' ($runHits -contains $rewrittenLog) "found: $($runHits -join ', ')"
 Assert-That 'the scan with a snapshot finds this run''s keys and nothing else' ($runHits.Count -eq 3) "found: $($runHits -join ', ')"
 
+# A key split across what a file held before the run and what the run added is this run's, in UTF-8 and in UTF-16.
+# Logs rotated by renaming keep what they held: a renamed earlier log counts only for what the run added to it. A file
+# locked while the gate took its snapshot wasn't recorded, so all of it counts.
+$historyFolder = Join-Path $scratch 'history'
+New-Item -ItemType Directory -Path $historyFolder -Force | Out-Null
+$splitUtf8 = Join-Path $historyFolder 'split-utf8.log'
+$splitUtf16 = Join-Path $historyFolder 'split-utf16.log'
+$rotated = Join-Path $historyFolder 'rotated.log'
+$rotatedAppended = Join-Path $historyFolder 'rotated-appended.log'
+$lockedAtSnapshot = Join-Path $historyFolder 'locked-at-snapshot.log'
+[IO.File]::WriteAllText($splitUtf8, "earlier text, then key $($dummyKey.Substring(0, 9))", [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($splitUtf16, "earlier text, then key $($dummyKey.Substring(0, 9))", [Text.Encoding]::Unicode)
+Set-Content -LiteralPath $rotated -Value "an earlier run's key $dummyKey" -Encoding utf8NoBOM
+Set-Content -LiteralPath $rotatedAppended -Value "an earlier run's key $dummyKey" -Encoding utf8NoBOM
+Set-Content -LiteralPath $lockedAtSnapshot -Value "key $dummyKey" -Encoding utf8NoBOM
+$snapshotLock = [IO.File]::Open($lockedAtSnapshot, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+try { $history = New-GateFileSnapshot -Path @(Get-ChildItem -LiteralPath $historyFolder -File | ForEach-Object FullName) } finally { $snapshotLock.Dispose() }
+[IO.File]::AppendAllText($splitUtf8, "$($dummyKey.Substring(9)) and more", [Text.UTF8Encoding]::new($false))
+[IO.File]::AppendAllText($splitUtf16, "$($dummyKey.Substring(9)) and more", [Text.Encoding]::Unicode)
+Move-Item -LiteralPath $rotated -Destination "$rotated.1"
+Set-Content -LiteralPath $rotated -Value 'this run, nothing secret' -Encoding utf8NoBOM
+Move-Item -LiteralPath $rotatedAppended -Destination "$rotatedAppended.1"
+Add-Content -LiteralPath "$rotatedAppended.1" -Value "this run's key $dummyKey" -Encoding utf8NoBOM
+$historyHits = @(Find-GateFilesHoldingSecrets -Path @(Get-ChildItem -LiteralPath $historyFolder -File | ForEach-Object FullName) -Secrets @($dummyKey) -Before $history)
+Assert-That 'a key split across what a file held before the run and what the run added fails the scan, in UTF-8 and UTF-16' ($historyHits -contains $splitUtf8 -and $historyHits -contains $splitUtf16) "found: $($historyHits -join ', ')"
+Assert-That 'an earlier log renamed during the run passes the scan, and its new file at the old name too' ($historyHits -notcontains "$rotated.1" -and $historyHits -notcontains $rotated) "found: $($historyHits -join ', ')"
+Assert-That 'a key the run appends to a renamed earlier log fails the scan' ($historyHits -contains "$rotatedAppended.1") "found: $($historyHits -join ', ')"
+Assert-That 'a file locked while the gate took its snapshot counts whole' (-not $history.ContainsKey($lockedAtSnapshot) -and $historyHits -contains $lockedAtSnapshot) "recorded: $($history.ContainsKey($lockedAtSnapshot)); found: $($historyHits -join ', ')"
+Assert-That 'the scan with renamed and split files finds exactly those keys' ($historyHits.Count -eq 4) "found: $($historyHits -join ', ')"
+
+# The gate reads through a fixed buffer, so a large earlier file never sits in memory whole, and a key split across
+# two reads is still found.
+$largeLog = Join-Path $historyFolder 'large.log'
+$filler = 'x' * 1023
+$writerLarge = [IO.StreamWriter]::new($largeLog, $false, [Text.UTF8Encoding]::new($false))
+try { for ($i = 0; $i -lt 256; $i++) { $writerLarge.WriteLine($filler) }; $writerLarge.Write("key $dummyKey") } finally { $writerLarge.Dispose() }
+$largeLength = (Get-Item -LiteralPath $largeLog).Length
+$null = Get-GateReadHighWater -Reset
+$largeSnapshot = New-GateFileSnapshot -Path @($largeLog) -BufferSize 4096
+$largeHits = @(Find-GateFilesHoldingSecrets -Path @($largeLog) -Secrets @($dummyKey) -BufferSize 4096)
+$highWater = Get-GateReadHighWater -Reset
+$longestNeedle = [Text.Encoding]::Unicode.GetByteCount($dummyKey)
+Assert-That 'the gate reads a large file through a fixed buffer, never whole' ($largeSnapshot[$largeLog].Length -eq $largeLength -and $largeHits.Count -eq 1 -and $highWater -le 2 * 4096 + $longestNeedle) "file bytes: $largeLength; most held at once: $highWater; found: $($largeHits.Count)"
+$boundaryLog = Join-Path $historyFolder 'boundary.log'
+$boundaryMisses = @(foreach ($offset in 0..40) {
+    [IO.File]::WriteAllText($boundaryLog, ('y' * $offset) + "key $dummyKey", [Text.UTF8Encoding]::new($false))
+    foreach ($bufferSize in 7, 16) {
+      if (@(Find-GateFilesHoldingSecrets -Path @($boundaryLog) -Secrets @($dummyKey) -BufferSize $bufferSize).Count -ne 1) { "$offset/$bufferSize" }
+    }
+  })
+Assert-That 'a key split across two of the gate''s reads is found' ($boundaryMisses.Count -eq 0) "missed at offset/buffer: $($boundaryMisses -join ', ')"
+
 # The Service Bus key is read the way the Azure SDK reads it, so a key-only leak is found whatever the string's spacing.
 $keyLeak = Join-Path $scratch 'key-leak.log'
 Set-Content -LiteralPath $keyLeak -Value $dummyKey -Encoding utf8NoBOM
@@ -296,13 +349,15 @@ function Invoke-GateExitCheck([string[]] $Outcomes) {
     "Import-Module '$(Join-Path $PSScriptRoot 'IsolatedLiveGate.psm1')'"
     $assert
     '$script:failures = [Collections.Generic.List[string]]::new()'
+    '$script:secrets = [Collections.Generic.List[string]]::new([string[]] @(''grace-pat-1258-errortext-synthetic''))'
     '$script:owned = New-GateLedger'
     "`$outcomes = [ordered]@{ $outcomeTable }"
     'foreach ($runId in $outcomes.Keys) { [void] (Register-GateLaunch -Ledger $script:owned -Stack ([pscustomobject]@{ RunId = $runId }) -Identity ([pscustomobject]@{ RunId = $runId; StartedTicks = 1 })) }'
     '$port1234Owner = ''stub''; $port5000Owner = ''stub''; $logRoot = ''stub''; $a = $null; $b = $null'
     'function Get-ListenerOwner($Port) { ''stub'' }'
     'function Assert-NoSecretInFiles($When) { }'
-    "function Stop-OwnedStack(`$Launch, `$Label) { Add-Content -LiteralPath '$calls' -Value `$Launch.Stack.RunId; `$outcome = `$outcomes[`$Launch.Stack.RunId]; if (`$outcome -eq 'throw') { throw 'the launcher state read failed mid-write' }; [pscustomobject]@{ Ok = (`$outcome -eq 'ok'); Error = 'the stub stop did not finish' } }"
+    'function Assert-NoSecretInStack($Stack, $When, [switch] $Last) { }'
+    "function Stop-OwnedStack(`$Launch, `$Label) { Add-Content -LiteralPath '$calls' -Value `$Launch.Stack.RunId; `$outcome = `$outcomes[`$Launch.Stack.RunId]; if (`$outcome -eq 'throw') { throw 'the launcher state read failed mid-write' }; `$stopError = if (`$outcome -eq 'leak') { 'the stub stop failed after printing grace-pat-1258-errortext-synthetic' } else { 'the stub stop did not finish' }; [pscustomobject]@{ Ok = (`$outcome -eq 'ok'); Error = `$stopError } }"
     "try { } finally $($main.Finally.Extent.Text)"
     $after
   )
@@ -314,6 +369,11 @@ $exitOk = Invoke-GateExitCheck @('ok')
 $exitFail = Invoke-GateExitCheck @('fail')
 Assert-That 'with nothing else failed, a final stop that finishes lets the gate exit 0' ($exitOk.ExitCode -eq 0 -and $exitOk.Output -match 'All live isolated DebugLocal checks passed') "exit $($exitOk.ExitCode); output: $($exitOk.Output)"
 Assert-That 'with nothing else failed, a final stop that doesn''t finish makes the gate exit nonzero' ($exitFail.ExitCode -ne 0 -and $exitFail.Output -match 'FAIL: the final stop of stack wt-exitcheck0 finishes incomplete: the stub stop did not finish') "exit $($exitFail.ExitCode); output: $($exitFail.Output)"
+# A stop's error text can carry a PAT the gate knows; the gate's check detail redacts it.
+$exitLeak = Invoke-GateExitCheck @('leak')
+$errorPrinted = Get-Occurrences $exitLeak.Output 'grace-pat-1258-errortext-synthetic'
+$leakReported = $exitLeak.Output.Contains('FAIL: the final stop of stack wt-exitcheck0 finishes incomplete: the stub stop failed after printing <redacted>', [StringComparison]::Ordinal)
+Assert-That 'a check''s detail never prints a PAT the gate knows, even from an error''s text' ($leakReported -and $errorPrinted -eq 0 -and $exitLeak.ExitCode -ne 0) "reported: $leakReported; PATs in output: $errorPrinted; exit $($exitLeak.ExitCode)"
 $exitThrow = Invoke-GateExitCheck @('throw', 'ok')
 Assert-That 'a final stop that throws fails the gate, and the other stack still gets its final stop' ($exitThrow.ExitCode -ne 0 -and $exitThrow.Stops -eq 'wt-exitcheck0,wt-exitcheck1' -and $exitThrow.Output -match 'FAIL: the final stop of stack wt-exitcheck0 finishes incomplete: the launcher state read failed mid-write' -and $exitThrow.Output -match 'PASS: the final stop of stack wt-exitcheck1 finishes') "exit $($exitThrow.ExitCode); stops: $($exitThrow.Stops); output: $($exitThrow.Output)"
 
@@ -321,18 +381,20 @@ Assert-That 'a final stop that throws fails the gate, and the other stack still 
   Runs the gate's own secret setup, launcher collection, secret check, final block, and closing statements, taken from
   start-debuglocal-isolated.Live.ps1's syntax tree, for two launched stacks whose folders sit in the scratch folder. The
   Service Bus string is written 'SharedAccessKey = <key> '. Stack A starts, hands back a first PAT, and restarts with a
-  distinct one, which it appends to an earlier run's log; stack B's AppHost log holds the key. Returns the exit code and
-  the output.
+  distinct one, which it appends to an earlier run's log; stack B's AppHost log holds the key.
+  With -Relaunch, the gate owns both stacks and nothing leaks: it stops B, then A, and while it stops A, B is launched
+  again from its worktree outside the gate, whose launcher holds B's lock file open to no one else. Returns the exit code
+  and the output.
 #>
-function Invoke-GateEndScanCheck {
+function Invoke-GateEndScanCheck([switch] $Relaunch) {
   $livePath = Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'
   $ast = [Management.Automation.Language.Parser]::ParseFile($livePath, [ref] $null, [ref] $null)
   $statements = @($ast.EndBlock.Statements)
   $main = @($statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })[-1]
   $after = @($statements | Where-Object { $_.Extent.StartOffset -gt $main.Extent.EndOffset } | ForEach-Object { $_.Extent.Text })
-  $setup = @($statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$script:secrets', '$script:launched' } | ForEach-Object { $_.Extent.Text })
+  $setup = @($statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$script:secrets', '$script:launched', '$script:scanned' } | ForEach-Object { $_.Extent.Text })
   $snapshot = @($statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$script:before' } | ForEach-Object { $_.Extent.Text })
-  $functions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in 'Assert-That', 'Assert-NoSecretInFiles', 'Wait-Launchers' }, $false) | ForEach-Object { $_.Extent.Text })
+  $functions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in 'Assert-That', 'Assert-NoSecretInStack', 'Assert-NoSecretInFiles', 'Wait-Launchers' }, $false) | ForEach-Object { $_.Extent.Text })
   $root = Join-Path $scratch "end-scan-$([guid]::NewGuid().ToString('N'))"
   $stacks = foreach ($name in 'a', 'b') {
     $stackRoot = Join-Path $root "worktree $name"
@@ -344,6 +406,22 @@ function Invoke-GateEndScanCheck {
   $restartLog = Join-Path $stacks[0].Paths.LogDirectory 'grace-server-restart.log'
   $appHostLog = Join-Path $stacks[1].Root ".grace/logs/apphost-$($stacks[1].RunId).log"
   Set-Content -LiteralPath $restartLog -Value 'an earlier run, nothing secret' -Encoding utf8NoBOM
+  $relaunchLock = Join-Path $stacks[1].Paths.StateRoot 'launcher.lock'
+  $scenario = if ($Relaunch) {
+    @(
+      'foreach ($stack in $b, $a) { [void] (Register-GateLaunch -Ledger $script:owned -Stack $stack -Identity ([pscustomobject]@{ RunId = $stack.RunId; StartedTicks = 1 })) }'
+      "function Stop-OwnedStack(`$Launch, `$Label) { if (`$Launch.Stack.RunId -ceq `$a.RunId) { `$global:relaunched = [IO.File]::Open('$relaunchLock', [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }; Unregister-GateStack -Ledger `$script:owned -Stack `$Launch.Stack; [pscustomobject]@{ Ok = `$true; Error = `$null } }"
+      '$null = Wait-Launchers @((Start-Job { [pscustomobject]@{ Ok = $true; Uri = ''http://127.0.0.1:9''; Token = ''grace-pat-1258-first-synthetic''; Error = $null } }))'
+    )
+  } else {
+    @(
+      'function Stop-OwnedStack($Launch, $Label) { throw ''the end-scan check owns no launch'' }'
+      '$null = Wait-Launchers @((Start-Job { [pscustomobject]@{ Ok = $true; Uri = ''http://127.0.0.1:9''; Token = ''grace-pat-1258-first-synthetic''; Error = $null } }))'
+      '$null = Wait-Launchers @((Start-Job { [pscustomobject]@{ Ok = $true; Uri = ''http://127.0.0.1:9''; Token = ''grace-pat-1258-restart-synthetic''; Error = $null } }))'
+      "Add-Content -LiteralPath '$restartLog' -Value 'Bearer grace-pat-1258-restart-synthetic'"
+      "Set-Content -LiteralPath '$appHostLog' -Value 'key ZHVtbXkta2V5LTEyNTgvZ2F0ZT0='"
+    )
+  }
   $check = Join-Path $root 'end-scan.ps1'
   Set-Content -LiteralPath $check -Encoding utf8NoBOM -Value @(
     'Set-StrictMode -Version 3.0'
@@ -357,15 +435,11 @@ function Invoke-GateEndScanCheck {
     "`$logRoot = '$(Join-Path $root 'gate-logs')'"
     '$port1234Owner = ''stub''; $port5000Owner = ''stub'''
     'function Get-ListenerOwner($Port) { ''stub'' }'
-    'function Stop-OwnedStack($Launch, $Label) { throw ''the end-scan check owns no launch'' }'
     "`$a = [pscustomobject]@{ Root = '$($stacks[0].Root)'; RunId = '$($stacks[0].RunId)'; Paths = [pscustomobject]@{ StateRoot = '$($stacks[0].Paths.StateRoot)'; LogDirectory = '$($stacks[0].Paths.LogDirectory)' } }"
     "`$b = [pscustomobject]@{ Root = '$($stacks[1].Root)'; RunId = '$($stacks[1].RunId)'; Paths = [pscustomobject]@{ StateRoot = '$($stacks[1].Paths.StateRoot)'; LogDirectory = '$($stacks[1].Paths.LogDirectory)' } }"
     $snapshot
     'foreach ($stack in $a, $b) { [void] $script:launched.Add($stack.RunId) }'
-    '$null = Wait-Launchers @((Start-Job { [pscustomobject]@{ Ok = $true; Uri = ''http://127.0.0.1:9''; Token = ''grace-pat-1258-first-synthetic''; Error = $null } }))'
-    '$null = Wait-Launchers @((Start-Job { [pscustomobject]@{ Ok = $true; Uri = ''http://127.0.0.1:9''; Token = ''grace-pat-1258-restart-synthetic''; Error = $null } }))'
-    "Add-Content -LiteralPath '$restartLog' -Value 'Bearer grace-pat-1258-restart-synthetic'"
-    "Set-Content -LiteralPath '$appHostLog' -Value 'key ZHVtbXkta2V5LTEyNTgvZ2F0ZT0='"
+    $scenario
     "try { } finally $($main.Finally.Extent.Text)"
     $after
   )
@@ -381,6 +455,13 @@ Assert-That 'the last scan finds the restarted stack''s own PAT in its log' ($re
 Assert-That 'the last scan finds the Service Bus key alone in an AppHost log' ($keyNamed -and $endScan.ExitCode -ne 0) "file named: $keyNamed; exit $($endScan.ExitCode)"
 $endScanLeaks = (Get-Occurrences $endScan.Output 'grace-pat-1258-restart-synthetic') + (Get-Occurrences $endScan.Output 'ZHVtbXkta2V5LTEyNTgvZ2F0ZT0=')
 Assert-That 'the last scan names the files and never prints the PAT or the key' ($restartNamed -and $keyNamed -and $endScanLeaks -eq 0) "files named: $($restartNamed -and $keyNamed); secrets in output: $endScanLeaks"
+
+# Once the gate has stopped B, B may be launched again from its worktree, and that launcher holds B's lock file. B's
+# files had their last check right after the gate stopped B, so that later launch doesn't fail the gate.
+$relaunch = Invoke-GateEndScanCheck -Relaunch
+$checkedAfterStop = $relaunch.Output.Contains('PASS: no file of stack wt-endscanb holds a PAT or the Service Bus key once the gate stopped it', [StringComparison]::Ordinal)
+$relaunchFailures = Get-Occurrences $relaunch.Output 'FAIL: '
+Assert-That 'a stack launched again after the gate stopped it doesn''t fail the gate''s checks' ($checkedAfterStop -and $relaunchFailures -eq 0 -and $relaunch.ExitCode -eq 0) "checked after its stop: $checkedAfterStop; failures: $relaunchFailures; exit $($relaunch.ExitCode)"
 
 <#
   Runs the gate's own secret setup, Start-Launcher, and Wait-Launchers, taken from start-debuglocal-isolated.Live.ps1's
@@ -411,6 +492,8 @@ function Invoke-GateJobCheck {
     )
     locked = @($stubParam, 'throw ''Another start or stop of this worktree is running.''')
     quiet  = @($stubParam)
+    # Fails after it issued a PAT, with that PAT in its error's text.
+    leaky  = @($stubParam, '$env:GRACE_TOKEN = ''grace-pat-1258-errortext-synthetic''', 'throw ''the launch failed after issuing grace-pat-1258-errortext-synthetic''')
   }
   $stackLines = foreach ($name in $stubs.Keys) {
     $stackRoot = Join-Path $root "worktree $name"
@@ -438,6 +521,7 @@ function Invoke-GateJobCheck {
     '  $summary.LockedTokenNone = $null -eq $results[1].Token'
     '  $summary.QuietTokenNone = $null -eq $results[2].Token'
     '} catch { $summary.LaunchesThrew = $true }'
+    'try { $null = Wait-Launchers @(Start-Launcher $leaky @(''-Isolated'') ''leaky'') } catch { $summary.LeakyThrew = $true }'
     'try {'
     '  $relayed = @(Wait-Launchers @((Start-Job { Write-Error ''the identity probe reported an error''; [pscustomobject]@{ Ok = $true; Uri = ''http://127.0.0.1:9''; Token = ''grace-pat-1258-relayed-synthetic''; Error = $null } }), (Start-Job { [pscustomobject]@{ Ok = $true; Uri = ''http://127.0.0.1:9''; Token = ''grace-pat-1258-sibling-synthetic''; Error = $null } })))'
     '  $summary.RelayedResults = $relayed.Count'
@@ -453,6 +537,8 @@ function Invoke-GateJobCheck {
   if ($line.Count -eq 0) { return [pscustomobject]@{ Ran = $false; ExitCode = $LASTEXITCODE } }
   $summary = $line[-1].Substring(8) | ConvertFrom-Json
   $summary | Add-Member -NotePropertyName Ran -NotePropertyValue $true
+  $summary | Add-Member -NotePropertyName LeakyReported -NotePropertyValue $output.Contains('Launcher failed: the launch failed after issuing <redacted>', [StringComparison]::Ordinal)
+  $summary | Add-Member -NotePropertyName ErrorTextPrinted -NotePropertyValue (Get-Occurrences $output 'grace-pat-1258-errortext-synthetic')
   return $summary
 }
 
@@ -460,6 +546,7 @@ $jobs = Invoke-GateJobCheck
 function Get-JobFact([string] $Name) { if ($jobs.PSObject.Properties[$Name]) { $jobs.$Name } else { 'missing' } }
 Assert-That 'a launch whose identity probe reports an error without throwing fails, and the gate still keeps its PAT' ($jobs.Ran -and (Get-JobFact 'LaunchesThrew') -eq $false -and (Get-JobFact 'ProbeOk') -eq $false -and (Get-JobFact 'ProbeIdentityError') -eq $true -and (Get-JobFact 'ProbeTokenKept') -eq $true -and (Get-JobFact 'ProbeCollected') -eq $true) "ran: $($jobs.Ran); threw: $(Get-JobFact 'LaunchesThrew'); ok: $(Get-JobFact 'ProbeOk'); identity error: $(Get-JobFact 'ProbeIdentityError'); PAT kept: $(Get-JobFact 'ProbeTokenKept'); collected: $(Get-JobFact 'ProbeCollected')"
 Assert-That 'an error a launcher job reports doesn''t stop the gate collecting its PAT and its sibling''s' ($jobs.Ran -and (Get-JobFact 'RelayedThrew') -eq $false -and (Get-JobFact 'RelayedResults') -eq 2 -and (Get-JobFact 'RelayedCollected') -eq $true -and (Get-JobFact 'SiblingCollected') -eq $true) "ran: $($jobs.Ran); threw: $(Get-JobFact 'RelayedThrew'); results: $(Get-JobFact 'RelayedResults'); collected: $(Get-JobFact 'RelayedCollected') $(Get-JobFact 'SiblingCollected')"
+Assert-That 'a failed launch''s error is printed without the PAT it issued' ($jobs.Ran -and (Get-JobFact 'LeakyReported') -eq $true -and (Get-JobFact 'ErrorTextPrinted') -eq 0) "ran: $($jobs.Ran); reported: $(Get-JobFact 'LeakyReported'); PATs in output: $(Get-JobFact 'ErrorTextPrinted')"
 Assert-That 'a launch that sets no PAT hands back none, even when the gate''s shell has a GRACE_TOKEN' ($jobs.Ran -and (Get-JobFact 'LockedTokenNone') -eq $true -and (Get-JobFact 'QuietTokenNone') -eq $true -and (Get-JobFact 'InheritedCollected') -eq $false) "ran: $($jobs.Ran); failed launch: $(Get-JobFact 'LockedTokenNone'); quiet launch: $(Get-JobFact 'QuietTokenNone'); inherited collected: $(Get-JobFact 'InheritedCollected')"
 
 # ----- The gate, with stub launchers -----
@@ -603,7 +690,7 @@ Write-IsolatedLauncherState -Path `$otherState -State `$state
   # A starts and hands back its PAT; B's launch fails. A's final stop writes that PAT to a Grace.Server log, after the
   # gate's first scan would have run. The gate's last scan finds it and fails, naming the file and never the PAT.
   $leaked = Invoke-StubGate 'late-leak' (New-StubLauncher 'ok' 'leak') (New-StubLauncher 'fail' 'ok')
-  $leakPattern = "FAIL: no file of stack $($leaked.RunA) holds a PAT or the Service Bus key at the end of the run found in: \S*grace-server-shutdown\.log"
+  $leakPattern = "FAIL: no file of stack $($leaked.RunA) holds a PAT or the Service Bus key once the gate stopped it found in: \S*grace-server-shutdown\.log"
   $leakNamed = $leaked.Output -match $leakPattern
   Assert-That 'a PAT a stop writes to Grace.Server''s log folder fails the gate''s last scan' ($leaked.CallsA -eq 'start,stop' -and $leakNamed -and $leaked.ExitCode -ne 0) "calls: $($leaked.CallsA); exit $($leaked.ExitCode); output: $($leaked.Output)"
   # The scan must have found the PAT for its absence from the output to mean anything.
@@ -636,21 +723,27 @@ Set-Content -LiteralPath (Get-IsolatedRunPaths -RunId $runId).LauncherState -Val
   # The writer stops before anything removes the folders it writes to.
   $stopWriter = { if (-not $running.HasExited) { $running.Kill(); $running.WaitForExit(10000) | Out-Null } }
   try {
-    for ($i = 0; $i -lt 50 -and @($refusedLogs | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'grace-server-outside.log') }).Count -lt 2; $i++) { Start-Sleep -Milliseconds 200 }
+    # The check means something only once the outside writer has written the key to both logs.
+    $writerReady = $false
+    for ($i = 0; $i -lt 100 -and -not $writerReady; $i++) {
+      $writerReady = @($refusedLogs | Where-Object { (Get-Content -Raw -LiteralPath (Join-Path $_ 'grace-server-outside.log') -ErrorAction SilentlyContinue) -match 'key ' }).Count -eq 2
+      if (-not $writerReady) { Start-Sleep -Milliseconds 200 }
+    }
     $refused = Invoke-StubGate 'refused' (New-StubLauncher 'ok' 'ok') (New-StubLauncher 'ok' 'ok') -BeforeCleanup $stopWriter
   } finally {
     & $stopWriter
     foreach ($logs in $refusedLogs) { if (Test-Path -LiteralPath $logs) { Remove-Item -LiteralPath $logs -Recurse -Force } }
   }
   $refusedScans = Get-Occurrences $refused.Output 'no file of stack '
-  Assert-That 'a gate that refuses a running stack launches nothing and checks no stack''s files' ($refused.Output.Contains('is already running', [StringComparison]::Ordinal) -and $refused.CallsA -eq '' -and $refused.CallsB -eq '' -and $refusedScans -eq 0 -and $refused.ExitCode -ne 0) "refused: $($refused.Output.Contains('is already running', [StringComparison]::Ordinal)); calls: '$($refused.CallsA)' '$($refused.CallsB)'; scans: $refusedScans; exit $($refused.ExitCode)"
+  Assert-That 'a gate that refuses a running stack launches nothing and checks no stack''s files' ($writerReady -and $refused.Output.Contains('is already running', [StringComparison]::Ordinal) -and $refused.CallsA -eq '' -and $refused.CallsB -eq '' -and $refusedScans -eq 0 -and $refused.ExitCode -ne 0) "outside writer wrote both logs: $writerReady; refused: $($refused.Output.Contains('is already running', [StringComparison]::Ordinal)); calls: '$($refused.CallsA)' '$($refused.CallsB)'; scans: $refusedScans; exit $($refused.ExitCode)"
   Assert-That 'a stack whose files hold no secret passes the gate''s last scan' ($stopFails.Output -match "PASS: no file of stack $($stopFails.RunB) holds a PAT or the Service Bus key at the end of the run") "output: $($stopFails.Output)"
 
-  # The CLI build fails before the gate launches anything, and its log holds the key. The gate's own files are all this
-  # run's, so its last scan still checks them.
+  # The CLI build fails before the gate launches anything, and writes the key to its error output. All of the build's
+  # output goes to the gate's build log, never to the gate's own output, and the gate's own files are all this run's,
+  # so its last scan still checks them.
   $fakeBin = Join-Path $scratch 'fake-dotnet'
   New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
-  Set-Content -LiteralPath (Join-Path $fakeBin 'dotnet.cmd') -Value @('@echo off', 'echo restore failed: key ZmFrZQ==', 'exit /b 1') -Encoding ascii
+  Set-Content -LiteralPath (Join-Path $fakeBin 'dotnet.cmd') -Value @('@echo off', 'echo restore failed: key ZmFrZQ== 1>&2', 'exit /b 1') -Encoding ascii
   $built = Invoke-StubGate 'build-fails' (New-StubLauncher 'ok' 'ok') (New-StubLauncher 'ok' 'ok') -Build -Environment @{ Path = "$fakeBin;$env:Path" }
   $buildNamed = $built.Output -match 'FAIL: no file of this gate holds a PAT or the Service Bus key at the end of the run found in: \S*build-cli-wt-[0-9a-f]+\.log'
   $keysPrinted = Get-Occurrences $built.Output 'ZmFrZQ=='

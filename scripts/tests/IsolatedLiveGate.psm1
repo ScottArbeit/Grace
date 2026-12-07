@@ -220,84 +220,186 @@ function Get-GateStackFiles {
   return $files.ToArray()
 }
 
-<# Reads a file's bytes, sharing it with any process that has it open for writing or deleting. #>
-function Read-GateFileBytes {
+# The most bytes the gate's file reads have held in memory at once; Get-GateReadHighWater reports it.
+$script:gateReadHighWater = 0
+
+<# Returns the most bytes the gate's file reads held in memory at once, and with -Reset starts counting again. #>
+function Get-GateReadHighWater {
+  param([switch] $Reset)
+  $value = $script:gateReadHighWater
+  if ($Reset) { $script:gateReadHighWater = 0 }
+  return $value
+}
+
+function Update-GateReadHighWater([long] $Bytes) {
+  if ($Bytes -gt $script:gateReadHighWater) { $script:gateReadHighWater = $Bytes }
+}
+
+<# Opens a file to read, sharing it with any process that has it open for writing or deleting. #>
+function Open-GateFile {
   param([Parameter(Mandatory)][string] $Path)
-  $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+  return [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+}
+
+<#
+  Returns the SHA-256 of a stream's next $Length bytes, or of the rest of it when $Length is negative, read through a
+  buffer of $BufferSize bytes, and how many bytes it hashed.
+#>
+function Get-GateStreamHash {
+  param([Parameter(Mandatory)][IO.Stream] $Stream, [long] $Length = -1, [Parameter(Mandatory)][int] $BufferSize)
+  $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
   try {
-    $memory = [IO.MemoryStream]::new()
-    $stream.CopyTo($memory)
-    return , $memory.ToArray()
+    $buffer = [byte[]]::new($BufferSize)
+    Update-GateReadHighWater $buffer.Length
+    $total = 0L
+    while ($Length -lt 0 -or $total -lt $Length) {
+      $want = if ($Length -lt 0) { $buffer.Length } else { [int] [Math]::Min([long] $buffer.Length, $Length - $total) }
+      $read = $Stream.Read($buffer, 0, $want)
+      if ($read -le 0) { break }
+      $hash.AppendData($buffer, 0, $read)
+      $total += $read
+    }
+    return [pscustomobject]@{ Length = $total; Hash = [Convert]::ToHexString($hash.GetHashAndReset()) }
   } finally {
-    $stream.Dispose()
+    $hash.Dispose()
   }
 }
 
 <#
-  Records each of $Path's files as it is now: its length and the SHA-256 of its bytes. The gate takes this before it
-  launches anything, so what a file holds beyond what it held then is this run's, whatever the clock or a file's write
-  time says. A file it can't read isn't recorded, so all of it counts as this run's.
+  Records each of $Path's files as it is now: its length and the SHA-256 of its bytes, read through a fixed buffer. The
+  gate takes this before it launches anything, so what a file holds beyond what it held then is this run's, whatever
+  the clock or a file's write time says. A file it can't read isn't recorded, so all of it counts as this run's.
 #>
 function New-GateFileSnapshot {
-  param([AllowEmptyCollection()][string[]] $Path)
+  param([AllowEmptyCollection()][string[]] $Path, [int] $BufferSize = 65536)
   $snapshot = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($file in $Path) {
-    try { $bytes = Read-GateFileBytes -Path $file } catch { continue }
-    $snapshot[$file] = [pscustomobject]@{ Length = $bytes.Length; Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
+    try { $stream = Open-GateFile -Path $file } catch { continue }
+    try { $snapshot[$file] = Get-GateStreamHash -Stream $stream -BufferSize $BufferSize } finally { $stream.Dispose() }
   }
   return , $snapshot
 }
 
+<# Reports whether a stream's first bytes are exactly the bytes $Record describes. #>
+function Test-GateStreamStartsWith {
+  param([Parameter(Mandatory)][IO.Stream] $Stream, [Parameter(Mandatory)] $Record, [Parameter(Mandatory)][int] $BufferSize)
+  if ($Stream.Length -lt $Record.Length) { return $false }
+  $Stream.Position = 0
+  $prefix = Get-GateStreamHash -Stream $Stream -Length $Record.Length -BufferSize $BufferSize
+  return $prefix.Length -eq $Record.Length -and $prefix.Hash -ceq $Record.Hash
+}
+
 <#
-  Returns where this run's bytes begin in $Bytes: past the bytes $Record says the file held before the run, when the
-  file still starts with exactly those bytes, or 0 when the file is new or was rewritten.
+  Reports whether a secret ends past byte $From of a stream. It reads through a buffer of $BufferSize bytes and keeps
+  the last bytes of each read, one fewer than the longest needle, so a secret split across two reads is still found.
+  Each needle is a secret's bytes as Latin-1 text, which maps each byte to one character.
 #>
-function Get-GateNewBytesStart {
-  param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes, $Record)
-  if ($null -eq $Record -or $Bytes.Length -lt $Record.Length) { return 0 }
-  $sha = [Security.Cryptography.SHA256]::Create()
-  try { $prefix = [Convert]::ToHexString($sha.ComputeHash($Bytes, 0, $Record.Length)) } finally { $sha.Dispose() }
-  if ($prefix -ceq $Record.Hash) { return $Record.Length }
-  return 0
+function Test-GateStreamHoldsSecret {
+  param([Parameter(Mandatory)][IO.Stream] $Stream, [Parameter(Mandatory)][string[]] $Needles, [long] $From, [Parameter(Mandatory)][int] $BufferSize)
+  $longest = ($Needles | Measure-Object -Property Length -Maximum).Maximum
+  $start = [Math]::Max(0L, $From - ($longest - 1))
+  $Stream.Position = $start
+  $buffer = [byte[]]::new($BufferSize)
+  $carry = ''
+  $carryStart = $start
+  while (($read = $Stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+    $window = $carry + [Text.Encoding]::Latin1.GetString($buffer, 0, $read)
+    Update-GateReadHighWater ($buffer.Length + $window.Length)
+    foreach ($needle in $Needles) {
+      for ($at = $window.IndexOf($needle, [StringComparison]::Ordinal); $at -ge 0; $at = $window.IndexOf($needle, $at + 1, [StringComparison]::Ordinal)) {
+        # A secret that ends past $From was written, at least in part, by this run.
+        if ($carryStart + $at + $needle.Length -gt $From) { return $true }
+      }
+    }
+    $keep = [Math]::Min($window.Length, $longest - 1)
+    $carryStart += $window.Length - $keep
+    $carry = $window.Substring($window.Length - $keep)
+  }
+  return $false
 }
 
 <#
   Returns each of $Path's files that holds one of $Secrets, as UTF-8 or UTF-16 bytes, and each file it couldn't read,
-  marked "(unreadable)", since the gate can't show that file holds none. With -Before, a file only counts when a secret
-  ends in what it holds beyond what the snapshot recorded. It names files only, never a secret or an error's text. It
-  reads files that running processes still have open for writing. A file that is gone by the time it is read holds
+  marked "(unreadable)", since the gate can't show that file holds none. It names files only, never a secret or an
+  error's text. It reads each file through a buffer of $BufferSize bytes, so a large file never sits in memory whole,
+  and reads files that running processes still have open for writing. A file that is gone by the time it is read holds
   nothing.
+  With -Before, a file only counts when a secret ends past the bytes the snapshot recorded for it. A file that no longer
+  starts with its recorded bytes, or is gone, may have been renamed; a path the snapshot didn't record that starts with
+  exactly such a file's bytes is that file, and only what follows them counts.
 #>
 function Find-GateFilesHoldingSecrets {
-  param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets, $Before)
+  param([AllowEmptyCollection()][string[]] $Path, [AllowEmptyCollection()][string[]] $Secrets, $Before, [int] $BufferSize = 65536)
   $wanted = @($Secrets | Where-Object { -not [string]::IsNullOrEmpty($_) })
   $found = [Collections.Generic.List[string]]::new()
   if ($wanted.Count -eq 0) { return $found.ToArray() }
-  # Latin-1 maps each byte to one character, so an ordinal search of this text is a search of the bytes.
   $needles = @(foreach ($secret in $wanted) { foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) { [Text.Encoding]::Latin1.GetString($encoding.GetBytes($secret)) } })
+
+  # First, where each file's own recorded bytes end, when it still starts with them.
+  $entries = [Collections.Generic.List[object]]::new()
+  $claimed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($file in $Path) {
-    try {
-      $bytes = Read-GateFileBytes -Path $file
-    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-      continue
-    } catch {
-      if ($_.Exception.InnerException -is [IO.FileNotFoundException] -or $_.Exception.InnerException -is [IO.DirectoryNotFoundException]) { continue }
-      $found.Add("$file (unreadable)")
-      continue
-    }
+    $entry = [pscustomobject]@{ File = $file; From = 0L; Own = $false; Unreadable = $false; Gone = $false }
     $record = $null
     if ($null -ne $Before) { [void] $Before.TryGetValue($file, [ref] $record) }
-    $newFrom = Get-GateNewBytesStart -Bytes $bytes -Record $record
-    $text = [Text.Encoding]::Latin1.GetString($bytes)
-    $holds = $false
-    foreach ($needle in $needles) {
-      # A secret that ends past $newFrom was written, at least in part, by this run.
-      $from = [Math]::Max(0, $newFrom - $needle.Length + 1)
-      if ($from -le $text.Length -and $text.IndexOf($needle, $from, [StringComparison]::Ordinal) -ge 0) { $holds = $true }
+    try {
+      $stream = Open-GateFile -Path $file
+      try {
+        if ($null -ne $record -and (Test-GateStreamStartsWith -Stream $stream -Record $record -BufferSize $BufferSize)) {
+          $entry.From = $record.Length
+          $entry.Own = $true
+          [void] $claimed.Add($file)
+        }
+      } finally {
+        $stream.Dispose()
+      }
+    } catch {
+      if ($_.Exception -is [IO.FileNotFoundException] -or $_.Exception -is [IO.DirectoryNotFoundException] -or $_.Exception.InnerException -is [IO.FileNotFoundException] -or $_.Exception.InnerException -is [IO.DirectoryNotFoundException]) { $entry.Gone = $true } else { $entry.Unreadable = $true }
     }
-    if ($holds) { $found.Add($file) }
+    $entries.Add($entry)
+  }
+  # The recorded files no path still starts with: renamed, rewritten, or removed.
+  $moved = [Collections.Generic.List[object]]::new()
+  if ($null -ne $Before) { foreach ($pair in $Before.GetEnumerator()) { if (-not $claimed.Contains($pair.Key)) { $moved.Add($pair.Value) } } }
+
+  foreach ($entry in $entries) {
+    if ($entry.Gone) { continue }
+    if ($entry.Unreadable) { $found.Add("$($entry.File) (unreadable)"); continue }
+    try {
+      $stream = Open-GateFile -Path $entry.File
+      try {
+        if (-not $entry.Own) {
+          foreach ($record in @($moved)) {
+            if (Test-GateStreamStartsWith -Stream $stream -Record $record -BufferSize $BufferSize) {
+              $entry.From = $record.Length
+              [void] $moved.Remove($record)
+              break
+            }
+          }
+        }
+        if (Test-GateStreamHoldsSecret -Stream $stream -Needles $needles -From $entry.From -BufferSize $BufferSize) { $found.Add($entry.File) }
+      } finally {
+        $stream.Dispose()
+      }
+    } catch {
+      if ($_.Exception -is [IO.FileNotFoundException] -or $_.Exception -is [IO.DirectoryNotFoundException] -or $_.Exception.InnerException -is [IO.FileNotFoundException] -or $_.Exception.InnerException -is [IO.DirectoryNotFoundException]) { continue }
+      $found.Add("$($entry.File) (unreadable)")
+    }
   }
   return $found.ToArray()
+}
+
+<#
+  Returns $Text with each of $Secrets replaced by "<redacted>", compared ordinally, so the gate can print an error or a
+  check's detail without printing a secret it knows.
+#>
+function Hide-GateSecrets {
+  param([AllowNull()][AllowEmptyString()][string] $Text, [AllowEmptyCollection()][string[]] $Secrets)
+  if ([string]::IsNullOrEmpty($Text)) { return $Text }
+  foreach ($secret in @($Secrets | Where-Object { -not [string]::IsNullOrEmpty($_) } | Sort-Object -Property Length -Descending)) {
+    $Text = $Text.Replace($secret, '<redacted>', [StringComparison]::Ordinal)
+  }
+  return $Text
 }
 
 <# Forgets $Stack once the gate stopped it. #>
