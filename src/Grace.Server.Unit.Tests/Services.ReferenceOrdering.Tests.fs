@@ -156,10 +156,30 @@ type ServicesReferenceOrderingTests() =
     member _.NewestFirstReferenceQueriesOrderByTheStoredCreatedEventTimestamp() =
         let document = storedReferenceDocument ()
 
+        // Whole-set reads return every match unordered, and their callers sort on the parsed creation time (#1197).
+        let unorderedReaders =
+            set [ "getReferencesCreatedAtOrAfter"
+                  "getReferencesByDirectoryVersionId" ]
+
         // Boundary-second reads are unordered; they are checked against their top query separately.
         let queries =
             referenceQueries ()
-            |> Array.filter (fun query -> not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal)))
+            |> Array.filter (fun query ->
+                not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal))
+                && not (unorderedReaders.Contains query.FunctionName))
+
+        let unorderedQueries =
+            referenceQueries ()
+            |> Array.filter (fun query -> unorderedReaders.Contains query.FunctionName)
+
+        Assert.That(
+            unorderedQueries
+            |> Array.map (fun query -> query.FunctionName),
+            Is.EquivalentTo(unorderedReaders)
+        )
+
+        for query in unorderedQueries do
+            Assert.That(query.QueryText, Does.Not.Contain("TOP"), $"{query.FunctionName} returns every match, so it never limits.")
 
         let createdEvent = document.GetProperty("State")[0]
 

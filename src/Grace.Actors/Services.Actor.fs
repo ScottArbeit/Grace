@@ -3339,6 +3339,125 @@ module Services =
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
 
+    /// Runs one single-partition Reference query and projects every matching Reference, deleted ones included, so the
+    /// caller decides what a deletion means.
+    let private queryReferenceDtos (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
+        task {
+            let references = List<ReferenceDto>()
+
+            match actorStateStorageProvider with
+            | Unknown
+            | MongoDB -> ()
+            | AzureCosmosDb ->
+                let indexMetrics = stringBuilderPool.Get()
+                let requestCharge = stringBuilderPool.Get()
+
+                try
+                    let iterator = cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+
+                    while iterator.HasMoreResults do
+                        addTiming TimingFlag.BeforeStorageQuery timingName correlationId
+                        let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+                        addTiming TimingFlag.AfterStorageQuery timingName correlationId
+
+                        indexMetrics.Append($"{results.IndexMetrics}, ")
+                        |> ignore
+
+                        requestCharge.Append($"{results.RequestCharge:F3}, ")
+                        |> ignore
+
+                        let eventsForAllReferences = results.Resource |> Seq.toArray
+                        let mutable index = 0
+
+                        while index < eventsForAllReferences.Length do
+                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
+                            references.Add(referenceDto)
+                            index <- index + 1
+
+                    if indexMetrics.Length >= 2
+                       && requestCharge.Length >= 2
+                       && Activity.Current <> null then
+                        Activity
+                            .Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
+                finally
+                    stringBuilderPool.Return(indexMetrics)
+                    stringBuilderPool.Return(requestCharge)
+
+            return references.ToArray()
+        }
+
+    /// Gets a branch's References of the given types created at or after `createdAtOrAfter`, an ExtendedIso timestamp
+    /// prefix compared as a string the way Cosmos stores it. Watch replay passes the cursor's whole second, because
+    /// NodaTime trims trailing zeros and string order inside one second can differ from time order. Deleted References
+    /// are returned; the caller filters them and sorts on the parsed creation time.
+    let getReferencesCreatedAtOrAfter
+        (referenceTypes: ReferenceType array)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (createdAtOrAfter: string)
+        (correlationId: CorrelationId)
+        =
+        // Stored ReferenceType casing differs from the case name ("save"), so each type compares case-insensitively.
+        let typeFilter =
+            referenceTypes
+            |> Array.mapi (fun index _ -> $"STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType{index}, true)")
+            |> String.concat " OR "
+
+        let scopedDefinition =
+            QueryDefinition(
+                $"""
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND ({typeFilter})
+                    AND c.State[0].Metadata.Timestamp >= @createdAtOrAfter
+                    AND c.GrainType = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@createdAtOrAfter", createdAtOrAfter)
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        let queryDefinition =
+            referenceTypes
+            |> Array.indexed
+            |> Array.fold
+                (fun (definition: QueryDefinition) (index, referenceType) ->
+                    definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
+                scopedDefinition
+
+        queryReferenceDtos queryDefinition "getReferencesCreatedAtOrAfter" correlationId
+
+    /// Gets a branch's References whose root is the given DirectoryVersion, deleted ones included.
+    let getReferencesByDirectoryVersionId
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (directoryVersionId: DirectoryVersionId)
+        (correlationId: CorrelationId)
+        =
+        let queryDefinition =
+            QueryDefinition(
+                """
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND STRINGEQUALS(c.State[0].Event.created.DirectoryId, @directoryVersionId, true)
+                    AND c.GrainType = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@directoryVersionId", $"{directoryVersionId}")
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        queryReferenceDtos queryDefinition "getReferencesByDirectoryVersionId" correlationId
+
     /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
     let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
         task {

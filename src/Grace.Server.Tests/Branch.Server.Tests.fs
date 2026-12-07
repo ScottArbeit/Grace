@@ -2211,6 +2211,9 @@ type BranchServer() =
             let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch eligibleRoot.DirectoryVersionId eligibleRoot.Sha256Hash
             let! saveBody = saveResponse.Content.ReadAsStringAsync()
             Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            // The Save is the branch's newest Reference, so every boundary below carries its creation cursor.
+            let saveCursor = Grace.Server.Branch.referenceEventCursor savedBranch.LatestSave.CreatedAt
 
             do!
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
@@ -2241,7 +2244,7 @@ type BranchServer() =
                         Assert.That(exactBoundary.DirectoryId, Is.EqualTo(eligibleRoot.DirectoryVersionId))
                         Assert.That(exactBoundary.Sha256Hash, Is.EqualTo(eligibleRoot.Sha256Hash))
                         Assert.That(exactBoundary.Blake3Hash, Is.EqualTo(eligibleRoot.Blake3Hash))
-                        Assert.That(exactBoundary.EventCursor, Is.EqualTo("branch-event-v1:1"))
+                        Assert.That(exactBoundary.EventCursor, Is.EqualTo(saveCursor))
 
                         parameters.DirectoryVersionId <- branch.BasedOn.DirectoryId
                         parameters.Sha256Hash <- branch.BasedOn.Sha256Hash
@@ -2257,7 +2260,7 @@ type BranchServer() =
                                 Assert.Fail($"Expected parent-base conservative boundary success, got {error.Error}.")
                                 Unchecked.defaultof<Reference.ReferenceMaterializationBoundaryDto>
 
-                        Assert.That(parentBaseBoundary.EventCursor, Is.EqualTo("branch-event-v1:1"))
+                        Assert.That(parentBaseBoundary.EventCursor, Is.EqualTo(saveCursor))
 
                         let replayParameters = Parameters.Branch.ReplayReferenceEventsParameters()
                         replayParameters.OwnerId <- ownerId
@@ -2274,7 +2277,7 @@ type BranchServer() =
                         match parentBaseReplayResult with
                         | Ok returnValue ->
                             Assert.That(returnValue.ReturnValue.Events, Is.Empty)
-                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo("branch-event-v1:1"))
+                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo(saveCursor))
                         | Error error -> Assert.Fail($"Expected parent-base replay closure success, got {error.Error}.")
 
                         parameters.DirectoryVersionId <- Guid.NewGuid()
@@ -2294,7 +2297,7 @@ type BranchServer() =
                         Assert.That(unmatchedBoundary.DirectoryId, Is.EqualTo(parameters.DirectoryVersionId))
                         Assert.That(unmatchedBoundary.Sha256Hash, Is.EqualTo(parameters.Sha256Hash))
                         Assert.That(unmatchedBoundary.Blake3Hash, Is.EqualTo(parameters.Blake3Hash))
-                        Assert.That(unmatchedBoundary.EventCursor, Is.EqualTo("branch-event-v1:1"))
+                        Assert.That(unmatchedBoundary.EventCursor, Is.EqualTo(saveCursor))
 
                         let futureRoot = BranchServerTestHelpers.createSlashRootDirectoryVersion repositoryId
                         do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ futureRoot ]
@@ -2320,8 +2323,8 @@ type BranchServer() =
                                 Is.EqualTo(futureRoot.DirectoryVersionId)
                             )
 
-                            Assert.That(returnValue.ReturnValue.Events[0].EventCursor, Is.EqualTo("branch-event-v1:2"))
-                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo("branch-event-v1:2"))
+                            Assert.That(returnValue.ReturnValue.Events[0].EventCursor, Is.Not.EqualTo(saveCursor))
+                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo(returnValue.ReturnValue.Events[0].EventCursor))
                         | Error error -> Assert.Fail($"Expected unmatched-boundary future replay success, got {error.Error}.")
 
                         parameters.DirectoryVersionId <- DirectoryVersionId.Empty
@@ -2687,6 +2690,9 @@ type BranchServer() =
             let! secondExactSave = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch exactRoot.DirectoryVersionId exactRoot.Sha256Hash
             let! secondExactSaveBody = secondExactSave.Content.ReadAsStringAsync()
             Assert.That(secondExactSave.StatusCode, Is.EqualTo(HttpStatusCode.OK), secondExactSaveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            // Repair takes the newest Reference to the exact root: the second Save, carried by its creation cursor.
+            let secondSaveCursor = Grace.Server.Branch.referenceEventCursor savedBranch.LatestSave.CreatedAt
 
             do!
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
@@ -2948,7 +2954,7 @@ type BranchServer() =
 
                         Assert.That(repairedBoundary.IsSome, Is.True)
                         Assert.That(repairedBoundary.Value.DirectoryId, Is.EqualTo(exactRoot.DirectoryVersionId))
-                        Assert.That(repairedBoundary.Value.EventCursor, Is.EqualTo("branch-event-v1:2"))
+                        Assert.That(repairedBoundary.Value.EventCursor, Is.EqualTo(secondSaveCursor))
 
                         let! referencesAfterRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
 
@@ -3163,106 +3169,6 @@ type BranchServer() =
                     })
         }
 
-    /// A capped getReferences call returns the branch's newest References, because the query orders by creation time.
-    [<Test; NonParallelizable>]
-    member _.GetReferencesWithMaxCountReturnsNewestReferences() =
-        task {
-            let repositoryId = repositoryIds[0]
-            let parentBranchId = repositoryDefaultBranchIds[0]
-            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
-            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"NewestReferences{Guid.NewGuid():N}"
-            let saveReferenceIds = ResizeArray<ReferenceId>()
-
-            for index in 1..4 do
-                let parameters = Parameters.Branch.CreateReferenceParameters()
-                parameters.OwnerId <- ownerId
-                parameters.OrganizationId <- organizationId
-                parameters.RepositoryId <- repositoryId
-                parameters.BranchId <- $"{branch.BranchId}"
-                parameters.ReferenceId <- Guid.NewGuid()
-                parameters.DirectoryVersionId <- branch.BasedOn.DirectoryId
-                parameters.Sha256Hash <- branch.BasedOn.Sha256Hash
-                parameters.Blake3Hash <- branch.BasedOn.Blake3Hash
-                parameters.Message <- $"Newest references save {index}"
-                parameters.CorrelationId <- generateCorrelationId ()
-
-                let! response = Client.PostAsync("/branch/save", createJsonContent parameters)
-                let! body = response.Content.ReadAsStringAsync()
-                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-                saveReferenceIds.Add parameters.ReferenceId
-
-            let getReferencesParameters = Parameters.Branch.GetReferencesParameters()
-            getReferencesParameters.OwnerId <- ownerId
-            getReferencesParameters.OrganizationId <- organizationId
-            getReferencesParameters.RepositoryId <- repositoryId
-            getReferencesParameters.BranchId <- $"{branch.BranchId}"
-            getReferencesParameters.MaxCount <- 2
-            getReferencesParameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = Client.PostAsync("/branch/getReferences", createJsonContent getReferencesParameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-
-            let returned =
-                (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
-                    .ReturnValue
-
-            // SORT-PROBE (evidence for #1197): the raw emulator order of this branch's References under both ORDER BY fields.
-            let probe = ResizeArray<string>()
-            probe.Add($"Saves in creation order: {String.Join(',', saveReferenceIds)}")
-
-            probe.Add(
-                $"getReferences MaxCount=2 returned: {String.Join(
-                                                          ',',
-                                                          returned
-                                                          |> Array.map (fun reference -> reference.ReferenceId)
-                                                      )}"
-            )
-
-            use cosmos = AspireTestHost.createCosmosClient HostState.Value
-            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
-
-            for orderBy in
-                [
-                    "c.State[0].Event.created.CreatedAt"
-                    "c.State[0].Metadata.Timestamp"
-                ] do
-                let query =
-                    Microsoft
-                        .Azure
-                        .Cosmos
-                        .QueryDefinition(
-                            $"SELECT c.State[0].Event.created.ReferenceId AS ReferenceId, c.State[0].Event.created.ReferenceType AS ReferenceType, c.State[0].Metadata.Timestamp AS Timestamp FROM c WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.GrainType = @grainType AND c.PartitionKey = @partitionKey ORDER BY {orderBy} DESC"
-                        )
-                        .WithParameter("@branchId", $"{branch.BranchId}")
-                        .WithParameter("@grainType", Grace.Actors.Constants.StateName.Reference)
-                        .WithParameter("@partitionKey", repositoryId)
-
-                use iterator = container.GetItemQueryIterator<System.Text.Json.JsonElement>(query)
-                probe.Add($"SORT-PROBE ORDER BY {orderBy} DESC:")
-
-                while iterator.HasMoreResults do
-                    let! page = iterator.ReadNextAsync()
-
-                    for document in page.Resource do
-                        probe.Add($"  {document.GetRawText()}")
-
-            let probeText = String.Join(Environment.NewLine, probe)
-            TestContext.Out.WriteLine(probeText)
-
-            Assert.That(
-                returned
-                |> Array.map (fun reference -> reference.ReferenceId),
-                Is.EqualTo(
-                    [|
-                        saveReferenceIds[2]
-                        saveReferenceIds[3]
-                    |]
-                ),
-                $"getReferences with MaxCount must return the newest References in creation order.{Environment.NewLine}{probeText}"
-            )
-        }
-
     /// A Save, a Commit and a Checkpoint each write only their Reference, and Watch replay still returns all three in
     /// creation order from the cursor a client held before them.
     [<Test; NonParallelizable>]
@@ -3442,6 +3348,22 @@ type BranchServer() =
                     task {
                         do! BranchServerTestHelpers.configureSdkForServerAsync ()
 
+                        // The cursor a freshly connected client holds: the branch's default materialization boundary.
+                        let boundaryParameters = Parameters.Branch.GetReferenceMaterializationBoundaryParameters()
+                        boundaryParameters.OwnerId <- ownerId
+                        boundaryParameters.OrganizationId <- organizationId
+                        boundaryParameters.RepositoryId <- repositoryId
+                        boundaryParameters.BranchId <- $"{branch.BranchId}"
+                        boundaryParameters.CorrelationId <- generateCorrelationId ()
+                        let! boundaryResult = Grace.SDK.Branch.GetReferenceMaterializationBoundary boundaryParameters
+
+                        let connectedCursor =
+                            match boundaryResult with
+                            | Ok returnValue -> returnValue.ReturnValue.EventCursor
+                            | Error error ->
+                                Assert.Fail($"Expected the new branch's default boundary, got {error.Error}.")
+                                String.Empty
+
                         let replayParameters = Parameters.Branch.ReplayReferenceEventsParameters()
                         replayParameters.OwnerId <- ownerId
                         replayParameters.OrganizationId <- organizationId
@@ -3449,7 +3371,7 @@ type BranchServer() =
                         replayParameters.BranchId <- $"{branch.BranchId}"
                         replayParameters.CursorRepositoryId <- repositoryId
                         replayParameters.CursorBranchId <- $"{branch.BranchId}"
-                        replayParameters.EventCursor <- "branch-event-v1:0"
+                        replayParameters.EventCursor <- connectedCursor
                         replayParameters.CorrelationId <- generateCorrelationId ()
 
                         let! baselineResult = Grace.SDK.Branch.ReplayReferenceEvents replayParameters
@@ -3464,7 +3386,7 @@ type BranchServer() =
                         Assert.That(baseline.RepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
                         Assert.That(baseline.BranchId, Is.EqualTo(branch.BranchId))
                         Assert.That(baseline.Events, Is.Empty)
-                        Assert.That(baseline.ScannedThroughCursor, Does.StartWith("branch-event-v1:"))
+                        Assert.That(baseline.ScannedThroughCursor, Is.EqualTo(connectedCursor))
 
                         let saveReferenceId = Guid.NewGuid()
                         let saveParameters = Parameters.Branch.CreateReferenceParameters()

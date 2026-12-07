@@ -772,7 +772,7 @@
         - ReferenceText
         - CorrelationId
     ReferenceReplayEventApiDto:
-      description: One eligible Reference event paired with its opaque durable branch-event cursor.
+      description: One eligible Reference paired with the opaque cursor of its creation.
       type: object
       additionalProperties: false
       properties:
@@ -784,7 +784,7 @@
           $ref: '#/CurrentBranchReferenceNotification'
       required: [EventCursor, Reference]
     ReferenceReplayApiDto:
-      description: Eligible Reference events and the exact closure of one immutable branch-event snapshot.
+      description: Eligible References created after the cursor, oldest first, and the cursor that closes the response.
       type: object
       additionalProperties: false
       properties:

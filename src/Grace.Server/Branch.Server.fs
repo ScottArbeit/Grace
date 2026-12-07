@@ -237,214 +237,207 @@ module Branch =
                     .Log(logLevel, eventId, state, ex, formatter)
         }
 
-    /// Identifies one Reference-bearing position in the durable branch event stream.
-    type internal ReferenceMaterializationBoundaryCandidate =
-        {
-            EventPosition: int64
-            RepositoryId: RepositoryId
-            BranchId: BranchId
-            Reference: Reference.ReferenceDto
-            EstablishesBranchBase: bool
-            EligibleForWatchReplay: bool
-        }
+    /// Prefix of the opaque Watch cursor: the creation time of the last Reference a client applied.
+    let private referenceEventCursorPrefix = "reference-v1:"
 
-    /// Encodes a branch event position without exposing cursor interpretation to clients.
-    let internal referenceEventCursor eventPosition = $"branch-event-v1:{eventPosition}"
+    /// Formats a whole second the way Cosmos stores Reference timestamps, so a string comparison selects that second onward.
+    let private referenceQuerySecondPattern = NodaTime.Text.InstantPattern.CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss")
 
-    /// Interprets a v1 branch-event cursor only inside the server replay boundary.
-    let private tryParseReferenceEventCursor eventCursor =
-        let prefix = "branch-event-v1:"
+    /// Encodes a Reference's creation time as the opaque Watch cursor that names it.
+    let internal referenceEventCursor (createdAt: NodaTime.Instant) = $"{referenceEventCursorPrefix}{NodaTime.Text.InstantPattern.ExtendedIso.Format createdAt}"
 
+    /// Interprets a Watch cursor only inside the server replay boundary. Older cursor formats are rejected, not translated.
+    let internal tryParseReferenceEventCursor (eventCursor: string) =
         if String.IsNullOrWhiteSpace eventCursor then
             Error Reference.ReferenceReplayCursorFailure.Malformed
-        elif eventCursor.StartsWith(prefix, StringComparison.Ordinal) then
-            let positionText = eventCursor.Substring(prefix.Length)
-            let mutable position = 0L
+        elif eventCursor.StartsWith(referenceEventCursorPrefix, StringComparison.Ordinal) then
+            let parsed = NodaTime.Text.InstantPattern.ExtendedIso.Parse(eventCursor.Substring(referenceEventCursorPrefix.Length))
 
-            if Int64.TryParse(positionText, NumberStyles.None, CultureInfo.InvariantCulture, &position) then
-                Ok position
+            if parsed.Success then
+                Ok parsed.Value
             else
                 Error Reference.ReferenceReplayCursorFailure.Malformed
-        elif eventCursor.StartsWith("branch-event-", StringComparison.Ordinal) then
+        elif
+            eventCursor.StartsWith("branch-event-", StringComparison.Ordinal)
+            || eventCursor.StartsWith("reference-", StringComparison.Ordinal)
+        then
             Error Reference.ReferenceReplayCursorFailure.UnsupportedVersion
         else
             Error Reference.ReferenceReplayCursorFailure.Malformed
 
-    /// Projects one eligible durable Branch Reference event into the Watch replay contract.
-    let private tryCreateReferenceReplayEvent repositoryId branchId position (branchEvent: BranchEvent) =
-        /// Projects a type-matching branch Reference while preserving its exact durable event position.
-        let create expectedReferenceType (referenceDto: Reference.ReferenceDto) directoryId sha256Hash blake3Hash referenceText =
-            if referenceDto.RepositoryId <> repositoryId
-               || referenceDto.BranchId <> branchId
-               || referenceDto.ReferenceType
-                  <> expectedReferenceType then
-                None
-            else
-                Some
-                    { Reference.ReferenceReplayEventDto.Default with
-                        EventCursor = referenceEventCursor position
-                        Reference =
-                            { Reference.CurrentBranchReferenceNotification.Default with
-                                ReferenceId = referenceDto.ReferenceId
-                                OwnerId = referenceDto.OwnerId
-                                OrganizationId = referenceDto.OrganizationId
-                                RepositoryId = repositoryId
-                                BranchId = branchId
-                                DirectoryId = directoryId
-                                Sha256Hash = sha256Hash
-                                Blake3Hash = blake3Hash
-                                ReferenceType = expectedReferenceType
-                                ReferenceText = referenceText
-                                CorrelationId = branchEvent.Metadata.CorrelationId
-                            }
-                    }
+    /// The inclusive lower bound for the replay query: the cursor's whole second. NodaTime trims trailing zeros from the
+    /// stored fraction, so string order inside one second can differ from time order; replay sorts on the parsed time.
+    let internal referenceReplayQueryLowerBound (cursor: NodaTime.Instant) = referenceQuerySecondPattern.Format cursor
 
-        match branchEvent.Event with
-        | BranchEventType.Committed (referenceDto, directoryId, sha256Hash, blake3Hash, referenceText) ->
-            create ReferenceType.Commit referenceDto directoryId sha256Hash blake3Hash referenceText
-        | BranchEventType.Checkpointed (referenceDto, directoryId, sha256Hash, blake3Hash, referenceText) ->
-            create ReferenceType.Checkpoint referenceDto directoryId sha256Hash blake3Hash referenceText
-        | BranchEventType.Saved (referenceDto, directoryId, sha256Hash, blake3Hash, referenceText) ->
-            create ReferenceType.Save referenceDto directoryId sha256Hash blake3Hash referenceText
-        | _ -> None
+    /// Validates a replay cursor's scope and parses it before any Reference is read.
+    let internal tryParseReplayCursor repositoryId branchId cursorRepositoryId cursorBranchId eventCursor =
+        if cursorRepositoryId <> repositoryId then
+            Error Reference.ReferenceReplayCursorFailure.RepositoryMismatch
+        elif cursorBranchId <> branchId then
+            Error Reference.ReferenceReplayCursorFailure.BranchMismatch
+        else
+            tryParseReferenceEventCursor eventCursor
 
-    /// Returns the eligible events and exact scanned closure after a branch-scoped cursor from one immutable snapshot.
+    /// Reports whether a Reference can wake same-branch Watch clients: a live Save, Commit or Checkpoint on this branch.
+    let private isEligibleBranchReference repositoryId branchId (referenceDto: Reference.ReferenceDto) =
+        referenceDto.ReferenceId <> ReferenceId.Empty
+        && referenceDto.RepositoryId = repositoryId
+        && referenceDto.BranchId = branchId
+        && referenceDto.DeletedAt.IsNone
+        && Reference.CurrentBranchReferenceNotification.IsEligibleReferenceType referenceDto.ReferenceType
+
+    /// Merges the queried References with the Branch's latest slots. The query's copy of a Reference wins because it
+    /// reflects a later deletion; a slot fills in a Reference the query hasn't caught up on yet.
+    let private mergeQueriedAndSlotReferences (queried: Reference.ReferenceDto seq) (branchSlots: Reference.ReferenceDto seq) =
+        Seq.append queried branchSlots
+        |> Seq.filter (fun referenceDto -> referenceDto.ReferenceId <> ReferenceId.Empty)
+        |> Seq.distinctBy (fun referenceDto -> referenceDto.ReferenceId)
+
+    /// Projects one eligible Reference into the Watch replay contract, with the cursor that names its creation time.
+    let private createReferenceReplayEvent (referenceDto: Reference.ReferenceDto) =
+        { Reference.ReferenceReplayEventDto.Default with
+            EventCursor = referenceEventCursor referenceDto.CreatedAt
+            Reference =
+                { Reference.CurrentBranchReferenceNotification.Default with
+                    ReferenceId = referenceDto.ReferenceId
+                    OwnerId = referenceDto.OwnerId
+                    OrganizationId = referenceDto.OrganizationId
+                    RepositoryId = referenceDto.RepositoryId
+                    BranchId = referenceDto.BranchId
+                    DirectoryId = referenceDto.DirectoryId
+                    Sha256Hash = referenceDto.Sha256Hash
+                    Blake3Hash = referenceDto.Blake3Hash
+                    ReferenceType = referenceDto.ReferenceType
+                    ReferenceText = referenceDto.ReferenceText
+                }
+        }
+
+    /// Returns the eligible References created after a branch-scoped cursor, oldest first, from a query that may lag and
+    /// the Branch's current latest slots. ScannedThroughCursor is the last returned cursor, or the input cursor when
+    /// nothing is returned, so a client's cursor never moves back.
     let internal replayReferenceEventsAfterCursor
         repositoryId
         branchId
         cursorRepositoryId
         cursorBranchId
         eventCursor
-        (branchEvents: IReadOnlyList<BranchEvent>)
+        (queried: Reference.ReferenceDto seq)
+        (branchSlots: Reference.ReferenceDto seq)
         =
-        if cursorRepositoryId <> repositoryId then
-            Error Reference.ReferenceReplayCursorFailure.RepositoryMismatch
-        elif cursorBranchId <> branchId then
-            Error Reference.ReferenceReplayCursorFailure.BranchMismatch
-        else
-            match tryParseReferenceEventCursor eventCursor with
-            | Error failure -> Error failure
-            | Ok cursorPosition when
-                cursorPosition < 0L
-                || cursorPosition >= int64 branchEvents.Count
-                ->
-                Error Reference.ReferenceReplayCursorFailure.Future
-            | Ok cursorPosition ->
-                let events =
-                    branchEvents
-                    |> Seq.mapi (fun position branchEvent -> int64 position, branchEvent)
-                    |> Seq.filter (fun (position, _) -> position > cursorPosition)
-                    |> Seq.choose (fun (position, branchEvent) -> tryCreateReferenceReplayEvent repositoryId branchId position branchEvent)
-                    |> Seq.toArray
+        match tryParseReplayCursor repositoryId branchId cursorRepositoryId cursorBranchId eventCursor with
+        | Error failure -> Error failure
+        | Ok cursor ->
+            let events =
+                mergeQueriedAndSlotReferences queried branchSlots
+                |> Seq.filter (fun referenceDto ->
+                    isEligibleBranchReference repositoryId branchId referenceDto
+                    && referenceDto.CreatedAt > cursor)
+                |> Seq.sortBy (fun referenceDto -> referenceDto.CreatedAt)
+                |> Seq.map createReferenceReplayEvent
+                |> Seq.toArray
 
-                let scannedThroughCursor =
-                    if cursorPosition = int64 branchEvents.Count - 1L then
-                        eventCursor
-                    else
-                        referenceEventCursor (int64 branchEvents.Count - 1L)
-
-                Ok
-                    { Reference.ReferenceReplayDto.Default with
-                        RepositoryId = repositoryId
-                        BranchId = branchId
-                        Events = events
-                        ScannedThroughCursor = scannedThroughCursor
-                    }
-
-    /// Selects a root and ordered boundary from one immutable branch-event snapshot.
-    let internal trySelectReferenceMaterializationBoundary
-        (parameters: GetReferenceMaterializationBoundaryParameters)
-        (candidates: ReferenceMaterializationBoundaryCandidate array)
-        =
-        let selected =
-            if parameters.DirectoryVersionId
-               <> DirectoryVersionId.Empty then
-                candidates
-                |> Array.tryFindBack (fun candidate -> candidate.Reference.DirectoryId = parameters.DirectoryVersionId)
-            elif not (String.IsNullOrWhiteSpace parameters.ReferenceId) then
-                match Guid.TryParse parameters.ReferenceId with
-                | true, referenceId ->
-                    candidates
-                    |> Array.tryFindBack (fun candidate -> candidate.Reference.ReferenceId = referenceId)
-                | _ -> None
-            elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
-                match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
-                | Some referenceType ->
-                    candidates
-                    |> Array.tryFindBack (fun candidate -> candidate.Reference.ReferenceType = referenceType)
-                | None -> None
-            else
-                candidates
-                |> Array.tryFindBack (fun candidate -> candidate.Reference.ReferenceType = ReferenceType.Promotion)
-                |> Option.orElseWith (fun () ->
-                    candidates
-                    |> Array.tryFindBack (fun candidate -> candidate.EstablishesBranchBase))
-
-        selected
-        |> Option.map (fun candidate ->
-            { Reference.ReferenceMaterializationBoundaryDto.Default with
-                RepositoryId = candidate.RepositoryId
-                BranchId = candidate.BranchId
-                DirectoryId = candidate.Reference.DirectoryId
-                Sha256Hash = candidate.Reference.Sha256Hash
-                Blake3Hash = candidate.Reference.Blake3Hash
-                EventCursor = referenceEventCursor candidate.EventPosition
-            })
-
-    /// Reports whether Connect asked for its default root instead of naming a DirectoryVersion, Reference, or Reference type.
-    let private isDefaultMaterializationSelection (parameters: GetReferenceMaterializationBoundaryParameters) =
-        parameters.DirectoryVersionId = DirectoryVersionId.Empty
-        && String.IsNullOrWhiteSpace parameters.ReferenceId
-        && String.IsNullOrWhiteSpace parameters.ReferenceType
-
-    /// Reports whether a default request found nothing in a non-empty snapshot that carries no Reference at all, which is
-    /// where a new repository's branch stands: the Reference actor records its initial Promotion outside the Branch stream.
-    let internal isInitialPromotionRequest
-        (parameters: GetReferenceMaterializationBoundaryParameters)
-        (branchEventCount: int)
-        (candidates: ReferenceMaterializationBoundaryCandidate array)
-        =
-        isDefaultMaterializationSelection parameters
-        && Array.isEmpty candidates
-        && branchEventCount > 0
-
-    /// Pairs the Branch's Promotion with the snapshot tail, but only when it is the Promotion Repository creation recorded
-    /// and that same Branch read shows no Save, Checkpoint, or Commit. Repository creation records that Promotion before
-    /// any other Reference on the branch, so every Reference Watch replays after the tail came after it. The caller must
-    /// still confirm the Promotion's durable root is empty, as a new repository's is.
-    let internal tryCreateInitialPromotionBoundary repositoryId branchId (branchEventCount: int) (branchDto: BranchDto) =
-        let promotion = branchDto.LatestPromotion
-
-        if branchEventCount > 0
-           && branchDto.RepositoryId = repositoryId
-           && branchDto.BranchId = branchId
-           && branchDto.LatestSave.ReferenceId = ReferenceId.Empty
-           && branchDto.LatestCheckpoint.ReferenceId = ReferenceId.Empty
-           && branchDto.LatestCommit.ReferenceId = ReferenceId.Empty
-           && promotion.ReferenceId = Grace.Actors.Repository.initialPromotionReferenceId repositoryId
-           && promotion.RepositoryId = repositoryId
-           && promotion.BranchId = branchId
-           && promotion.ReferenceType = ReferenceType.Promotion
-           && promotion.DeletedAt.IsNone
-           && promotion.DirectoryId <> DirectoryVersionId.Empty then
-            Some
-                { Reference.ReferenceMaterializationBoundaryDto.Default with
+            Ok
+                { Reference.ReferenceReplayDto.Default with
                     RepositoryId = repositoryId
                     BranchId = branchId
-                    DirectoryId = promotion.DirectoryId
-                    Sha256Hash = promotion.Sha256Hash
-                    Blake3Hash = promotion.Blake3Hash
-                    EventCursor = referenceEventCursor (int64 branchEventCount - 1L)
+                    Events = events
+                    ScannedThroughCursor = if events.Length = 0 then eventCursor else events[events.Length - 1].EventCursor
                 }
-        else
-            None
 
-    /// Reports whether a durable root DirectoryVersion holds no directories and no files, like a new repository's first root.
-    let internal isEmptyRootDirectoryVersion (directoryVersion: DirectoryVersion) =
-        not (isNull directoryVersion.Directories)
-        && directoryVersion.Directories.Count = 0
-        && not (isNull directoryVersion.Files)
-        && directoryVersion.Files.Count = 0
+    /// Reports whether a Reference can supply a materialization boundary for this branch: it exists, belongs to this
+    /// repository and branch, and isn't deleted.
+    let private isLiveBranchReference repositoryId branchId (referenceDto: Reference.ReferenceDto) =
+        referenceDto.ReferenceId <> ReferenceId.Empty
+        && referenceDto.RepositoryId = repositoryId
+        && referenceDto.BranchId = branchId
+        && referenceDto.DeletedAt.IsNone
+
+    /// Picks the newest of the given References.
+    let private tryNewest (references: Reference.ReferenceDto seq) =
+        if Seq.isEmpty references then
+            None
+        else
+            Some(
+                references
+                |> Seq.maxBy (fun referenceDto -> referenceDto.CreatedAt)
+            )
+
+    /// Builds a boundary from the Reference that supplies the root and the Reference whose creation time is the cursor.
+    let private createReferenceMaterializationBoundary repositoryId branchId (rootReference: Reference.ReferenceDto) (cursorReference: Reference.ReferenceDto) =
+        { Reference.ReferenceMaterializationBoundaryDto.Default with
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = rootReference.DirectoryId
+            Sha256Hash = rootReference.Sha256Hash
+            Blake3Hash = rootReference.Blake3Hash
+            EventCursor = referenceEventCursor cursorReference.CreatedAt
+        }
+
+    /// Reports whether a Rebase Reference names the given Reference as the base it rebased onto.
+    let private rebaseNamesBasedOn (rebaseReference: Reference.ReferenceDto) referenceId =
+        rebaseReference.Links
+        |> Seq.exists (fun link ->
+            match link with
+            | ReferenceLinkType.BasedOn basedOn -> basedOn = referenceId
+            | _ -> false)
+
+    /// Selects a root and cursor from References. `selected` is what the selector read: the Reference read by ID, the
+    /// branch's References with the requested root, or its newest Reference of the requested type; it's empty for the
+    /// default. A Reference on another branch is accepted only as the base this branch's newest Rebase names, and then
+    /// the Rebase supplies the cursor. The default is the latest Promotion on the branch, else its newest Rebase.
+    let internal trySelectReferenceMaterializationBoundary
+        repositoryId
+        branchId
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        (selected: Reference.ReferenceDto seq)
+        (latestPromotion: Reference.ReferenceDto)
+        (newestRebase: Reference.ReferenceDto option)
+        =
+        let live = isLiveBranchReference repositoryId branchId
+        let liveRebase = newestRebase |> Option.filter live
+        let fromReference referenceDto = createReferenceMaterializationBoundary repositoryId branchId referenceDto referenceDto
+
+        if parameters.DirectoryVersionId
+           <> DirectoryVersionId.Empty then
+            selected
+            |> Seq.filter (fun referenceDto ->
+                live referenceDto
+                && referenceDto.DirectoryId = parameters.DirectoryVersionId)
+            |> tryNewest
+            |> Option.map fromReference
+        elif not (String.IsNullOrWhiteSpace parameters.ReferenceId) then
+            match Guid.TryParse parameters.ReferenceId with
+            | true, referenceId ->
+                selected
+                |> Seq.tryFind (fun referenceDto ->
+                    referenceDto.ReferenceId = referenceId
+                    && referenceDto.RepositoryId = repositoryId
+                    && referenceDto.DeletedAt.IsNone)
+                |> Option.bind (fun referenceDto ->
+                    if referenceDto.BranchId = branchId then
+                        Some(fromReference referenceDto)
+                    else
+                        liveRebase
+                        |> Option.filter (fun rebaseReference -> rebaseNamesBasedOn rebaseReference referenceId)
+                        |> Option.map (createReferenceMaterializationBoundary repositoryId branchId referenceDto))
+            | _ -> None
+        elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
+            match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
+            | Some referenceType ->
+                selected
+                |> Seq.filter (fun referenceDto ->
+                    live referenceDto
+                    && referenceDto.ReferenceType = referenceType)
+                |> tryNewest
+                |> Option.map fromReference
+            | None -> None
+        else
+            Some latestPromotion
+            |> Option.filter (fun referenceDto ->
+                live referenceDto
+                && referenceDto.ReferenceType = ReferenceType.Promotion)
+            |> Option.orElse liveRebase
+            |> Option.map fromReference
 
     /// Rebuilds a selected Reference boundary from the current durable root DirectoryVersion while retaining its event cursor.
     let internal tryCreateCanonicalReferenceMaterializationBoundary
@@ -473,13 +466,16 @@ module Branch =
                     Blake3Hash = directoryVersion.Blake3Hash
                 }
 
-    /// Resolves an absent Watch cursor from an exact local root or the conservative tail of one branch-event snapshot.
+    /// Resolves an absent Watch cursor: the newest eligible Reference on the branch with exactly the local root, else the
+    /// Branch's latest Reference, which treats the client as caught up. `rootMatches` is the branch's References with the
+    /// local root, merged with the Branch's latest slots so a Reference the query hasn't caught up on still matches.
     let internal tryResolveReferenceEventBoundary
         repositoryId
         branchId
         (parameters: ResolveReferenceEventBoundaryParameters)
-        branchEventCount
-        (candidates: ReferenceMaterializationBoundaryCandidate array)
+        (rootMatches: Reference.ReferenceDto seq)
+        (branchSlots: Reference.ReferenceDto seq)
+        (latestReference: Reference.ReferenceDto)
         =
         let hasCompleteLocalRoot =
             parameters.DirectoryVersionId
@@ -490,25 +486,19 @@ module Branch =
         if repositoryId = RepositoryId.Empty
            || branchId = BranchId.Empty
            || not hasCompleteLocalRoot
-           || branchEventCount <= 0 then
+           || latestReference.ReferenceId = ReferenceId.Empty then
             None
         else
             let exactMatch =
-                candidates
-                |> Array.tryFindBack (fun candidate ->
-                    candidate.RepositoryId = repositoryId
-                    && candidate.BranchId = branchId
-                    && candidate.Reference.RepositoryId = repositoryId
-                    && candidate.Reference.BranchId = branchId
-                    && candidate.EligibleForWatchReplay
-                    && candidate.Reference.DirectoryId = parameters.DirectoryVersionId
-                    && candidate.Reference.Sha256Hash = parameters.Sha256Hash
-                    && candidate.Reference.Blake3Hash = parameters.Blake3Hash)
+                mergeQueriedAndSlotReferences rootMatches branchSlots
+                |> Seq.filter (fun referenceDto ->
+                    isEligibleBranchReference repositoryId branchId referenceDto
+                    && referenceDto.DirectoryId = parameters.DirectoryVersionId
+                    && referenceDto.Sha256Hash = parameters.Sha256Hash
+                    && referenceDto.Blake3Hash = parameters.Blake3Hash)
+                |> tryNewest
 
-            let eventCursor =
-                exactMatch
-                |> Option.map (fun candidate -> referenceEventCursor candidate.EventPosition)
-                |> Option.defaultWith (fun () -> referenceEventCursor (int64 branchEventCount - 1L))
+            let cursorReference = exactMatch |> Option.defaultValue latestReference
 
             Some
                 { Reference.ReferenceMaterializationBoundaryDto.Default with
@@ -517,7 +507,7 @@ module Branch =
                     DirectoryId = parameters.DirectoryVersionId
                     Sha256Hash = parameters.Sha256Hash
                     Blake3Hash = parameters.Blake3Hash
-                    EventCursor = eventCursor
+                    EventCursor = referenceEventCursor cursorReference.CreatedAt
                 }
 
     /// Implements annotation error for the server request pipeline.
@@ -2162,66 +2152,31 @@ module Branch =
                         |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
-    /// Resolves Reference-bearing candidates from one durable branch-event snapshot.
-    let private getReferenceMaterializationBoundaryCandidates repositoryId branchId correlationId (branchEvents: IReadOnlyList<BranchEvent>) =
-        /// Admits a branch-scoped Reference candidate with its base-establishment and Watch-replay roles kept explicit.
-        let candidate position establishesBranchBase eligibleForWatchReplay (referenceDto: Reference.ReferenceDto) =
-            if referenceDto.RepositoryId = repositoryId
-               && (establishesBranchBase
-                   || referenceDto.BranchId = branchId) then
-                Some
-                    {
-                        EventPosition = int64 position
-                        RepositoryId = repositoryId
-                        BranchId = branchId
-                        Reference = referenceDto
-                        EstablishesBranchBase = establishesBranchBase
-                        EligibleForWatchReplay = eligibleForWatchReplay
-                    }
-            else
-                None
-
-        /// Loads an inherited Reference so branch creation and rebase events can establish a conservative replay boundary.
-        let resolveReference position establishesBranchBase referenceId =
-            task {
-                if referenceId = ReferenceId.Empty then
-                    return None
-                else
+    /// Reads the References a materialization-boundary selector needs: one Reference read by ID, one single-partition
+    /// branch query by root, or the branch's newest Reference of a type. The default reads nothing here.
+    let private readBoundarySelection repositoryId branchId (parameters: GetReferenceMaterializationBoundaryParameters) correlationId =
+        task {
+            if parameters.DirectoryVersionId
+               <> DirectoryVersionId.Empty then
+                return! getReferencesByDirectoryVersionId repositoryId branchId parameters.DirectoryVersionId correlationId
+            elif not (String.IsNullOrWhiteSpace parameters.ReferenceId) then
+                match Guid.TryParse parameters.ReferenceId with
+                | true, referenceId ->
                     let referenceActor = Grace.Actors.Extensions.ActorProxy.Reference.CreateActorProxy referenceId repositoryId correlationId
                     let! referenceDto = referenceActor.Get correlationId
-                    return candidate position establishesBranchBase false referenceDto
-            }
-
-        task {
-            let tasks =
-                branchEvents
-                |> Seq.mapi (fun position branchEvent ->
-                    task {
-                        match branchEvent.Event with
-                        | BranchEventType.Created (_, _, _, basedOn, _, _, eventRepositoryId, _) when eventRepositoryId = repositoryId ->
-                            return! resolveReference position true basedOn
-                        | BranchEventType.Rebased basedOn -> return! resolveReference position true basedOn
-                        | BranchEventType.Assigned (referenceDto, _, _, _, _)
-                        | BranchEventType.Promoted (referenceDto, _, _, _, _)
-                        | BranchEventType.Committed (referenceDto, _, _, _, _)
-                        | BranchEventType.Checkpointed (referenceDto, _, _, _, _)
-                        | BranchEventType.Saved (referenceDto, _, _, _, _)
-                        | BranchEventType.Tagged (referenceDto, _, _, _, _)
-                        | BranchEventType.ExternalCreated (referenceDto, _, _, _, _) ->
-                            let eligibleForWatchReplay =
-                                tryCreateReferenceReplayEvent repositoryId branchId (int64 position) branchEvent
-                                |> Option.isSome
-
-                            return candidate position false eligibleForWatchReplay referenceDto
-                        | _ -> return None
-                    })
-                |> Seq.toArray
-
-            let! results = Task.WhenAll tasks
-            return results |> Array.choose id
+                    return [| referenceDto |]
+                | _ -> return Array.empty
+            elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
+                match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
+                | Some referenceType ->
+                    let! latest = getLatestReferenceByType referenceType repositoryId branchId
+                    return latest |> Option.toArray
+                | None -> return Array.empty
+            else
+                return Array.empty
         }
 
-    /// Returns the selected root together with its opaque position in the durable branch event stream.
+    /// Returns the selected root together with the opaque cursor of the Reference that supplies it.
     let GetReferenceMaterializationBoundary: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -2235,10 +2190,12 @@ module Branch =
 
                     let repositoryId = graceIds.RepositoryId
                     let branchId = graceIds.BranchId
-                    let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                    let! branchEvents = actorProxy.GetEvents correlationId
+                    let! selected = readBoundarySelection repositoryId branchId parameters correlationId
 
-                    let! candidates = getReferenceMaterializationBoundaryCandidates repositoryId branchId correlationId branchEvents
+                    let usesDefault =
+                        parameters.DirectoryVersionId = DirectoryVersionId.Empty
+                        && String.IsNullOrWhiteSpace parameters.ReferenceId
+                        && String.IsNullOrWhiteSpace parameters.ReferenceType
 
                     let noOrderedBoundary () =
                         let error =
@@ -2250,41 +2207,51 @@ module Branch =
 
                         context |> result400BadRequest error
 
-                    // The second value says the boundary is a new repository's initial Promotion, whose root must be empty.
-                    let! selected =
-                        match trySelectReferenceMaterializationBoundary parameters candidates with
-                        | Some selectedBoundary -> Task.FromResult(Some(selectedBoundary, false))
-                        | None when isInitialPromotionRequest parameters branchEvents.Count candidates ->
+                    // The default needs the Branch's latest Promotion; it and a cross-branch ID need the newest Rebase. A
+                    // Branch whose projection can't be returned has no default root to offer.
+                    let! latestPromotion =
+                        if usesDefault then
                             task {
-                                // A Branch whose projection can't be returned has no initial Promotion to offer.
-                                let! branchDto =
-                                    task {
-                                        try
-                                            let! branchDto = actorProxy.Get correlationId
-                                            return Some branchDto
-                                        with
-                                        | :? InvalidOperationException -> return None
-                                    }
-
-                                return
-                                    branchDto
-                                    |> Option.bind (tryCreateInitialPromotionBoundary repositoryId branchId branchEvents.Count)
-                                    |> Option.map (fun boundary -> boundary, true)
+                                try
+                                    let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                    let! branchDto = actorProxy.Get correlationId
+                                    return Some branchDto.LatestPromotion
+                                with
+                                | :? InvalidOperationException -> return None
                             }
-                        | None -> Task.FromResult None
+                        else
+                            Task.FromResult(Some Reference.ReferenceDto.Default)
 
-                    match selected with
-                    | Some (selectedBoundary, requiresEmptyRoot) ->
+                    let projectionUnavailable = latestPromotion.IsNone
+
+                    let latestPromotion =
+                        latestPromotion
+                        |> Option.defaultValue Reference.ReferenceDto.Default
+
+                    let needsRebase =
+                        (usesDefault
+                         && not projectionUnavailable
+                         && latestPromotion.ReferenceId = ReferenceId.Empty)
+                        || (selected
+                            |> Array.exists (fun referenceDto ->
+                                referenceDto.ReferenceId <> ReferenceId.Empty
+                                && referenceDto.BranchId <> branchId)
+                            && not (String.IsNullOrWhiteSpace parameters.ReferenceId))
+
+                    let! newestRebase =
+                        if needsRebase then
+                            getLatestRebase repositoryId branchId
+                        else
+                            Task.FromResult None
+
+                    match trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase with
+                    | _ when projectionUnavailable -> return! noOrderedBoundary ()
+                    | Some selectedBoundary ->
                         let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
 
                         let! directoryVersionDto = directoryVersionActor.Get correlationId
 
                         match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
-                        | Some _ when
-                            requiresEmptyRoot
-                            && not (isEmptyRootDirectoryVersion directoryVersionDto.DirectoryVersion)
-                            ->
-                            return! noOrderedBoundary ()
                         | Some boundary ->
                             let returnValue =
                                 (GraceReturnValue.Create boundary correlationId)
@@ -2312,7 +2279,15 @@ module Branch =
                         |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
-    /// Resolves a missing Watch cursor without materializing any Reference from the branch history snapshot.
+    /// Returns the Branch's latest Save, Commit and Checkpoint slots, which the Branch updates in the turn that creates them.
+    let private latestEligibleSlots (branchDto: BranchDto) =
+        [|
+            branchDto.LatestSave
+            branchDto.LatestCommit
+            branchDto.LatestCheckpoint
+        |]
+
+    /// Resolves a missing Watch cursor from References without materializing anything.
     let ResolveReferenceEventBoundary: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -2325,11 +2300,23 @@ module Branch =
                         |> parse<ResolveReferenceEventBoundaryParameters>
 
                     let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
-                    let! branchEvents = actorProxy.GetEvents correlationId
+                    let! branchDto = actorProxy.Get correlationId
 
-                    let! candidates = getReferenceMaterializationBoundaryCandidates graceIds.RepositoryId graceIds.BranchId correlationId branchEvents
+                    let! rootMatches =
+                        if parameters.DirectoryVersionId = DirectoryVersionId.Empty then
+                            Task.FromResult Array.empty
+                        else
+                            getReferencesByDirectoryVersionId graceIds.RepositoryId graceIds.BranchId parameters.DirectoryVersionId correlationId
 
-                    match tryResolveReferenceEventBoundary graceIds.RepositoryId graceIds.BranchId parameters branchEvents.Count candidates with
+                    match
+                        tryResolveReferenceEventBoundary
+                            graceIds.RepositoryId
+                            graceIds.BranchId
+                            parameters
+                            rootMatches
+                            (latestEligibleSlots branchDto)
+                            branchDto.LatestReference
+                        with
                     | Some boundary ->
                         let returnValue =
                             (GraceReturnValue.Create boundary correlationId)
@@ -2355,7 +2342,8 @@ module Branch =
                         |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
-    /// Replays eligible Reference events strictly after a branch-scoped opaque cursor from one actor snapshot.
+    /// Replays the branch's eligible References created after a branch-scoped opaque cursor: one Branch Get for its
+    /// latest slots and one single-partition query from the cursor's second onward.
     let ReplayReferenceEvents: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -2375,28 +2363,7 @@ module Branch =
                         | true, value -> value
                         | _ -> BranchId.Empty
 
-                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
-                    let! branchEvents = actorProxy.GetEvents correlationId
-
-                    match
-                        replayReferenceEventsAfterCursor
-                            graceIds.RepositoryId
-                            graceIds.BranchId
-                            cursorRepositoryId
-                            cursorBranchId
-                            parameters.EventCursor
-                            branchEvents
-                        with
-                    | Ok replay ->
-                        let returnValue =
-                            (GraceReturnValue.Create replay correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, graceIds.BranchId)
-                                .enhance ("Path", context.Request.Path.Value)
-
-                        return! context |> result200Ok returnValue
-                    | Error _ ->
+                    let invalidCursor () =
                         let error =
                             (GraceError.Create "The supplied Watch replay cursor does not identify a valid interval for this branch." correlationId)
                                 .enhance(getParametersAsDictionary parameters)
@@ -2404,7 +2371,46 @@ module Branch =
                                 .enhance(nameof BranchId, graceIds.BranchId)
                                 .enhance ("Path", context.Request.Path.Value)
 
-                        return! context |> result400BadRequest error
+                        context |> result400BadRequest error
+
+                    match tryParseReplayCursor graceIds.RepositoryId graceIds.BranchId cursorRepositoryId cursorBranchId parameters.EventCursor with
+                    | Error _ -> return! invalidCursor ()
+                    | Ok cursor ->
+                        let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+                        let! branchDto = actorProxy.Get correlationId
+
+                        let! queried =
+                            getReferencesCreatedAtOrAfter
+                                [|
+                                    ReferenceType.Save
+                                    ReferenceType.Commit
+                                    ReferenceType.Checkpoint
+                                |]
+                                graceIds.RepositoryId
+                                graceIds.BranchId
+                                (referenceReplayQueryLowerBound cursor)
+                                correlationId
+
+                        match
+                            replayReferenceEventsAfterCursor
+                                graceIds.RepositoryId
+                                graceIds.BranchId
+                                cursorRepositoryId
+                                cursorBranchId
+                                parameters.EventCursor
+                                queried
+                                (latestEligibleSlots branchDto)
+                            with
+                        | Ok replay ->
+                            let returnValue =
+                                (GraceReturnValue.Create replay correlationId)
+                                    .enhance(getParametersAsDictionary parameters)
+                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                    .enhance ("Path", context.Request.Path.Value)
+
+                            return! context |> result200Ok returnValue
+                        | Error _ -> return! invalidCursor ()
                 with
                 | ex ->
                     return!

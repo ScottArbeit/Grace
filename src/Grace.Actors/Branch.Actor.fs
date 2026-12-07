@@ -129,8 +129,10 @@ module Branch =
             && durablePermissions.SetEquals(initialPermissions)
         | _ -> false
 
-    /// Reports whether a Branch event is published from the Branch actor rather than by its Reference actor.
-    let internal shouldPublishBranchEvent branchEventType =
+    /// Reports whether a Branch event owns durable Branch state and publication. Reference-creating transitions only
+    /// update this activation's latest slots: the Reference actor writes and publishes the one durable event, and Watch
+    /// replay, Connect and Doctor read References for their order.
+    let internal shouldPersistAndPublishBranchEvent branchEventType =
         match branchEventType with
         | Assigned _
         | Promoted _
@@ -141,14 +143,6 @@ module Branch =
         | ExternalCreated _
         | Rebased _ -> false
         | _ -> true
-
-    /// Reports whether a Branch event belongs in the durable stream consumed by ordered Watch replay.
-    let internal shouldPersistBranchEvent branchEventType =
-        match branchEventType with
-        | Committed _
-        | Checkpointed _
-        | Saved _ -> true
-        | _ -> shouldPublishBranchEvent branchEventType
 
     /// Appends one Branch event and reloads durable state when the write outcome is not acknowledged.
     let internal persistBranchEventWithDurableRecovery (state: IPersistentState<List<BranchEvent>>) branchEvent =
@@ -185,17 +179,6 @@ module Branch =
         | Tagged (referenceDto, _, _, _, _)
         | ExternalCreated (referenceDto, _, _, _, _) -> Some referenceDto
         | _ -> None
-
-    /// Detects whether an exact Reference retry must append its missing Watch replay transition.
-    let internal shouldRepairMatchingRetryBranchEvent disposition branchEventType (existingEvents: seq<BranchEvent>) =
-        match disposition, tryGetReferenceFromBranchEvent branchEventType with
-        | MatchingRetry, Some referenceDto when shouldPersistBranchEvent branchEventType ->
-            existingEvents
-            |> Seq.exists (fun branchEvent ->
-                tryGetReferenceFromBranchEvent branchEvent.Event
-                |> Option.exists (fun existingReference -> existingReference.ReferenceId = referenceDto.ReferenceId))
-            |> not
-        | _ -> false
 
     /// Reconciles one successfully republished durable Reference into missing or older Branch projection slots.
     let internal reconcileReferenceProjection (branchDto: BranchDto) (referenceDto: ReferenceDto) =
@@ -609,7 +592,7 @@ module Branch =
                     branchDto <- branchDto |> BranchDto.UpdateDto branchEvent
                     branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{branchDto.RepositoryId}"
 
-                    // Reference actors own publication; eligible Watch transitions also persist here to give each branch one durable replay order.
+                    // Reference actors own the durable event and its publication; this activation only records the ReferenceId.
                     match branchEvent.Event with
                     | Assigned (referenceDto, _, _, _, _)
                     | Promoted (referenceDto, _, _, _, _)
@@ -621,7 +604,7 @@ module Branch =
                     | Rebased referenceId -> applyReferenceIdMetadata branchEvent.Metadata.Properties referenceId
                     | _ -> ()
 
-                    if shouldPersistBranchEvent branchEvent.Event then
+                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
                         match! persistBranchEventWithDurableRecovery state branchEvent with
                         | Persisted -> ()
                         | FailedRecovered writeError ->
@@ -636,7 +619,7 @@ module Branch =
 
                             raise (AggregateException("Branch persistence failed and durable state could not be reloaded.", writeError, reloadError))
 
-                    if shouldPublishBranchEvent branchEvent.Event then
+                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
                         let graceEvent = GraceEvent.BranchEvent branchEvent
                         do! publishGraceEvent graceEvent branchEvent.Metadata
 
@@ -1445,15 +1428,12 @@ module Branch =
                                     return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                                 | _ -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                             | Ok event, Some MatchingRetry ->
-                                if shouldRepairMatchingRetryBranchEvent MatchingRetry event state.State then
-                                    return! this.ApplyEvent { Event = event; Metadata = metadata }
-                                else
-                                    match tryGetReferenceFromBranchEvent event with
-                                    | Some referenceDto ->
-                                        let recoveredBranchDto, _ = reconcileReferenceProjection branchDto referenceDto
-                                        branchDto <- recoveredBranchDto
-                                        return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                                    | None -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                                match tryGetReferenceFromBranchEvent event with
+                                | Some referenceDto ->
+                                    let recoveredBranchDto, _ = reconcileReferenceProjection branchDto referenceDto
+                                    branchDto <- recoveredBranchDto
+                                    return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                                | None -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                             | Ok event, Some disposition when not (shouldApplyReferenceEvent disposition) ->
                                 return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
                             | Ok event, _ -> return! this.ApplyEvent { Event = event; Metadata = metadata }

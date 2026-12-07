@@ -382,7 +382,7 @@ type BranchActorReferenceRetryTests() =
         Assert.That(recovered.LatestCommit, Is.EqualTo(durableCommit))
         Assert.That(recovered.LatestReference, Is.EqualTo(durableCommit))
         Assert.That(recovered.ShouldRecomputeLatestReferences, Is.True)
-        Assert.That(shouldPublishBranchEvent (Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)), Is.False)
+        Assert.That(shouldPersistAndPublishBranchEvent (Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)), Is.False)
 
     /// #1114: a retry after an unknown outcome reads the Library catalog again, so it can carry a later anchor than the
     /// Reference that the first attempt already wrote. It is still an exact retry, so nothing is written again and the
@@ -407,43 +407,66 @@ type BranchActorReferenceRetryTests() =
                 Assert.That(recovered.LatestCommit, Is.EqualTo(durableCommit)))
         )
 
-    /// Verifies eligible Watch transitions persist in Branch order without duplicating Reference-owned publication.
+    /// A Save, a Commit and a Checkpoint write only their Reference: the Branch neither persists nor publishes them.
     [<Test>]
-    member _.EligibleWatchTransitionsPersistWithoutBranchPublication() =
+    member _.ReferenceTransitionsWriteNoBranchEvent() =
         let durableCommit = persistedCommit ()
         let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
         let checkpointed = Checkpointed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
         let saved = Saved(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
 
         for branchEventType in [ committed; checkpointed; saved ] do
-            Assert.That(shouldPersistBranchEvent branchEventType, Is.True)
-            Assert.That(shouldPublishBranchEvent branchEventType, Is.False)
+            Assert.That(shouldPersistAndPublishBranchEvent branchEventType, Is.False)
 
-    /// Verifies an exact retry repairs a missing eligible replay event once without taking over Reference publication.
+    /// A Save sent again with the same ReferenceId is a matching retry: no Branch write, and replay returns it once
+    /// even when both the query and the Branch's latest Save slot hold it.
     [<Test>]
-    member _.MatchingRetryRepairsMissingWatchTransitionExactlyOnce() =
-        let durableCommit = persistedCommit ()
-        let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-        let persistedEvent = ({ Event = committed; Metadata = EventMetadata.New "persisted-commit" GraceSystemUser }: BranchEvent)
+    member _.MatchingRetryWritesNoBranchEventAndReplaysOnce() =
+        let durableSave = { persistedCommit () with ReferenceType = ReferenceType.Save; CreatedAt = later }
 
-        Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed Seq.empty, Is.True)
+        let saveCommand =
+            ReferenceCommand.Create(
+                referenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                branchId,
+                directoryVersionId,
+                sha256Hash,
+                blake3Hash,
+                ReferenceType.Save,
+                referenceText,
+                List.empty,
+                None
+            )
 
-        Assert.That(
-            shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed [ persistedEvent ],
-            Is.False,
-            "A retry after the Branch event was persisted must not append a duplicate."
-        )
+        let disposition = classifyReferenceOperation saveCommand (Some durableSave)
+        let saved = Saved(durableSave, directoryVersionId, sha256Hash, blake3Hash, referenceText)
 
-        Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.NewReference committed Seq.empty, Is.False)
-        Assert.That(shouldPublishBranchEvent committed, Is.False, "The repair must never duplicate Reference-owned publication.")
+        Assert.That(disposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
+        Assert.That(shouldApplyReferenceEvent disposition, Is.False)
+        Assert.That(shouldPersistAndPublishBranchEvent saved, Is.False)
 
-    /// A failed repair write reloads durable evidence, retries once, and remains exactly once after reactivation.
+        let cursor = Grace.Server.Branch.referenceEventCursor earlier
+
+        match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId cursor [ durableSave ] [ durableSave ] with
+        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
+        | Ok replay ->
+            Assert.That(
+                replay.Events
+                |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
+                Is.EqualTo([| referenceId |])
+            )
+
+            Assert.That(replay.ScannedThroughCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor later))
+
+    /// A failed Branch write reloads durable evidence, and the eventual write survives reactivation exactly once.
     [<Test>]
-    member _.MatchingRetryRepairRequiresDurableWriteAndSurvivesReactivation() =
+    member _.BranchWriteFailureReloadsDurableStateAndSurvivesReactivation() =
         task {
-            let durableCommit = persistedCommit ()
-            let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-            let branchEvent = ({ Event = committed; Metadata = EventMetadata.New "repair-write" GraceSystemUser }: BranchEvent)
+            let branchEvent =
+                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "rename-write" GraceSystemUser }: BranchEvent)
+
             let state = ScriptedBranchEventState(Seq.empty, 1, 0)
             let persistentState = state :> IPersistentState<List<BranchEvent>>
 
@@ -453,7 +476,6 @@ type BranchActorReferenceRetryTests() =
             | BranchEventPersistenceOutcome.FailedUnrecoverable _ -> Assert.Fail("The durable reload should succeed in this witness.")
 
             Assert.That(persistentState.State, Is.Empty, "Failed activation-only mutation must be replaced by durable state.")
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed persistentState.State, Is.True)
 
             match! persistBranchEventWithDurableRecovery persistentState branchEvent with
             | BranchEventPersistenceOutcome.Persisted -> ()
@@ -461,21 +483,18 @@ type BranchActorReferenceRetryTests() =
 
             Assert.That(state.WriteCount, Is.EqualTo(2))
             Assert.That(persistentState.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed persistentState.State, Is.False)
 
             let reactivated = state.CreateReactivatedState() :> IPersistentState<List<BranchEvent>>
             Assert.That(reactivated.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed reactivated.State, Is.False)
-            Assert.That(shouldPublishBranchEvent committed, Is.False)
         }
 
     /// A failed write plus failed durable reload is never admitted as success and requires actor deactivation.
     [<Test>]
-    member _.MatchingRetryRepairReloadFailureRequiresDeactivation() =
+    member _.BranchWriteReloadFailureRequiresDeactivation() =
         task {
-            let durableCommit = persistedCommit ()
-            let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-            let branchEvent = ({ Event = committed; Metadata = EventMetadata.New "repair-reload" GraceSystemUser }: BranchEvent)
+            let branchEvent =
+                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "rename-reload" GraceSystemUser }: BranchEvent)
+
             let state = ScriptedBranchEventState(Seq.empty, 1, 1) :> IPersistentState<List<BranchEvent>>
 
             match! persistBranchEventWithDurableRecovery state branchEvent with
@@ -486,13 +505,13 @@ type BranchActorReferenceRetryTests() =
             | outcome -> Assert.Fail($"Expected an unrecoverable persistence outcome, got {outcome}.")
         }
 
-    /// An unknown write outcome reloads the committed event and prevents an exact retry from appending it again.
+    /// An unknown write outcome reloads the committed event, so the activation matches durable state.
     [<Test>]
-    member _.MatchingRetryUnknownWriteOutcomeUsesReloadedDurableEvidence() =
+    member _.BranchUnknownWriteOutcomeUsesReloadedDurableEvidence() =
         task {
-            let durableCommit = persistedCommit ()
-            let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-            let branchEvent = ({ Event = committed; Metadata = EventMetadata.New "repair-unknown" GraceSystemUser }: BranchEvent)
+            let branchEvent =
+                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "rename-unknown" GraceSystemUser }: BranchEvent)
+
             let scriptedState = UnknownOutcomeBranchEventState(Seq.empty)
             let state = scriptedState :> IPersistentState<List<BranchEvent>>
 
@@ -501,11 +520,9 @@ type BranchActorReferenceRetryTests() =
             | outcome -> Assert.Fail($"Expected a recovered unknown write outcome, got {outcome}.")
 
             Assert.That(state.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed state.State, Is.False)
 
             let reactivated = scriptedState.CreateReactivatedState() :> IPersistentState<List<BranchEvent>>
             Assert.That(reactivated.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed reactivated.State, Is.False)
         }
 
     /// Verifies a fresh-correlation retry against a completed projection is a projection no-op.
@@ -1230,97 +1247,137 @@ type BranchActorReferenceRetryTests() =
                 Assert.That(emptyDisabledTypes, Does.Not.Contain(ReferenceType.Commit)))
         }
 
-/// Proves Connect boundary selection follows durable branch-event order instead of Reference timestamps.
+/// Proves Connect and missing-cursor boundaries are read from References, ordered by their creation time.
 [<Parallelizable(ParallelScope.All)>]
 type ReferenceMaterializationBoundarySelectionTests() =
     let repositoryId = Guid.Parse("11111111-8020-4000-8000-111111111111")
     let branchId = Guid.Parse("22222222-8020-4000-8000-222222222222")
+    let otherBranchId = Guid.Parse("99999999-8020-4000-8000-999999999999")
 
-    let candidate position referenceId directoryId referenceType establishesBranchBase : Grace.Server.Branch.ReferenceMaterializationBoundaryCandidate =
-        {
-            EventPosition = position
+    /// Builds a live Reference on the test branch created at the given second, with a distinct root.
+    let reference seconds referenceType =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
             RepositoryId = repositoryId
             BranchId = branchId
-            Reference =
-                { ReferenceDto.Default with
-                    ReferenceId = referenceId
-                    RepositoryId = repositoryId
-                    BranchId = branchId
-                    DirectoryId = directoryId
-                    Sha256Hash = Sha256Hash $"sha-{position}"
-                    Blake3Hash = Blake3Hash $"blake3-{position}"
-                    ReferenceType = referenceType
-                    CreatedAt = Instant.FromUnixTimeSeconds(100L - position)
-                }
-            EstablishesBranchBase = establishesBranchBase
-            EligibleForWatchReplay =
-                not establishesBranchBase
-                && (referenceType = ReferenceType.Save
-                    || referenceType = ReferenceType.Commit
-                    || referenceType = ReferenceType.Checkpoint)
+            DirectoryId = Guid.NewGuid()
+            Sha256Hash = Sha256Hash $"sha-{seconds}"
+            Blake3Hash = Blake3Hash $"blake3-{seconds}"
+            ReferenceType = referenceType
+            CreatedAt = Instant.FromUnixTimeSeconds(seconds)
         }
 
-    /// A later event wins even when its wall-clock timestamp is older.
+    /// The cursor that names a Reference's creation time.
+    let cursorOf (referenceDto: ReferenceDto) = Grace.Server.Branch.referenceEventCursor referenceDto.CreatedAt
+
+    let select parameters selected latestPromotion newestRebase =
+        Grace.Server.Branch.trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase
+
+    /// Resolves a missing cursor with the given root matches, Branch slots and latest Reference.
+    let resolve (root: ReferenceDto) rootMatches slots latestReference =
+        let parameters = ResolveReferenceEventBoundaryParameters()
+        parameters.DirectoryVersionId <- root.DirectoryId
+        parameters.Sha256Hash <- root.Sha256Hash
+        parameters.Blake3Hash <- root.Blake3Hash
+        Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters rootMatches slots latestReference
+
+    /// The newest Reference of the requested type wins, and its creation time is the cursor.
     [<Test>]
-    member _.ReferenceTypeSelectionUsesEventPosition() =
+    member _.ReferenceTypeSelectionUsesNewestCreatedAt() =
         let parameters = GetReferenceMaterializationBoundaryParameters()
         parameters.ReferenceType <- "Save"
-        let olderId = Guid.Parse("33333333-8020-4000-8000-333333333333")
-        let laterId = Guid.Parse("44444444-8020-4000-8000-444444444444")
-        let laterRoot = Guid.Parse("55555555-8020-4000-8000-555555555555")
+        let older = reference 100L ReferenceType.Save
+        let newer = reference 200L ReferenceType.Save
 
-        let result =
-            Grace.Server.Branch.trySelectReferenceMaterializationBoundary
-                parameters
-                [|
-                    candidate 2L olderId (Guid.NewGuid()) ReferenceType.Save false
-                    candidate 7L laterId laterRoot ReferenceType.Save false
-                |]
+        let result = select parameters [ newer; older ] ReferenceDto.Default None
 
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.DirectoryId, Is.EqualTo(laterRoot))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:7"))
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(newer.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf newer))
 
-    /// Cross-root selectors cannot receive a cursor for an unrelated branch event.
+    /// A root that no live Reference on this branch carries has no boundary.
     [<Test>]
     member _.UnknownDirectorySelectionHasNoBoundary() =
         let parameters = GetReferenceMaterializationBoundaryParameters()
         parameters.DirectoryVersionId <- Guid.Parse("66666666-8020-4000-8000-666666666666")
 
-        let result =
-            Grace.Server.Branch.trySelectReferenceMaterializationBoundary
-                parameters
-                [|
-                    candidate 3L (Guid.NewGuid()) (Guid.Parse("77777777-8020-4000-8000-777777777777")) ReferenceType.Commit false
-                |]
+        let result = select parameters [ reference 100L ReferenceType.Commit ] ReferenceDto.Default None
 
         Assert.That(result, Is.EqualTo(None))
 
-    /// Default selection prefers the latest promotion, then the branch base recorded by Created or Rebased.
+    /// Selection by root takes the newest live Reference with that root; a deleted one can't supply a boundary.
     [<Test>]
-    member _.DefaultSelectionUsesPromotionThenBranchBase() =
+    member _.DirectorySelectionUsesNewestLiveReferenceWithRoot() =
+        let older = reference 100L ReferenceType.Save
+        let newer = { reference 200L ReferenceType.Commit with DirectoryId = older.DirectoryId }
+        let deletedNewest = { reference 300L ReferenceType.Save with DirectoryId = older.DirectoryId; DeletedAt = Some(Instant.FromUnixTimeSeconds 400L) }
         let parameters = GetReferenceMaterializationBoundaryParameters()
-        let branchBase = candidate 0L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Commit true
-        let promotion = candidate 5L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Promotion false
-        let laterSave = candidate 7L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Save false
+        parameters.DirectoryVersionId <- older.DirectoryId
 
-        let promoted = Grace.Server.Branch.trySelectReferenceMaterializationBoundary parameters [| branchBase; promotion; laterSave |]
-        let basedOnly = Grace.Server.Branch.trySelectReferenceMaterializationBoundary parameters [| branchBase |]
+        let result = select parameters [ deletedNewest; older; newer ] ReferenceDto.Default None
 
-        Assert.That(promoted.Value.DirectoryId, Is.EqualTo(promotion.Reference.DirectoryId))
-        Assert.That(promoted.Value.EventCursor, Is.EqualTo("branch-event-v1:5"))
-        Assert.That(basedOnly.Value.DirectoryId, Is.EqualTo(branchBase.Reference.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf newer))
+
+    /// The default boundary is the latest Promotion on the branch, else its newest Rebase, else none.
+    [<Test>]
+    member _.DefaultSelectionUsesPromotionThenNewestRebase() =
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        let promotion = reference 100L ReferenceType.Promotion
+        let rebase = reference 200L ReferenceType.Rebase
+
+        let promoted = select parameters [] promotion (Some rebase)
+        let rebased = select parameters [] ReferenceDto.Default (Some rebase)
+        let neither = select parameters [] ReferenceDto.Default None
+
+        Assert.That(promoted.Value.DirectoryId, Is.EqualTo(promotion.DirectoryId))
+        Assert.That(promoted.Value.EventCursor, Is.EqualTo(cursorOf promotion))
+        Assert.That(rebased.Value.DirectoryId, Is.EqualTo(rebase.DirectoryId))
+        Assert.That(rebased.Value.EventCursor, Is.EqualTo(cursorOf rebase))
+        Assert.That(neither, Is.EqualTo(None))
+
+    /// A Reference on this branch selected by ID supplies its own root and cursor.
+    [<Test>]
+    member _.ReferenceIdOnThisBranchSuppliesItsOwnCursor() =
+        let save = reference 100L ReferenceType.Save
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        parameters.ReferenceId <- $"{save.ReferenceId}"
+
+        let result = select parameters [ save ] ReferenceDto.Default None
+
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(save.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf save))
+
+    /// A Reference on another branch is accepted only as the base this branch's newest Rebase names, and the Rebase
+    /// supplies the cursor.
+    [<Test>]
+    member _.ReferenceIdOnAnotherBranchNeedsTheNewestRebaseToNameIt() =
+        let parentPromotion = { reference 100L ReferenceType.Promotion with BranchId = otherBranchId }
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        parameters.ReferenceId <- $"{parentPromotion.ReferenceId}"
+
+        let rebaseOnto basedOn =
+            { reference 200L ReferenceType.Rebase with DirectoryId = parentPromotion.DirectoryId; Links = [ ReferenceLinkType.BasedOn basedOn ] }
+
+        let named = rebaseOnto parentPromotion.ReferenceId
+        let accepted = select parameters [ parentPromotion ] ReferenceDto.Default (Some named)
+        let otherBase = select parameters [ parentPromotion ] ReferenceDto.Default (Some(rebaseOnto (Guid.NewGuid())))
+        let noRebase = select parameters [ parentPromotion ] ReferenceDto.Default None
+
+        Assert.That(accepted.Value.DirectoryId, Is.EqualTo(parentPromotion.DirectoryId))
+        Assert.That(accepted.Value.BranchId, Is.EqualTo(branchId))
+        Assert.That(accepted.Value.EventCursor, Is.EqualTo(cursorOf named))
+        Assert.That(otherBase, Is.EqualTo(None))
+        Assert.That(noRebase, Is.EqualTo(None))
 
     /// A stale Reference cache cannot override the durable DirectoryVersion hashes in the Connect materialization boundary.
     [<Test>]
     member _.MaterializationBoundaryUsesCanonicalDurableDirectoryVersionHashes() =
-        let selected = candidate 8L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Promotion false
+        let selected = reference 800L ReferenceType.Promotion
 
-        let staleBoundary = Grace.Server.Branch.trySelectReferenceMaterializationBoundary (GetReferenceMaterializationBoundaryParameters()) [| selected |]
+        let staleBoundary = select (GetReferenceMaterializationBoundaryParameters()) [] selected None
 
         let canonicalDirectoryVersion =
             DirectoryVersion.CreateWithHashes
-                selected.Reference.DirectoryId
+                selected.DirectoryId
                 (Guid.Parse("33333333-8020-4000-8000-333333333333"))
                 (Guid.Parse("44444444-8020-4000-8000-444444444444"))
                 repositoryId
@@ -1338,19 +1395,19 @@ type ReferenceMaterializationBoundarySelectionTests() =
         Assert.That(result.IsSome, Is.True)
         Assert.That(staleBoundary.Value.Sha256Hash, Is.Not.EqualTo(canonicalDirectoryVersion.Sha256Hash))
         Assert.That(staleBoundary.Value.Blake3Hash, Is.Not.EqualTo(canonicalDirectoryVersion.Blake3Hash))
-        Assert.That(result.Value.RepositoryId, Is.EqualTo(selected.RepositoryId))
-        Assert.That(result.Value.BranchId, Is.EqualTo(selected.BranchId))
+        Assert.That(result.Value.RepositoryId, Is.EqualTo(repositoryId))
+        Assert.That(result.Value.BranchId, Is.EqualTo(branchId))
         Assert.That(result.Value.DirectoryId, Is.EqualTo(canonicalDirectoryVersion.DirectoryVersionId))
         Assert.That(result.Value.Sha256Hash, Is.EqualTo(canonicalDirectoryVersion.Sha256Hash))
         Assert.That(result.Value.Blake3Hash, Is.EqualTo(canonicalDirectoryVersion.Blake3Hash))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:8"))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf selected))
 
     /// A boundary cannot be returned when the durable DirectoryVersion violates the selected root contract.
     [<Test>]
     member _.MaterializationBoundaryRejectsInvalidDurableDirectoryVersion() =
-        let selected = candidate 9L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Promotion false
+        let selected = reference 900L ReferenceType.Promotion
 
-        let selectedBoundary = Grace.Server.Branch.trySelectReferenceMaterializationBoundary (GetReferenceMaterializationBoundaryParameters()) [| selected |]
+        let selectedBoundary = select (GetReferenceMaterializationBoundaryParameters()) [] selected None
 
         let invalidCases =
             [|
@@ -1365,7 +1422,7 @@ type ReferenceMaterializationBoundarySelectionTests() =
         for caseName, invalidate in invalidCases do
             let directoryVersion =
                 DirectoryVersion.CreateWithHashes
-                    selected.Reference.DirectoryId
+                    selected.DirectoryId
                     (Guid.Parse("33333333-8020-4000-8000-333333333333"))
                     (Guid.Parse("44444444-8020-4000-8000-444444444444"))
                     repositoryId
@@ -1384,251 +1441,230 @@ type ReferenceMaterializationBoundarySelectionTests() =
 
             Assert.That(result, Is.EqualTo(None), caseName)
 
-    /// The latest exact eligible local root tuple wins even when an earlier eligible event has the same immutable root.
+
+    /// The newest eligible Reference with exactly the local root supplies the cursor.
     [<Test>]
-    member _.MissingCursorResolutionUsesLatestExactEligibleRootTuple() =
-        let matching = candidate 3L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Save false
-        let laterDuplicate = { matching with EventPosition = 4L; Reference = { matching.Reference with ReferenceId = Guid.NewGuid() } }
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- matching.Reference.DirectoryId
-        parameters.Sha256Hash <- matching.Reference.Sha256Hash
-        parameters.Blake3Hash <- matching.Reference.Blake3Hash
+    member _.MissingCursorResolutionUsesNewestExactEligibleRoot() =
+        let matching = reference 300L ReferenceType.Save
+        let laterDuplicate = { matching with ReferenceId = Guid.NewGuid(); CreatedAt = Instant.FromUnixTimeSeconds 400L }
+        let latest = reference 500L ReferenceType.Save
 
-        let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 6 [| matching; laterDuplicate |]
+        let result = resolve matching [ matching; laterDuplicate ] [] latest
 
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.DirectoryId, Is.EqualTo(matching.Reference.DirectoryId))
-        Assert.That(result.Value.Sha256Hash, Is.EqualTo(matching.Reference.Sha256Hash))
-        Assert.That(result.Value.Blake3Hash, Is.EqualTo(matching.Reference.Blake3Hash))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:4"))
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(matching.DirectoryId))
+        Assert.That(result.Value.Sha256Hash, Is.EqualTo(matching.Sha256Hash))
+        Assert.That(result.Value.Blake3Hash, Is.EqualTo(matching.Blake3Hash))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf laterDuplicate))
 
-    /// Exact roots carried only by ineligible or branch-base events establish the immutable snapshot tail.
+    /// A Branch slot matches the local root when the query hasn't caught up on it yet.
     [<Test>]
-    member _.MissingCursorResolutionBaselinesExactIneligibleAndParentBaseRoots() =
+    member _.MissingCursorResolutionMatchesABranchSlotTheQueryMissed() =
+        let justSaved = reference 300L ReferenceType.Save
+        let result = resolve justSaved [] [ justSaved ] justSaved
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf justSaved))
+
+    /// An exact root carried only by an ineligible Reference, a deleted one, or one on another branch, and an unmatched
+    /// root, all take the Branch's latest Reference: the client is treated as caught up.
+    [<Test>]
+    member _.MissingCursorResolutionUsesLatestReferenceWithoutAnExactEligibleMatch() =
+        let latest = reference 900L ReferenceType.Save
+
         let cases =
-            [|
-                ReferenceType.Tag, false
-                ReferenceType.Promotion, false
-                ReferenceType.External, false
-                ReferenceType.Commit, true
-                ReferenceType.Rebase, true
-            |]
+            [
+                "Tag", reference 200L ReferenceType.Tag
+                "Promotion", reference 200L ReferenceType.Promotion
+                "Rebase", reference 200L ReferenceType.Rebase
+                "deleted Save", { reference 200L ReferenceType.Save with DeletedAt = Some(Instant.FromUnixTimeSeconds 300L) }
+                "Save on another branch", { reference 200L ReferenceType.Save with BranchId = otherBranchId }
+            ]
 
-        for referenceType, establishesBranchBase in cases do
-            let ineligible = candidate 2L (Guid.NewGuid()) (Guid.NewGuid()) referenceType establishesBranchBase
-            let parameters = ResolveReferenceEventBoundaryParameters()
-            parameters.DirectoryVersionId <- ineligible.Reference.DirectoryId
-            parameters.Sha256Hash <- ineligible.Reference.Sha256Hash
-            parameters.Blake3Hash <- ineligible.Reference.Blake3Hash
+        for caseName, root in cases do
+            let result = resolve root [ root ] [] latest
+            Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf latest), caseName)
 
-            let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 6 [| ineligible |]
+        let unmatched = resolve (reference 700L ReferenceType.Save) [] [] latest
+        Assert.That(unmatched.Value.EventCursor, Is.EqualTo(cursorOf latest))
 
-            Assert.That(result.IsSome, Is.True)
-            Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:5"), $"{referenceType}, base={establishesBranchBase}")
-
-    /// An unmatched local root is preserved while the same immutable snapshot tail becomes its conservative boundary.
+    /// A branch with no Reference at all can't invent a cursor.
     [<Test>]
-    member _.MissingCursorResolutionUsesConservativeSnapshotBaseline() =
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- Guid.Parse("88888888-8040-4000-8000-888888888888")
-        parameters.Sha256Hash <- Sha256Hash "local-unmatched-sha"
-        parameters.Blake3Hash <- Blake3Hash "local-unmatched-blake3"
+    member _.MissingCursorResolutionWithoutAnyReferenceIsUnresolved() =
+        let root = reference 200L ReferenceType.Save
+        Assert.That(resolve root [ root ] [] ReferenceDto.Default, Is.EqualTo(None))
 
-        let result =
-            Grace.Server.Branch.tryResolveReferenceEventBoundary
-                repositoryId
-                branchId
-                parameters
-                6
-                [|
-                    candidate 3L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Save false
-                |]
-
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.DirectoryId, Is.EqualTo(parameters.DirectoryVersionId))
-        Assert.That(result.Value.Sha256Hash, Is.EqualTo(parameters.Sha256Hash))
-        Assert.That(result.Value.Blake3Hash, Is.EqualTo(parameters.Blake3Hash))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:5"))
-
-    /// Empty branch history cannot invent an opaque cursor for an otherwise complete local root tuple.
-    [<Test>]
-    member _.MissingCursorResolutionLeavesEmptyHistoryUnresolved() =
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- Guid.NewGuid()
-        parameters.Sha256Hash <- Sha256Hash "empty-history-sha"
-        parameters.Blake3Hash <- Blake3Hash "empty-history-blake3"
-
-        let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 0 Array.empty
-
-        Assert.That(result, Is.EqualTo(None))
-
-    /// A matching tuple from another branch cannot authorize recovery in the requested branch.
-    [<Test>]
-    member _.MissingCursorResolutionRejectsCrossBranchMatch() =
-        let otherBranchId = Guid.Parse("99999999-8040-4000-8000-999999999999")
-        let localRoot = candidate 2L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Commit false
-
-        let crossBranch = { localRoot with BranchId = otherBranchId; Reference = { localRoot.Reference with BranchId = otherBranchId } }
-
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- localRoot.Reference.DirectoryId
-        parameters.Sha256Hash <- localRoot.Reference.Sha256Hash
-        parameters.Blake3Hash <- localRoot.Reference.Blake3Hash
-
-        let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 6 [| crossBranch |]
-
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:5"))
-
-/// Proves Watch replay is closed by one immutable branch-event snapshot and server-owned cursor interpretation.
+/// Proves Watch replay reads References from a query that may lag, merged with the Branch's latest slots.
 [<Parallelizable(ParallelScope.All)>]
 type ReferenceEventReplayTests() =
     let repositoryId = Guid.Parse("11111111-8030-4000-8000-111111111111")
     let branchId = Guid.Parse("22222222-8030-4000-8000-222222222222")
+    let start = Instant.FromUtc(2026, 12, 4, 10, 0)
 
-    /// Builds a durable Branch event with deterministic Reference and root identity.
-    let referenceEvent position referenceType =
-        let referenceId = Guid.Parse($"{position + 10:D8}-8030-4000-8000-222222222222")
-        let directoryId = Guid.Parse($"{position + 20:D8}-8030-4000-8000-222222222222")
+    /// Builds a Reference on the test branch created `milliseconds` after the start of the test history.
+    let referenceAt (milliseconds: int64) referenceType =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
+            OwnerId = Guid.Parse("33333333-8030-4000-8000-333333333333")
+            OrganizationId = Guid.Parse("44444444-8030-4000-8000-444444444444")
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = Guid.NewGuid()
+            Sha256Hash = Sha256Hash $"sha-{milliseconds}"
+            Blake3Hash = Blake3Hash $"blake3-{milliseconds}"
+            ReferenceType = referenceType
+            ReferenceText = ReferenceText $"reference-{milliseconds}"
+            CreatedAt = start.Plus(Duration.FromMilliseconds milliseconds)
+        }
 
-        let reference =
-            { ReferenceDto.Default with
-                ReferenceId = referenceId
-                OwnerId = Guid.Parse("33333333-8030-4000-8000-333333333333")
-                OrganizationId = Guid.Parse("44444444-8030-4000-8000-444444444444")
-                RepositoryId = repositoryId
-                BranchId = branchId
-                DirectoryId = directoryId
-                Sha256Hash = Sha256Hash $"sha-{position}"
-                Blake3Hash = Blake3Hash $"blake3-{position}"
-                ReferenceType = referenceType
-                ReferenceText = ReferenceText $"reference-{position}"
-            }
+    let cursorAt (milliseconds: int64) = Grace.Server.Branch.referenceEventCursor (start.Plus(Duration.FromMilliseconds milliseconds))
 
-        let event =
-            match referenceType with
-            | ReferenceType.Commit -> BranchEventType.Committed(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | ReferenceType.Checkpoint ->
-                BranchEventType.Checkpointed(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | ReferenceType.Save -> BranchEventType.Saved(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | ReferenceType.Tag -> BranchEventType.Tagged(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | _ -> invalidArg (nameof referenceType) "Unsupported replay test Reference type."
+    let replay cursor queried slots = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId cursor queried slots
 
-        ({ Event = event; Metadata = EventMetadata.New $"correlation-{position}" GraceSystemUser }: BranchEvent)
-
-    /// Eligible events preserve durable order and exact positions while ineligible events still close the scanned range.
-    [<Test>]
-    member _.EligibleEventsRemainOrderedAcrossIneligibleEvents() =
-        let events =
-            [|
-                referenceEvent 0 ReferenceType.Tag
-                referenceEvent 1 ReferenceType.Save
-                referenceEvent 2 ReferenceType.Commit
-                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "correlation-3" GraceSystemUser }: BranchEvent)
-                referenceEvent 4 ReferenceType.Checkpoint
-            |]
-
-        let result = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId "branch-event-v1:0" events
-
+    let replayedIds result =
         match result with
-        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
-        | Ok replay ->
-            Assert.That(
-                replay.Events
-                |> Array.map (fun replayEvent -> replayEvent.EventCursor)
-                |> String.concat "|",
-                Is.EqualTo("branch-event-v1:1|branch-event-v1:2|branch-event-v1:4")
-            )
+        | Ok (replay: ReferenceReplayDto) ->
+            replay.Events
+            |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId)
+        | Error failure ->
+            Assert.Fail($"Expected replay success, got {failure}.")
+            Array.empty
 
-            Assert.That(
-                replay.Events
-                |> Array.map (fun replayEvent -> string replayEvent.Reference.ReferenceType)
-                |> String.concat "|",
-                Is.EqualTo("ReferenceType.Save|ReferenceType.Commit|ReferenceType.Checkpoint")
-            )
-
-            Assert.That(replay.ScannedThroughCursor, Is.EqualTo("branch-event-v1:4"))
-
-    /// A publication-failed Reference retry appends its absent replay transition once at the durable Branch order boundary.
+    /// Eligible References created after the cursor replay oldest first; ineligible types and older ones don't.
     [<Test>]
-    member _.MatchingRetryRepairReplaysExactlyOnceInDurableOrder() =
-        let events =
-            ResizeArray<BranchEvent>(
-                [
-                    referenceEvent 0 ReferenceType.Tag
-                    referenceEvent 1 ReferenceType.Commit
-                ]
-            )
+    member _.EligibleReferencesReplayInCreationOrderAfterTheCursor() =
+        let beforeCursor = referenceAt 100L ReferenceType.Save
+        let tag = referenceAt 1100L ReferenceType.Tag
+        let save = referenceAt 1200L ReferenceType.Save
+        let promotion = referenceAt 1300L ReferenceType.Promotion
+        let commit = referenceAt 1400L ReferenceType.Commit
+        let checkpoint = referenceAt 2500L ReferenceType.Checkpoint
 
-        let repaired = referenceEvent 2 ReferenceType.Save
-
-        if shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry repaired.Event events then
-            events.Add repaired
-
-        if shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry repaired.Event events then
-            events.Add repaired
-
-        match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId "branch-event-v1:0" events with
-        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
-        | Ok replay ->
-            Assert.That(replay.Events, Has.Length.EqualTo(2))
-
-            Assert.That(
-                replay.Events
-                |> Array.map (fun replayEvent -> $"{replayEvent.EventCursor}:{replayEvent.Reference.ReferenceType}")
-                |> String.concat "|",
-                Is.EqualTo("branch-event-v1:1:ReferenceType.Commit|branch-event-v1:2:ReferenceType.Save")
-            )
-
-            Assert.That(replay.ScannedThroughCursor, Is.EqualTo("branch-event-v1:2"))
-
-    /// An empty eligible interval advances only to the exact end of the immutable scanned snapshot.
-    [<Test>]
-    member _.EmptyEligibleIntervalReturnsScannedThroughClosure() =
-        let events =
-            [|
-                referenceEvent 0 ReferenceType.Save
-                referenceEvent 1 ReferenceType.Tag
-                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "correlation-2" GraceSystemUser }: BranchEvent)
-            |]
-
-        match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId "branch-event-v1:0" events with
-        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
-        | Ok replay ->
-            Assert.That(replay.Events, Is.Empty)
-            Assert.That(replay.ScannedThroughCursor, Is.EqualTo("branch-event-v1:2"))
-
-    /// Cursor syntax, version, future position, and scope are rejected without a partial replay response.
-    [<TestCase("not-a-cursor", ReferenceReplayCursorFailure.Malformed)>]
-    [<TestCase("branch-event-v2:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
-    [<TestCase("branch-event-v1:9", ReferenceReplayCursorFailure.Future)>]
-    member _.InvalidCursorIsTyped(cursor, expectedFailure: int) =
         let result =
-            Grace.Server.Branch.replayReferenceEventsAfterCursor
-                repositoryId
-                branchId
-                repositoryId
-                branchId
-                cursor
+            replay
+                (cursorAt 1000L)
+                [
+                    checkpoint
+                    promotion
+                    commit
+                    tag
+                    save
+                    beforeCursor
+                ]
+                []
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
                 [|
-                    referenceEvent 0 ReferenceType.Save
+                    save.ReferenceId
+                    commit.ReferenceId
+                    checkpoint.ReferenceId
                 |]
+            )
+        )
 
         match result with
+        | Ok replay ->
+            Assert.That(replay.Events[0].EventCursor, Is.EqualTo(cursorAt 1200L))
+            Assert.That(replay.Events[0].Reference.DirectoryId, Is.EqualTo(save.DirectoryId))
+            Assert.That(replay.Events[0].Reference.ReferenceType, Is.EqualTo(ReferenceType.Save))
+            Assert.That(replay.ScannedThroughCursor, Is.EqualTo(cursorAt 2500L))
+        | Error _ -> ()
+
+    /// A logically deleted Reference between the cursor and the newest one is left out, and the later ones still replay,
+    /// even when a Branch slot still holds a copy from before the deletion.
+    [<Test>]
+    member _.LogicallyDeletedReferenceBetweenCursorAndNewestIsLeftOut() =
+        let first = referenceAt 1000L ReferenceType.Save
+        let deleted = referenceAt 2000L ReferenceType.Commit
+        let deletedAsQueried = { deleted with DeletedAt = Some(start.Plus(Duration.FromSeconds 5L)) }
+        let newest = referenceAt 3000L ReferenceType.Save
+
+        let result = replay (cursorAt 0L) [ first; deletedAsQueried; newest ] [ newest; deleted ]
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
+                [|
+                    first.ReferenceId
+                    newest.ReferenceId
+                |]
+            )
+        )
+
+    /// A Branch slot supplies the newest Reference when the query hasn't caught up on it yet.
+    [<Test>]
+    member _.BranchSlotFillsALaggingQuery() =
+        let older = referenceAt 1000L ReferenceType.Save
+        let newest = referenceAt 2000L ReferenceType.Save
+
+        let result = replay (cursorAt 0L) [ older ] [ newest ]
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
+                [|
+                    older.ReferenceId
+                    newest.ReferenceId
+                |]
+            )
+        )
+
+    /// Nothing after the cursor keeps the input cursor, so a client's cursor never moves back; a cursor newer than every
+    /// Reference is valid and returns nothing.
+    [<Test>]
+    member _.EmptyIntervalKeepsTheInputCursor() =
+        let save = referenceAt 1000L ReferenceType.Save
+
+        for cursor in [ cursorAt 1000L; cursorAt 999_000L ] do
+            match replay cursor [ save ] [ save ] with
+            | Ok replay ->
+                Assert.That(replay.Events, Is.Empty)
+                Assert.That(replay.ScannedThroughCursor, Is.EqualTo(cursor))
+            | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
+
+    /// Stored timestamps drop trailing zeros, so string order inside one second differs from time order: `…:00Z` sorts
+    /// after `…:00.1Z`. Replay sorts on the parsed time, and the query's lower bound covers the cursor's whole second.
+    [<Test>]
+    member _.SameSecondReferencesSortOnParsedTime() =
+        let onTheSecond = referenceAt 60_000L ReferenceType.Save
+        let tenthAfter = referenceAt 60_100L ReferenceType.Commit
+        let onTheSecondText = NodaTime.Text.InstantPattern.ExtendedIso.Format onTheSecond.CreatedAt
+        let tenthAfterText = NodaTime.Text.InstantPattern.ExtendedIso.Format tenthAfter.CreatedAt
+
+        Assert.That(String.CompareOrdinal(onTheSecondText, tenthAfterText), Is.GreaterThan(0), "String order inverts time order here.")
+
+        let result = replay (cursorAt 59_000L) [ tenthAfter; onTheSecond ] []
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
+                [|
+                    onTheSecond.ReferenceId
+                    tenthAfter.ReferenceId
+                |]
+            )
+        )
+
+        let lowerBound = Grace.Server.Branch.referenceReplayQueryLowerBound tenthAfter.CreatedAt
+        Assert.That(String.CompareOrdinal(onTheSecondText, lowerBound), Is.GreaterThanOrEqualTo(0))
+        Assert.That(String.CompareOrdinal(tenthAfterText, lowerBound), Is.GreaterThanOrEqualTo(0))
+
+    /// Cursor syntax and version are rejected without a partial replay; Branch-event-list cursors aren't translated.
+    [<TestCase("not-a-cursor", ReferenceReplayCursorFailure.Malformed)>]
+    [<TestCase("reference-v1:not-a-time", ReferenceReplayCursorFailure.Malformed)>]
+    [<TestCase("reference-v2:2026-12-04T10:00:00Z", ReferenceReplayCursorFailure.UnsupportedVersion)>]
+    [<TestCase("branch-event-v1:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
+    [<TestCase("branch-event-v2:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
+    member _.InvalidCursorIsTyped(cursor, expectedFailure: int) =
+        match replay cursor [ referenceAt 1000L ReferenceType.Save ] [] with
         | Ok _ -> Assert.Fail("Expected cursor rejection.")
         | Error failure -> Assert.That(failure, Is.EqualTo(enum<ReferenceReplayCursorFailure> expectedFailure))
 
     /// Cursor scope is validated separately from its opaque position token.
     [<Test>]
     member _.CrossScopeCursorIsTyped() =
-        let events =
-            [|
-                referenceEvent 0 ReferenceType.Save
-            |]
-
-        let crossRepository = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId (Guid.NewGuid()) branchId "branch-event-v1:0" events
-
-        let crossBranch = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId (Guid.NewGuid()) "branch-event-v1:0" events
+        let save = [ referenceAt 1000L ReferenceType.Save ]
+        let crossRepository = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId (Guid.NewGuid()) branchId (cursorAt 0L) save []
+        let crossBranch = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId (Guid.NewGuid()) (cursorAt 0L) save []
 
         match crossRepository with
         | Ok _ -> Assert.Fail("Expected repository-scoped cursor rejection.")
@@ -1637,6 +1673,95 @@ type ReferenceEventReplayTests() =
         match crossBranch with
         | Ok _ -> Assert.Fail("Expected branch-scoped cursor rejection.")
         | Error failure -> Assert.That(failure, Is.EqualTo(ReferenceReplayCursorFailure.BranchMismatch))
+
+    /// For any serial history, any lagging prefix the query returns, and replays at any point, a client that applies
+    /// what replay returns ends on the newest eligible root and its cursor never moves back. The Branch's latest slots
+    /// are current, as they are in the activation that created the References (see the #1197 witness).
+    [<Test>]
+    member _.ReplayAtAnyPointWithALaggingQueryEndsOnTheNewestRoot() =
+        let kinds =
+            [|
+                ReferenceType.Save
+                ReferenceType.Commit
+                ReferenceType.Checkpoint
+                ReferenceType.Promotion
+                ReferenceType.Tag
+            |]
+
+        let eligible referenceType =
+            referenceType = ReferenceType.Save
+            || referenceType = ReferenceType.Commit
+            || referenceType = ReferenceType.Checkpoint
+
+        let parseCursor cursor =
+            match Grace.Server.Branch.tryParseReferenceEventCursor cursor with
+            | Ok instant -> instant
+            | Error failure -> failwith $"Replay returned an unparseable cursor {cursor}: {failure}"
+
+        let property (kindCodes: byte list) (replayPoints: (byte * byte) list) (finalLag: byte) =
+            // Serial creation: 350 ms apart, so some References share a second and some timestamps end in whole seconds.
+            let history =
+                kindCodes
+                |> List.mapi (fun index code -> referenceAt (int64 index * 350L) kinds[int code % kinds.Length])
+                |> List.toArray
+
+            let slotsAfter count =
+                history
+                |> Array.truncate count
+                |> Array.filter (fun referenceDto -> eligible referenceDto.ReferenceType)
+                |> Array.groupBy (fun referenceDto -> referenceDto.ReferenceType)
+                |> Array.map (fun (_, references) ->
+                    references
+                    |> Array.maxBy (fun referenceDto -> referenceDto.CreatedAt))
+
+            let mutable cursor = cursorAt -1000L
+            let mutable applied: ReferenceDto list = []
+            let mutable ok = true
+
+            let replayAt created lag =
+                let queried =
+                    history
+                    |> Array.truncate (created - (lag % (created + 1)))
+
+                match replay cursor queried (slotsAfter created) with
+                | Error _ -> ok <- false
+                | Ok result ->
+                    if parseCursor result.ScannedThroughCursor < parseCursor cursor then ok <- false
+
+                    for replayEvent in result.Events do
+                        let referenceDto =
+                            history
+                            |> Array.find (fun candidate -> candidate.ReferenceId = replayEvent.Reference.ReferenceId)
+
+                        match applied with
+                        | last :: _ when referenceDto.CreatedAt <= last.CreatedAt -> ok <- false
+                        | _ -> ()
+
+                        applied <- referenceDto :: applied
+
+                    cursor <- result.ScannedThroughCursor
+
+            replayPoints
+            |> List.map (fun (point, lag) -> int point % (history.Length + 1), int lag)
+            |> List.sortBy fst
+            |> List.iter (fun (created, lag) -> replayAt created lag)
+
+            replayAt history.Length (int finalLag)
+
+            let newestEligible =
+                history
+                |> Array.filter (fun referenceDto -> eligible referenceDto.ReferenceType)
+                |> Array.tryLast
+
+            let endsOnNewest =
+                match newestEligible, applied with
+                | None, [] -> true
+                | Some newest, last :: _ -> last.ReferenceId = newest.ReferenceId
+                | _ -> false
+
+            ok && endsOnNewest
+
+        FsCheck.Check.One(FsCheck.Config.QuickThrowOnFailure.WithMaxTest(1000), property)
 
 /// Wraps Library test storage so a proof can fail every write of one record type, as a crash or a lost storage call
 /// would at that step of a Library turn, and can count the storage reads and writes a call makes.
@@ -2909,8 +3034,8 @@ type FreshRepositoryDefaultConnectTests() =
     let emptyRootId = Grace.Actors.Repository.buildInitialWorkflowId "directory-version" repositoryId
     let laterRootId = Guid.Parse("55555555-1191-4000-8000-0000000000f1")
     let savedRootId = Guid.Parse("66666666-1191-4000-8000-0000000000f1")
-    let olderRootId = Guid.Parse("77777777-1191-4000-8000-0000000000f1")
     let noOrderedBoundary = "The selected root has no ordered Reference event boundary in this branch."
+    let start = Instant.FromUtc(2026, 12, 7, 12, 0, 0)
 
     /// A durable root DirectoryVersion with the given files.
     let root directoryVersionId (sha256Hash: string) (blake3Hash: string) (files: FileVersion list) =
@@ -2934,10 +3059,10 @@ type FreshRepositoryDefaultConnectTests() =
     let emptyRoot = root emptyRootId "empty-root-sha256" "empty-root-blake3" []
     let laterRoot = root laterRootId "later-root-sha256" "later-root-blake3" (oneFile "later.txt")
     let savedRoot = root savedRootId "saved-root-sha256" "saved-root-blake3" (oneFile "saved.txt")
-    let olderRoot = root olderRootId "older-root-sha256" "older-root-blake3" (oneFile "older.txt")
 
-    /// A Reference on this branch whose root and hashes are the given DirectoryVersion's.
-    let reference referenceId referenceType (directoryVersion: DirectoryVersion) =
+    /// A Reference on this branch, created the given number of seconds after the start, whose root and hashes are the
+    /// given DirectoryVersion's.
+    let reference referenceId referenceType (directoryVersion: DirectoryVersion) (seconds: int64) =
         { ReferenceDto.Default with
             ReferenceId = referenceId
             OwnerId = ownerId
@@ -2948,13 +3073,13 @@ type FreshRepositoryDefaultConnectTests() =
             Sha256Hash = directoryVersion.Sha256Hash
             Blake3Hash = directoryVersion.Blake3Hash
             ReferenceType = referenceType
+            CreatedAt = start.Plus(Duration.FromSeconds seconds)
         }
 
-    let initialPromotion = reference (Grace.Actors.Repository.buildInitialWorkflowId "promotion-reference" repositoryId) ReferenceType.Promotion emptyRoot
+    let initialPromotion = reference (Grace.Actors.Repository.buildInitialWorkflowId "promotion-reference" repositoryId) ReferenceType.Promotion emptyRoot 0L
 
-    let laterPromotion = reference (Guid.Parse("44444444-1191-4000-8000-0000000000f1")) ReferenceType.Promotion laterRoot
-    let olderPromotion = reference (Guid.Parse("88888888-1191-4000-8000-0000000000f1")) ReferenceType.Promotion olderRoot
-    let save = reference (Guid.Parse("99999999-1191-4000-8000-0000000000f1")) ReferenceType.Save savedRoot
+    let save = reference (Guid.Parse("99999999-1191-4000-8000-0000000000f1")) ReferenceType.Save savedRoot 1L
+    let laterPromotion = reference (Guid.Parse("44444444-1191-4000-8000-0000000000f1")) ReferenceType.Promotion laterRoot 2L
 
     let created =
         BranchEventType.Created(
@@ -2988,14 +3113,6 @@ type FreshRepositoryDefaultConnectTests() =
 
         ({ Event = eventType; Metadata = metadata }: BranchEvent)
 
-    /// The durable Branch stream: only what shouldPersistBranchEvent admits.
-    let persisted (emitted: BranchEventType list) =
-        emitted
-        |> List.filter shouldPersistBranchEvent
-        |> List.map branchEvent
-        |> List<BranchEvent>
-        :> IReadOnlyList<BranchEvent>
-
     /// The Branch projection after every emitted event is applied in grain order.
     let projection (emitted: BranchEventType list) =
         emitted
@@ -3004,20 +3121,14 @@ type FreshRepositoryDefaultConnectTests() =
     let defaultParameters () = GetReferenceMaterializationBoundaryParameters()
 
     /// Runs the real GetReferenceMaterializationBoundary handler over these Branch and DirectoryVersion grains and returns
-    /// the status, the body, and how many times the route read the Branch.
-    let runRoute
-        (parameters: GetReferenceMaterializationBoundaryParameters)
-        (durableEvents: IReadOnlyList<BranchEvent>)
-        (branchGet: unit -> Task<BranchDto>)
-        (roots: DirectoryVersion list)
-        =
+    /// the status, the body, and how many times the route read the Branch. Reading the Branch's events fails the test.
+    let runRoute (parameters: GetReferenceMaterializationBoundaryParameters) (branchGet: unit -> Task<BranchDto>) (roots: DirectoryVersion list) =
         task {
             let branchGets = ref 0
 
             let branch =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
                     match methodInfo.Name with
-                    | "GetEvents" -> box (Task.FromResult durableEvents)
                     | "Get" ->
                         branchGets.Value <- branchGets.Value + 1
                         box (branchGet ())
@@ -3107,18 +3218,18 @@ type FreshRepositoryDefaultConnectTests() =
         (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceMaterializationBoundaryDto>> body)
             .ReturnValue
 
-    /// A new repository's main branch: Repository creation emits Created then the initial Promotion, and only Created is
-    /// durable. Default Connect gets the empty root with the snapshot's only position as its cursor, and replay accepts it.
+    /// A new repository's main branch: Repository creation records the initial Promotion on its Reference, and the
+    /// Branch's Promotion slot names it. Default Connect gets the empty root with that Promotion's creation cursor from
+    /// one Branch read and no Branch history, and replay accepts the cursor with nothing to send.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.FreshRepositoryDefaultConnectRouteSelectsTheInitialPromotion() =
         task {
-            let emitted = [ created; promoted initialPromotion ]
-            let durableEvents = persisted emitted
-            let live = projection emitted
+            let live =
+                projection [ created
+                             promoted initialPromotion ]
 
-            let! status, body, branchGets = runRoute (defaultParameters ()) durableEvents (fun () -> Task.FromResult live) [ emptyRoot ]
+            let! status, body, branchGets = runRoute (defaultParameters ()) (fun () -> Task.FromResult live) [ emptyRoot ]
 
-            Assert.That(durableEvents.Count, Is.EqualTo(1), "Only Created is durable.")
             Assert.That(BranchDto.IsValidPublicProjection live, Is.True, "The live Branch can return its projection.")
             Assert.That(status, Is.EqualTo(200), body)
             Assert.That(branchGets, Is.EqualTo(1))
@@ -3129,198 +3240,35 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
             Assert.That(boundary.Sha256Hash, Is.EqualTo(emptyRoot.Sha256Hash))
             Assert.That(boundary.Blake3Hash, Is.EqualTo(emptyRoot.Blake3Hash))
-            Assert.That(boundary.EventCursor, Is.EqualTo("branch-event-v1:0"))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
 
-            match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId boundary.EventCursor durableEvents with
+            match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId boundary.EventCursor [] [] with
             | Ok replay ->
                 Assert.That(replay.Events, Is.Empty)
                 Assert.That(replay.ScannedThroughCursor, Is.EqualTo(boundary.EventCursor))
             | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
         }
 
-    /// Connect read the Branch stream while it held only Created; then, before it read the Branch's Promotion, a Save,
-    /// a later Promotion, or both landed. None of them is paired with cursor 0, so Watch can never replay a Save that
-    /// predates the root the client materialized.
+    /// A Save and then a later Promotion land before Connect reads the Branch. Default Connect takes the later Promotion
+    /// with its own creation cursor, so Watch never replays the older Save over the root the client materialized.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.SnapshotGapNeverPairsALaterPromotionOrASaveWithTheOldCursor() =
+    member _.DefaultConnectAfterASaveAndALaterPromotionNeverReplaysTheSave() =
         task {
-            let snapshot =
-                persisted [ created
-                            promoted initialPromotion ]
+            let atGet =
+                projection [ created
+                             promoted initialPromotion
+                             saved save
+                             promoted laterPromotion ]
 
-            let cases =
-                [
-                    "Save then later Promotion",
-                    [
-                        created
-                        promoted initialPromotion
-                        saved save
-                        promoted laterPromotion
-                    ]
-                    "later Promotion only",
-                    [
-                        created
-                        promoted initialPromotion
-                        promoted laterPromotion
-                    ]
-                    "Save only",
-                    [
-                        created
-                        promoted initialPromotion
-                        saved save
-                    ]
-                ]
-
-            for caseName, emittedByGetTime in cases do
-                let atGet = projection emittedByGetTime
-
-                let! status, body, branchGets = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult atGet) [ emptyRoot; laterRoot; savedRoot ]
-
-                Assert.That(status, Is.EqualTo(400), $"{caseName}: {body}")
-                Assert.That(body, Does.Contain(noOrderedBoundary), caseName)
-                Assert.That(branchGets, Is.EqualTo(1), caseName)
-        }
-
-    /// After reactivation the Branch rebuilds its Promotion from Reference queries, which can name an older Promotion
-    /// than the newest. A non-empty Promotion is never the new repository's initial one, so it is refused.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ReactivatedBranchOfferingAnOlderPromotionIsRefused() =
-        task {
-            let snapshot = persisted [ created ]
-
-            let rebuilt =
-                { projection [ created ] with
-                    BasedOn = olderPromotion
-                    LatestReference = olderPromotion
-                    LatestPromotion = olderPromotion
-                    ShouldRecomputeLatestReferences = false
-                }
-
-            let! status, body, branchGets = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult rebuilt) [ olderRoot; emptyRoot ]
-
-            Assert.That(BranchDto.IsValidPublicProjection rebuilt, Is.True, "The rebuilt Branch can return its projection.")
-            Assert.That(status, Is.EqualTo(400), body)
-            Assert.That(body, Does.Contain(noOrderedBoundary))
-            Assert.That(branchGets, Is.EqualTo(1))
-        }
-
-    /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.
-    /// The route answers "no boundary", not a server error.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.IncompleteBranchProjectionGivesNoBoundary() =
-        task {
-            let snapshot = persisted [ created ]
-            let incomplete = projection [ created ]
-
-            let refuse () =
-                Task.FromException<BranchDto>(InvalidOperationException($"Branch '{branchId}' cannot be returned with incomplete or mismatched References."))
-
-            let! status, body, branchGets = runRoute (defaultParameters ()) snapshot refuse [ emptyRoot ]
-
-            Assert.That(BranchDto.IsValidPublicProjection incomplete, Is.False, "Branch.Get refuses this projection.")
-            Assert.That(status, Is.EqualTo(400), body)
-            Assert.That(body, Does.Contain(noOrderedBoundary))
-            Assert.That(branchGets, Is.EqualTo(1))
-        }
-
-    /// Where today's selection finds a boundary, the route returns it unchanged and never reads the Branch; a default
-    /// request on a branch whose snapshot holds a Reference but no default root still fails, also without a Branch read.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.PopulatedBranchSelectionIsUnchangedAndNeverReadsTheBranch() =
-        task {
-            let firstSave = reference (Guid.Parse("aaaaaaaa-1191-4000-8000-0000000000f1")) ReferenceType.Save olderRoot
-
-            let snapshot =
-                persisted [ created
-                            saved firstSave
-                            saved save ]
-
-            let unexpected () = failwith "The route read the Branch."
-
-            let bySave = defaultParameters ()
-            bySave.ReferenceType <- "Save"
-
-            let! status, body, branchGets = runRoute bySave snapshot unexpected [ olderRoot; savedRoot ]
+            let! status, body, branchGets = runRoute (defaultParameters ()) (fun () -> Task.FromResult atGet) [ emptyRoot; laterRoot; savedRoot ]
 
             Assert.That(status, Is.EqualTo(200), body)
-            Assert.That(branchGets, Is.EqualTo(0))
+            Assert.That(branchGets, Is.EqualTo(1))
 
             let boundary = decodeBoundary body
-            Assert.That(boundary.DirectoryId, Is.EqualTo(savedRootId))
-            Assert.That(boundary.Sha256Hash, Is.EqualTo(savedRoot.Sha256Hash))
-            Assert.That(boundary.Blake3Hash, Is.EqualTo(savedRoot.Blake3Hash))
-            Assert.That(boundary.EventCursor, Is.EqualTo("branch-event-v1:2"))
+            Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
 
-            let! defaultStatus, defaultBody, defaultBranchGets = runRoute (defaultParameters ()) snapshot unexpected [ olderRoot; savedRoot ]
-
-            Assert.That(defaultStatus, Is.EqualTo(400), defaultBody)
-            Assert.That(defaultBody, Does.Contain(noOrderedBoundary))
-            Assert.That(defaultBranchGets, Is.EqualTo(0))
-        }
-
-    /// A later Promotion of the same empty root, under a new ReferenceId, is not the Promotion Repository creation
-    /// recorded, so default Connect refuses it even though its root, its hashes, and the Branch's slots all look fresh.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.LaterPromotionOfTheInitialEmptyRootIsRefused() =
-        task {
-            let laterEmptyPromotion = reference (Guid.Parse("bbbbbbbb-1191-4000-8000-0000000000f1")) ReferenceType.Promotion emptyRoot
-
-            let emitted =
-                [
-                    created
-                    promoted initialPromotion
-                    promoted laterEmptyPromotion
-                ]
-
-            let atGet = projection emitted
-
-            let! status, body, branchGets = runRoute (defaultParameters ()) (persisted emitted) (fun () -> Task.FromResult atGet) [ emptyRoot ]
-
-            Assert.That(atGet.LatestPromotion.ReferenceId, Is.EqualTo(laterEmptyPromotion.ReferenceId))
-            Assert.That(atGet.LatestPromotion.DirectoryId, Is.EqualTo(emptyRootId))
-            Assert.That(BranchDto.IsValidPublicProjection atGet, Is.True, "The Branch can return its projection.")
-            Assert.That(status, Is.EqualTo(400), body)
-            Assert.That(body, Does.Contain(noOrderedBoundary))
-            Assert.That(branchGets, Is.EqualTo(1))
-        }
-
-    /// Connect read the Branch stream before Save A existed. A then persisted and expired before Connect read the Branch,
-    /// so the Branch's Save slot is empty while A's durable Saved event follows cursor 0. A later empty-root Promotion is
-    /// refused. The initial Promotion is accepted, and replaying A after it is correct, because Repository creation
-    /// recorded that Promotion before A could exist.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ExpiredSaveAfterTheCursorNeverReplaysOverALaterPromotion() =
-        task {
-            let snapshot = persisted [ created ]
-            let laterEmptyPromotion = reference (Guid.Parse("cccccccc-1191-4000-8000-0000000000f1")) ReferenceType.Promotion emptyRoot
-
-            let expired (emitted: BranchEventType list) = { projection emitted with LatestSave = ReferenceDto.Default }
-
-            let laterPromotionAtGet =
-                expired [ created
-                          promoted initialPromotion
-                          saved save
-                          promoted laterEmptyPromotion ]
-
-            let initialPromotionAtGet =
-                expired [ created
-                          promoted initialPromotion
-                          saved save ]
-
-            let! refusedStatus, refusedBody, _ = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult laterPromotionAtGet) [ emptyRoot ]
-
-            let! acceptedStatus, acceptedBody, _ = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult initialPromotionAtGet) [ emptyRoot ]
-
-            Assert.That(laterPromotionAtGet.LatestSave.ReferenceId, Is.EqualTo(ReferenceId.Empty), "A has expired from the Save slot.")
-            Assert.That(refusedStatus, Is.EqualTo(400), refusedBody)
-            Assert.That(refusedBody, Does.Contain(noOrderedBoundary))
-            Assert.That(acceptedStatus, Is.EqualTo(200), acceptedBody)
-
-            let boundary = decodeBoundary acceptedBody
-            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
-            Assert.That(boundary.EventCursor, Is.EqualTo("branch-event-v1:0"))
-
-            // Watch later reads the stream with A's Saved event after the cursor and replays A after the empty root.
             match
                 Grace.Server.Branch.replayReferenceEventsAfterCursor
                     repositoryId
@@ -3328,15 +3276,29 @@ type FreshRepositoryDefaultConnectTests() =
                     repositoryId
                     branchId
                     boundary.EventCursor
-                    (persisted [ created; saved save ])
+                    [ save ]
+                    [ atGet.LatestSave ]
                 with
-            | Ok replay ->
-                Assert.That(
-                    replay.Events
-                    |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
-                    Is.EqualTo([| save.ReferenceId |])
-                )
-            | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
+            | Ok replay -> Assert.That(replay.Events, Is.Empty)
+            | Error failure -> Assert.Fail($"The later Promotion's cursor was rejected: {failure}.")
+        }
+
+    /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.
+    /// The route answers "no boundary", not a server error.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.IncompleteBranchProjectionGivesNoBoundary() =
+        task {
+            let incomplete = projection [ created ]
+
+            let refuse () =
+                Task.FromException<BranchDto>(InvalidOperationException($"Branch '{branchId}' cannot be returned with incomplete or mismatched References."))
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) refuse [ emptyRoot ]
+
+            Assert.That(BranchDto.IsValidPublicProjection incomplete, Is.False, "Branch.Get refuses this projection.")
+            Assert.That(status, Is.EqualTo(400), body)
+            Assert.That(body, Does.Contain(noOrderedBoundary))
+            Assert.That(branchGets, Is.EqualTo(1))
         }
 
 /// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
