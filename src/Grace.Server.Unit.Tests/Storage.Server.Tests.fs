@@ -1,5 +1,6 @@
 namespace Grace.Server.Tests
 
+open Giraffe
 open Grace.Server
 open Grace.Actors.Interfaces
 open Grace.Shared
@@ -8,11 +9,14 @@ open Grace.Types.ContentBlockMetadata
 open Grace.Types.Repository
 open Grace.Types.Library
 open Grace.Types.UploadSession
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open System
 open System.IO
 open System.Reflection
 open System.Text
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
@@ -234,10 +238,114 @@ type StorageContentBlockSdkContract() =
         Assert.That(lookup rootScope storagePoolId repositoryId "/" manifestAddress contentBlockAddress, Is.EqualTo(Some metadata))
 
         Assert.That(lookup exact storagePoolId repositoryId "/other/scope.bin" manifestAddress contentBlockAddress, Is.EqualTo(None))
+
         Assert.That(lookup exact storagePoolId repositoryId "   " manifestAddress contentBlockAddress, Is.EqualTo(None))
         Assert.That(lookup exact storagePoolId repositoryId authorizedScope "manifest-other" contentBlockAddress, Is.EqualTo(None))
         Assert.That(lookup exact "pool-other" repositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
         Assert.That(lookup exact storagePoolId otherRepositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
+
+    /// Verifies that the content block download handler asks the scoped lookup for exactly the request's storage pool,
+    /// repository, scope, manifest, and block, and signs the placement that lookup returns.
+    [<Test>]
+    member _.ContentBlockDownloadHandlerLooksUpTheRequestScopeAndSignsItsPlacement() =
+        task {
+            let correlationId = "content-block-download-handler"
+            let ownerId = Guid.Parse("5f0b4d7e-3c1a-4c55-9a51-0d8a3f6b2e11")
+            let organizationId = Guid.Parse("8a2e6c90-77d4-4f3b-b1a8-6e5d0c4f9a22")
+            let repositoryId = Guid.Parse("c3d9a1f4-2b6e-4d80-9e17-4a5b6c7d8e33")
+            let storagePoolId = StoragePoolId "pool-download-handler"
+            let authorizedScope = "/download/handler.bin"
+            let manifestAddress = ManifestAddress(String('b', 64))
+            let contentBlockAddress = ContentBlockAddress(String('c', 64))
+
+            let placement =
+                {
+                    StorageAccountName = "handler-account"
+                    StorageContainerName = StorageContainerName "handler-container"
+                    ObjectKey = "cas/content/handler"
+                    ETag = Some "etag-handler"
+                }
+
+            let metadata =
+                { ContentBlockMetadata.Empty with
+                    StoragePoolId = storagePoolId
+                    ContentBlockAddress = contentBlockAddress
+                    StoragePlacement = placement
+                    MetadataVersion = 3L
+                }
+
+            let signedUri = Uri("https://handler-account.blob.core.windows.net/handler-container/cas/content/handler?sig=test")
+            let lookups = ResizeArray<CorrelationId * StoragePoolId * RepositoryId * RelativePath * ManifestAddress * ContentBlockAddress>()
+            let signed = ResizeArray<ContentBlockStoragePlacement * CorrelationId>()
+
+            let scopedLookup correlationId pool repository scope manifest block =
+                lookups.Add((correlationId, pool, repository, scope, manifest, block))
+                Task.FromResult(Some metadata)
+
+            let signReadUri placement correlationId =
+                signed.Add((placement, correlationId))
+                Task.FromResult(Ok signedUri)
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let parameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
+            parameters.OwnerId <- $"{ownerId}"
+            parameters.OrganizationId <- $"{organizationId}"
+            parameters.RepositoryId <- $"{repositoryId}"
+            parameters.StoragePoolId <- storagePoolId
+            parameters.AuthorizedScope <- authorizedScope
+            parameters.ManifestAddress <- manifestAddress
+            parameters.ContentBlockAddress <- contentBlockAddress
+            parameters.CorrelationId <- correlationId
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString "/storage/getContentBlockDownloadUri"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(parameters, Constants.JsonSerializerOptions)))
+            context.Response.Body <- new MemoryStream()
+            context.Items[ Constants.CorrelationId ] <- correlationId
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = $"{ownerId}"
+                    OrganizationId = organizationId
+                    OrganizationIdString = $"{organizationId}"
+                    RepositoryId = repositoryId
+                    RepositoryIdString = $"{repositoryId}"
+                    CorrelationId = correlationId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                }
+
+            let handler = Storage.getContentBlockDownloadUriWith scopedLookup signReadUri
+            let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+            context.Response.Body.Position <- 0L
+            use reader = new StreamReader(context.Response.Body)
+            let! body = reader.ReadToEndAsync()
+
+            Assert.That(
+                List.ofSeq lookups,
+                Is.EqualTo(
+                    [
+                        (correlationId, storagePoolId, repositoryId, authorizedScope, manifestAddress, contentBlockAddress)
+                    ]
+                ),
+                "The handler must ask the scoped lookup once, for exactly the request's pool, repository, scope, manifest, and block."
+            )
+
+            Assert.That(List.ofSeq signed, Is.EqualTo([ (placement, correlationId) ]), "The handler must sign the placement the lookup returned.")
+            Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK))
+            Assert.That(body, Is.EqualTo(signedUri.AbsoluteUri))
+        }
+        :> Task
 
     /// Verifies that confirm Content Block Upload Rejects Blank Operation Id Before Materialization.
     [<Test>]
@@ -898,7 +1006,7 @@ type StorageContentBlockSdkContract() =
     member _.ContentBlockDownloadSasUsesFinalizedPlacementInsteadOfCurrentRoute() =
         let storageServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Storage.Server.fs"))
         let storageServerSource = File.ReadAllText(storageServerPath)
-        let handlerStart = storageServerSource.IndexOf("let GetContentBlockDownloadUri: HttpHandler =", StringComparison.Ordinal)
+        let handlerStart = storageServerSource.IndexOf("let internal getContentBlockDownloadUriWith", StringComparison.Ordinal)
         let handlerEnd = storageServerSource.IndexOf("/// Discovers reusable ContentBlocks", handlerStart, StringComparison.Ordinal)
 
         Assert.That(handlerStart, Is.GreaterThanOrEqualTo(0))
@@ -909,8 +1017,16 @@ type StorageContentBlockSdkContract() =
 
         Assert.That(
             compactedSource,
-            Does.Contain("Ok storagePlacement -> match! createAzureContentBlockSasUriForPlacement storagePlacement azureBlobReadPermissions correlationId"),
+            Does.Contain("Ok storagePlacement -> match! signReadUri storagePlacement correlationId"),
             "Download URI generation must use the finalized ContentBlockMetadata.StoragePlacement returned by the DedupeIndex lookup."
+        )
+
+        Assert.That(
+            compactedSource,
+            Does.Contain(
+                "getContentBlockDownloadUriWith DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata (fun placement correlationId -> createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)"
+            ),
+            "The route must sign the placement with the read SAS signer and look it up through the scoped DedupeIndex lookup."
         )
 
         Assert.That(
@@ -941,7 +1057,7 @@ type StorageContentBlockSdkContract() =
 
         Assert.That(storageServerSource, Does.Contain("StoragePoolId = storagePoolId"))
         Assert.That(storageServerSource, Does.Contain("parameters.StoragePoolId"))
-        Assert.That(storageServerSource, Does.Contain("validateManifestForContentBlockDownload repositoryId parameters"))
+        Assert.That(storageServerSource, Does.Contain("validateManifestForContentBlockDownload scopedLookup repositoryId parameters"))
         Assert.That(storageServerSource, Does.Contain("DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses"))
 
     /// Verifies that discover Content Blocks Validates Repository Before Resolving Shared Dedupe Pool.

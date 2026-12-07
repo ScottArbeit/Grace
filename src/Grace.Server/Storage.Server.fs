@@ -1485,8 +1485,20 @@ module Storage =
                     else
                         Ok()
 
-    /// Validates validate manifest for content block download inputs before server processing continues.
-    let private validateManifestForContentBlockDownload repositoryId (parameters: GetContentBlockDownloadUriParameters) correlationId =
+    /// Validates validate manifest for content block download inputs before server processing continues. `scopedLookup`
+    /// returns the block's finalized metadata for the storage pool, repository, scope, manifest, and block it is given.
+    let private validateManifestForContentBlockDownload
+        (scopedLookup: CorrelationId
+                           -> StoragePoolId
+                           -> RepositoryId
+                           -> RelativePath
+                           -> ManifestAddress
+                           -> ContentBlockAddress
+                           -> Task<ContentBlockMetadata option>)
+        repositoryId
+        (parameters: GetContentBlockDownloadUriParameters)
+        correlationId
+        =
         task {
             if String.IsNullOrWhiteSpace parameters.AuthorizedScope then
                 return Error(GraceError.Create "AuthorizedScope is required for ContentBlock manifest download authorization." correlationId)
@@ -1498,7 +1510,7 @@ module Storage =
                         return Error(GraceError.Create "StoragePoolId is required for ContentBlock manifest download authorization." correlationId)
                     else
                         match!
-                            DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
+                            scopedLookup
                                 correlationId
                                 parameters.StoragePoolId
                                 repositoryId
@@ -1613,8 +1625,19 @@ module Storage =
                     return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
-    /// Handles the Grace Server get content block download uri request.
-    let GetContentBlockDownloadUri: HttpHandler =
+    /// Handles the content block download uri request with the scoped metadata lookup and the read SAS signer it is
+    /// given.
+    let internal getContentBlockDownloadUriWith
+        (scopedLookup: CorrelationId
+                           -> StoragePoolId
+                           -> RepositoryId
+                           -> RelativePath
+                           -> ManifestAddress
+                           -> ContentBlockAddress
+                           -> Task<ContentBlockMetadata option>)
+        (signReadUri: ContentBlockStoragePlacement -> CorrelationId -> Task<Result<Uri, GraceError>>)
+        : HttpHandler
+        =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 let correlationId = getCorrelationId context
@@ -1629,10 +1652,10 @@ module Storage =
                         parameters.ContentBlockAddress <- normalizedContentBlockAddress
                         let _, repositoryId = resolveStorageIds graceIds parameters
 
-                        match! validateManifestForContentBlockDownload repositoryId parameters correlationId with
+                        match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
                         | Error error -> return! context |> result400BadRequest error
                         | Ok storagePlacement ->
-                            match! createAzureContentBlockSasUriForPlacement storagePlacement azureBlobReadPermissions correlationId with
+                            match! signReadUri storagePlacement correlationId with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok downloadUri ->
                                 context.SetStatusCode StatusCodes.Status200OK
@@ -1644,6 +1667,11 @@ module Storage =
 
                     return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
+
+    /// Handles the Grace Server get content block download uri request.
+    let GetContentBlockDownloadUri: HttpHandler =
+        getContentBlockDownloadUriWith DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata (fun placement correlationId ->
+            createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)
 
     /// Discovers reusable ContentBlocks for key chunks without exposing a per-chunk existence oracle.
     let DiscoverContentBlocks: HttpHandler =
