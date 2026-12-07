@@ -153,7 +153,10 @@ type UploadSessionProgressFixture() =
             | Error error -> return failwith $"Setup request {name} was refused: {error}"
         }
 
-    /// A status poll: the session read a client makes to see where its upload stands.
+    /// The session the grain returns now, read outside any measured request.
+    member _.LiveSession() = actor.Get "progress-live-read"
+
+    /// A status poll's actor reads, Get then GetEvents; this doesn't run an HTTP status route.
     member this.Poll() =
         this.Record "status poll" (fun grain ->
             task {
@@ -302,8 +305,9 @@ type UploadSessionProgressActorTests() =
             })
 
     /// #1276 "A slow upload can finish": "replaying a confirmation do[es] not move it." Main answers a replay of the same
-    /// confirmation as an idempotent replay (UploadSession.Actor.fs:1352-1357) that commits nothing, so the stored
-    /// session keeps its first progress instant and operation even though the replay arrived ten minutes later.
+    /// confirmation as an idempotent replay (UploadSession.Actor.fs:1352-1357) that commits nothing, so both the stored
+    /// session and the live session a later Get returns keep the first progress instant and operation, even though the
+    /// replay arrived ten minutes later.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReplayingAConfirmationRecordsNoNewProgress() =
@@ -319,6 +323,8 @@ type UploadSessionProgressActorTests() =
                     "The replay is answered as a replay"
                 )
 
+                let! live = fixture.LiveSession()
+
                 Assert.Multiple(
                     Action (fun () ->
                         Assert.That(replay.CommittedWrites, Is.Zero, "The replay commits nothing")
@@ -333,12 +339,21 @@ type UploadSessionProgressActorTests() =
                             replay.CommittedSession,
                             Is.EqualTo confirmed.CommittedSession,
                             "The stored session, its progress instant included, is unchanged"
-                        ))
+                        )
+
+                        Assert.That(
+                            live.ConfirmedBlockUploads
+                            |> Array.map (fun confirmed -> confirmed.ContentBlockAddress, confirmed.ConfirmedAt),
+                            Is.EqualTo [| fixture.Block.Address, fixture.Started.Plus(Duration.FromMinutes 10L) |],
+                            "The live session keeps the first confirmation's instant"
+                        )
+
+                        Assert.That(live, Is.EqualTo replay.CommittedSession, "The live session matches the stored session"))
                 )
             })
 
     /// #1276 "A slow upload can finish": "Polling, requesting an upload URI ... do not move it." Main serves a status
-    /// poll, and the actor reads the upload-URI route makes for an active session, without a command: neither commits
+    /// poll's actor reads, and the actor reads the upload-URI route makes for an active session, without a command: neither commits
     /// a write or changes the stored session, and each returns the session as stored. This doesn't run the URI route
     /// itself; see ReadSessionAsTheUploadUriRouteDoes.
     [<Test>]
