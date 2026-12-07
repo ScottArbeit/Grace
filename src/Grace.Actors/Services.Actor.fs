@@ -3952,17 +3952,19 @@ module Services =
                     (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Blake3Hash)
         }
 
-    /// True when every candidate carries the same full, non-empty SHA-256 and BLAKE3 hashes.
-    let private shareOneFullHashPair (candidates: DirectoryVersion array) =
+    /// True when the lookup asked for one exact full hash pair and every candidate carries exactly that pair. A prefix
+    /// lookup never qualifies: its `TOP` read can leave out a candidate with a different full pair.
+    let private allCarryTheRequestedFullHashPair (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) (candidates: DirectoryVersion array) =
         candidates.Length > 1
+        && not (String.IsNullOrWhiteSpace(string sha256Hash))
+        && not (String.IsNullOrWhiteSpace(string blake3Hash))
         && candidates
            |> Array.forall (fun candidate ->
-               not (String.IsNullOrWhiteSpace(string candidate.Sha256Hash))
-               && not (String.IsNullOrWhiteSpace(string candidate.Blake3Hash))
-               && String.Equals(string candidate.Sha256Hash, string candidates[0].Sha256Hash, StringComparison.OrdinalIgnoreCase)
-               && String.Equals(string candidate.Blake3Hash, string candidates[0].Blake3Hash, StringComparison.OrdinalIgnoreCase))
+               String.Equals(string candidate.Sha256Hash, string sha256Hash, StringComparison.OrdinalIgnoreCase)
+               && String.Equals(string candidate.Blake3Hash, string blake3Hash, StringComparison.OrdinalIgnoreCase))
 
-    /// Settles a root hash lookup that found several DirectoryVersions with the same full hash pair: the one a live
+    /// Settles a root hash lookup for an exact full SHA-256 and BLAKE3 pair that found several DirectoryVersions with that
+    /// pair: the one a live
     /// Reference points to is chosen when it is the only such DirectoryVersionId. Several live References to that same id
     /// count as one target. No target, more than one, or a target outside the lookup's candidates leaves the ambiguity
     /// unchanged. A live Reference is one whose projected events leave DeletedAt unset.
@@ -3971,11 +3973,13 @@ module Services =
     /// path, and its pages are read only until a second distinct target is seen.
     let internal preferUniqueLiveReferenceTarget
         (openLiveReferenceQuery: DirectoryVersion array -> ReferencePageSource)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
         (resolution: VersionHashPrefixResolution<DirectoryVersion>)
         =
         task {
             match resolution with
-            | AmbiguousMatches candidates when shareOneFullHashPair candidates ->
+            | AmbiguousMatches candidates when allCarryTheRequestedFullHashPair sha256Hash blake3Hash candidates ->
                 let targets = HashSet<DirectoryVersionId>()
                 let source = openLiveReferenceQuery candidates
 
@@ -4052,7 +4056,7 @@ module Services =
         | MongoDB -> { HasMoreResults = (fun () -> false); ReadNextAsync = (fun () -> Task.FromResult(Array.empty<ReferenceDto>)) }
 
     /// Returns root directory version resolution by hash query data from Services storage or actor state. When several
-    /// root DirectoryVersions share the full hash pair, the unique live Reference target among them is chosen.
+    /// root DirectoryVersions carry the exact full hash pair asked for, the unique live Reference target among them is chosen.
     let getRootDirectoryVersionResolutionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
         task {
             let! resolution =
@@ -4068,7 +4072,7 @@ module Services =
                 else
                     Task.FromResult NoMatches
 
-            return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) resolution
+            return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
         }
 
     /// Returns root directory version by hash query data from Services storage or actor state.

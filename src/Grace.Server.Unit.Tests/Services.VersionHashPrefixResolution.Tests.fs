@@ -64,7 +64,12 @@ type ServicesVersionHashPrefixResolutionTests() =
 
     /// Runs the live-Reference rule over `resolution` with a Reference query that answers `references` in one page, and
     /// returns the result with how many times the query was opened.
-    let preferWith (references: ReferenceDto list) (resolution: Services.VersionHashPrefixResolution<DirectoryVersion>) =
+    let preferWithRequested
+        (sha256Hash: string)
+        (blake3Hash: string)
+        (references: ReferenceDto list)
+        (resolution: Services.VersionHashPrefixResolution<DirectoryVersion>)
+        =
         let mutable opened = 0
 
         let openQuery (_: DirectoryVersion array) : Services.ReferencePageSource =
@@ -80,11 +85,14 @@ type ServicesVersionHashPrefixResolutionTests() =
             }
 
         let result =
-            (Services.preferUniqueLiveReferenceTarget openQuery resolution)
+            (Services.preferUniqueLiveReferenceTarget openQuery (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) resolution)
                 .GetAwaiter()
                 .GetResult()
 
         result, opened
+
+    /// Runs the live-Reference rule for a lookup that asked for the exact full pair `uniqueSha256` and `uniqueBlake3`.
+    let preferWith references resolution = preferWithRequested uniqueSha256 uniqueBlake3 references resolution
 
     /// Verifies that sha256 Prefix Resolution Returns No Matches For Zero Scoped Candidates.
     [<Test>]
@@ -499,3 +507,24 @@ type ServicesVersionHashPrefixResolutionTests() =
         Assert.That(emptyOpened, Is.EqualTo(0))
         Assert.That(uniqueResult, Is.EqualTo(Services.UniqueMatch only))
         Assert.That(emptyResult, Is.EqualTo(Services.NoMatches: Services.VersionHashPrefixResolution<DirectoryVersion>))
+
+    /// A prefix lookup can return same-pair candidates while its TOP read leaves out one with a different full pair, so
+    /// it keeps the ambiguity and runs no Reference query even when one candidate is a live target.
+    [<Test>]
+    member _.PrefixLookupsKeepTheirAmbiguityWithoutAReferenceQuery() =
+        let olderRecovery = rootCandidate uniqueSha256 uniqueBlake3
+        let newerRecovery = rootCandidate uniqueSha256 uniqueBlake3
+
+        let ambiguous =
+            Services.AmbiguousMatches [| newerRecovery
+                                         olderRecovery |]
+
+        let result, opened = preferWithRequested "ab" "ba" [ referenceTo newerRecovery false ] ambiguous
+
+        Assert.That(opened, Is.EqualTo(0))
+        Assert.That(result, Is.EqualTo(ambiguous))
+
+        let blake3PrefixResult, blake3PrefixOpened = preferWithRequested uniqueSha256 "ba5e" [ referenceTo newerRecovery false ] ambiguous
+
+        Assert.That(blake3PrefixOpened, Is.EqualTo(0))
+        Assert.That(blake3PrefixResult, Is.EqualTo(ambiguous))
