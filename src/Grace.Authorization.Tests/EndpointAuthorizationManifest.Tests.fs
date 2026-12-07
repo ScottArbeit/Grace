@@ -183,181 +183,235 @@ type EndpointAuthorizationManifestTests() =
 
         Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(unionCase, [||]) :?> Operation
 
-    /// Splits F# source into code and literals. Returns the source with every comment blanked out (same length, line
-    /// breaks kept), so commented-out code is never read as active, and the [start, end) span of each string literal in
-    /// code. It tracks nested `(* *)` comments, `//` line comments, double-backtick identifiers, the `(*)` operator, and
-    /// string and char literals: regular with escapes, verbatim `@"..."`, triple-quoted, and their `$` interpolated
-    /// forms. Inside a block comment, char and string literals and `(*)` are read as the compiler reads them, so none of
-    /// them opens or closes the comment. An unterminated literal, identifier, or comment fails loudly.
+    /// Lexes F# source the way the compiler separates code, comments, and literals. Returns three things:
+    /// - the source with every comment blanked out (same length, line breaks kept), so commented-out code never reads as
+    ///   active;
+    /// - a code view of the same length that also masks every literal and double-backtick identifier, so a pattern can
+    ///   only ever match code (each string literal's first character becomes \u0002, everything else masked \u0001);
+    /// - the [start, end) span of every string literal in code.
+    /// It tracks nested `(* *)` comments; `//` comments, which end at CR, LF, or CRLF; double-backtick identifiers; the
+    /// `(*)` operator; and string and char literals: regular with escapes, verbatim `@"..."`, triple-quoted, and their
+    /// `$` interpolated forms, whose holes are lexed as code with their own comments, literals, and braces. Inside a
+    /// block comment, char and string literals and `(*)` are read as the compiler reads them. An unterminated literal,
+    /// identifier, hole, or comment fails loudly.
     let tokenizeSource (text: string) =
-        let output = Text.StringBuilder(text.Length)
-        let stringSpans = ResizeArray<int * int>()
-
-        let charLiteral = Regex("\\G'(?:\\\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-9]{3}|[^\\n])|[^\\\\'\\n])'")
+        let charLiteral = Regex("\\G'(?:\\\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-9]{3}|[^\\r\\n])|[^\\\\'\\r\\n])'")
 
         let at (index: int) (token: string) =
             index + token.Length <= text.Length
             && String.CompareOrdinal(text, index, token, 0, token.Length) = 0
 
-        /// Copies text[from..until) unchanged.
-        let copy (from: int) (until: int) = output.Append(text, from, until - from) |> ignore
+        /// The index of the first CR or LF at or after `index`, or the end of the text.
+        let lineEnd (index: int) =
+            let found = text.IndexOfAny([| '\r'; '\n' |], index)
+            if found < 0 then text.Length else found
 
-        /// Writes text[from..until) as spaces, keeping line breaks.
-        let blank (from: int) (until: int) =
-            for position in from .. until - 1 do
-                let character = text[position]
+        /// The index just past the double-backtick identifier that starts at `index`.
+        let backtickEnd (index: int) =
+            let close = text.IndexOf("``", index + 2, StringComparison.Ordinal)
 
-                output.Append(if character = '\n' || character = '\r' then character else ' ')
-                |> ignore
+            if close < 0 || close + 2 > lineEnd index then
+                invalidOp $"Unterminated double-backtick identifier at offset {index}."
 
-        /// The index just past the string literal that starts at `index`, or None when no string starts there.
-        let tryStringEnd (index: int) =
-            let mutable start = index
-            let mutable verbatim = false
+            close + 2
 
-            while start < text.Length
-                  && (text[start] = '$' || text[start] = '@') do
-                if text[start] = '@' then verbatim <- true
-                start <- start + 1
-
-            if start >= text.Length || text[start] <> '"' then
-                None
-            elif at start "\"\"\"" then
-                let close = text.IndexOf("\"\"\"", start + 3, StringComparison.Ordinal)
-
-                if close < 0 then
-                    invalidOp $"Unterminated triple-quoted string at offset {index}."
-
-                // A triple-quoted string can end in more than three quotes; the last three close it.
-                let mutable finish = close + 3
-
-                while finish < text.Length && text[finish] = '"' do
-                    finish <- finish + 1
-
-                Some finish
-            else
-                let mutable position = start + 1
-                let mutable finish = None
-
-                while finish.IsNone do
-                    if position >= text.Length then
-                        invalidOp $"Unterminated string at offset {index}."
-
-                    match text[position] with
-                    | '\\' when not verbatim -> position <- position + 2
-                    | '"' when
-                        verbatim
-                        && position + 1 < text.Length
-                        && text[position + 1] = '"'
-                        ->
-                        position <- position + 2
-                    | '"' -> finish <- Some(position + 1)
-                    | _ -> position <- position + 1
-
-                finish
-
-        /// The index just past the string or char literal that starts at `index`, or None when none starts there.
-        let tryLiteralEnd (index: int) =
-            match text[index] with
-            | '"'
-            | '$'
-            | '@' -> tryStringEnd index
-            | '\'' ->
+        /// The index just past the literal that starts at `index`, or None when none starts there. Inside a block
+        /// comment the compiler reads `$` as plain text, so `interpolation` is false there.
+        let rec literalEnd (index: int) (interpolation: bool) : int option =
+            if text[index] = '\'' then
                 let character = charLiteral.Match(text, index)
 
                 if character.Success then Some(index + character.Length) else None
-            | _ -> None
+            else
+                let mutable start = index
+                let mutable dollars = 0
+                let mutable verbatim = false
+
+                while start < text.Length
+                      && (text[start] = '$' || text[start] = '@') do
+                    if text[start] = '@' then verbatim <- true else dollars <- dollars + 1
+
+                    start <- start + 1
+
+                if start >= text.Length
+                   || text[start] <> '"'
+                   || (dollars > 0 && not interpolation) then
+                    None
+                else
+                    let triple = at start "\"\"\""
+                    let mutable position = if triple then start + 3 else start + 1
+                    let mutable finish = None
+
+                    while finish.IsNone do
+                        if position >= text.Length then
+                            invalidOp $"Unterminated string at offset {index}."
+
+                        if triple && at position "\"\"\"" then
+                            // A triple-quoted string can end in more than three quotes; the last three close it.
+                            let mutable close = position + 3
+
+                            while close < text.Length && text[close] = '"' do
+                                close <- close + 1
+
+                            finish <- Some close
+                        elif not triple && text[position] = '"' then
+                            if verbatim
+                               && position + 1 < text.Length
+                               && text[position + 1] = '"' then
+                                position <- position + 2
+                            else
+                                finish <- Some(position + 1)
+                        elif not triple
+                             && not verbatim
+                             && text[position] = '\\' then
+                            position <- position + 2
+                        elif dollars > 0 && text[position] = '{' then
+                            let mutable run = 0
+
+                            while position + run < text.Length
+                                  && text[position + run] = '{' do
+                                run <- run + 1
+
+                            // With one `$`, `{{` is a literal brace and an odd run opens a hole after its pairs. With
+                            // more, a run of at least that many braces opens a hole; a shorter run is literal.
+                            let opensHole = if dollars = 1 then run % 2 = 1 else run >= dollars
+
+                            position <- if opensHole then holeEnd (position + run) dollars else position + run
+                        else
+                            position <- position + 1
+
+                    finish
+
+        /// The index just past the interpolation hole whose code starts at `index`, closed by `braces` braces.
+        and holeEnd (index: int) (braces: int) : int =
+            let mutable position = index
+            let mutable depth = 0
+            let mutable finish = None
+
+            while finish.IsNone do
+                if position >= text.Length then
+                    invalidOp $"Unterminated interpolation hole at offset {index}."
+
+                if at position "``" then
+                    position <- backtickEnd position
+                elif at position "(*)" then
+                    position <- position + 3
+                elif at position "(*" then
+                    position <- blockCommentEnd position
+                elif at position "//" then
+                    position <- lineEnd position
+                else
+                    match literalEnd position true with
+                    | Some literalFinish -> position <- literalFinish
+                    | None ->
+                        match text[position] with
+                        | '{' ->
+                            depth <- depth + 1
+                            position <- position + 1
+                        | '}' when depth > 0 ->
+                            depth <- depth - 1
+                            position <- position + 1
+                        | '}' -> finish <- Some(position + braces)
+                        | _ -> position <- position + 1
+
+            finish.Value
+
+        /// The index just past the block comment that opens at `index`, nested comments included.
+        and blockCommentEnd (index: int) : int =
+            let mutable position = index + 2
+            let mutable depth = 1
+
+            while depth > 0 do
+                if position >= text.Length then invalidOp "Unterminated block comment."
+
+                if at position "(*)" then
+                    position <- position + 3
+                else
+                    match literalEnd position false with
+                    | Some literalFinish -> position <- literalFinish
+                    | None when at position "(*" ->
+                        depth <- depth + 1
+                        position <- position + 2
+                    | None when at position "*)" ->
+                        depth <- depth - 1
+                        position <- position + 2
+                    | None -> position <- position + 1
+
+            position
+
+        let active = Text.StringBuilder(text.Length)
+        let code = Text.StringBuilder(text.Length)
+        let stringSpans = ResizeArray<int * int>()
+
+        /// Writes text[from..until) unchanged to both views.
+        let emitCode (from: int) (until: int) =
+            active.Append(text, from, until - from) |> ignore
+            code.Append(text, from, until - from) |> ignore
+
+        /// Writes text[from..until) as spaces to both views, keeping line breaks.
+        let emitComment (from: int) (until: int) =
+            for position in from .. until - 1 do
+                let character = text[position]
+
+                let blank = if character = '\n' || character = '\r' then character else ' '
+
+                active.Append(blank) |> ignore
+                code.Append(blank) |> ignore
+
+        /// Writes text[from..until) unchanged to the comment-blanked view and masked to the code view.
+        let emitMasked (from: int) (until: int) (isString: bool) =
+            active.Append(text, from, until - from) |> ignore
+
+            for position in from .. until - 1 do
+                code.Append(if isString && position = from then '\u0002' else '\u0001')
+                |> ignore
+
+            if isString then stringSpans.Add((from, until))
 
         let mutable index = 0
-        let mutable depth = 0
 
         while index < text.Length do
-            if depth > 0 then
-                if at index "(*)" then
-                    blank index (index + 3)
-                    index <- index + 3
-                else
-                    match tryLiteralEnd index with
-                    | Some finish ->
-                        blank index finish
-                        index <- finish
-                    | None when at index "(*" ->
-                        depth <- depth + 1
-                        blank index (index + 2)
-                        index <- index + 2
-                    | None when at index "*)" ->
-                        depth <- depth - 1
-                        blank index (index + 2)
-                        index <- index + 2
-                    | None ->
-                        blank index (index + 1)
-                        index <- index + 1
-            elif at index "``" then
-                let close = text.IndexOf("``", index + 2, StringComparison.Ordinal)
-                let lineEnd = text.IndexOf('\n', index)
-
-                if close < 0 || (lineEnd >= 0 && close > lineEnd) then
-                    invalidOp $"Unterminated double-backtick identifier at offset {index}."
-
-                copy index (close + 2)
-                index <- close + 2
+            if at index "``" then
+                let finish = backtickEnd index
+                emitMasked index finish false
+                index <- finish
             elif at index "(*)" then
                 // The multiplication operator, not a comment.
-                copy index (index + 3)
+                emitCode index (index + 3)
                 index <- index + 3
             elif at index "(*" then
-                depth <- 1
-                blank index (index + 2)
-                index <- index + 2
+                let finish = blockCommentEnd index
+                emitComment index finish
+                index <- finish
             elif at index "//" then
-                let lineEnd = text.IndexOf('\n', index)
-                let finish = if lineEnd < 0 then text.Length else lineEnd
-                blank index finish
+                let finish = lineEnd index
+                emitComment index finish
                 index <- finish
             else
-                match tryLiteralEnd index with
+                match literalEnd index true with
                 | Some finish ->
-                    if text[index] <> '\'' then stringSpans.Add((index, finish))
-                    copy index finish
+                    emitMasked index finish (text[index] <> '\'')
                     index <- finish
                 | None ->
-                    copy index (index + 1)
+                    emitCode index (index + 1)
                     index <- index + 1
 
-        if depth > 0 then invalidOp "Unterminated block comment."
-
-        output.ToString(), stringSpans.ToArray()
+        active.ToString(), code.ToString(), stringSpans.ToArray()
 
     /// F# source with its comments blanked out.
-    let blankComments (text: string) = fst (tokenizeSource text)
-
-    /// Matches of `pattern` in tokenized source that start in code, not inside a string literal. When the pattern has a
-    /// `quote` group, that quote must open a string literal.
-    let codeMatches (text: string, stringSpans: (int * int) []) (pattern: string) =
-        let insideString index =
-            stringSpans
-            |> Array.exists (fun (start, finish) -> start <= index && index < finish)
-
-        let opensString index =
-            stringSpans
-            |> Array.exists (fun (start, _) -> start = index)
-
-        Regex.Matches(text, pattern)
-        |> Seq.filter (fun candidate ->
-            let quote = candidate.Groups["quote"]
-
-            not (insideString candidate.Index)
-            && (not quote.Success || opensString quote.Index))
-        |> Seq.toList
+    let blankComments (text: string) =
+        let active, _, _ = tokenizeSource text
+        active
 
     /// The Branch guards Startup.Server.fs defines: guard name to the middleware helper it calls and the operations it
     /// checks, in order.
     let parseBranchGuards () =
-        let tokens = tokenizeSource (File.ReadAllText(startupPath))
+        let _, code, _ = tokenizeSource (File.ReadAllText(startupPath))
 
-        codeMatches
-            tokens
-            "let\\s+(?<name>require\\w+)\\s*:\\s*HttpHandler\\s*=\\s*AuthorizationMiddleware\\.(?<helper>requiresPermission|requiresAnyPermission)\\s+(?:Operation\\.(?<op>\\w+)|\\[(?<ops>[^\\]]*)\\])\\s+branchResourceFromContext\\b"
+        Regex.Matches(
+            code,
+            "\\blet\\s+(?<name>require\\w+)\\s*:\\s*HttpHandler\\s*=\\s*AuthorizationMiddleware\\.(?<helper>requiresPermission|requiresAnyPermission)\\s+(?:Operation\\.(?<op>\\w+)|\\[(?<ops>[^\\]]*)\\])\\s+branchResourceFromContext\\b"
+        )
         |> Seq.map (fun guard ->
             let operations =
                 if guard.Groups["op"].Success then
@@ -381,50 +435,75 @@ type EndpointAuthorizationManifestTests() =
             |> List.map (fun operation -> Authorized(operation, ResourceKind.Branch))
             |> AnyOf
 
-    /// Every active `/branch` registration in `source`, by path. Each `route "<path>"` code token counts, whatever handler
-    /// follows it; text inside a string literal or a comment never counts. Each registration reads as Ok (Some guard) for
+    /// Every active `/branch` registration in `source`, by path. Each `route "<path>"` in code counts, whatever handler
+    /// follows it; text inside a literal or a comment never counts. Each registration reads as Ok (Some guard) for
     /// `(composeHandlers guard Branch.X)`, Ok None for a bare `Branch.X` or `(Branch.X)`, or Error with the handler text
     /// when it has another form. A path registered twice keeps both entries.
     let parseBranchRouteGuardsIn (source: string) =
-        let tokens = tokenizeSource source
-        let text = fst tokens
+        let active, code, stringSpans = tokenizeSource source
+
+        /// The span and content of the plain `"..."` string literal that starts at `index`, if one does.
+        let plainStringAt (index: int) =
+            stringSpans
+            |> Array.tryFind (fun (start, _) -> start = index)
+            |> Option.bind (fun (start, finish) ->
+                let literal = source.Substring(start, finish - start)
+
+                if
+                    literal.StartsWith("\"", StringComparison.Ordinal)
+                    && not (literal.StartsWith("\"\"\"", StringComparison.Ordinal))
+                then
+                    Some(finish, literal.Substring(1, literal.Length - 2))
+                else
+                    None)
+
+        /// Code positions where `keyword` is followed by a plain string literal: the keyword's index, the literal's end,
+        /// and its content.
+        let keywordWithString (keyword: string) =
+            Regex.Matches(code, $"\\b{keyword}\\s+(?=\u0002)")
+            |> Seq.choose (fun candidate ->
+                plainStringAt (candidate.Index + candidate.Length)
+                |> Option.map (fun (finish, content) -> candidate.Index, finish, content))
+            |> Seq.toList
+
+        let subRoutes = keywordWithString "subRoute"
 
         let blockStart =
-            match codeMatches tokens "\\bsubRoute\\s+(?<quote>\")/branch\""
-                  |> List.tryHead
+            match subRoutes
+                  |> List.tryFind (fun (_, _, content) -> content = "/branch")
                 with
-            | Some start -> start.Index
+            | Some (start, _, _) -> start
             | None -> invalidOp "The source has no active /branch subRoute."
 
         let blockEnd =
-            codeMatches tokens "\\bsubRoute\\s+(?<quote>\")"
-            |> List.tryFind (fun next -> next.Index > blockStart)
-            |> Option.map (fun next -> next.Index)
-            |> Option.defaultValue text.Length
+            subRoutes
+            |> List.tryFind (fun (start, _, _) -> start > blockStart)
+            |> Option.map (fun (start, _, _) -> start)
+            |> Option.defaultValue code.Length
 
         let guarded = Regex("\\G\\s+\\(composeHandlers\\s+(?<guard>\\w+)\\s+Branch\\.\\w+\\s*\\)")
 
         let bare = Regex("\\G\\s+(?:Branch\\.\\w+|\\(\\s*Branch\\.\\w+\\s*\\))")
 
-        codeMatches tokens "\\broute\\s+(?<quote>\")(?<path>[^\"]*)\""
-        |> List.filter (fun registration ->
-            registration.Index > blockStart
-            && registration.Index < blockEnd)
-        |> List.map (fun registration ->
-            let handlerStart = registration.Index + registration.Length
-            let guardedHandler = guarded.Match(text, handlerStart)
+        keywordWithString "route"
+        |> List.filter (fun (start, _, _) -> start > blockStart && start < blockEnd)
+        |> List.map (fun (_, handlerStart, path) ->
+            let guardedHandler = guarded.Match(code, handlerStart)
 
             let handler =
                 if guardedHandler.Success then
                     Ok(Some guardedHandler.Groups["guard"].Value)
-                elif bare.Match(text, handlerStart).Success then
+                elif bare.Match(code, handlerStart).Success then
                     Ok None
                 else
-                    let handlerLength = min 80 (text.Length - handlerStart)
+                    let handlerLength = min 80 (active.Length - handlerStart)
 
-                    Error(text.Substring(handlerStart, handlerLength).Trim())
+                    Error(
+                        active
+                            .Substring(handlerStart, handlerLength)
+                            .Trim()
+                    )
 
-            let path = registration.Groups["path"].Value
             $"/branch{path}", handler)
         |> List.groupBy fst
         |> List.map (fun (path, registrations) -> path, registrations |> List.map snd)
@@ -916,6 +995,62 @@ type EndpointAuthorizationManifestTests() =
         let guard = singleBranchRouteGuard (parseBranchRouteGuardsIn source) "/branch/real"
 
         Assert.That(guard, Is.EqualTo(Ok(Some "requireBranchAdmin"): Result<string option, string>), sprintf "POST /branch/real parsed as %A" guard)
+
+    /// Verifies that route parsing follows the compiler where a regex scan or a simple literal scan would not: a string
+    /// ending in `route ` just before a real registration, `"""` inside a `//` comment within an interpolation hole, and
+    /// a bare CR ending a `//` comment. Each source is valid F#, and each must read as one guarded registration.
+    [<Test>]
+    member _.RouteParsingFollowsCompilerLexingAtTheEdges() =
+        let branchBlock (inner: string list) =
+            [
+                "let endpoints ="
+                "    ["
+                "        subRoute"
+                "            \"/branch\""
+                "            ["
+            ]
+            @ inner
+              @ [
+                  "            ]"
+                  "        subRoute \"/next\" []"
+                  "    ]"
+              ]
+            |> String.concat "\n"
+
+        let realRoute = "                POST [ route \"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]"
+
+        let cases =
+            [
+                "a string ending in `route ` before the registration",
+                branchBlock [ "                let label = \"route \""
+                              realRoute ]
+                "a commented-out route after `\"\"\"` in a `//` comment inside an interpolation hole",
+                branchBlock [ "                let note = $\"\"\"{ 1 // \"\"\" route \"/real\" (Branch.Real) \"\"\""
+                              "                               }\"\"\""
+                              realRoute ]
+                "a registration after `\"\"\"` in a `//` comment inside an interpolation hole",
+                branchBlock [ "                let note = $\"\"\"{ 1 // \"\"\""
+                              "                               }\"\"\""
+                              realRoute ]
+                + "\n// \"\"\""
+                "a registration after a `//` comment ended by a bare CR", branchBlock [ "                // note\r" + realRoute ]
+            ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                for name, source in cases do
+                    let guard =
+                        try
+                            singleBranchRouteGuard (parseBranchRouteGuardsIn source) "/branch/real"
+                        with
+                        | ex -> Error $"{ex.GetType().Name}: {ex.Message}"
+
+                    Assert.That(
+                        guard,
+                        Is.EqualTo(Ok(Some "requireBranchAdmin"): Result<string option, string>),
+                        sprintf "%s: POST /branch/real parsed as %A" name guard
+                    ))
+        )
 
     /// Verifies that the guard Startup.Server.fs registers for rebase makes one permission evaluation, and five
     /// assignment reads, for a caller holding BranchWriter or BranchAdmin. Grants are synthetic and the evaluator's
