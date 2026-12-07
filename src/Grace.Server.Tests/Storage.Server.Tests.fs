@@ -1346,7 +1346,8 @@ module private StorageManifestUploadHelpers =
         }
 
     /// The stored size of every Cosmos item in one partition. Each dedupe index record is its own partition, so this is a
-    /// single-partition read. `cancellationToken` cancels the query, so a caller's deadline bounds it.
+    /// single-partition read. `cancellationToken` cancels the query, and each page's await stops when it cancels, even
+    /// while the fresh client is still initializing.
     let partitionItemSizesAsync (state: TestHostState) (partitionKey: string) (cancellationToken: Threading.CancellationToken) =
         task {
             use client = AspireTestHost.createCosmosClient state
@@ -1361,7 +1362,10 @@ module private StorageManifestUploadHelpers =
             let sizes = ResizeArray<int>()
 
             while iterator.HasMoreResults do
-                let! page = iterator.ReadNextAsync(cancellationToken)
+                let! page =
+                    iterator
+                        .ReadNextAsync(cancellationToken)
+                        .WaitAsync(cancellationToken)
 
                 for document in page do
                     sizes.Add(Encoding.UTF8.GetByteCount(document.GetRawText()))
@@ -1370,12 +1374,12 @@ module private StorageManifestUploadHelpers =
         }
 
     /// Waits up to 30 seconds until one partition holds exactly one item, written after the request returned, and returns
-    /// its size.
+    /// its size. A check that answers after the deadline is a timeout.
     let waitForPartitionItemSizeAsync state partitionKey (description: string) =
         task {
             let sizes = ref Array.empty<int>
 
-            let! _ =
+            let! found =
                 Measurement.DedupeIndexMeasurement.pollUntilAsync (TimeSpan.FromSeconds(30.0)) (fun cancellationToken ->
                     task {
                         let! next = partitionItemSizesAsync state partitionKey cancellationToken
@@ -1383,7 +1387,8 @@ module private StorageManifestUploadHelpers =
                         return next.Length > 0
                     })
 
-            Assert.That(sizes.Value, Has.Length.EqualTo(1), $"Expected one stored {description} in partition {partitionKey} within 30 seconds.")
+            Assert.That(found, Is.True, $"Expected a stored {description} in partition {partitionKey} within 30 seconds.")
+            Assert.That(sizes.Value, Has.Length.EqualTo(1), $"Expected one stored {description} in partition {partitionKey}.")
             return sizes.Value[0]
         }
 
@@ -3283,6 +3288,13 @@ type StorageManifestUploadSessionRoutes() =
     /// - Proposed budgets, print-only ("within" or "over"): at most 10 RU per point read, at most 20 RU per
     ///   block-window or posting write, and at most 200 RU for the one manifest write that Finalize awaits.
     ///
+    /// Waits. Each Cosmos query and the delays between polls carry the poll's deadline token, and a check that answers
+    /// after its deadline is a timeout:
+    /// - The manifest record must be stored within 30 s.
+    /// - Every posting must be stored within 120 s of Save; that 120 s includes the manifest wait.
+    /// Discovery and the request-unit replay run after both waits and are outside those bounds. Each of their requests is
+    /// bounded only by the test clients' own request timeouts.
+    ///
     /// Caveats:
     /// - Aspire runs the Cosmos emulator, so these are emulator charges, which approximate the service's.
     /// - Writes are charged as creates. Grain storage replaces an existing item, at about the same charge.
@@ -3353,6 +3365,7 @@ type StorageManifestUploadSessionRoutes() =
             let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
             let! saveBody = saveResponse.Content.ReadAsStringAsync()
             Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let sinceSave = Diagnostics.Stopwatch.StartNew()
 
             let manifestKey = DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) manifest.ManifestAddress
 
@@ -3370,12 +3383,14 @@ type StorageManifestUploadSessionRoutes() =
 
             let! _ = waitForPartitionItemSizeAsync state manifestKey "manifest record"
 
-            // Upkeep runs after Save returns. Wait for every posting under one 120 s deadline, whose token cancels the
-            // queries and delays themselves.
+            // Upkeep runs after Save returns. Every posting must be stored within 120 s of Save: the deadline counts from
+            // Save, so the manifest wait above spends part of it. Its token cancels the queries and delays themselves, and
+            // a check that answers after it is a timeout.
             let missingPostings = HashSet<string>(postingKeys)
+            let postingTimeout = TimeSpan.FromSeconds(120.0) - sinceSave.Elapsed
 
-            let! _ =
-                Measurement.DedupeIndexMeasurement.pollUntilAsync (TimeSpan.FromSeconds(120.0)) (fun cancellationToken ->
+            let! postingsStored =
+                Measurement.DedupeIndexMeasurement.pollUntilAsync (max TimeSpan.Zero postingTimeout) (fun cancellationToken ->
                     task {
                         for postingKey in Seq.toArray missingPostings do
                             let! sizes = partitionItemSizesAsync state postingKey cancellationToken
@@ -3385,7 +3400,7 @@ type StorageManifestUploadSessionRoutes() =
                         return missingPostings.Count = 0
                     })
 
-            Assert.That(missingPostings, Is.Empty, "Every block's posting is written within 120 seconds of Save.")
+            Assert.That(postingsStored, Is.True, $"Every block's posting is stored within 120 seconds of Save; {missingPostings.Count} were not.")
 
             let! discoveryResponse = postDiscoveryAsync Client repositoryIds[1] keyChunkAddresses
             let! discoveryBody = discoveryResponse.Content.ReadAsStringAsync()

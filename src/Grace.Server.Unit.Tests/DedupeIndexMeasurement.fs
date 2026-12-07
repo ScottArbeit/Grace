@@ -50,23 +50,31 @@ module DedupeIndexMeasurement =
 
         if failures.Count = 0 then Ok largest else Error(List.ofSeq failures)
 
-    /// Polls `isDone` every 250 ms until it holds or `timeout` passes, and returns whether it held. The deadline's token
-    /// goes into every poll and every delay, so a slow query cannot outlast it.
+    /// Polls `isDone` every 250 ms until it holds or `timeout` passes, and returns whether it held before the deadline.
+    /// The deadline's token goes into every check and every delay, and each check's await stops at the deadline even if
+    /// the check ignores its token, as a Cosmos client awaiting its own initialization can. A check that completes only
+    /// after the deadline counts as a timeout, whatever it returns; it may keep running in the background.
     let pollUntilAsync (timeout: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
         task {
             use deadline = new CancellationTokenSource(timeout)
             let mutable isDoneNow = false
 
+            let check () =
+                task {
+                    let! result = (isDone deadline.Token).WaitAsync(deadline.Token)
+                    return result && not deadline.IsCancellationRequested
+                }
+
             try
-                let! first = isDone deadline.Token
+                let! first = check ()
                 isDoneNow <- first
 
                 while not isDoneNow do
                     do! Task.Delay(TimeSpan.FromMilliseconds(250.0), deadline.Token)
-                    let! next = isDone deadline.Token
+                    let! next = check ()
                     isDoneNow <- next
             with
-            | :? OperationCanceledException when deadline.IsCancellationRequested -> ()
+            | :? OperationCanceledException when deadline.IsCancellationRequested -> isDoneNow <- false
 
             return isDoneNow
         }

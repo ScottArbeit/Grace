@@ -1620,7 +1620,8 @@ type DedupeIndexActorTests() =
         )
 
     /// The hosted measurement's polls stop at their deadline even while one check would run past it: the deadline's
-    /// token reaches every check and every delay between checks, so the stated bound holds.
+    /// token reaches every check and every delay between checks, and the await on each check stops at the deadline even
+    /// when the check ignores its token. A check that returns true only after the deadline counts as a timeout.
     [<Test>]
     member _.PollingStopsAtItsDeadlineEvenDuringASlowCheck() =
         task {
@@ -1658,6 +1659,39 @@ type DedupeIndexActorTests() =
 
             Assert.That(soonHeld, Is.True)
             Assert.That(soonChecks.Value, Is.EqualTo 3)
+
+            // A check that ignores its token, as a Cosmos client awaiting its own initialization can, and answers true
+            // after the deadline.
+            stopwatch.Restart()
+
+            let! ignoringCheckHeld =
+                poll (TimeSpan.FromMilliseconds(300.0)) (fun _ ->
+                    task {
+                        do! Task.Delay(TimeSpan.FromSeconds(3.0))
+                        return true
+                    })
+
+            Assert.That(ignoringCheckHeld, Is.False, "A true that arrives after the deadline is a timeout")
+            Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(2.0)), "The await stops at the deadline, not when the check ends")
+
+            // A check that sees its token cancel, swallows that, and answers true.
+            let! swallowingCheckHeld =
+                poll (TimeSpan.FromMilliseconds(300.0)) (fun cancellationToken ->
+                    task {
+                        try
+                            do! Task.Delay(TimeSpan.FromSeconds(20.0), cancellationToken)
+                        with
+                        | :? OperationCanceledException -> ()
+
+                        return true
+                    })
+
+            Assert.That(swallowingCheckHeld, Is.False, "A true returned after cancellation is a timeout")
+
+            // A deadline already spent, as the posting wait has when the manifest wait used its 120 s: the check
+            // completes at once with true, but after the deadline, so it is a timeout.
+            let! spentDeadlineHeld = poll TimeSpan.Zero (fun _ -> Task.FromResult true)
+            Assert.That(spentDeadlineHeld, Is.False, "A check that completes after a spent deadline is a timeout")
         }
 
     /// Measures the stored size of one manifest record as its block list and scope list grow, as the Cosmos grain
