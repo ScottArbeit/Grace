@@ -2145,7 +2145,8 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(File.ReadAllText(pathB), Is.EqualTo("incoming positive"))
         }
 
-    /// Interrupts a real rename between publication and removal, then preserves distinct saves at either path with their original base.
+    /// Interrupts a real rename between publication and removal, then lands a later save at either path as a plain edit
+    /// of the accepted save it chains on (#1146).
     [<TestCase(false); TestCase(true)>]
     let ``accepted saved edit and later partial rename save survive process restart`` saveAtDestination =
         task {
@@ -2257,13 +2258,25 @@ module LibrarySynchronizationWindowsServerTests =
             let request = deserialize<Parameters.Library.SubmitLibraryChangeParameters> second.RequestJson.Value
             Assert.That(request.ChangeKind, Is.EqualTo(ChangeKind.UpdateContent))
             Assert.That(request.ItemId.Value, Is.EqualTo(original.ItemId))
-            Assert.That(request.ContentPrecondition.Value.ExpectedContentRevision, Is.EqualTo(original.ContentRevision.Value))
-            Assert.That(second.Accepted.Value.Conflict.IsSome, Is.True)
-            let conflictName = second.Accepted.Value.Item.Namespace.Value.Name
-            Assert.That(File.ReadAllText(renamed), Is.EqualTo("Z1"))
-            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", conflictName)), Is.EqualTo("Z2"))
-            Assert.That(File.ReadAllText(Path.Combine(copyA, "Library", conflictName)), Is.EqualTo("Z2"))
+            // #1146: the later save chained on the accepted first save, so it edits that save's revision and lands after it.
+            let accepted = first.Accepted.Value.Item
+            Assert.That(request.ContentPrecondition.Value.ExpectedContentVersionId, Is.EqualTo(accepted.Content.Value.ContentVersionId))
+            Assert.That(request.ContentPrecondition.Value.ExpectedContentRevision, Is.EqualTo(accepted.ContentRevision.Value))
+            Assert.That(second.Accepted.Value.Conflict.IsNone, Is.True)
+            Assert.That(second.Accepted.Value.Item.ItemId, Is.EqualTo(original.ItemId))
+            Assert.That(File.ReadAllText(renamed), Is.EqualTo("Z2"))
+            Assert.That(File.ReadAllText(Path.Combine(copyA, "Library", "renamed.txt")), Is.EqualTo("Z2"))
             Assert.That(File.Exists(pathB), Is.False)
+
+            Assert.That(
+                Directory.GetFiles(Path.Combine(copyB, "Library")),
+                Is.EquivalentTo(
+                    [|
+                        renamed
+                        Path.Combine(copyB, "Library", "capture-control.txt")
+                    |]
+                )
+            )
 
             Assert.That(
                 local
