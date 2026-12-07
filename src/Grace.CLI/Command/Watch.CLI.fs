@@ -7854,8 +7854,8 @@ module Watch =
 
     /// Registers SignalR branch groups only after the local refresh still has authority for the active branch.
     let private registerCurrentSignalRParentBranchWithClients
-        connectionState
-        connectionId
+        (connectionState: unit -> HubConnectionState)
+        (connectionId: unit -> string)
         (getParentBranch: GetBranchParameters -> Task<Result<GraceReturnValue<Grace.Types.Branch.BranchDto>, GraceError>>)
         (registerCurrentBranch: RepositoryId -> BranchId -> CancellationToken -> Task)
         (registerParentBranch: BranchId -> BranchId -> CancellationToken -> Task)
@@ -7937,34 +7937,41 @@ module Watch =
                     return Ok None
             }
 
-        /// Runs the sequence again when the hub connection changed under it: a new connection has none of the
-        /// registrations the old one made, so the server refuses a parent registration that arrives on it first.
-        /// While the connection has no ID it is still reconnecting, and its Reconnected handler registers again.
+        /// Whether the hub connection can carry a registration now: connected, with an ID.
+        let connectionActive () =
+            connectionState () = HubConnectionState.Connected
+            && not (String.IsNullOrEmpty(connectionId ()))
+
+        /// Leaves registration to the Reconnected handler, which runs the whole sequence once the connection is back.
+        let deferToReconnect (reason: string) =
+            logToAnsiConsole Colors.Important $"SignalR connection is not active {reason}; Grace Watch registers branch groups again when it reconnects."
+            Ok None
+
+        /// Runs the sequence on an active connection. A new connection has none of the registrations the old one made,
+        /// so the server refuses a parent registration that arrives on it first: when the connection was replaced, the
+        /// whole sequence runs again on the new one. When the connection is not active, registration waits for the
+        /// Reconnected handler instead of failing. A refusal on the same, active connection still fails.
         let rec registerOnActiveConnection restartsLeft =
             task {
-                let startingConnectionId = connectionId ()
+                if not (connectionActive ()) then
+                    return deferToReconnect $"(state {connectionState ()}) before branch registration"
+                else
+                    let startingConnectionId = connectionId ()
 
-                try
-                    return! registerSequence ()
-                with
-                | _ when
-                    connectionId () <> startingConnectionId
-                    && (String.IsNullOrEmpty(connectionId ())
-                        || restartsLeft > 0)
-                    ->
-                    completeSignalRBranchSubscriptionRefreshWithoutTrust ()
-                    let activeConnectionId = connectionId ()
+                    try
+                        return! registerSequence ()
+                    with
+                    | _ when not (connectionActive ()) ->
+                        return deferToReconnect $"(state {connectionState ()}) after connection {startingConnectionId} failed during branch registration"
+                    | _ when
+                        connectionId () <> startingConnectionId
+                        && restartsLeft > 0
+                        ->
+                        completeSignalRBranchSubscriptionRefreshWithoutTrust ()
 
-                    if String.IsNullOrEmpty activeConnectionId then
                         logToAnsiConsole
                             Colors.Important
-                            $"SignalR connection {startingConnectionId} dropped during branch registration; Grace Watch registers again when it reconnects."
-
-                        return Ok None
-                    else
-                        logToAnsiConsole
-                            Colors.Important
-                            $"SignalR connection changed from {startingConnectionId} to {activeConnectionId} during branch registration; registering again on the new connection."
+                            $"SignalR connection changed from {startingConnectionId} to {connectionId ()} during branch registration; registering again on the new connection."
 
                         return! registerOnActiveConnection (restartsLeft - 1)
             }
@@ -7979,26 +7986,21 @@ module Watch =
                 |> ignore
         }
 
-    /// Exposes SignalR branch registration on a hub connection whose ID can change to Watch tests without opening one.
+    /// Exposes SignalR branch registration on a hub connection whose state and ID can change to Watch tests without opening one.
     let internal registerCurrentSignalRParentBranchOnConnectionForWatchTests
+        connectionState
         connectionId
         getParentBranch
         registerCurrentBranch
         registerParentBranch
         cancellationToken
         =
-        registerCurrentSignalRParentBranchWithClients
-            (fun () -> "Test")
-            connectionId
-            getParentBranch
-            registerCurrentBranch
-            registerParentBranch
-            cancellationToken
+        registerCurrentSignalRParentBranchWithClients connectionState connectionId getParentBranch registerCurrentBranch registerParentBranch cancellationToken
 
     /// Exposes SignalR branch registration ordering to Watch tests without opening a HubConnection.
     let internal registerCurrentSignalRParentBranchWithClientsForWatchTests getParentBranch registerCurrentBranch registerParentBranch cancellationToken =
         registerCurrentSignalRParentBranchWithClients
-            (fun () -> "Test")
+            (fun () -> HubConnectionState.Connected)
             (fun () -> "test-connection")
             getParentBranch
             registerCurrentBranch
@@ -8008,7 +8010,7 @@ module Watch =
     /// Registers the current repository branch with its parent-branch SignalR group and refreshes local event trust.
     let private registerCurrentSignalRParentBranch (signalRConnection: HubConnection) cancellationToken =
         registerCurrentSignalRParentBranchWithClients
-            (fun () -> $"{signalRConnection.State}")
+            (fun () -> signalRConnection.State)
             (fun () -> $"{signalRConnection.ConnectionId}")
             Branch.GetParentBranch
             (fun repositoryId branchId cancellationToken ->
