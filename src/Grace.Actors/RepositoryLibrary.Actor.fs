@@ -686,14 +686,15 @@ type RepositoryLibraryActor
         let rec loop (current: LibraryParentDto) =
             task {
                 match current.Kind, current.LibraryPath, current.ItemId with
-                | "root", Some root, None when
-                    catalog.Libraries
-                    |> Array.exists (LibraryValidation.sameNameIdentity root)
-                    ->
-                    // #1134: a root is found, and recorded under its configured spelling, the way create finds it.
-                    let root = canonicalParent catalog current
-                    let! path = resolveParentPath repositoryId catalog root
-                    return Some(root, path, [])
+                | "root", Some root, None ->
+                    // #1134: a root is found under the name identity rule, the way create finds it, and folders and the
+                    // file come back under the catalog's spelling of it, which is also its path.
+                    match
+                        catalog.Libraries
+                        |> Array.tryFind (LibraryValidation.sameNameIdentity root)
+                        with
+                    | Some configured -> return Some({ current with LibraryPath = Some configured }, configured, [])
+                    | None -> return None
                 | "item", None, Some folderId ->
                     match! readItem repositoryId folderId with
                     | Some (record, _) when
@@ -736,7 +737,13 @@ type RepositoryLibraryActor
                             match occupant with
                             | None -> return restored last.Name recorded None
                             | Some (occupant, _) when occupant.Item.ItemKind = ItemKind.Directory ->
-                                return Some({ Kind = "item"; LibraryPath = None; ItemId = Some occupant.Item.ItemId }, abovePath + "/" + last.Name, steps)
+                                // #1134: the file goes into that live folder, so its path uses the folder's own name, as
+                                // copies will write it. The name identity rule can call a spelling of another length the
+                                // same name.
+                                match occupant.Item.Namespace with
+                                | Some live ->
+                                    return Some({ Kind = "item"; LibraryPath = None; ItemId = Some occupant.Item.ItemId }, abovePath + "/" + live.Name, steps)
+                                | None -> return invalidOp "The Library parent does not identify a live directory."
                             | Some (occupant, _) ->
                                 let! conflictName, conflictRecorded = chooseConflictSlot repositoryId above last.Name operationId
 

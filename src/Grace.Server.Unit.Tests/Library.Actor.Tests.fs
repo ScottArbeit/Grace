@@ -2525,9 +2525,26 @@ type LibraryActorTests() =
     /// The Library root the #1144 stories place folders under.
     member private _.SharedRoot = { Kind = "root"; LibraryPath = Some "Shared"; ItemId = None }
 
-    /// #1144 seeding: a catalog whose only Library is "Shared", and control committed at cursor 10.
-    member private this.DeletedTree(depth: int, occupant: string) =
-        let catalog = { longRootCatalog with Libraries = [| "Shared" |] }
+    /// #1144 seeding: a catalog whose only Library is "Shared", and control committed at cursor 10. #1134 cases can name
+    /// the configured root and the spelling of it the tree was deleted under, the outer folder's name, the name of the
+    /// folder or file another copy put there, and the file's name.
+    member private this.DeletedTree
+        (
+            depth: int,
+            occupant: string,
+            ?configuredRoot: string,
+            ?deletedRoot: string,
+            ?outerName: string,
+            ?occupantName: string,
+            ?fileName: string
+        ) =
+        let configuredRoot = defaultArg configuredRoot "Shared"
+        let configuredParent = { this.SharedRoot with LibraryPath = Some configuredRoot }
+        let deletedParent = { this.SharedRoot with LibraryPath = Some(defaultArg deletedRoot configuredRoot) }
+        let outerName = defaultArg outerName "F1"
+        let occupantName = defaultArg occupantName outerName
+        let fileName = defaultArg fileName "notes.txt"
+        let catalog = { longRootCatalog with Libraries = [| configuredRoot |] }
         let storage = LibraryMemoryTestStorage()
 
         let folderIds =
@@ -2540,7 +2557,7 @@ type LibraryActorTests() =
 
         let parentOf level =
             if level = 0 then
-                this.SharedRoot
+                deletedParent
             else
                 { Kind = "item"; LibraryPath = None; ItemId = Some folderIds[level - 1] }
 
@@ -2571,7 +2588,7 @@ type LibraryActorTests() =
             seedSlot storage { Parent = ns.Parent; Name = ns.Name; OccupantItemId = None }
 
         let file =
-            { liveItem fileId ItemKind.File (parentOf depth) "notes.txt" (Guid.NewGuid()) with
+            { liveItem fileId ItemKind.File (parentOf depth) fileName (Guid.NewGuid()) with
                 Content =
                     Some
                         {
@@ -2587,14 +2604,15 @@ type LibraryActorTests() =
         seedDeleted file 2L
 
         for level in depth .. -1 .. 1 do
-            seedDeleted (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) $"F{level}" (Guid.NewGuid())) (int64 (3 + depth - level))
+            let name = if level = 1 then outerName else $"F{level}"
+            seedDeleted (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) name (Guid.NewGuid())) (int64 (3 + depth - level))
 
         match occupant with
-        | "folder" -> seedOccupant storage (liveItem occupantId ItemKind.Directory this.SharedRoot "F1" (Guid.NewGuid()))
+        | "folder" -> seedOccupant storage (liveItem occupantId ItemKind.Directory configuredParent occupantName (Guid.NewGuid()))
         | "file" ->
             seedOccupant
                 storage
-                { file with ItemId = occupantId; Namespace = Some { Parent = this.SharedRoot; Name = "F1"; NamespaceVersion = Guid.NewGuid() } }
+                { file with ItemId = occupantId; Namespace = Some { Parent = configuredParent; Name = occupantName; NamespaceVersion = Guid.NewGuid() } }
         | _ -> ()
 
         let items = depth + 1 + (if occupant = "none" then 0 else 1)
@@ -3239,6 +3257,115 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1134: a file and its two folders were deleted under one spelling of the root, and the catalog now holds another
+    /// spelling the name identity rule calls the same name. The edit brings both folders back, and the outer one, in
+    /// storage and in the change other copies apply, records the catalog's spelling, the way create records it.
+    member private this.FoldersComeBackUnderTheConfiguredRoot(deletedRoot: string, configuredRoot: string) =
+        task {
+            let storage, folderIds, fileId, _ = this.DeletedTree(2, "none", configuredRoot = configuredRoot, deletedRoot = deletedRoot)
+            let actor, provider = actorOver storage LibraryTestGrainFactory.Instance.Value
+            use _provider = provider
+            let! result = actor.Submit (this.EditOf fileId) "user:test" authorization "corr-configured-root"
+            let receipt = receiptOf result
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            let outer = this.ItemIn storage folderIds[0]
+            let firstChange = (Array.head (this.Journaled storage)).Change.Item
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(outer.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some configuredRoot), "Stored outer folder")
+                    Assert.That(firstChange.ItemId, Is.EqualTo folderIds[0])
+                    Assert.That(firstChange.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some configuredRoot), "Journaled outer folder")
+
+                    Assert.That(
+                        (this.ItemIn storage fileId)
+                            .Namespace
+                            .Value
+                            .Parent
+                            .ItemId,
+                        Is.EqualTo(Some folderIds[1])
+                    )
+
+                    Assert.That((storedControl storage).SlotRecordCount, Is.EqualTo 3, "Restoring at free names adds no record."))
+            )
+        }
+
+    /// #1134: the tree was deleted under U+017F, and the catalog holds only S, which the name identity rule calls a
+    /// different name, though a case-insensitive comparison calls them equal. The edit finds no root, so it's refused as
+    /// itemTombstoned, and nothing comes back.
+    member private this.NoRestoreUnderADistinctRoot() =
+        task {
+            let storage, folderIds, fileId, _ = this.DeletedTree(2, "none", configuredRoot = "S", deletedRoot = "ſ")
+            let actor, provider = actorOver storage LibraryTestGrainFactory.Instance.Value
+            use _provider = provider
+            let! result = actor.Submit (this.EditOf fileId) "user:test" authorization "corr-distinct-root"
+            let receipt = receiptOf result
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+                    for folderId in folderIds do
+                        Assert.That((this.ItemIn storage folderId).Tombstone.IsSome, Is.True)
+
+                    Assert.That((this.ItemIn storage fileId).Tombstone.IsSome, Is.True)
+                    Assert.That(this.Journaled storage, Is.Empty))
+            )
+        }
+
+    /// #1134: the file's folder was deleted as U+019B, and another copy made a live folder U+A7DC, the same name under
+    /// the name identity rule, so the file goes into that folder. Its path is checked by the live folder's name, as copies
+    /// will write it: 1,024 bytes under U+019B, and 1,025 under U+A7DC, which is one too many, so the edit is refused as
+    /// pathTooLong and nothing comes back. Checked by the deleted folder's name instead, the edit was accepted and copies
+    /// then couldn't write the file.
+    member private this.RestoreIntoALiveFolderChecksItsName(liveName: string) =
+        task {
+            let root =
+                String.concat
+                    "/"
+                    [
+                        String.replicate 255 "a"
+                        String.replicate 255 "b"
+                        String.replicate 255 "c"
+                        "r"
+                    ]
+
+            let deletedName = "ƛ"
+            let fileName = String.replicate 251 "n"
+            let livePath = $"{root}/{liveName}/{fileName}"
+            Assert.That(Encoding.UTF8.GetByteCount $"{root}/{deletedName}/{fileName}", Is.EqualTo 1024)
+            let tooLong = Encoding.UTF8.GetByteCount livePath > 1024
+
+            let storage, _, fileId, occupantId =
+                this.DeletedTree(1, "folder", configuredRoot = root, outerName = deletedName, occupantName = liveName, fileName = fileName)
+
+            let actor, provider = actorOver storage LibraryTestGrainFactory.Instance.Value
+            use _provider = provider
+            let! result = actor.Submit (this.EditOf fileId) "user:test" authorization "corr-live-folder"
+            let receipt = receiptOf result
+            let file = this.ItemIn storage fileId
+
+            let placed =
+                file.Namespace
+                |> Option.bind (fun ns -> ns.Parent.ItemId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    if tooLong then
+                        Assert.That(
+                            receipt.ReasonCode,
+                            Is.EqualTo(Some RejectionReason.PathTooLong),
+                            $"Got {receipt.Outcome} {receipt.ReasonCode}, with the file placed under {placed}."
+                        )
+
+                        Assert.That(file.Tombstone.IsSome, Is.True)
+                        Assert.That(this.Journaled storage, Is.Empty)
+                    else
+                        Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+                        Assert.That(placed, Is.EqualTo(Some occupantId)))
+            )
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -3251,6 +3378,11 @@ type LibraryActorTests() =
         | "deadline-passes" -> this.DeadlinePassesDuringTheRestore() :> Task
         | "restore-operation-taken" -> this.RestoreOperationTaken() :> Task
         | "restore-operation-taken-long-path" -> this.RestoreOperationTakenOverALongPath() :> Task
+        | "configured-root-case" -> this.FoldersComeBackUnderTheConfiguredRoot("sHaReD", "Shared") :> Task
+        | "configured-root-pinned" -> this.FoldersComeBackUnderTheConfiguredRoot("ƛ", "Ƛ") :> Task
+        | "distinct-root" -> this.NoRestoreUnderADistinctRoot() :> Task
+        | "live-folder-same-length" -> this.RestoreIntoALiveFolderChecksItsName("ƛ") :> Task
+        | "live-folder-too-long" -> this.RestoreIntoALiveFolderChecksItsName("Ƛ") :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
@@ -3303,3 +3435,16 @@ type LibraryActorTests() =
     /// #1144 review: a taken restore operation refuses the edit before a path refusal could write a receipt.
     [<Test>]
     member _.ATakenRestoreOperationRefusesTheEditBeforeAPathRefusal() = folderRestoreInChild "restore-operation-taken-long-path"
+
+    /// #1134: folders deleted under a case variant, or a spelling the name identity rule calls the same name, come back
+    /// under the configured root's spelling.
+    [<TestCase("configured-root-case"); TestCase("configured-root-pinned")>]
+    member _.FoldersComeBackUnderTheConfiguredRootSpelling(scenario: string) = folderRestoreInChild scenario
+
+    /// #1134: a tree deleted under U+017F doesn't come back through a catalog that holds only S.
+    [<Test>]
+    member _.ATreeDeletedUnderADistinctRootDoesNotComeBack() = folderRestoreInChild "distinct-root"
+
+    /// #1134: an edit that goes into another copy's live folder checks its path by that folder's own name.
+    [<TestCase("live-folder-same-length"); TestCase("live-folder-too-long")>]
+    member _.AnEditIntoAnotherCopysFolderChecksThePathByThatFoldersName(scenario: string) = folderRestoreInChild scenario
