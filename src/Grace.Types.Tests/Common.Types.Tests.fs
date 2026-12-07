@@ -10,6 +10,8 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.IO.Compression
+open System.Text.Json
+open System.Text.Json.Nodes
 
 /// Contains tests covering legacy file version behavior.
 [<MessagePackObject>]
@@ -383,15 +385,27 @@ type CommonTypesTests() =
         )
 
     /// Verifies that DirectoryVersionDto.RecursiveSize keeps 0 and the -1 "not computed" value across the shared JSON
-    /// options. An F# record field has no -1 initializer, so an omitted 0 reads back as 0.
+    /// options. The shared serializer writes an F# record's fields even when they hold 0, so RecursiveSize is always
+    /// present, and a payload without it fails to deserialize instead of reading back a guessed value.
     [<TestCase(0L)>]
     [<TestCase(-1L)>]
     member _.DirectoryVersionDtoRecursiveSizeSurvivesSharedJsonRoundTrip(recursiveSize: int64) =
         let directoryVersionDto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with RecursiveSize = recursiveSize }
 
-        let roundTripped = deserialize<Grace.Types.DirectoryVersion.DirectoryVersionDto> (serialize directoryVersionDto)
+        let json = serialize directoryVersionDto
+        let roundTripped = deserialize<Grace.Types.DirectoryVersion.DirectoryVersionDto> json
 
         Assert.That(roundTripped.RecursiveSize, Is.EqualTo(recursiveSize))
+
+        let node = JsonNode.Parse(json).AsObject()
+
+        Assert.That(node[ "RecursiveSize" ].GetValue<int64>(), Is.EqualTo(recursiveSize), json)
+        node.Remove("RecursiveSize") |> ignore
+
+        Assert.Throws<JsonException> (fun () ->
+            deserialize<Grace.Types.DirectoryVersion.DirectoryVersionDto> (node.ToJsonString())
+            |> ignore)
+        |> ignore
 
     /// Verifies that file version manifest content reference round trips through json and message pack.
     [<Test>]
