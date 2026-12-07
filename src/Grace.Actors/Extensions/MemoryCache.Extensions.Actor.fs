@@ -41,6 +41,18 @@ module MemoryCache =
     [<Literal>]
     let orleansContextPrefix = "Orl"
 
+    /// Normalizes an organization or repository name for use in a cache or name-actor key. Storage compares these names
+    ///   ignoring case (STRINGEQUALS with ignoreCase), and Grace names are ASCII, so every spelling that storage treats as
+    ///   the same name gets the same key.
+    let normalizeNameForKey (name: string) = if isNull name then name else name.ToLowerInvariant()
+
+    /// The cache key for an organization name within an owner.
+    let organizationNameKey (ownerId: OwnerId) (organizationName: string) = $"{organizationNamePrefix}:{ownerId}:{normalizeNameForKey organizationName}"
+
+    /// The cache key for a repository name within an owner and organization.
+    let repositoryNameKey (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
+        $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{normalizeNameForKey repositoryName}"
+
     /// Wraps microsoft records exchanged by actor queries or projections.
     type Microsoft.Extensions.Caching.Memory.IMemoryCache with
 
@@ -164,15 +176,14 @@ module MemoryCache =
         /// Create a new entry in MemoryCache to link an OrganizationName within an owner with an OrganizationId.
         ///   Names are unique only within an owner, so the key holds the owner too.
         member this.CreateOrganizationNameEntry (ownerId: OwnerId) (organizationName: OrganizationName) (organizationId: OrganizationId) =
-            this.CreateWithDefaultExpirationTime $"{organizationNamePrefix}:{ownerId}:{organizationName}" organizationId
+            this.CreateWithDefaultExpirationTime (organizationNameKey ownerId organizationName) organizationId
 
         /// Check if we have an entry in MemoryCache for an OrganizationName within an owner, and return the OrganizationId if we have it.
         member this.GetOrganizationNameEntry (ownerId: OwnerId) (organizationName: string) =
-            this.GetFromCache<OrganizationId> $"{organizationNamePrefix}:{ownerId}:{organizationName}"
+            this.GetFromCache<OrganizationId>(organizationNameKey ownerId organizationName)
 
         /// Remove an entry in MemoryCache for an OrganizationName within an owner.
-        member this.RemoveOrganizationNameEntry (ownerId: OwnerId) (organizationName: string) =
-            this.Remove($"{organizationNamePrefix}:{ownerId}:{organizationName}")
+        member this.RemoveOrganizationNameEntry (ownerId: OwnerId) (organizationName: string) = this.Remove(organizationNameKey ownerId organizationName)
 
 
         /// Create a new entry in MemoryCache to link a RepositoryName within an owner and organization with a RepositoryId.
@@ -183,16 +194,16 @@ module MemoryCache =
             (repositoryName: RepositoryName)
             (repositoryId: RepositoryId)
             =
-            this.CreateWithDefaultExpirationTime $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{repositoryName}" repositoryId
+            this.CreateWithDefaultExpirationTime (repositoryNameKey ownerId organizationId repositoryName) repositoryId
 
         /// Check if we have an entry in MemoryCache for a RepositoryName within an owner and organization, and return the
         ///   RepositoryId if we have it.
         member this.GetRepositoryNameEntry (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
-            this.GetFromCache<RepositoryId> $"{repositoryNamePrefix}:{ownerId}:{organizationId}:{repositoryName}"
+            this.GetFromCache<RepositoryId>(repositoryNameKey ownerId organizationId repositoryName)
 
         /// Remove an entry in MemoryCache for a RepositoryName within an owner and organization.
         member this.RemoveRepositoryNameEntry (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: string) =
-            this.Remove($"{repositoryNamePrefix}:{ownerId}:{organizationId}:{repositoryName}")
+            this.Remove(repositoryNameKey ownerId organizationId repositoryName)
 
 
         /// Create a new entry in MemoryCache to link a BranchName with a BranchId.
@@ -288,3 +299,29 @@ module MemoryCache =
     let forgetStaleRepositoryNames (memoryCache: IMemoryCache) ownerId organizationId currentName eventType =
         for (entryOwnerId, entryOrganizationId, repositoryName) in staleRepositoryNameEntries ownerId organizationId currentName eventType do
             memoryCache.RemoveRepositoryNameEntry entryOwnerId entryOrganizationId repositoryName
+
+    /// Lists the names a physical deletion must release: the name the resource was created with, which the storage lookup
+    ///   still matches, and its current name, once each regardless of case.
+    let namesReleasedByPhysicalDeletion (createdName: string option) (currentName: string) =
+        [
+            yield! Option.toList createdName
+            currentName
+        ]
+        |> List.filter (fun name -> not (String.IsNullOrEmpty name))
+        |> List.distinctBy normalizeNameForKey
+
+    /// Returns the name an organization was created with, from its stored events.
+    let createdOrganizationName (events: Grace.Types.Organization.OrganizationEvent seq) =
+        events
+        |> Seq.tryPick (fun organizationEvent ->
+            match organizationEvent.Event with
+            | Grace.Types.Organization.OrganizationEventType.Created (_, organizationName, _) -> Some organizationName
+            | _ -> None)
+
+    /// Returns the name a repository was created with, from its stored events.
+    let createdRepositoryName (events: Grace.Types.Repository.RepositoryEvent seq) =
+        events
+        |> Seq.tryPick (fun repositoryEvent ->
+            match repositoryEvent.Event with
+            | Grace.Types.Repository.RepositoryEventType.Created (repositoryName, _, _, _, _) -> Some repositoryName
+            | _ -> None)

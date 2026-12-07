@@ -1094,14 +1094,12 @@ module Services =
                 return None
             else
                 // Check if we have this organization name in MemoryCache.
+                // Only names that exist are cached. A miss isn't, so a lookup that overlaps a create can't leave the new
+                //   organization's name cached as missing.
                 match memoryCache.GetOrganizationNameEntry ownerId organizationName with
                 | Some organizationGuid ->
-                    if organizationGuid.Equals(MemoryCache.EntityDoesNotExistGuid) then
-                        // We have already checked and the organization does not exist.
-                        return None
-                    else
-                        memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
-                        return Some $"{organizationGuid}"
+                    memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
+                    return Some $"{organizationGuid}"
                 | None ->
                     // Check if we have an active OrganizationName actor with a cached result.
                     let organizationNameActorProxy = OrganizationName.CreateActorProxy ownerId organizationName correlationId
@@ -1146,8 +1144,7 @@ module Services =
                                         .organizationId
 
                                 if String.IsNullOrEmpty(organizationId) then
-                                    // We didn't find the OrganizationId, so add this OrganizationName to the MemoryCache and indicate that we have already checked.
-                                    memoryCache.CreateOrganizationNameEntry ownerId organizationName MemoryCache.EntityDoesNotExistGuid
+                                    // We didn't find the OrganizationId. The miss isn't cached; see above.
                                     return None
                                 else
                                     // Add this OrganizationName and OrganizationId to the MemoryCache.
@@ -1227,15 +1224,13 @@ module Services =
                 // We don't have a RepositoryId or RepositoryName, so we can't resolve the RepositoryId.
                 return None
             else
+                // Only names that exist are cached. A miss isn't, so a lookup that overlaps a create can't leave the new
+                //   repository's name cached as missing.
                 match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
                 | Some repositoryGuid ->
-                    if repositoryGuid.Equals(Constants.MemoryCache.EntityDoesNotExist) then
-                        // We have already checked and the repository does not exist.
-                        return None
-                    else
-                        // We have already checked and the repository exists.
-                        memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
-                        return Some repositoryGuid
+                    // We have already checked and the repository exists.
+                    memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
+                    return Some repositoryGuid
                 | None ->
                     // Check if we have an active RepositoryName actor with a cached result.
                     let repositoryNameActorProxy = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId
@@ -1283,8 +1278,7 @@ module Services =
                                         .repositoryId
 
                             if String.IsNullOrEmpty(repositoryIdString) then
-                                // We didn't find the RepositoryId, so add this RepositoryName to the MemoryCache and indicate that we have already checked.
-                                memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName MemoryCache.EntityDoesNotExistGuid
+                                // We didn't find the RepositoryId. The miss isn't cached; see above.
                                 return None
                             else
                                 // Add this RepositoryName and RepositoryId to the MemoryCache.

@@ -51,6 +51,17 @@ module Organization =
         /// instead of a cached answer from before this organization was deleted, undeleted or erased (#1162).
         member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedOrganizationIdEntry(this.GetPrimaryKey())
 
+        /// After this organization's record is erased, drops this process's cached names for it and clears the
+        /// OrganizationName actors that hold its ID, so neither can hand the erased ID back. `createdName` is read from the
+        /// stored events before they're cleared, because the storage lookup matches the created name.
+        member private this.ReleaseNamesAfterPhysicalDeletion (createdName: OrganizationName option) correlationId =
+            task {
+                for organizationName in namesReleasedByPhysicalDeletion createdName organizationDto.OrganizationName do
+                    memoryCache.RemoveOrganizationNameEntry organizationDto.OwnerId organizationName
+                    let organizationNameActor = OrganizationName.CreateActorProxy organizationDto.OwnerId organizationName correlationId
+                    do! organizationNameActor.ClearOrganizationId correlationId
+            }
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -207,14 +218,10 @@ module Organization =
 
                             return Ok()
                         else
+                            let createdName = createdOrganizationName state.State
                             do! state.ClearStateAsync()
                             this.ForgetCachedDeletedState()
-
-                            forgetStaleOrganizationNames
-                                memoryCache
-                                organizationDto.OwnerId
-                                organizationDto.OrganizationName
-                                OrganizationEventType.PhysicalDeleted
+                            do! this.ReleaseNamesAfterPhysicalDeletion createdName physicalDeletionReminderState.CorrelationId
 
                             log.LogInformation(
                                 "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for organization; OrganizationId: {organizationId}; OrganizationName: {organizationName}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
@@ -349,8 +356,10 @@ module Organization =
                                             | Error error -> return Error error
                                     | OrganizationCommand.DeletePhysical ->
                                         // Delete saved state for this actor.
+                                        let createdName = createdOrganizationName state.State
                                         do! state.ClearStateAsync()
                                         this.ForgetCachedDeletedState()
+                                        do! this.ReleaseNamesAfterPhysicalDeletion createdName metadata.CorrelationId
 
                                         // Deactivate the actor after the PhysicalDeletion is processed.
                                         this.DeactivateActorOnIdle()
