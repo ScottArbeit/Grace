@@ -2203,7 +2203,11 @@ module Services =
         match Current().ObjectStorageProvider with
         | ObjectStorageProvider.Unknown -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
         | AzureBlobStorage ->
-            uploadWholeFilesToAzureBlobStorageWithClients stillAllowed Storage.GetUploadMetadataForFiles Storage.SaveFileToObjectStorage parameters
+            uploadWholeFilesToAzureBlobStorageWithClients
+                stillAllowed
+                Storage.GetUploadMetadataForFiles
+                (Storage.SaveFileToObjectStorageWhile stillAllowed)
+                parameters
         | AWSS3 -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
         | GoogleCloudStorage -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
 
@@ -2348,7 +2352,11 @@ module Services =
     /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it immediately before each
     /// file upload and each blob write.
     let internal uploadFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
-        uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
+        uploadFilesToObjectStorageWithStorageClientsWhile
+            stillAllowed
+            (ManifestUpload.serverClientWhile stillAllowed)
+            uploadWholeFilesToObjectStorageWhile
+            parameters
 
     /// Uploads all new or changed files from a directory to object storage.
     let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =

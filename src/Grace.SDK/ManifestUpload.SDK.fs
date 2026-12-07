@@ -434,33 +434,51 @@ module ManifestUpload =
                         )
         }
 
-    let serverClient =
+    /// Requests a signed upload URI for one ContentBlock through `getUploadUri`, then writes its payload through
+    /// `saveContentBlock`. `beforeUpload` is asked after the URI comes back and immediately before the write starts;
+    /// when it refuses, nothing is written and an error is returned.
+    let uploadContentBlockWith
+        (beforeUpload: unit -> bool)
+        (getUploadUri: GetContentBlockUploadUriParameters -> Task<GraceResult<string>>)
+        (saveContentBlock: ContentBlockAddress -> byte array -> Uri -> CorrelationId -> Task<GraceResult<ContentBlockStoragePlacement>>)
+        (parameters: GetContentBlockUploadUriParameters)
+        (payload: byte array)
+        =
+        task {
+            match! getUploadUri parameters with
+            | Error error -> return Error error
+            | Ok uri ->
+                match Uri.TryCreate(uri.ReturnValue, UriKind.Absolute) with
+                | false, _ ->
+                    return
+                        Error(GraceError.Create $"Failed to get a valid ContentBlock upload URI for {parameters.ContentBlockAddress}." parameters.CorrelationId)
+                | true, uploadUri ->
+                    if beforeUpload () then
+                        return! saveContentBlock parameters.ContentBlockAddress payload uploadUri parameters.CorrelationId
+                    else
+                        return
+                            Error(
+                                GraceError.Create
+                                    $"Upload of ContentBlock {parameters.ContentBlockAddress} stopped before writing because the caller no longer allows it."
+                                    parameters.CorrelationId
+                            )
+        }
+
+    /// The server-backed manifest upload client, asking `beforeUpload` immediately before each ContentBlock write.
+    let serverClientWhile (beforeUpload: unit -> bool) =
         {
             StartSession = Storage.StartManifestUploadSession
             DiscoverContentBlocks = Storage.DiscoverContentBlocks
             IssueDedupeDiscovery = Storage.IssueDedupeDiscovery
             ClaimReuseRanges = Storage.ClaimReuseRanges
             RegisterBlockUpload = Storage.RegisterContentBlockUpload
-            UploadContentBlock =
-                fun parameters payload ->
-                    task {
-                        match! Storage.GetContentBlockUploadUri parameters with
-                        | Error error -> return Error error
-                        | Ok uri ->
-                            match Uri.TryCreate(uri.ReturnValue, UriKind.Absolute) with
-                            | false, _ ->
-                                return
-                                    Error(
-                                        GraceError.Create
-                                            $"Failed to get a valid ContentBlock upload URI for {parameters.ContentBlockAddress}."
-                                            parameters.CorrelationId
-                                    )
-                            | true, uploadUri ->
-                                return! Storage.SaveContentBlockToObjectStorage parameters.ContentBlockAddress payload uploadUri parameters.CorrelationId
-                    }
+            UploadContentBlock = uploadContentBlockWith beforeUpload Storage.GetContentBlockUploadUri Storage.SaveContentBlockToObjectStorage
             ConfirmBlockUploaded = Storage.ConfirmContentBlockUpload
             FinalizeManifest = Storage.FinalizeManifestUpload
         }
+
+    /// The server-backed manifest upload client.
+    let serverClient = serverClientWhile (fun () -> true)
 
     /// Uploads a local file with the default server-backed manifest upload client.
     let uploadFile request = uploadFileWithClient serverClient request
