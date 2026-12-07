@@ -373,5 +373,35 @@ type EntityNotFoundWiringTests() =
             [
                 "POST", "/repository/get"
                 "POST", "/cache/preparedirectoryversionzip"
+                "POST", "/libraries/bootstrap/continue"
             ] do
             Assert.That(operations[key]["404"], Does.Contain "#/EntityNotFound", $"{key} must reference the shared EntityNotFound response.")
+
+        // Content read answers a missing or hidden repository with EntityNotFound, and a content revision an authorized
+        // caller asks for but that isn't retained with an empty 404. Its response describes both.
+        Assert.That(
+            operations[("POST", "/libraries/content/read")]["404"],
+            Does.Contain "#/LibraryContentReadNotFound",
+            "Content read must describe both of its 404 answers."
+        )
+
+        let responses =
+            File
+                .ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI", "Responses.OpenAPI.yaml")))
+                .Replace("\r\n", "\n")
+
+        let header = "\n    LibraryContentReadNotFound:\n"
+        let start = responses.IndexOf(header, StringComparison.Ordinal)
+        Assert.That(start, Is.GreaterThanOrEqualTo 0, "Responses.OpenAPI.yaml must define LibraryContentReadNotFound.")
+        let next = Regex.Match(responses.Substring(start + header.Length), "\n    \\S")
+
+        let contentReadNotFound =
+            if next.Success then
+                responses.Substring(start, header.Length + next.Index)
+            else
+                responses.Substring start
+
+        Assert.That(contentReadNotFound, Does.Contain "the shared EntityNotFound Grace error")
+        Assert.That(contentReadNotFound, Does.Contain "the body is empty")
+        Assert.That(contentReadNotFound, Does.Contain "components/schemas/GraceError")
+        Assert.That(contentReadNotFound, Does.Contain Grace.Server.Security.EntityNotFound.Message)

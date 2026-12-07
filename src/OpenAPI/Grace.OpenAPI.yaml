@@ -3827,7 +3827,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
         '404':
-          $ref: '#/components/responses/404'
+          $ref: '#/components/responses/EntityNotFound'
         '410':
           $ref: '#/components/responses/410'
         '500':
@@ -3927,7 +3927,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
         '404':
-          $ref: '#/components/responses/404'
+          $ref: '#/components/responses/LibraryContentReadNotFound'
         '500':
           $ref: '#/components/responses/500'
   /libraries/content/{readToken}:
@@ -10479,6 +10479,20 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/LibraryContentReadReturnValue'
+    LibraryContentReadNotFound:
+      description: One of two answers. When the organization or repository in the request doesn't exist, or the caller can't see it, the body is the shared EntityNotFound Grace error, the same answer either way. When the caller may read the repository but the requested content version or content revision isn't retained, the body is empty.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization or repository; a content miss has an empty body instead
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
     LibraryStatusResponse:
       description: Content-free Library repository status.
       content:
