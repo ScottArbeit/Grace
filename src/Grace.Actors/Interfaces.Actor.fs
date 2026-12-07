@@ -636,12 +636,12 @@ module Interfaces =
             adjust: AdjustContentBlockActiveManifestCount -> eventMetadata: EventMetadata -> Task<GraceResult<ContentBlockMetadataDecision>>
 
     /// Defines the operations for one manifest record, keyed by `DedupeIndex.manifestRecordKey`: the authoritative fact
-    /// that a repository finalized a manifest under one scope, and the manifest's blocks.
+    /// that a repository finalized a manifest under each listed scope, and the manifest's blocks.
     [<Interface>]
     type IDedupeManifestActor =
         inherit IGrainWithStringKey
 
-        /// Stores the record. Writing the same record again changes nothing.
+        /// Adds the record's scope to the stored record. Registering a scope the record already lists changes nothing.
         abstract member Register: record: DedupeIndex.DedupeManifestRecord -> correlationId: CorrelationId -> Task
 
         /// Returns the record, or None when no Finalize wrote it.

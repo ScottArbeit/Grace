@@ -536,7 +536,15 @@ type DedupeIndexServerTests() =
         let authorizes pool repo scope manifestAddress blockAddress =
             DedupeIndex.manifestRecordAuthorizesBlock pool repo scope manifestAddress blockAddress record
 
-        Assert.That(record.AuthorizedScope, Is.EqualTo("/download/recorded.bin"))
+        Assert.That(
+            record.AuthorizedScopes,
+            Is.EqualTo(
+                [|
+                    RelativePath "/download/recorded.bin"
+                |]
+            )
+        )
+
         Assert.That(authorizes storagePoolId repositoryId "/download/recorded.bin" manifest.ManifestAddress block.Address, Is.True)
         Assert.That(authorizes storagePoolId repositoryId "download/recorded.bin" manifest.ManifestAddress block.Address, Is.True)
         Assert.That(authorizes storagePoolId otherRepositoryId "/download/recorded.bin" manifest.ManifestAddress block.Address, Is.False)
@@ -548,17 +556,11 @@ type DedupeIndexServerTests() =
         Assert.That(authorizes storagePoolId repositoryId "/download/recorded.bin" manifest.ManifestAddress otherBlock.Address, Is.False)
         Assert.That(authorizes (StoragePoolId "pool-other") repositoryId "/download/recorded.bin" manifest.ManifestAddress block.Address, Is.False)
 
-        let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId "/download/recorded.bin" manifest.ManifestAddress
+        let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifest.ManifestAddress
 
-        Assert.That(DedupeIndex.manifestRecordKey storagePoolId repositoryId "download/recorded.bin/" manifest.ManifestAddress, Is.EqualTo(key))
-        Assert.That(DedupeIndex.manifestRecordKey storagePoolId otherRepositoryId "/download/recorded.bin" manifest.ManifestAddress, Is.Not.EqualTo(key))
-        Assert.That(DedupeIndex.manifestRecordKey storagePoolId repositoryId "/download/other.bin" manifest.ManifestAddress, Is.Not.EqualTo(key))
-
-        Assert.That(
-            DedupeIndex.manifestRecordKey storagePoolId repositoryId (String('p', 4000)) manifest.ManifestAddress,
-            Has.Length.EqualTo(key.Length),
-            "A long scope must not lengthen the record key."
-        )
+        Assert.That(key, Is.EqualTo($"{storagePoolId}|{repositoryId:N}|{manifest.ManifestAddress}"))
+        Assert.That(DedupeIndex.manifestRecordKey storagePoolId otherRepositoryId manifest.ManifestAddress, Is.Not.EqualTo(key))
+        Assert.That(DedupeIndex.manifestRecordKey (StoragePoolId "pool-other") repositoryId manifest.ManifestAddress, Is.Not.EqualTo(key))
 
         let metadata = metadataFor 1 7L block
 
@@ -583,6 +585,81 @@ type DedupeIndexServerTests() =
             DedupeIndex.authoritativeMetadataForBlock storagePoolId block.Address (Some { metadata with StoragePoolId = StoragePoolId "pool-other" }),
             Is.EqualTo(None)
         )
+
+    /// One record per repository and manifest lists the manifest's blocks once and each distinct normalized scope once:
+    /// a repeated scope changes nothing, a new scope adds one entry, and each listed scope authorizes exactly itself.
+    [<Test>]
+    member _.ManifestRecordListsEachScopeOnceAndItsBlocksOnce() =
+        let block = encodedBlock "scopes" 2
+        let otherBlock = encodedBlock "scopes-other" 2
+        let manifest = manifestFor block
+
+        let registered (scope: string) =
+            DedupeIndex.tryCreateManifestRecord storagePoolId { finalizedSession manifest with AuthorizedScope = scope } manifest
+            |> Option.get
+
+        let first = registered "/src/a.bin"
+
+        Assert.That(first.AuthorizedScopes, Is.EqualTo([| RelativePath "/src/a.bin" |]))
+        Assert.That(first.ContentBlockAddresses, Is.EqualTo([| block.Address |]))
+        Assert.That(DedupeIndex.mergeManifestRecord Unchecked.defaultof<_> first, Is.EqualTo(Some first), "A first Finalize stores its record.")
+
+        Assert.That(DedupeIndex.mergeManifestRecord first (registered "/src/a.bin"), Is.EqualTo(None), "A repeated scope writes nothing.")
+        Assert.That(DedupeIndex.mergeManifestRecord first (registered "src/a.bin/"), Is.EqualTo(None), "Scopes compare normalized.")
+
+        let second =
+            DedupeIndex.mergeManifestRecord first (registered "/src/b.bin")
+            |> Option.get
+
+        Assert.That(
+            second.AuthorizedScopes,
+            Is.EqualTo(
+                [|
+                    RelativePath "/src/a.bin"
+                    RelativePath "/src/b.bin"
+                |]
+            )
+        )
+
+        Assert.That(second.ContentBlockAddresses, Is.EqualTo(first.ContentBlockAddresses), "The block list is kept once, as stored.")
+        Assert.That({ second with AuthorizedScopes = first.AuthorizedScopes }, Is.EqualTo(first), "Only the scope list changes.")
+        Assert.That(DedupeIndex.mergeManifestRecord second (registered "/src/a.bin"), Is.EqualTo(None))
+        Assert.That(DedupeIndex.mergeManifestRecord second (registered "/src/b.bin"), Is.EqualTo(None))
+
+        let mutable growing = second
+
+        for index in 1..10 do
+            match DedupeIndex.mergeManifestRecord growing (registered $"/src/many-{index}.bin") with
+            | Some merged -> growing <- merged
+            | None -> Assert.Fail("A new scope must be added.")
+
+            match DedupeIndex.mergeManifestRecord growing (registered $"/src/many-{index}.bin") with
+            | Some _ -> Assert.Fail("A repeated scope must not grow the list.")
+            | None -> ()
+
+        Assert.That(growing.AuthorizedScopes, Has.Length.EqualTo 12)
+        Assert.That(growing.AuthorizedScopes |> Array.distinct, Has.Length.EqualTo 12)
+        Assert.That(growing.ContentBlockAddresses, Is.EqualTo([| block.Address |]))
+
+        let authorizes scope blockAddress =
+            DedupeIndex.manifestRecordAuthorizesBlock storagePoolId repositoryId scope manifest.ManifestAddress blockAddress second
+
+        Assert.That(authorizes "/src/a.bin" block.Address, Is.True)
+        Assert.That(authorizes "src/b.bin/" block.Address, Is.True)
+        Assert.That(authorizes "/src" block.Address, Is.False, "A parent of a listed scope is refused.")
+        Assert.That(authorizes "/src/a.bin.sibling" block.Address, Is.False)
+        Assert.That(authorizes "/src/c.bin" block.Address, Is.False)
+        Assert.That(authorizes "/" block.Address, Is.False)
+        Assert.That(authorizes "   " block.Address, Is.False)
+        Assert.That(authorizes "/src/a.bin" otherBlock.Address, Is.False)
+
+        // A stored record for another repository or manifest, or one with no scope list, is never merged into.
+        let otherRepository = { first with RepositoryId = Guid.Parse("d12cf61c-d824-4199-98d0-b83b57e1ecc5") }
+        Assert.That(DedupeIndex.mergeManifestRecord otherRepository (registered "/src/b.bin"), Is.EqualTo(Some(registered "/src/b.bin")))
+
+        let noScopes = { first with AuthorizedScopes = null }
+        Assert.That(DedupeIndex.manifestRecordAuthorizesScope storagePoolId repositoryId "/src/a.bin" manifest.ManifestAddress noScopes, Is.False)
+        Assert.That(DedupeIndex.mergeManifestRecord noScopes (registered "/src/a.bin"), Is.EqualTo(Some(registered "/src/a.bin")))
 
     /// A block's chunk addresses must derive its address; a block indexed again by another manifest stays as it was.
     [<Test>]

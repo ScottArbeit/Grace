@@ -77,12 +77,11 @@ type StorageContentBlockSdkContract() =
         (manifestAddress: ManifestAddress)
         (contentBlockAddress: ContentBlockAddress)
         =
-        let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId authorizedScope manifestAddress
+        let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifestAddress
 
         let record =
             records
-            |> List.tryFind (fun record ->
-                DedupeIndex.manifestRecordKey record.StoragePoolId record.RepositoryId record.AuthorizedScope record.ManifestAddress = key)
+            |> List.tryFind (fun record -> DedupeIndex.manifestRecordKey record.StoragePoolId record.RepositoryId record.ManifestAddress = key)
 
         let blockMetadata =
             metadata
@@ -207,7 +206,10 @@ type StorageContentBlockSdkContract() =
             {
                 StoragePoolId = storagePoolId
                 RepositoryId = repositoryId
-                AuthorizedScope = DedupeIndex.normalizeScopePath scope
+                AuthorizedScopes =
+                    [|
+                        DedupeIndex.normalizeScopePath scope
+                    |]
                 ManifestAddress = manifestAddress
                 ContentBlockAddresses = [| contentBlockAddress |]
             }
@@ -295,7 +297,7 @@ type StorageContentBlockSdkContract() =
             {
                 StoragePoolId = storagePoolId
                 RepositoryId = repositoryId
-                AuthorizedScope = authorizedScope
+                AuthorizedScopes = [| authorizedScope |]
                 ManifestAddress = manifestAddress
                 ContentBlockAddresses = [| contentBlockAddress |]
             }

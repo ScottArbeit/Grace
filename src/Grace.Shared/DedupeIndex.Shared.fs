@@ -15,9 +15,9 @@ open System.Text
 ///
 /// The index is three kinds of small keyed records, each read and written by its own key in its own partition:
 ///
-/// - a manifest record, keyed `storagePoolId|repositoryId|manifestAddress|scopeKey`, written before Finalize returns. It
-///   is the authoritative fact that the repository finalized the manifest under that scope, and lists the manifest's
-///   blocks. Scoped metadata lookup reads it, then the block's ContentBlockMetadata.
+/// - a manifest record, keyed `storagePoolId|repositoryId|manifestAddress`, written before Finalize returns. It is the
+///   authoritative fact that the repository finalized the manifest under each scope it lists, and lists the manifest's
+///   blocks once. Scoped metadata lookup reads it, then the block's ContentBlockMetadata.
 /// - a block-window record, keyed `storagePoolId|contentBlockAddress`, holding the block's chunk addresses and the
 ///   discovery windows its current metadata allows.
 /// - a token posting, keyed `storagePoolId|protectedToken`, holding a few references to windows that contain the chunk.
@@ -47,13 +47,13 @@ module DedupeIndex =
             ProtectedChunkAddresses: string array
         }
 
-    /// The authoritative fact that a repository finalized a manifest under one scope, and the manifest's blocks.
+    /// The authoritative fact that a repository finalized a manifest under each listed scope, and the manifest's blocks.
     type DedupeManifestRecord =
         {
             StoragePoolId: StoragePoolId
             RepositoryId: RepositoryId
-            /// The normalized scope the manifest was finalized under.
-            AuthorizedScope: RelativePath
+            /// The distinct normalized scopes the manifest was finalized under, in first-finalize order.
+            AuthorizedScopes: RelativePath array
             ManifestAddress: ManifestAddress
             /// The manifest's distinct block addresses, in first-use order.
             ContentBlockAddresses: ContentBlockAddress array
@@ -168,14 +168,9 @@ module DedupeIndex =
 
             withLeadingSlash.TrimEnd('/')
 
-    /// Hashes a normalized scope into a fixed-length key segment, so a long path never lengthens a record key.
-    let private scopeKey (normalizedScope: string) =
-        let hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedScope))
-        Convert.ToHexString(hash).ToLowerInvariant()
-
-    /// The key of the manifest record for one repository, manifest, and normalized scope.
-    let manifestRecordKey (storagePoolId: StoragePoolId) (repositoryId: RepositoryId) (authorizedScope: RelativePath) (manifestAddress: ManifestAddress) =
-        $"{storagePoolId}|{repositoryId:N}|{manifestAddress}|{scopeKey (normalizeScopePath authorizedScope)}"
+    /// The key of the manifest record for one repository and manifest.
+    let manifestRecordKey (storagePoolId: StoragePoolId) (repositoryId: RepositoryId) (manifestAddress: ManifestAddress) =
+        $"{storagePoolId}|{repositoryId:N}|{manifestAddress}"
 
     /// The key of one block's block-window record.
     let blockWindowsKey (storagePoolId: StoragePoolId) (contentBlockAddress: ContentBlockAddress) = $"{storagePoolId}|{contentBlockAddress}"
@@ -205,7 +200,10 @@ module DedupeIndex =
                 {
                     StoragePoolId = storagePoolId
                     RepositoryId = session.RepositoryId
-                    AuthorizedScope = RelativePath(normalizeScopePath session.AuthorizedScope)
+                    AuthorizedScopes =
+                        [|
+                            RelativePath(normalizeScopePath session.AuthorizedScope)
+                        |]
                     ManifestAddress = manifest.ManifestAddress
                     ContentBlockAddresses =
                         manifest.Blocks
@@ -213,6 +211,43 @@ module DedupeIndex =
                         |> Seq.distinct
                         |> Seq.toArray
                 }
+
+    /// Merges one Finalize's manifest record into the stored record for the same repository and manifest. Returns None
+    /// when the stored record already lists every registered scope, so a repeat Finalize writes nothing. Otherwise
+    /// returns the stored record with the new scopes appended; its block list is kept as stored, because a manifest's
+    /// address fixes its blocks. A missing or different stored record is replaced by the registration.
+    let mergeManifestRecord (stored: DedupeManifestRecord) (registration: DedupeManifestRecord) =
+        let sameManifest =
+            not (isNull (box stored))
+            && stored.StoragePoolId = registration.StoragePoolId
+            && stored.RepositoryId = registration.RepositoryId
+            && stored.ManifestAddress = registration.ManifestAddress
+            && not (isNull stored.AuthorizedScopes)
+            && not (isNull stored.ContentBlockAddresses)
+
+        if not sameManifest then
+            Some registration
+        else
+            let storedScopes =
+                HashSet<string>(
+                    stored.AuthorizedScopes
+                    |> Seq.map normalizeScopePath,
+                    StringComparer.Ordinal
+                )
+
+            let newScopes =
+                registration.AuthorizedScopes
+                |> Seq.map normalizeScopePath
+                |> Seq.filter (fun scope ->
+                    not (String.IsNullOrWhiteSpace scope)
+                    && storedScopes.Add scope)
+                |> Seq.map RelativePath
+                |> Seq.toArray
+
+            if newScopes.Length = 0 then
+                None
+            else
+                Some { stored with AuthorizedScopes = Array.append stored.AuthorizedScopes newScopes }
 
     /// Checks that a manifest record proves the repository finalized the manifest under exactly the requested scope.
     let manifestRecordAuthorizesScope
@@ -229,7 +264,9 @@ module DedupeIndex =
         && record.StoragePoolId = storagePoolId
         && record.RepositoryId = repositoryId
         && record.ManifestAddress = manifestAddress
-        && String.Equals(normalizeScopePath record.AuthorizedScope, requestedScope, StringComparison.Ordinal)
+        && not (isNull record.AuthorizedScopes)
+        && record.AuthorizedScopes
+           |> Array.exists (fun scope -> String.Equals(normalizeScopePath scope, requestedScope, StringComparison.Ordinal))
         && not (isNull record.ContentBlockAddresses)
 
     /// Checks that a manifest record proves the repository finalized the manifest under exactly the requested scope, and

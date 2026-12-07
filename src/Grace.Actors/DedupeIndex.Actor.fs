@@ -14,6 +14,7 @@ open Microsoft.Extensions.Logging
 open Orleans
 open Orleans.Runtime
 open System
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
@@ -57,7 +58,7 @@ module DedupeIndexActor =
             match DedupeIndex.tryCreateManifestRecord storagePoolId session manifest with
             | None -> ()
             | Some record ->
-                let key = DedupeIndex.manifestRecordKey storagePoolId record.RepositoryId record.AuthorizedScope record.ManifestAddress
+                let key = DedupeIndex.manifestRecordKey storagePoolId record.RepositoryId record.ManifestAddress
                 do! (manifestActor correlationId key).Register record correlationId
         }
 
@@ -125,7 +126,7 @@ module DedupeIndexActor =
                || String.IsNullOrWhiteSpace manifestAddress then
                 return Array.create contentBlockAddresses.Length None
             else
-                let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId authorizedScope manifestAddress
+                let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifestAddress
 
                 let! record =
                     (manifestActor correlationId key)
@@ -185,7 +186,7 @@ module DedupeIndexActor =
                    || String.IsNullOrWhiteSpace contentBlockAddress then
                     return ContentBlockRangePresence.Absent
                 else
-                    let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId authorizedScope manifestAddress
+                    let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifestAddress
 
                     let! record =
                         match manifestRecords.TryGetValue key with
@@ -304,26 +305,36 @@ module DedupeIndexActor =
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
+        /// Deactivates this grain once idle, so the next call reloads the record from storage.
+        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
+
         override this.OnActivateAsync(ct) =
             logActorActivation log this.IdentityString (getCurrentInstant ()) (getActorActivationMessage state.RecordExists)
             Task.CompletedTask
 
         interface IDedupeManifestActor with
-            /// Stores the record unless the same record is already stored.
+            /// Adds the registered scope to the stored record. A scope the record already lists writes nothing.
             member this.Register record correlationId =
                 task {
                     this.correlationId <- correlationId
 
-                    if
-                        not
-                            (
-                                state.RecordExists
-                                && not (isNull (box state.State))
-                                && state.State = record
-                            )
-                    then
-                        state.State <- record
-                        do! state.WriteStateAsync()
+                    let previous = state.State
+                    let stored = if state.RecordExists then previous else Unchecked.defaultof<_>
+
+                    match DedupeIndex.mergeManifestRecord stored record with
+                    | None -> ()
+                    | Some merged ->
+                        state.State <- merged
+
+                        try
+                            do! state.WriteStateAsync()
+                        with
+                        | ex ->
+                            // Keep the scope unlisted and reload the record on the next call, so a retried Finalize
+                            // writes again even when this write's outcome is unknown.
+                            state.State <- previous
+                            this.DeactivateActorOnIdle()
+                            ExceptionDispatchInfo.Capture(ex).Throw()
                 }
                 :> Task
 

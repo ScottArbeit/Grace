@@ -3178,7 +3178,7 @@ type StorageManifestUploadSessionRoutes() =
                 let! manifestRecordSize =
                     waitForPartitionItemSizeAsync
                         state
-                        (DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) scope manifest.ManifestAddress)
+                        (DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) manifest.ManifestAddress)
                         "manifest record"
 
                 let! sharedBlockWindowSize =
