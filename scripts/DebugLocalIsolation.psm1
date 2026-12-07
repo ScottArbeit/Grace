@@ -297,10 +297,64 @@ function Resolve-IsolatedAppHostExecutable {
   return $executable
 }
 
+<# Returns the full path of the `dotnet` a build step runs: the first one on PATH. #>
+function Get-IsolatedDotnetPath {
+  $dotnet = Get-Command -Name 'dotnet' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($null -eq $dotnet) { throw "Isolated DebugLocal needs dotnet on PATH." }
+  return [IO.Path]::GetFullPath($dotnet.Source)
+}
+
+<# Returns the architecture a Windows executable is built for, as .NET names it in upper case: X86, X64, ARM, or ARM64. #>
+function Get-IsolatedExecutableArchitecture {
+  param([Parameter(Mandatory)][string] $Path)
+
+  $stream = [IO.File]::OpenRead($Path)
+  try {
+    $reader = [IO.BinaryReader]::new($stream)
+    if ($stream.Length -lt 0x40 -or $reader.ReadUInt16() -ne 0x5A4D) { throw "$Path isn't a Windows executable." }
+    $stream.Position = 0x3C
+    $header = $reader.ReadInt32()
+    if ($header -lt 0 -or $header + 6 -gt $stream.Length) { throw "$Path isn't a Windows executable." }
+    $stream.Position = $header
+    if ($reader.ReadUInt32() -ne 0x00004550) { throw "$Path isn't a Windows executable." }
+    $machine = $reader.ReadUInt16()
+  } finally {
+    $stream.Dispose()
+  }
+
+  switch ($machine) {
+    0x014C { return 'X86' }
+    0x8664 { return 'X64' }
+    0x01C4 { return 'ARM' }
+    0xAA64 { return 'ARM64' }
+    default { throw "$Path is built for machine type 0x$($machine.ToString('X4')), which isn't one .NET runs on." }
+  }
+}
+
+<#
+  Returns the runtime root setting an executable built here needs to find the .NET runtime of the `dotnet` that built
+  it, by the rule `dotnet run` uses for an app with no runtime identifier and a target framework of .NET 6 or later:
+  DOTNET_ROOT_<architecture of that dotnet> names that dotnet's folder. An empty table when $Environment, or the
+  launcher's own environment where $Environment has no entry, already sets that name or DOTNET_ROOT: an explicit
+  setting wins. $DotnetPath is the dotnet that built the executable.
+#>
+function Get-IsolatedDotnetRootSettings {
+  param([Parameter(Mandatory)][string] $DotnetPath, [Collections.IDictionary] $Environment = @{})
+
+  $name = "DOTNET_ROOT_$(Get-IsolatedExecutableArchitecture -Path $DotnetPath)"
+  foreach ($explicit in $name, 'DOTNET_ROOT') {
+    $value = if ($Environment.Contains($explicit)) { $Environment[$explicit] } else { [Environment]::GetEnvironmentVariable($explicit) }
+    if (-not [string]::IsNullOrEmpty($value)) { return @{} }
+  }
+  return @{ $name = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($DotnetPath)) }
+}
+
 <#
   Starts the built AppHost executable itself. The test namespace's connection string goes only into this process's
   environment, under the name Grace.Server reads; the AppHost takes it out of its own environment and gives it to
-  Grace.Server alone. $Environment is the plan's.
+  Grace.Server alone. $Environment is the plan's. The AppHost finds the runtime of the dotnet that built it, as it would
+  under `dotnet run`. Its standard input is $StdinFile, which this empties first, so the AppHost, and every process it
+  starts that inherits its standard input, reads nothing. $DotnetPath replaces the dotnet on PATH in tests.
 #>
 function Start-IsolatedAppHost {
   param(
@@ -309,17 +363,22 @@ function Start-IsolatedAppHost {
     [Parameter(Mandatory)][string] $WorkingDirectory,
     [Parameter(Mandatory)][Collections.IDictionary] $Environment,
     [string] $ConnectionString,
+    [Parameter(Mandatory)][string] $StdinFile,
     [Parameter(Mandatory)][string] $StdoutLog,
-    [Parameter(Mandatory)][string] $StderrLog
+    [Parameter(Mandatory)][string] $StderrLog,
+    [string] $DotnetPath = (Get-IsolatedDotnetPath)
   )
 
   $appHostEnvironment = @{}
   foreach ($key in $Environment.Keys) { $appHostEnvironment[$key] = $Environment[$key] }
+  $rootSettings = Get-IsolatedDotnetRootSettings -DotnetPath $DotnetPath -Environment $Environment
+  foreach ($key in $rootSettings.Keys) { $appHostEnvironment[$key] = $rootSettings[$key] }
   foreach ($name in $script:ServiceBusConnectionSettings) { $appHostEnvironment[$name] = $null }
   $appHostEnvironment['grace__azure_service_bus__connectionstring'] = $ConnectionString
 
+  [IO.File]::WriteAllBytes($StdinFile, [byte[]] @())
   return Start-Process -FilePath $FilePath -ArgumentList (Join-CommandLine -Arguments $Arguments) -WorkingDirectory $WorkingDirectory `
-    -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -Environment $appHostEnvironment -PassThru
+    -RedirectStandardInput $StdinFile -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -Environment $appHostEnvironment -PassThru
 }
 
 <#
@@ -426,19 +485,26 @@ function Get-IsolatedServiceBusHelper {
 
 <#
   Runs the built Service Bus helper and hands it the test namespace's connection string on its standard input. The
-  helper's process environment holds neither connection string name, and no argument or output carries the string.
-  $Prefix goes before $Arguments; tests use it to run a recorder through pwsh.
+  helper's process environment holds neither connection string name, and no argument or output carries the string. The
+  helper finds the runtime of the dotnet that built it. $Prefix goes before $Arguments; tests use it to run a recorder
+  through pwsh. $DotnetPath replaces the dotnet on PATH in tests.
 #>
 function Invoke-IsolatedServiceBusProcess {
   param(
     [Parameter(Mandatory)][string] $FilePath,
     [string[]] $Arguments = @(),
     [string] $ConnectionString,
-    [string[]] $Prefix = @()
+    [string[]] $Prefix = @(),
+    [string] $DotnetPath = (Get-IsolatedDotnetPath)
   )
 
   $errorFile = [IO.Path]::GetTempFileName()
+  $rootSettings = Get-IsolatedDotnetRootSettings -DotnetPath $DotnetPath
   $saved = Remove-IsolatedServiceBusSettings
+  foreach ($key in $rootSettings.Keys) {
+    $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+    [Environment]::SetEnvironmentVariable($key, $rootSettings[$key])
+  }
   try {
     $output = @($ConnectionString | & $FilePath @Prefix @Arguments 2> $errorFile)
     [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output; Error = (Get-Content -Raw -LiteralPath $errorFile) }
