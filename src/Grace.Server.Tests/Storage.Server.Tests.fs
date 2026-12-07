@@ -3363,9 +3363,10 @@ type StorageManifestUploadSessionRoutes() =
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DedupeRequestUnits{tag}"
             let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            // The posting budget counts from the moment Save's response arrives, by the monotonic clock.
+            let saveReturnedAt = TimeProvider.System.GetTimestamp()
             let! saveBody = saveResponse.Content.ReadAsStringAsync()
             Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
-            let sinceSave = Diagnostics.Stopwatch.StartNew()
 
             let manifestKey = DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) manifest.ManifestAddress
 
@@ -3387,18 +3388,21 @@ type StorageManifestUploadSessionRoutes() =
             // Save, so the manifest wait above spends part of it. Its token cancels the queries and delays themselves, and
             // a check that answers after it is a timeout.
             let missingPostings = HashSet<string>(postingKeys)
-            let postingTimeout = TimeSpan.FromSeconds(120.0) - sinceSave.Elapsed
 
             let! postingsStored =
-                Measurement.DedupeIndexMeasurement.pollUntilAsync (max TimeSpan.Zero postingTimeout) (fun cancellationToken ->
-                    task {
-                        for postingKey in Seq.toArray missingPostings do
-                            let! sizes = partitionItemSizesAsync state postingKey cancellationToken
+                Measurement.DedupeIndexMeasurement.pollUntilWithinAsync
+                    TimeProvider.System
+                    saveReturnedAt
+                    (TimeSpan.FromSeconds(120.0))
+                    (fun cancellationToken ->
+                        task {
+                            for postingKey in Seq.toArray missingPostings do
+                                let! sizes = partitionItemSizesAsync state postingKey cancellationToken
 
-                            if sizes.Length = 1 then missingPostings.Remove postingKey |> ignore
+                                if sizes.Length = 1 then missingPostings.Remove postingKey |> ignore
 
-                        return missingPostings.Count = 0
-                    })
+                            return missingPostings.Count = 0
+                        })
 
             Assert.That(postingsStored, Is.True, $"Every block's posting is stored within 120 seconds of Save; {missingPostings.Count} were not.")
 

@@ -50,27 +50,34 @@ module DedupeIndexMeasurement =
 
         if failures.Count = 0 then Ok largest else Error(List.ofSeq failures)
 
-    /// Polls `isDone` every 250 ms until it holds or `timeout` passes, and returns whether it held before the deadline.
-    /// The deadline's token goes into every check and every delay, and each check's await stops at the deadline even if
-    /// the check ignores its token, as a Cosmos client awaiting its own initialization can. A check that completes only
-    /// after the deadline counts as a timeout, whatever it returns; it may keep running in the background.
-    let pollUntilAsync (timeout: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
+    /// Polls `isDone` every 250 ms until it holds or `budget` has passed since `startedAt`, a timestamp from `clock`, and
+    /// returns whether it held in time. In time means by `clock`'s monotonic elapsed time when the check's result is
+    /// accepted, not merely before the deadline's timer fires, which can run late. The deadline's token goes into every
+    /// check and every delay, and each check's await stops at the deadline even if the check ignores its token, as a
+    /// Cosmos client awaiting its own initialization can. A check that completes after the budget counts as a timeout,
+    /// whatever it returns; it may keep running in the background.
+    let pollUntilWithinAsync (clock: TimeProvider) (startedAt: int64) (budget: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
         task {
-            use deadline = new CancellationTokenSource(timeout)
+            let inTime () = clock.GetElapsedTime startedAt <= budget
+            use deadline = new CancellationTokenSource(max TimeSpan.Zero (budget - clock.GetElapsedTime startedAt), clock)
             let mutable isDoneNow = false
 
             let check () =
                 task {
                     let! result = (isDone deadline.Token).WaitAsync(deadline.Token)
-                    return result && not deadline.IsCancellationRequested
+
+                    return
+                        result
+                        && not deadline.IsCancellationRequested
+                        && inTime ()
                 }
 
             try
                 let! first = check ()
                 isDoneNow <- first
 
-                while not isDoneNow do
-                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0), deadline.Token)
+                while not isDoneNow && inTime () do
+                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0), clock, deadline.Token)
                     let! next = check ()
                     isDoneNow <- next
             with
@@ -78,3 +85,8 @@ module DedupeIndexMeasurement =
 
             return isDoneNow
         }
+
+    /// Polls `isDone` every 250 ms until it holds or `timeout` passes from now, by the system's monotonic clock. See
+    /// `pollUntilWithinAsync`.
+    let pollUntilAsync (timeout: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
+        pollUntilWithinAsync TimeProvider.System (TimeProvider.System.GetTimestamp()) timeout isDone
