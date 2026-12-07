@@ -1504,7 +1504,7 @@ module Watch =
         }
 
     /// What Watch does with a promotion of a parent branch, decided under the registration lock.
-    type private ParentPromotionDecision =
+    type internal ParentPromotionDecision =
         /// Watch trusts the parent and has not processed this terminal reference in this generation.
         | ProcessForTrustedParent of SignalRBranchSubscriptionState
         /// The hub has not answered the parent's registration yet; the promotion replaced any held before it.
@@ -1539,7 +1539,7 @@ module Watch =
     let private signalRSubscriptionRefreshLock = obj ()
     let private signalRBranchSubscriptionRefreshSemaphore = new SemaphoreSlim(1, 1)
     let mutable private refreshSignalRBranchSubscriptionsForTransitionCompletion: unit -> bool = fun () -> false
-    let mutable private beforeParentPromotionDecision: unit -> unit = ignore
+    let mutable private beforeParentPromotionDecision: ParentPromotionDecision -> unit = ignore
     let private transitionReplayRequestLock = obj ()
     let mutable private requestCurrentBranchReferenceReplayAfterTransitionCompletion = ignore
 
@@ -1643,29 +1643,49 @@ module Watch =
             else
                 None)
 
-    /// Decides, in one step under the lock that registration completion also takes, what to do with a promotion of
-    /// `targetBranchId`: process it when Watch trusts that parent and has not processed the same terminal reference in this
-    /// generation, hold it when the hub has not answered that parent's registration yet, and otherwise ignore it.
+    /// Classifies a promotion of `targetBranchId` against one registration state: process it when Watch trusts that parent
+    /// and has not processed the same terminal reference in this generation, hold it when the hub has not answered that
+    /// parent's registration yet, and otherwise ignore it.
+    let private classifyParentPromotion (state: SignalRRegistrationState) targetBranchId (terminalReferenceId: ReferenceId option) =
+        if targetBranchId = BranchId.Empty then
+            NotForWatchedParent
+        elif state.TrustedParentBranchId = targetBranchId
+             && state.BranchId <> BranchId.Empty then
+            if terminalReferenceId.IsSome
+               && state.LastProcessedTerminalReferenceId = terminalReferenceId then
+                AlreadyProcessed
+            else
+                ProcessForTrustedParent(trustedSubscriptionOf state)
+        elif state.PendingParentBranchId = targetBranchId
+             && state.BranchId = Current().BranchId then
+            HeldForPendingGrant
+        else
+            NotForWatchedParent
+
+    /// Reports how the current registration state classifies a promotion, without acting on it. The handler only logs
+    /// this; what it does is decided again by `decideParentPromotion`, because the state can change in between.
+    let private observeParentPromotion targetBranchId terminalReferenceId =
+        lock signalRRegistrationLock (fun () -> classifyParentPromotion signalRRegistration targetBranchId terminalReferenceId)
+
+    /// Decides and records, in one step under the lock that registration completion also takes, what to do with a
+    /// promotion of `targetBranchId`.
     let private decideParentPromotion targetBranchId (terminalReferenceId: ReferenceId option) processPromotion =
         lock signalRRegistrationLock (fun () ->
             let state = signalRRegistration
+            let decision = classifyParentPromotion state targetBranchId terminalReferenceId
 
-            if targetBranchId = BranchId.Empty then
-                NotForWatchedParent
-            elif state.TrustedParentBranchId = targetBranchId
-                 && state.BranchId <> BranchId.Empty then
-                if terminalReferenceId.IsSome
-                   && state.LastProcessedTerminalReferenceId = terminalReferenceId then
-                    AlreadyProcessed
-                else
-                    signalRRegistration <- { state with LastProcessedTerminalReferenceId = terminalReferenceId }
-                    ProcessForTrustedParent(trustedSubscriptionOf state)
-            elif state.PendingParentBranchId = targetBranchId
-                 && state.BranchId = Current().BranchId then
+            match decision with
+            | ProcessForTrustedParent _ -> signalRRegistration <- { state with LastProcessedTerminalReferenceId = terminalReferenceId }
+            | HeldForPendingGrant ->
                 signalRRegistration <- { state with HeldPromotion = Some { TerminalReferenceId = terminalReferenceId; Process = processPromotion } }
-                HeldForPendingGrant
-            else
-                NotForWatchedParent)
+            | AlreadyProcessed
+            | NotForWatchedParent -> ()
+
+            decision)
+
+    /// Whether the trust snapshot taken when the registration completed is still the current generation's trust.
+    let private signalRParentTrustStillCurrent (trustedSubscription: SignalRBranchSubscriptionState) =
+        lock signalRRegistrationLock (fun () -> trustedSubscriptionOf signalRRegistration = trustedSubscription)
 
     /// Whether the current generation's registration completed for the branch Watch is on now.
     let private signalRRegistrationCompletedForCurrentBranch () =
@@ -1691,9 +1711,12 @@ module Watch =
         clearSignalRBranchSubscriptionWithRefreshFlag true
         |> ignore
 
-    /// Records that a transition parent refresh was attempted and left local parent trust empty.
-    let private completeSignalRBranchSubscriptionRefreshWithoutTrust () =
-        lock signalRRegistrationLock (fun () -> signalRRegistration <- { signalRRegistration with RefreshNeededAfterTransition = false })
+    /// Records that the registration of `generation` was attempted and left local parent trust empty. A registration whose
+    /// generation a newer one replaced changes nothing: the newer generation owns the flag.
+    let private completeSignalRBranchSubscriptionRefreshWithoutTrust generation =
+        lock signalRRegistrationLock (fun () ->
+            if signalRRegistration.Generation = generation then
+                signalRRegistration <- { signalRRegistration with RefreshNeededAfterTransition = false })
 
     /// Reports whether transition recovery still owes a SignalR parent refresh attempt.
     let private signalRBranchSubscriptionRefreshNeededForTransition () =
@@ -1738,7 +1761,8 @@ module Watch =
                <> BranchId.Empty)
 
     /// Runs a test probe after the Promotion handler reads an event and before it decides what to do with it.
-    let internal setBeforeParentPromotionDecisionForWatchTests probe = lock signalRRegistrationLock (fun () -> beforeParentPromotionDecision <- probe)
+    let internal setBeforeParentPromotionDecisionForWatchTests (probe: ParentPromotionDecision -> unit) =
+        lock signalRRegistrationLock (fun () -> beforeParentPromotionDecision <- probe)
 
     /// Reports whether the SignalR trust snapshot still belongs to the branch about to mutate its working tree.
     let private signalRBranchSubscriptionStillTrusted trustedSubscription =
@@ -1754,11 +1778,19 @@ module Watch =
 
     /// Runs the current SignalR subscription refresh after transition identity reloads, and wakes current-branch cursor
     /// replay only when the refresh registered the current branch.
+    /// When the refresh fails before a registration records its own outcome, the attempt is recorded for the generation
+    /// that was current when it began, never for one that replaced it.
     let private refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion () =
         let refresh = lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion)
+        let generationBeforeRefresh = lock signalRRegistrationLock (fun () -> signalRRegistration.Generation)
 
-        if refresh () then
-            requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
+        try
+            if refresh () then
+                requestCurrentBranchReplayAfterTransitionSubscriptionRefresh ()
+        with
+        | _ ->
+            completeSignalRBranchSubscriptionRefreshWithoutTrust generationBeforeRefresh
+            reraise ()
 
     /// Refreshes SignalR branch groups after reconnect or branch transition recovery.
     /// Only a registration that registered the current branch, in the generation that is still current, counts as
@@ -1776,13 +1808,10 @@ module Watch =
             | Ok (DeferredUntilReconnect _)
             | Ok (InvalidatedByBranchChange _) -> false
             | Error error ->
-                completeSignalRBranchSubscriptionRefreshWithoutTrust ()
                 logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
                 false
         with
         | ex ->
-            completeSignalRBranchSubscriptionRefreshWithoutTrust ()
-
             logToAnsiConsole
                 Colors.Error
                 $"Failed to refresh SignalR parent branch subscription; parent-triggered auto-rebase is disabled until the next successful registration: {Markup.Escape(ex.Message)}."
@@ -1815,9 +1844,22 @@ module Watch =
             logToAnsiConsole Colors.Verbose "Grace Watch skipped cursor replay until SignalR branch registration completes for the current branch."
             Task.FromResult(())
 
+    /// Wakes cursor replay for a live current-branch notification only when the registration completed for the current
+    /// branch. Watch joins the current-branch group before the parent lookup and grant finish, so a notification can arrive
+    /// mid-registration; the registration that completes then wakes replay itself.
+    let private handleCurrentBranchReferenceNotification (replayCurrentBranchReferences: unit -> Task<unit>) =
+        replayAfterCompletedBranchRegistration replayCurrentBranchReferences
+
+    /// Exposes the live current-branch notification handler to Watch tests.
+    let internal handleCurrentBranchReferenceNotificationForWatchTests replayCurrentBranchReferences =
+        handleCurrentBranchReferenceNotification replayCurrentBranchReferences
+
     /// Exposes the cursor-replay registration gate to Watch tests.
     let internal replayAfterCompletedBranchRegistrationForWatchTests replayCurrentBranchReferences =
         replayAfterCompletedBranchRegistration replayCurrentBranchReferences
+
+    /// Reports to Watch tests whether no SignalR branch registration holds the registration semaphore.
+    let internal signalRRegistrationSemaphoreFreeForWatchTests () = signalRBranchSubscriptionRefreshSemaphore.CurrentCount = 1
 
     /// Installs the SignalR parent-branch refresh operation used by transition-completion tests.
     let internal setSignalRSubscriptionRefreshForWatchTests refresh =
@@ -5165,8 +5207,6 @@ module Watch =
                                             requestGraceWatchExplicitResync "branch transition completion could not verify new branch IPC publication"
                                     with
                                     | ex ->
-                                        completeSignalRBranchSubscriptionRefreshWithoutTrust ()
-
                                         requestGraceWatchExplicitResync
                                             "branch transition completion could not refresh SignalR subscriptions and request cursor replay"
 
@@ -5725,12 +5765,35 @@ module Watch =
                     $"Skipped auto-rebase for parent branch {trustedSubscription.ParentBranchId} because Watch branch identity changed before rebase."
         }
 
-    /// Handles SignalR automation events that can drive Watch auto-rebase. The registration state decides, in one step,
-    /// whether a promotion of the parent is processed, held until the hub answers that parent's registration, skipped as
-    /// a copy of the one Watch last processed, or ignored.
-    let private handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) : Task<unit> =
+    /// Runs promotion work with the exception handling the live handler uses: a failure is logged and never reaches the
+    /// caller.
+    let private runPromotionWork (eventType: AutomationEventType) (work: unit -> Task<unit>) =
         task {
             try
+                do! work ()
+            with
+            | ex -> logToAnsiConsole Colors.Error $"Failed to process automation event payload for {eventType}: {Markup.Escape(ex.Message)}."
+        }
+
+    /// Runs the promotion held while the parent grant was pending. It acts only while the trust the grant installed is
+    /// still the current generation's.
+    let private runHeldParentPromotion (trustedSubscription: SignalRBranchSubscriptionState) (held: HeldParentPromotion) =
+        runPromotionWork AutomationEventType.PromotionSetApplied (fun () ->
+            task {
+                if signalRParentTrustStillCurrent trustedSubscription then
+                    do! held.Process trustedSubscription
+                else
+                    logToAnsiConsole
+                        Colors.Important
+                        $"Discarded a held promotion of parent branch {trustedSubscription.ParentBranchId}; a later registration or branch change replaced the trust it was granted with."
+            })
+
+    /// Handles SignalR automation events that can drive Watch auto-rebase. The registration state decides, in one step,
+    /// whether a promotion of the parent is processed, held until the hub answers that parent's registration, skipped as
+    /// a copy of the one Watch last processed, or ignored. What the handler observed before that step is only logged.
+    let private handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) : Task<unit> =
+        runPromotionWork envelope.EventType (fun () ->
+            task {
                 match promotionTargetBranchId envelope with
                 | Some targetBranchId ->
                     let terminalReferenceId =
@@ -5738,8 +5801,10 @@ module Watch =
                         |> Option.filter (fun referenceId -> referenceId <> ReferenceId.Empty)
 
                     let processPromotion = rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId
+                    let observed = observeParentPromotion targetBranchId terminalReferenceId
+                    logToAnsiConsole Colors.Verbose $"Grace Watch received a promotion of branch {targetBranchId}; registration state reads {observed}."
                     let probe = lock signalRRegistrationLock (fun () -> beforeParentPromotionDecision)
-                    probe ()
+                    probe observed
 
                     match decideParentPromotion targetBranchId terminalReferenceId processPromotion with
                     | ProcessForTrustedParent trustedSubscription -> do! processPromotion trustedSubscription
@@ -5752,9 +5817,7 @@ module Watch =
                                                                                                                                           |> Option.defaultValue ReferenceId.Empty}."
                     | NotForWatchedParent -> ()
                 | None -> ()
-            with
-            | ex -> logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {Markup.Escape(ex.Message)}."
-        }
+            })
 
     /// Exposes the SignalR automation-event path to Watch tests without opening a HubConnection.
     let internal handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch envelope =
@@ -8067,10 +8130,18 @@ module Watch =
         (registerParentBranch: BranchId -> BranchId -> CancellationToken -> Task)
         (cancellationToken: CancellationToken)
         =
+        /// The generation the latest registration sequence began, so a final failure is recorded for that generation only.
+        let startedGeneration = ref None
+
+        /// The promotion held while the parent grant was pending, with the trust it was granted with; it runs after the
+        /// registration result is final and the semaphore is free.
+        let heldPromotionToRun = ref None
+
         /// Runs the whole registration sequence, current branch then parent branch, on the active connection.
         let registerSequence () =
             task {
                 let refreshAuthority = beginSignalRBranchSubscriptionRefresh ()
+                startedGeneration.Value <- Some refreshAuthority.Generation
 
                 let current = Current()
 
@@ -8115,9 +8186,9 @@ module Watch =
                                         Colors.Highlighted
                                         $"SignalR Hub connection state: {connectionState ()}. Listening for changes in parent branch {parentBranchDto.BranchName} ({parentBranchDto.BranchId}); connectionId: {connectionId ()}."
 
-                                    match heldPromotion with
-                                    | Some held -> do! held.Process trustedSubscription
-                                    | None -> ()
+                                    heldPromotionToRun.Value <-
+                                        heldPromotion
+                                        |> Option.map (fun held -> trustedSubscription, held)
 
                                     return Ok(Registered(refreshAuthority.Generation, Some parentBranchDto))
                                 | None -> return invalidated "current branch identity changed before the parent registration completed"
@@ -8128,13 +8199,11 @@ module Watch =
                             | Some _ -> return Ok(Registered(refreshAuthority.Generation, None))
                             | None -> return invalidated "current branch identity changed while Watch looked up the parent branch"
                         | Error error ->
-                            completeSignalRBranchSubscriptionRefreshWithoutTrust ()
+                            completeSignalRBranchSubscriptionRefreshWithoutTrust refreshAuthority.Generation
                             return Error error
                     else
-                        completeSignalRBranchSubscriptionRefreshWithoutTrust ()
                         return invalidated "current branch identity changed after current-branch registration"
                 else
-                    completeSignalRBranchSubscriptionRefreshWithoutTrust ()
                     return invalidated "current branch identity changed before hub registration"
             }
 
@@ -8170,8 +8239,6 @@ module Watch =
                         connectionId () <> startingConnectionId
                         && restartsLeft > 0
                         ->
-                        completeSignalRBranchSubscriptionRefreshWithoutTrust ()
-
                         logToAnsiConsole
                             Colors.Important
                             $"SignalR connection changed from {startingConnectionId} to {connectionId ()} during branch registration; registering again on the new connection."
@@ -8182,11 +8249,29 @@ module Watch =
         task {
             do! signalRBranchSubscriptionRefreshSemaphore.WaitAsync(cancellationToken)
 
-            try
-                return! registerOnActiveConnection maxSignalRRegistrationRestarts
-            finally
-                signalRBranchSubscriptionRefreshSemaphore.Release()
-                |> ignore
+            let! registration =
+                task {
+                    try
+                        try
+                            return! registerOnActiveConnection maxSignalRRegistrationRestarts
+                        with
+                        | ex ->
+                            startedGeneration.Value
+                            |> Option.iter completeSignalRBranchSubscriptionRefreshWithoutTrust
+
+                            return raise ex
+                    finally
+                        signalRBranchSubscriptionRefreshSemaphore.Release()
+                        |> ignore
+                }
+
+            // The registration result is final and the semaphore free before the held promotion runs, and its failure is
+            // the promotion's, never the registration's.
+            match heldPromotionToRun.Value with
+            | Some (trustedSubscription, held) -> do! runHeldParentPromotion trustedSubscription held
+            | None -> ()
+
+            return registration
         }
 
     /// Exposes SignalR branch registration on a hub connection whose state and ID can change to Watch tests without opening one.
@@ -9248,8 +9333,6 @@ module Watch =
                                                         refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion ()
                                                     with
                                                     | ex ->
-                                                        completeSignalRBranchSubscriptionRefreshWithoutTrust ()
-
                                                         logToAnsiConsole
                                                             Colors.Error
                                                             $"Grace Watch resync recovered local status but could not refresh SignalR parent subscription; parent-triggered auto-rebase is disabled until the next successful registration: {Markup.Escape(ex.Message)}."
@@ -9316,8 +9399,6 @@ module Watch =
                                                     refreshSignalRSubscriptionsAndReplayAfterTransitionCompletion ()
                                                 with
                                                 | ex ->
-                                                    completeSignalRBranchSubscriptionRefreshWithoutTrust ()
-
                                                     logToAnsiConsole
                                                         Colors.Error
                                                         $"Grace Watch resync recovered local status but could not refresh SignalR parent subscription; parent-triggered auto-rebase is disabled until the next successful registration: {Markup.Escape(ex.Message)}."
@@ -10403,7 +10484,7 @@ module Watch =
                     use notifyCurrentBranchReference =
                         signalRConnection.On<CurrentBranchReferenceNotification>(
                             "NotifyCurrentBranchReference",
-                            fun _payload -> (replayCurrentBranchReferenceEvents cancellationToken) :> Task
+                            fun _payload -> (handleCurrentBranchReferenceNotification (fun () -> replayCurrentBranchReferenceEvents cancellationToken)) :> Task
                         )
 
                     use notifyOnSave =
