@@ -384,7 +384,7 @@ module LibraryConflictCopyMoveTests =
 
     /// Takes the move steps until none is left, as sync will at run start and in apply: the move, then its record. With
     /// `crashBefore = Some n`, the pass stops just before its nth durable effect (from 0), keeping what came before.
-    let private finishMoves (crashBefore: int option) ((disk: Disk), (operations: Operation array)) =
+    let private finishMovesUnder parentPath (crashBefore: int option) ((disk: Disk), (operations: Operation array)) =
         let mutable disk = disk
         let mutable operations = operations
         let effects = ResizeArray<Effect>()
@@ -400,13 +400,13 @@ module LibraryConflictCopyMoveTests =
                 true
 
         let recordMove (operation: Operation) =
-            match sourcePathRewrite rootPath operations operation with
+            match sourcePathRewrite parentPath operations operation with
             | Ok rows ->
                 if durable (Recorded(operation.OperationId, rows.Length)) then
                     operations <- record operations rows
             | Error reason -> Assert.Fail reason
 
-        let mutable step = nextStep rootPath (observe disk) operations
+        let mutable step = nextStep parentPath (observe disk) operations
 
         while not crashed && step.IsSome do
             guard <- guard + 1
@@ -421,9 +421,11 @@ module LibraryConflictCopyMoveTests =
                     recordMove operation
             | MoveStep.Record (operation, _) -> recordMove operation
 
-            step <- if crashed then None else nextStep rootPath (observe disk) operations
+            step <- if crashed then None else nextStep parentPath (observe disk) operations
 
         (disk, operations), List.ofSeq effects
+
+    let private finishMoves crashBefore start = finishMovesUnder rootPath crashBefore start
 
     /// One witness scenario as copy B holds it after recording its conflict-copy receipt, before its move: B's disk,
     /// its operations, the clashing path and the conflict-copy path, and the operations a move record rewrites.
@@ -713,11 +715,12 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(conflictCopyPath rootPath (receipt mine), Is.EqualTo(Some $"Library/{mineName}")))
         )
 
-    /// Review P4: the receipt names the parent folder by item. The copy goes beside the entry only when that folder, as
-    /// this copy resolves it now, is the folder the entry is in. A folder brought back or renamed under another name
-    /// with its id kept, or one this copy can't resolve, sends the move nowhere.
+    /// The receipt names the parent folder by item, and the copy goes beside the entry in the folder that item is in
+    /// on this copy now. The entry was captured there, so after the folder is renamed, or brought back under another
+    /// name with its id kept, the entry is found under its own name in the folder's new path and moves beside itself
+    /// there. A folder this copy can't resolve sends the move nowhere.
     [<Test>]
-    let ``the copy goes beside the entry only in the folder the entry is in`` () =
+    let ``the copy goes beside the entry in the folder its parent is in now`` () =
         let albums = item ItemKind.Directory "Albums" None
         let inAlbums = { Kind = "item"; LibraryPath = None; ItemId = Some albums.ItemId }
         let create = captured "Library/Albums/Photos" "b0" (SavedBase.NewFile { Parent = inAlbums; Name = "Photos" }) 1L
@@ -731,21 +734,101 @@ module LibraryConflictCopyMoveTests =
 
         let albumsAt (path: string option) (parent: LibraryParentDto) = if parent.ItemId = Some albums.ItemId then path else rootPath parent
 
-        let disk =
-            Map.ofList [ "Library/Albums", (folderKind, "")
-                         "Library/Albums/Photos", (fileKind, "b0") ]
+        let disk folder =
+            Map.ofList [ folder, (folderKind, "")
+                         $"{folder}/Photos", (fileKind, "b0") ]
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(conflictCopyPath (albumsAt (Some "Library/Albums")) received, Is.EqualTo(Some $"Library/Albums/{copy}"))
-                Assert.That(conflictCopyPath (albumsAt (Some "Library/Albums.conflict-0123456789")) received, Is.EqualTo None, "Restored elsewhere.")
-                Assert.That(conflictCopyPath (albumsAt None) received, Is.EqualTo None, "Not resolvable here.")
-                Assert.That(nextStep (albumsAt (Some "Library/Renamed")) (observe disk) [| received |], Is.EqualTo None, "No move.")
+                Assert.That(
+                    conflictCopyPlacement (albumsAt (Some "Library/Albums")) received,
+                    Is.EqualTo(Some("Library/Albums/Photos", $"Library/Albums/{copy}"))
+                )
 
                 Assert.That(
-                    nextStep (albumsAt (Some "Library/Albums")) (observe disk) [| received |],
+                    conflictCopyPlacement (albumsAt (Some "Library/Albums.conflict-0123456789")) received,
+                    Is.EqualTo(Some("Library/Albums.conflict-0123456789/Photos", $"Library/Albums.conflict-0123456789/{copy}")),
+                    "Brought back under another name."
+                )
+
+                Assert.That(conflictCopyPlacement (albumsAt None) received, Is.EqualTo None, "Not resolvable here.")
+
+                Assert.That(
+                    nextStep (albumsAt (Some "Library/Renamed")) (observe (disk "Library/Renamed")) [| received |],
+                    Is.EqualTo(Some(MoveStep.Move(received, "Library/Renamed/Photos", $"Library/Renamed/{copy}"))),
+                    "Renamed."
+                )
+
+                Assert.That(
+                    nextStep (albumsAt (Some "Library/Renamed")) (observe (disk "Library/Albums")) [| received |],
+                    Is.EqualTo None,
+                    "Nothing of its kind where the folder is now."
+                )
+
+                Assert.That(
+                    nextStep (albumsAt (Some "Library/Albums")) (observe (disk "Library/Albums")) [| received |],
                     Is.EqualTo(Some(MoveStep.Move(received, "Library/Albums/Photos", $"Library/Albums/{copy}")))
                 ))
+        )
+
+    /// Section C (b): B creates Drafts/notes.txt and saves it again; A renames Drafts to Final. The rename applies on B
+    /// before B's create comes back as a conflict copy, so the entry is at Final/notes.txt while both of B's operations
+    /// say Drafts. The move settles the rename: the entry moves beside itself in Final, and the record rewrites both
+    /// operations there. Interrupted after the rename and before the record, the next pass records it, with the same end.
+    [<Test>]
+    let ``a move owed after its folder was renamed finishes in the folder's new path`` () =
+        let drafts = item ItemKind.Directory "Drafts" None
+        let inDrafts = { Kind = "item"; LibraryPath = None; ItemId = Some drafts.ItemId }
+        let create = captured "Library/Drafts/notes.txt" "b0" (SavedBase.NewFile { Parent = inDrafts; Name = "notes.txt" }) 1L
+        let copy = conflictName "notes.txt" create.OperationId 0
+
+        let copyItem = { (item ItemKind.File copy (Some "b0")) with Namespace = Some { Parent = inDrafts; Name = copy; NamespaceVersion = Guid.NewGuid() } }
+
+        let create =
+            create
+            |> withReceipt ChangeKind.CreateFile copyItem (Some(Guid.NewGuid()))
+
+        let again = captured "Library/Drafts/notes.txt" "b1" (SavedBase.PendingCreate(create.OperationId, { Parent = inDrafts; Name = "notes.txt" })) 2L
+
+        let inFinal (parent: LibraryParentDto) =
+            if parent.ItemId = Some drafts.ItemId then
+                Some "Library/Final"
+            else
+                rootPath parent
+
+        let renamed =
+            Map.ofList [ "Library/Final", (folderKind, "")
+                         "Library/Final/notes.txt", (fileKind, "b1") ]
+
+        let expected =
+            Map.ofList [ "Library/Final", (folderKind, "")
+                         $"Library/Final/{copy}", (fileKind, "b1") ]
+
+        let finished, effects = finishMovesUnder inFinal None (renamed, [| create; again |])
+        let crashed, _ = finishMovesUnder inFinal (Some 1) (renamed, [| create; again |])
+        let resumed, resumedEffects = finishMovesUnder inFinal None crashed
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(fst finished, Is.EqualTo expected)
+
+                Assert.That(
+                    snd finished
+                    |> Array.map (fun operation -> operation.SourcePath),
+                    Is.EqualTo [| $"Library/Final/{copy}"
+                                  $"Library/Final/{copy}" |]
+                )
+
+                Assert.That(
+                    effects,
+                    Is.EqualTo [ Moved("Library/Final/notes.txt", $"Library/Final/{copy}")
+                                 Recorded(create.OperationId, 2) ]
+                )
+
+                Assert.That(fst crashed, Is.EqualTo expected, "Moved before the crash.")
+                Assert.That(snd crashed, Is.EqualTo [| create; again |], "Not recorded before the crash.")
+                Assert.That(resumedEffects, Is.EqualTo [ Recorded(create.OperationId, 2) ], "The next pass only records.")
+                Assert.That(resumed, Is.EqualTo finished))
         )
 
     /// The record is 1 + k rows: the moved operation, then each pending save chained on it, directly or through another,
