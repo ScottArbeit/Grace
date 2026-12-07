@@ -242,6 +242,7 @@ type ServicesReferenceOrderingTests() =
         let pagedPromotionReader = functionBody "findLatestPromotion"
         Assert.That(pagedPromotionReader, Does.Contain("PartitionKey = PartitionKey(string repositoryId)"))
         Assert.That(pagedPromotionReader, Does.Contain("MaxItemCount = promotionPageSize"))
+        Assert.That(pagedPromotionReader, Does.Not.Match(@"\bTOP\b"), "The paged Promotion reader never caps its rows.")
 
         Assert.Multiple(
             Action (fun () ->

@@ -256,28 +256,6 @@ module Branch =
             && promotionSetStatus = Some Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
             && expectedTerminalReferenceId = Some referenceDto.ReferenceId
 
-    /// Orders distinct Promotion candidates while allowing direct durable actor state to bridge query visibility lag.
-    let orderPromotionCandidates
-        (queriedPromotions: ReferenceDto array)
-        (latestTerminalPromotion: ReferenceDto option)
-        (currentDurablePromotion: ReferenceDto option)
-        =
-        seq {
-            match currentDurablePromotion with
-            | Some referenceDto -> yield referenceDto
-            | None -> ()
-
-            match latestTerminalPromotion with
-            | Some referenceDto -> yield referenceDto
-            | None -> ()
-
-            yield! queriedPromotions
-        }
-        |> Seq.filter (fun referenceDto -> referenceDto.ReferenceId <> ReferenceId.Empty)
-        |> Seq.distinctBy (fun referenceDto -> referenceDto.ReferenceId)
-        |> Seq.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
-        |> Seq.toArray
-
     /// Reads one PromotionSet's status and the terminal ReferenceId its newest Applied event names.
     let readPromotionSetOutcome repositoryId correlationId (promotionSetId: PromotionSetId) =
         task {
@@ -344,21 +322,50 @@ module Branch =
     let findLatestProjectablePromotion repositoryId branchId correlationId =
         findLatestPromotion (findLatestProjectablePromotionIn (readPromotionSetOutcome repositoryId correlationId)) repositoryId branchId
 
-    /// Finds the newest projectable Promotion from the reads a Branch actor makes when it rebuilds its projection: its
-    /// newest Promotions, the newest Promotion that names its PromotionSet as terminal (which the list may not reach or may
-    /// not see yet), and the Promotion its durable slot names.
-    let findProjectablePromotionFromBranchReads
-        (readPromotions: unit -> Task<ReferenceDto array>)
-        (readLatestTerminalPromotion: unit -> Task<ReferenceDto option>)
+    /// Finds the newest projectable Promotion when a Branch actor rebuilds its projection. searchPromotions pages newest
+    /// first through the branch's Promotions with the given rule, as findLatestProjectablePromotion does. The Promotion the
+    /// durable slot names bridges query visibility lag: its own state replaces a query copy of the same Reference, and it
+    /// wins when it is newer than what the search found. Each Promotion's rule is evaluated at most once.
+    let internal findProjectablePromotionFromBranchReads
+        (searchPromotions: (ReferenceDto -> Task<bool>) -> Task<ReferenceDto option>)
         (readCurrentDurablePromotion: unit -> Task<ReferenceDto option>)
         readPromotionSetOutcome
         =
         task {
-            let! promotions = readPromotions ()
-            let! latestTerminalPromotion = readLatestTerminalPromotion ()
             let! currentDurablePromotion = readCurrentDurablePromotion ()
-            let orderedPromotions = orderPromotionCandidates promotions latestTerminalPromotion currentDurablePromotion
-            return! tryFindProjectablePromotion readPromotionSetOutcome orderedPromotions
+            let mutable durableVerdict: bool option = None
+
+            let durableIsProjectable (durable: ReferenceDto) =
+                task {
+                    match durableVerdict with
+                    | Some verdict -> return verdict
+                    | None ->
+                        let! verdict = isProjectablePromotion readPromotionSetOutcome durable
+                        durableVerdict <- Some verdict
+                        return verdict
+                }
+
+            let qualifies (referenceDto: ReferenceDto) =
+                match currentDurablePromotion with
+                | Some durable when durable.ReferenceId = referenceDto.ReferenceId -> durableIsProjectable durable
+                | _ -> isProjectablePromotion readPromotionSetOutcome referenceDto
+
+            let! queried = searchPromotions qualifies
+
+            let queried =
+                match queried, currentDurablePromotion with
+                | Some found, Some durable when found.ReferenceId = durable.ReferenceId -> Some durable
+                | _ -> queried
+
+            match currentDurablePromotion with
+            | Some durable when
+                (match queried with
+                 | Some found -> isNewerReference durable found
+                 | None -> true)
+                ->
+                let! projectable = durableIsProjectable durable
+                return if projectable then Some durable else queried
+            | _ -> return queried
         }
 
     /// Reports whether a Commit, Checkpoint, or Save slot names a Reference the latest-Reference query didn't return.
@@ -575,8 +582,7 @@ module Branch =
                     }
 
             findProjectablePromotionFromBranchReads
-                (fun () -> getPromotions branchDto.RepositoryId branchDto.BranchId 500 correlationId)
-                (fun () -> getLatestPromotion branchDto.RepositoryId branchDto.BranchId)
+                (fun qualifies -> findLatestPromotion (findNewestQualifyingReferenceWithAsync qualifies) branchDto.RepositoryId branchDto.BranchId)
                 readCurrentDurablePromotion
                 (readPromotionSetOutcome branchDto.RepositoryId correlationId)
 

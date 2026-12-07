@@ -871,10 +871,20 @@ type BranchActorReferenceRetryTests() =
                     ]
             }
 
-        let candidates = orderPromotionCandidates [| staleQueryCopy |] None (Some currentPromotion)
+        let pages = Queue<ReferenceDto array>([ [| staleQueryCopy |] ])
 
-        Assert.That(candidates, Has.Length.EqualTo(1))
-        Assert.That(candidates[0], Is.EqualTo(currentPromotion))
+        let source: Grace.Actors.Services.ReferencePageSource =
+            { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
+
+        let search qualifies = Grace.Actors.Services.findNewestQualifyingReferenceWithAsync qualifies source
+        let noPromotionSet (_: PromotionSetId) = failwith "The durable Promotion belongs to no PromotionSet."
+
+        let rebuilt =
+            (findProjectablePromotionFromBranchReads search (fun () -> Task.FromResult(Some currentPromotion)) noPromotionSet)
+                .GetAwaiter()
+                .GetResult()
+
+        Assert.That(rebuilt, Is.EqualTo(Some currentPromotion))
 
     /// A Save just applied to the Branch stays its LatestSave while the latest-Reference query still returns an older
     /// Save, so a Branch read right after a save never moves LatestSave backward (#1180).
@@ -3242,6 +3252,364 @@ type ReferenceLibraryAnchorProofTests() =
             )
         }
 
+/// Stored Reference rows for the Reference queries, served by a recording Cosmos container that Grace.Actors reads for
+/// the length of one grain test.
+module RecordedReferenceStorage =
+
+    /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
+    /// options the Cosmos client uses. Its Created event is recorded at the Reference's CreatedAt.
+    let storedRow (referenceDto: ReferenceDto) =
+        let created: ReferenceEvent =
+            {
+                Event =
+                    ReferenceEventType.Created(
+                        referenceDto.ReferenceId,
+                        referenceDto.OwnerId,
+                        referenceDto.OrganizationId,
+                        referenceDto.RepositoryId,
+                        referenceDto.BranchId,
+                        referenceDto.DirectoryId,
+                        referenceDto.Sha256Hash,
+                        referenceDto.Blake3Hash,
+                        referenceDto.ReferenceType,
+                        referenceDto.ReferenceText,
+                        referenceDto.Links,
+                        System.Text.Json.Serialization.Skippable.Skip
+                    )
+                Metadata =
+                    {
+                        Timestamp = referenceDto.CreatedAt
+                        CorrelationId = "recorded-reference-storage"
+                        Principal = "recorded-reference-storage"
+                        ClientType = None
+                        Properties = Dictionary<string, string>()
+                    }
+            }
+
+        let json = System.Text.Json.JsonSerializer.Serialize({| State = [| created |] |}, JsonSerializerOptions)
+        System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
+
+    /// Answers a Reference query with the stored References of its @referenceType, newest first, in pages of the query's
+    /// MaxItemCount (100 when it sets none). Every stored Reference is on the queried branch. This evaluates no query text.
+    let answer
+        (references: ReferenceDto array)
+        (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
+        (options: Microsoft.Azure.Cosmos.QueryRequestOptions)
+        =
+        let referenceType =
+            queryDefinition.GetQueryParameters()
+            |> Seq.pick (fun struct (name, value) -> if name = "@referenceType" then Some $"{value}" else None)
+
+        let pageSize =
+            if not (isNull options)
+               && options.MaxItemCount.HasValue
+               && options.MaxItemCount.Value > 0 then
+                options.MaxItemCount.Value
+            else
+                100
+
+        let rows =
+            references
+            |> Array.filter (fun referenceDto -> Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType = referenceType)
+            |> Array.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
+            |> Array.map (fun referenceDto -> box (storedRow referenceDto))
+
+        if rows.Length = 0 then
+            [ Array.empty<obj> ]
+        else
+            rows |> Array.chunkBySize pageSize |> Array.toList
+
+    /// Runs body while Grace.Actors reads Cosmos through a recording container over the stored References, then restores
+    /// the process's storage settings. Returns body's result and the container.
+    let withStoredReferences (references: ReferenceDto array) (body: unit -> Task<'T>) =
+        task {
+            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer references)
+            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+            try
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+                let! result = body ()
+                return result, container
+            finally
+                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                Grace.Actors.Context.setCosmosContainer previousContainer
+        }
+
+    /// One recorded Reference query: the @referenceType it asked for, the page size it was opened with (0 when it set
+    /// none), and how many pages were read from it.
+    type QueryRead = { ReferenceType: string; PageSize: int; Pages: int }
+
+    /// The recorded Reference queries, in the order they were opened.
+    let queriesRead (container: Grace.Server.Unit.Tests.RecordingReferenceContainer) =
+        Array.zip3 container.Received container.ReceivedOptions container.PagesRead
+        |> Array.map (fun (queryDefinition, options, pages) ->
+            let referenceType =
+                queryDefinition.GetQueryParameters()
+                |> Seq.pick (fun struct (name, value) -> if name = "@referenceType" then Some $"{value}" else None)
+
+            let pageSize =
+                if
+                    not (isNull options)
+                    && options.MaxItemCount.HasValue
+                then
+                    options.MaxItemCount.Value
+                else
+                    0
+
+            { ReferenceType = referenceType; PageSize = pageSize; Pages = pages })
+
+    /// The pages read from the paged Promotion queries: those opened with promotionPageSize.
+    let pagedPromotionPages (queries: QueryRead array) =
+        queries
+        |> Array.filter (fun query ->
+            query.ReferenceType = "Promotion"
+            && query.PageSize = Grace.Actors.Services.promotionPageSize)
+        |> Array.map (fun query -> query.Pages)
+
+/// A PromotionSet grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedPromotionSetActor =
+    inherit Grace.Actors.Interfaces.IPromotionSetActor
+    inherit Orleans.IGrainBase
+
+/// Drives the real Branch grain's Get after reactivation: its durable history is Created alone, so Get rebuilds the
+/// projection from Reference queries, which read stored rows through a recording Cosmos container.
+[<NonParallelizable>]
+type BranchProjectionRebuildTests() =
+    let repositoryId = Guid.Parse("11111111-1197-4000-8000-0000000000b2")
+    let ownerId = Guid.Parse("22222222-1197-4000-8000-0000000000b2")
+    let organizationId = Guid.Parse("33333333-1197-4000-8000-0000000000b2")
+    let branchId = Guid.Parse("44444444-1197-4000-8000-0000000000b2")
+    let start = Instant.FromUtc(2026, 12, 7, 12, 0, 0)
+    let correlationId = "branch-projection-rebuild-1197"
+
+    /// A Promotion on this branch created the given number of seconds after the start, with its own root.
+    let promotion (seconds: int64) links =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = Guid.NewGuid()
+            Sha256Hash = Sha256Hash $"rebuild-sha256-{seconds}"
+            Blake3Hash = Blake3Hash $"rebuild-blake3-{seconds}"
+            ReferenceType = ReferenceType.Promotion
+            ReferenceText = ReferenceText $"promotion {seconds}"
+            Links = links
+            CreatedAt = start.Plus(Duration.FromSeconds seconds)
+        }
+
+    /// A PromotionSet's step Promotions created one second apart after the given second; when terminal, the newest step
+    /// names the set as terminal.
+    let promotionSetSteps (promotionSetId: PromotionSetId) (afterSecond: int64) (count: int) terminal =
+        [|
+            for step in 1..count do
+                let links =
+                    if terminal && step = count then
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                            ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ]
+                    else
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ]
+
+                promotion (afterSecond + int64 step) links
+        |]
+
+    /// The main branch's stored Created event: no base, and the permissions a new repository's main branch gets.
+    let createdEvent () =
+        let metadata = EventMetadata.New "branch-projection-rebuild-created" GraceSystemUser
+        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
+
+        ({
+             Event =
+                 BranchEventType.Created(
+                     branchId,
+                     BranchName InitialBranchName,
+                     DefaultParentBranchId,
+                     ReferenceId.Empty,
+                     ownerId,
+                     organizationId,
+                     repositoryId,
+                     [|
+                         ReferenceType.Promotion
+                         ReferenceType.Tag
+                         ReferenceType.External
+                     |]
+                 )
+             Metadata = metadata
+         }: BranchEvent)
+
+    /// Activates the real Branch grain over a Created-only history and calls Get once, with the stored References behind
+    /// the Reference queries. PromotionSet grains answer with the given outcome and count their calls.
+    let getAfterReactivation
+        (references: ReferenceDto array)
+        (promotionSetOutcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetDto * ReferenceId option)
+        =
+        task {
+            let branchDocument =
+                StoredGrainDocument<List<BranchEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+                    (fun () -> List<BranchEvent>())
+                )
+
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ createdEvent () ]))))
+            let promotionSetCalls = ref 0
+
+            let promotionSetGrain (promotionSetId: PromotionSetId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IPromotionSetActor> (fun methodInfo _ ->
+                    let dto, terminalReferenceId = promotionSetOutcome promotionSetId
+                    promotionSetCalls.Value <- promotionSetCalls.Value + 1
+
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult dto)
+                    | "GetEvents" ->
+                        let events =
+                            match terminalReferenceId with
+                            | Some referenceId ->
+                                [
+                                    ({
+                                         Event = Grace.Types.PromotionSet.PromotionSetEventType.Applied referenceId
+                                         Metadata = EventMetadata.New correlationId GraceSystemUser
+                                     }: Grace.Types.PromotionSet.PromotionSetEvent)
+                                ]
+                            | None -> []
+
+                        box (Task.FromResult(List<Grace.Types.PromotionSet.PromotionSetEvent>(events) :> IReadOnlyList<_>))
+                    | name -> failwith $"Unexpected PromotionSet call {name}.")
+
+            let promotionSetTurns = SimulatedGrainTurns("promotionset", TimeSpan.FromSeconds 30.0)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IPromotionSetActor> then
+                        let promotionSetId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("promotionset"), GrainIdKeyExtensions.CreateGuidKey(promotionSetId))
+                        box (ActorTestHarness.turnGated<IGatedPromotionSetActor> promotionSetTurns grainId (promotionSetGrain promotionSetId))
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let! (outcome: Result<BranchDto, exn>), container =
+                RecordedReferenceStorage.withStoredReferences references (fun () ->
+                    task {
+                        let observed = ref (Error(exn "Branch.Get did not run."))
+
+                        do!
+                            ActorTestHarness.withActorContext factory (fun () ->
+                                task {
+                                    let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                                    ActorTestHarness.attachGrain
+                                        grain
+                                        (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                                        factory
+                                        ignore
+
+                                    do! grain.OnActivateAsync CancellationToken.None
+
+                                    try
+                                        let! branchDto =
+                                            (grain :> Grace.Actors.Interfaces.IBranchActor)
+                                                .Get correlationId
+
+                                        observed.Value <- Ok branchDto
+                                    with
+                                    | ex -> observed.Value <- Error ex
+                                }
+                                :> Task)
+
+                        return observed.Value
+                    })
+
+            return outcome, RecordedReferenceStorage.queriesRead container, promotionSetCalls.Value, branchDocument.Writes
+        }
+
+
+    /// The initial ordinary Promotion, then a PromotionSet that wrote 500 step Promotions and failed before it wrote a
+    /// terminal. Get after reactivation pages past every step to the initial Promotion, reading no PromotionSet: no step
+    /// is terminal-linked. Without the paged rebuild, the 500 newest steps hide the initial Promotion, the projection has
+    /// no base, and Get refuses to return it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildAfterAFailedLargePromotionSetFindsTheOlderOrdinaryPromotion() =
+        task {
+            let initial = promotion 0L []
+            let steps = promotionSetSteps (Guid.Parse("77777777-1197-4000-8000-0000000000b2")) 0L 500 false
+
+            let! outcome, queries, promotionSetCalls, writes =
+                getAfterReactivation (Array.append [| initial |] steps) (fun _ -> failwith "No step names its PromotionSet as terminal.")
+
+            match outcome with
+            | Ok branchDto ->
+                Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(initial.ReferenceId), $"Queries read: {queries}")
+                Assert.That(branchDto.BasedOn.ReferenceId, Is.EqualTo(initial.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
+
+            Assert.That(RecordedReferenceStorage.pagedPromotionPages queries, Is.EqualTo([| 6 |]), $"501 Promotions at 100 per page: %A{queries}")
+            Assert.That(promotionSetCalls, Is.EqualTo(0))
+            Assert.That(writes, Is.EqualTo(0), "Get writes no Branch history.")
+        }
+
+    /// A branch whose 250 Promotions are all ordinary. Get after reactivation finds the newest in one page of the paged
+    /// Promotion query and reads no PromotionSet; nothing reads the rest of the history.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildOnAnOrdinaryBranchReadsOnePromotionPage() =
+        task {
+            let promotions =
+                [|
+                    for second in 1L .. 250L -> promotion second []
+                |]
+
+            let newest = promotions[promotions.Length - 1]
+
+            let! outcome, queries, promotionSetCalls, _ = getAfterReactivation promotions (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(newest.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}.")
+
+            Assert.That(RecordedReferenceStorage.pagedPromotionPages queries, Is.EqualTo([| 1 |]), $"%A{queries}")
+
+            Assert.That(queries |> Array.map (fun query -> query.Pages), Has.All.EqualTo(1), $"Every rebuild query reads one page: %A{queries}")
+
+            Assert.That(promotionSetCalls, Is.EqualTo(0))
+        }
+
+    /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
+    /// Promotions. Get after reactivation projects the terminal step, reading the set once (Get and GetEvents).
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildProjectsASucceededTerminalPromotion() =
+        task {
+            let promotionSetId = Guid.Parse("77777777-1197-4000-8000-0000000000b3")
+
+            let ordinary =
+                [|
+                    for second in 1L .. 150L -> promotion second []
+                |]
+
+            let steps = promotionSetSteps promotionSetId 150L 5 true
+            let terminal = steps[steps.Length - 1]
+
+            let succeeded =
+                { Grace.Types.PromotionSet.PromotionSetDto.Default with
+                    PromotionSetId = promotionSetId
+                    Status = Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
+                }
+
+            let! outcome, queries, promotionSetCalls, _ = getAfterReactivation (Array.append ordinary steps) (fun _ -> succeeded, Some terminal.ReferenceId)
+
+            match outcome with
+            | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
+
+            Assert.That(RecordedReferenceStorage.pagedPromotionPages queries, Is.EqualTo([| 1 |]), $"%A{queries}")
+            Assert.That(promotionSetCalls, Is.EqualTo(2), "One PromotionSet read: Get and GetEvents.")
+        }
+
 /// #1191 through the real connect boundary route. A new repository's main branch keeps only Created in its durable
 /// Branch stream, because the Reference actor records the initial Promotion. Default Connect selects that Promotion only
 /// when the Branch's latest Promotion is the one Repository creation recorded, the same Branch read shows nothing
@@ -3505,6 +3873,61 @@ type FreshRepositoryDefaultConnectTests() =
             | Error failure -> Assert.Fail($"The later Promotion's cursor was rejected: {failure}.")
         }
 
+    /// The explicit Promotion selector through the real route, over stored rows: the initial Promotion, then 500 steps of
+    /// a PromotionSet that failed before writing a terminal. The route opens one Promotion query, newest first, in
+    /// 100-row pages from the repository's partition, with no TOP; it reads all six pages to reach the initial Promotion
+    /// and offers it, without reading the Branch.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExplicitPromotionRoutePagesOneBoundedPartitionQuery() =
+        task {
+            let failedSetId = Guid.Parse("77777777-1191-4000-8000-0000000000f2")
+
+            let steps =
+                [|
+                    for step in 1..500 ->
+                        { reference (Guid.NewGuid()) ReferenceType.Promotion laterRoot (int64 step) with
+                            Links =
+                                [
+                                    ReferenceLinkType.IncludedInPromotionSet failedSetId
+                                ]
+                        }
+                |]
+
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+
+            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences (Array.append [| initialPromotion |] steps) (fun () ->
+                    runRoute parameters noBranchRead [ emptyRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+
+            Assert.That(status, Is.EqualTo(200), body)
+            Assert.That(branchGets, Is.EqualTo(0))
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
+
+            Assert.That(
+                queries,
+                Is.EqualTo(
+                    [|
+                        ({ ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = 6 }: RecordedReferenceStorage.QueryRead)
+                    |]
+                )
+            )
+
+            Assert.That(container.Received[0].QueryText, Does.Not.Match(@"\bTOP\b"), "The paged Promotion query never caps its rows.")
+
+            Assert.That(
+                container.ReceivedOptions[0].PartitionKey,
+                Is.EqualTo(Nullable(Microsoft.Azure.Cosmos.PartitionKey(string repositoryId))),
+                "The paged Promotion query reads one partition."
+            )
+        }
+
     /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.
     /// The route answers "no boundary", not a server error.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -3521,65 +3944,6 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(status, Is.EqualTo(400), body)
             Assert.That(body, Does.Contain(noOrderedBoundary))
             Assert.That(branchGets, Is.EqualTo(1))
-        }
-
-    /// A reactivated main branch keeps only Created durably, so it rebuilds its Promotion slot from the Branch actor's
-    /// Reference reads. A PromotionSet succeeded and recorded its terminal Promotion, which the newest-terminal-Promotion
-    /// read sees while the Promotion list still lags behind it. The rebuild picks the terminal Promotion by the Branch
-    /// projection rule, and default Connect offers that root with that Promotion's own cursor, never the older initial
-    /// Promotion.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ReactivatedBranchDoesNotOfferAnOlderPromotion() =
-        task {
-            let promotionSetId = Guid.Parse("77777777-1191-4000-8000-0000000000f1")
-
-            let terminalPromotion =
-                { laterPromotion with
-                    Links =
-                        [
-                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
-                            ReferenceLinkType.PromotionSetTerminal promotionSetId
-                        ]
-                }
-
-            let laggingPromotionList () = Task.FromResult [| initialPromotion |]
-            let newestTerminalPromotionRead () = Task.FromResult(Some terminalPromotion)
-            let noDurableSlot () = Task.FromResult None
-
-            let succeededSet (readSetId: PromotionSetId) =
-                Assert.That(readSetId, Is.EqualTo(promotionSetId))
-                Task.FromResult(Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminalPromotion.ReferenceId)
-
-            let! rebuiltPromotion =
-                Grace.Actors.Branch.findProjectablePromotionFromBranchReads laggingPromotionList newestTerminalPromotionRead noDurableSlot succeededSet
-
-            // The Branch actor's rebuild hands this lookup its real newest-terminal-Promotion read.
-            let branchActorSource = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Branch.Actor.fs")))
-
-            Assert.That(
-                branchActorSource,
-                Does.Contain("(fun () -> getLatestPromotion branchDto.RepositoryId branchDto.BranchId)"),
-                "The Branch actor's Promotion rebuild reads the newest terminal Promotion."
-            )
-
-            let reactivated =
-                { projection [ created ] with
-                    BasedOn = rebuiltPromotion.Value
-                    LatestReference = rebuiltPromotion.Value
-                    LatestPromotion = rebuiltPromotion.Value
-                    ShouldRecomputeLatestReferences = false
-                }
-
-            let! status, body, branchGets = runRoute (defaultParameters ()) (fun () -> Task.FromResult reactivated) [ emptyRoot; laterRoot ]
-
-            Assert.That(rebuiltPromotion.Value.ReferenceId, Is.EqualTo(laterPromotion.ReferenceId))
-            Assert.That(BranchDto.IsValidPublicProjection reactivated, Is.True, "The reactivated Branch can return its projection.")
-            Assert.That(status, Is.EqualTo(200), body)
-            Assert.That(branchGets, Is.EqualTo(1))
-
-            let boundary = decodeBoundary body
-            Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
-            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
         }
 
 /// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
