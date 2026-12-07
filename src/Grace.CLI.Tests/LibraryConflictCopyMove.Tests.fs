@@ -822,6 +822,49 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(entryMovedAway (snd createdMoved) notes, Is.False, "A create edits no item."))
         )
 
+    /// Review P2 (round 3): B's first edit of notes.txt is accepted and applied, so the item is now that edit's version. B's
+    /// second edit, chained on the first, comes back as a conflict copy and moves. An editor then recreates notes.txt with
+    /// the first edit's bytes: that isn't the item's own file, which sits at the conflict-copy name, so capture must record
+    /// it and delete must keep it, though the second edit was captured against the older version.
+    [<Test>]
+    let ``a chained save's move leaves no entry at the item's path for the item`` () =
+        let notes = item ItemKind.File "notes.txt" (Some "n0")
+        let folder = item ItemKind.Directory "notes.txt" None
+        let first = captured "Library/notes.txt" "e1" (SavedBase.MaterializedItem notes) 1L
+        let edited = { notes with Content = Some(contentVersion "e1"); ContentRevision = Some "cursor-2"; LastChangeCursor = "cursor-2" }
+
+        let first =
+            first
+            |> withReceipt ChangeKind.UpdateContent edited None
+            |> applied
+
+        let second = captured "Library/notes.txt" "e2" (SavedBase.PendingSave(first.OperationId, notes)) 2L
+        let copy = conflictName "notes.txt" second.OperationId 0
+
+        let restored = { (named copy edited) with Content = Some(contentVersion "e2"); ContentRevision = Some "cursor-5"; LastChangeCursor = "cursor-5" }
+
+        let second =
+            second
+            |> withReceipt ChangeKind.UpdateContent restored (Some folder.ItemId)
+
+        let (disk, operations), _ = finishMoves None (Map.ofList [ "Library/notes.txt", (fileKind, "e2") ], [| first; second |])
+
+        let ownApplied =
+            operations
+            |> Array.map (fun operation ->
+                if operation.OperationId = second.OperationId then
+                    applied operation
+                else
+                    operation)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(disk |> Map.tryFind $"Library/{copy}", Is.EqualTo(Some(fileKind, "e2")), "The second edit moved.")
+                Assert.That(entryMovedAway operations edited, Is.True, "The item is the first edit's version.")
+                Assert.That(entryMovedAway [| first; second |] edited, Is.False, "Not moved.")
+                Assert.That(entryMovedAway ownApplied edited, Is.False, "The second edit's own change applied."))
+        )
+
     /// An owned temporary Library folder on the Windows filesystem, removed by the caller.
     let private windowsFolder () =
         if not (OperatingSystem.IsWindows()) then

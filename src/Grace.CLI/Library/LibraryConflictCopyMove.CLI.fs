@@ -312,17 +312,36 @@ module internal LibraryConflictCopyMove =
     let keptSaveKey (operations: Operation array) (save: Operation) (keptPath: string option) =
         if inMovedChain operations save then Some save.SourcePath else keptPath
 
+    /// The versions of an item a pending save edits: the one it was captured against and, for a save chained on an
+    /// earlier save, the version that save's accepted change made, which its own request edits (as sync's editBase).
+    let private editedVersions (operations: Operation array) (operation: Operation) =
+        let predecessorChange =
+            match operation.Work with
+            | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) ->
+                find operations id
+                |> Option.bind acceptance
+                |> Option.filter (fun receipt -> receipt.Change.OperationId = id)
+                |> Option.map (fun receipt -> receipt.Change.Item)
+            | _ -> None
+
+        [
+            operation.MaterializedBase
+            predecessorChange
+        ]
+        |> List.choose id
+
     /// Whether a live item's own file has moved away from the item's path to a conflict copy: a recorded move of a
-    /// pending save that edits exactly this version of the item. Until that save's own change applies, or an incoming
-    /// change rewrites the item here, an entry at the item's path is a new save, even one with the item's materialized
-    /// bytes. Capture mustn't take it for the unchanged item, and an incoming delete of the item mustn't remove it.
+    /// pending save that edits exactly this version of the item, the one it was captured against or, for a chained save,
+    /// the one its predecessor's accepted change made. Until that save's own change applies, or an incoming change
+    /// rewrites the item here, an entry at the item's path is a new save, even one with the item's materialized bytes.
+    /// Capture mustn't take it for the unchanged item, and an incoming delete of the item mustn't remove it.
     let entryMovedAway (operations: Operation array) (item: LibraryItemDto) =
         operations
         |> Array.exists (fun operation ->
             operation.Direction = "local"
             && not operation.Terminal
             && moveRecorded operation
-            && operation.MaterializedBase
-               |> Option.exists (fun edited ->
+            && editedVersions operations operation
+               |> List.exists (fun edited ->
                    edited.ItemId = item.ItemId
                    && edited.LastChangeCursor = item.LastChangeCursor))
