@@ -110,8 +110,10 @@ module Common =
                         |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
                         |> ClientIdentity.enhanceWithLifecycleDiagnostics response
                 else if response.StatusCode = HttpStatusCode.NotFound then
+                    let! responseBody = response.Content.ReadAsStringAsync()
+
                     return
-                        Error(GraceError.Create $"Server endpoint {route} not found." parameters.CorrelationId)
+                        Error(ResponseErrors.fromNotFoundBody parameters.CorrelationId route responseBody)
                         |> ClientIdentity.enhanceWithLifecycleDiagnostics response
                 elif response.StatusCode = HttpStatusCode.BadRequest then
                     let! errorMessage = response.Content.ReadAsStringAsync()
