@@ -629,26 +629,61 @@ module internal LibraryFilesystem =
         else
             Grace.Types.Common.ItemKind.File
 
-    /// #1148: holds every folder from the working root down to a Library path's own folder open, without delete
-    /// sharing, so none of them can be renamed, deleted or swapped for a junction until the result is disposed. The root
-    /// is opened by its path once; every folder below it is opened by name relative to the folder above, so a junction
-    /// put anywhere on the path afterwards, above the root included, can't redirect what's held. Raises when the path
-    /// isn't inside the root, or a folder on the way is a reparse point or isn't a folder: the checks apply makes before
-    /// publication. The second value is the handle on the path's own folder, or None when a folder on the way is gone.
-    let private holdAncestry (root: string) (path: string) =
-        let root =
+    /// #1148: the working root, opened once by its path and held without delete sharing for a whole pass of
+    /// conflict-copy decisions and moves. Every probe and move in the pass looks names up from this one handle, so a
+    /// junction above the root pointed elsewhere between them can't send a later call to another tree. Disposing it
+    /// ends the pass.
+    type ConflictCopyRoot internal (path: string, handle: SafeFileHandle) =
+        member _.Path = path
+        member internal _.Handle = handle
+
+        interface IDisposable with
+            member _.Dispose() = handle.Dispose()
+
+    /// #1148: opens and checks the working root for one pass of conflict-copy decisions and moves. Raises when it's
+    /// gone, isn't a folder or is a reparse point.
+    let holdConflictCopyRoot (root: string) =
+        let path =
             Path
                 .GetFullPath(root)
                 .TrimEnd(Path.DirectorySeparatorChar)
 
+        match
+            openEntry
+                path
+                (LibraryWin32.ListDirectory
+                 ||| LibraryWin32.ReadAttributes)
+                LibraryWin32.ShareReadWrite
+            with
+        | None -> invalidOp "The Library working root is gone."
+        | Some handle ->
+            try
+                if kindOf handle
+                   <> Grace.Types.Common.ItemKind.Directory then
+                    invalidOp "The Library working root isn't a folder."
+
+                new ConflictCopyRoot(path, handle)
+            with
+            | _ ->
+                handle.Dispose()
+                reraise ()
+
+    /// #1148: holds every folder below the pass's working root down to a Library path's own folder open, without delete
+    /// sharing, so none of them can be renamed, deleted or swapped for a junction until the result is disposed. Each is
+    /// opened by name relative to the folder above, starting from the root the pass holds, so a junction put anywhere on
+    /// the path afterwards, above the root included, can't redirect what's held. Raises when the path isn't inside the
+    /// root, or a folder on the way is a reparse point or isn't a folder: the checks apply makes before publication. The
+    /// second value is the handle on the path's own folder, or None when a folder on the way is gone.
+    let private holdAncestry (root: ConflictCopyRoot) (path: string) =
+        let rootPath = root.Path
         let path = Path.GetFullPath path
 
-        if not (path.StartsWith(root + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) then
+        if not (path.StartsWith(rootPath + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) then
             invalidOp "A Library path left the working root."
 
         let below =
             path
-                .Substring(root.Length + 1)
+                .Substring(rootPath.Length + 1)
                 .Split(Path.DirectorySeparatorChar)
 
         let held = ResizeArray<SafeFileHandle>()
@@ -672,9 +707,7 @@ module internal LibraryFilesystem =
             handle
 
         try
-            let mutable folder =
-                openEntry root access LibraryWin32.ShareReadWrite
-                |> Option.map checkedFolder
+            let mutable folder = Some root.Handle
 
             for name in below[.. below.Length - 2] do
                 folder <-
@@ -697,9 +730,9 @@ module internal LibraryFilesystem =
             kindOf handle)
 
     /// #1148: what kind of entry sits at a Library path, for the conflict-copy move decision. Every folder from the
-    /// working root down is checked and held while the entry itself is read through them, so a junction can't make a
-    /// move look done or still to do. A path whose folder is gone holds nothing.
-    let conflictCopyEntryKind (root: string) (path: string) =
+    /// pass's working root down is checked and held while the entry itself is read through them, so a junction can't
+    /// make a move look done or still to do. A path whose folder is gone holds nothing.
+    let conflictCopyEntryKind (root: ConflictCopyRoot) (path: string) =
         let held, folder = holdAncestry root path
         use _ = held
 
@@ -738,8 +771,9 @@ module internal LibraryFilesystem =
     /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source. Every
     /// folder from the working root down to the entry's is checked and held, without delete sharing, from before it looks
     /// at the source until the rename is done, and the entry and its new name are looked up only from the held folder,
-    /// so a junction swapped in anywhere on the path, above the root included, can't redirect the rename.
-    let moveToConflictCopy (root: string) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
+    /// so a junction swapped in anywhere on the path, above the root included, can't redirect the rename. The root is the
+    /// one the pass's probes used.
+    let moveToConflictCopy (root: ConflictCopyRoot) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
         if
             not
                 (

@@ -980,6 +980,16 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(entryMovedAway ownApplied edited, Is.False, "The second edit's own change applied."))
         )
 
+    /// One probe in a pass of its own over the working root.
+    let private entryKindUnder (root: string) path =
+        use held = LibraryFilesystem.holdConflictCopyRoot root
+        LibraryFilesystem.conflictCopyEntryKind held path
+
+    /// One move in a pass of its own over the working root.
+    let private moveUnder (root: string) kind source destination =
+        use held = LibraryFilesystem.holdConflictCopyRoot root
+        LibraryFilesystem.moveToConflictCopy held kind source destination
+
     /// An owned temporary Library folder on the Windows filesystem, removed by the caller.
     let private windowsFolder () =
         if not (OperatingSystem.IsWindows()) then
@@ -1042,7 +1052,7 @@ module LibraryConflictCopyMoveTests =
             let copy = conflictName "Photos" (Guid.NewGuid()) 0
 
             Assert.Throws<InvalidOperationException> (fun () ->
-                LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind (Path.Combine(albums, "Photos")) (Path.Combine(albums, copy))
+                moveUnder (rootOf folder) fileKind (Path.Combine(albums, "Photos")) (Path.Combine(albums, copy))
                 |> ignore)
             |> ignore
 
@@ -1075,18 +1085,16 @@ module LibraryConflictCopyMoveTests =
             junction albums outside
 
             Assert.Throws<InvalidOperationException> (fun () ->
-                LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(albums, "Photos"))
+                entryKindUnder (rootOf folder) (Path.Combine(albums, "Photos"))
                 |> ignore)
             |> ignore
 
-            Assert.Throws<InvalidOperationException> (fun () ->
-                LibraryFilesystem.conflictCopyEntryKind (rootOf folder) albums
-                |> ignore)
+            Assert.Throws<InvalidOperationException>(fun () -> entryKindUnder (rootOf folder) albums |> ignore)
             |> ignore
 
-            Assert.That(LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(folder, "notes.txt")), Is.EqualTo(Some fileKind))
-            Assert.That(LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(folder, "Plain")), Is.EqualTo(Some folderKind))
-            Assert.That(LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(folder, "absent")), Is.EqualTo None)
+            Assert.That(entryKindUnder (rootOf folder) (Path.Combine(folder, "notes.txt")), Is.EqualTo(Some fileKind))
+            Assert.That(entryKindUnder (rootOf folder) (Path.Combine(folder, "Plain")), Is.EqualTo(Some folderKind))
+            Assert.That(entryKindUnder (rootOf folder) (Path.Combine(folder, "absent")), Is.EqualTo None)
         finally
             removeFolder folder
 
@@ -1103,7 +1111,7 @@ module LibraryConflictCopyMoveTests =
             let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
 
             Assert.Throws<InvalidOperationException> (fun () ->
-                LibraryFilesystem.moveToConflictCopy (rootOf folder) folderKind photos destination
+                moveUnder (rootOf folder) folderKind photos destination
                 |> ignore)
             |> ignore
 
@@ -1137,12 +1145,12 @@ module LibraryConflictCopyMoveTests =
             let copy = conflictName "notes.txt" (Guid.NewGuid()) 0
 
             Assert.Throws<InvalidOperationException> (fun () ->
-                LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source (Path.Combine(other, copy))
+                moveUnder (rootOf folder) fileKind source (Path.Combine(other, copy))
                 |> ignore)
             |> ignore
 
             Assert.Throws<InvalidOperationException> (fun () ->
-                LibraryFilesystem.moveToConflictCopy other fileKind source (Path.Combine(folder, copy))
+                moveUnder other fileKind source (Path.Combine(folder, copy))
                 |> ignore)
             |> ignore
 
@@ -1190,7 +1198,7 @@ module LibraryConflictCopyMoveTests =
             LibraryFilesystem.afterConflictCopyCheck <- fun _ -> swapped <- Some(trySwapForJunction albums outside)
 
             try
-                LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind (Path.Combine(albums, "Photos")) (Path.Combine(albums, copy))
+                moveUnder (rootOf folder) fileKind (Path.Combine(albums, "Photos")) (Path.Combine(albums, copy))
                 |> ignore
             with
             | :? IOException
@@ -1237,7 +1245,7 @@ module LibraryConflictCopyMoveTests =
 
             let kind =
                 try
-                    LibraryFilesystem.conflictCopyEntryKind (rootOf folder) (Path.Combine(albums, "Photos"))
+                    entryKindUnder (rootOf folder) (Path.Combine(albums, "Photos"))
                 with
                 | :? InvalidOperationException -> None
 
@@ -1276,7 +1284,7 @@ module LibraryConflictCopyMoveTests =
 
             let moved =
                 try
-                    Some(LibraryFilesystem.moveToConflictCopy (rootOf folder) folderKind photos destination)
+                    Some(moveUnder (rootOf folder) folderKind photos destination)
                 with
                 | :? IOException
                 | :? InvalidOperationException -> None
@@ -1367,7 +1375,7 @@ module LibraryConflictCopyMoveTests =
 
             let moved =
                 try
-                    Some(LibraryFilesystem.moveToConflictCopy root fileKind source (Path.Combine(root, "Library", copy)))
+                    Some(moveUnder root fileKind source (Path.Combine(root, "Library", copy)))
                 with
                 | :? IOException
                 | :? InvalidOperationException -> None
@@ -1391,6 +1399,47 @@ module LibraryConflictCopyMoveTests =
             LibraryFilesystem.afterConflictCopyCheck <- previous
             removeBehindJunction baseFolder link
 
+    /// Review P1 (round 5): a junction above the working root, pointed elsewhere between the probe and the move, can't
+    /// send the move to another tree. The pass holds one root for both, so the move takes the file the probe read.
+    [<Test>]
+    let ``a junction above the root pointed elsewhere between the probe and the move can't redirect the move`` () =
+        let baseFolder, link, first, second, root = rootBehindJunction ()
+
+        try
+            File.WriteAllText(Path.Combine(first, "Photos"), "mine")
+            File.WriteAllText(Path.Combine(second, "Photos"), "elsewhere")
+            let copy = conflictName "Photos" (Guid.NewGuid()) 0
+            let source = Path.Combine(root, "Library", "Photos")
+            let destination = Path.Combine(root, "Library", copy)
+            use held = LibraryFilesystem.holdConflictCopyRoot root
+            let before = LibraryFilesystem.conflictCopyEntryKind held destination
+            let kind = LibraryFilesystem.conflictCopyEntryKind held source
+            retarget link (Path.Combine(baseFolder, "second"))
+
+            let moved =
+                try
+                    Some(LibraryFilesystem.moveToConflictCopy held fileKind source destination)
+                with
+                | :? IOException
+                | :? InvalidOperationException -> None
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(before, Is.EqualTo None)
+                    Assert.That(kind, Is.EqualTo(Some fileKind))
+                    Assert.That(moved, Is.EqualTo(Some true))
+                    Assert.That(File.ReadAllText(Path.Combine(first, copy)), Is.EqualTo "mine", "The file the probe read moved.")
+
+                    Assert.That(
+                        Directory.GetFileSystemEntries(second)
+                        |> Array.map Path.GetFileName,
+                        Is.EqualTo [| "Photos" |],
+                        "Nothing changes where the junction leads now."
+                    ))
+            )
+        finally
+            removeBehindJunction baseFolder link
+
     /// Review P1 (round 4), the move decision: a junction above the working root, pointed elsewhere after the last check,
     /// can't change what the probe reads. It reads B's own file, not the folder the junction leads to afterwards.
     [<Test>]
@@ -1409,7 +1458,7 @@ module LibraryConflictCopyMoveTests =
 
             let kind =
                 try
-                    LibraryFilesystem.conflictCopyEntryKind root (Path.Combine(root, "Library", "Photos"))
+                    entryKindUnder root (Path.Combine(root, "Library", "Photos"))
                 with
                 | :? InvalidOperationException -> None
 
@@ -1429,7 +1478,7 @@ module LibraryConflictCopyMoveTests =
             let destination = Path.Combine(folder, conflictName "notes.txt" (Guid.NewGuid()) 0)
             File.WriteAllText(source, "edited on B")
 
-            Assert.That(LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source destination, Is.True)
+            Assert.That(moveUnder (rootOf folder) fileKind source destination, Is.True)
             Assert.That(File.ReadAllText(destination), Is.EqualTo "edited on B")
             Assert.That(File.Exists(source) || Directory.Exists(source), Is.False)
         finally
@@ -1447,7 +1496,7 @@ module LibraryConflictCopyMoveTests =
             File.WriteAllText(Path.Combine(source, "a.txt"), "a")
             File.WriteAllText(Path.Combine(source, "b.txt"), "b")
 
-            Assert.That(LibraryFilesystem.moveToConflictCopy (rootOf folder) folderKind source destination, Is.True)
+            Assert.That(moveUnder (rootOf folder) folderKind source destination, Is.True)
             Assert.That(File.ReadAllText(Path.Combine(destination, "a.txt")), Is.EqualTo "a")
             Assert.That(File.ReadAllText(Path.Combine(destination, "b.txt")), Is.EqualTo "b")
             Assert.That(Directory.Exists(source), Is.False)
@@ -1470,7 +1519,7 @@ module LibraryConflictCopyMoveTests =
                 Directory.CreateDirectory(destination) |> ignore
 
             Assert.Throws<InvalidOperationException> (fun () ->
-                LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source destination
+                moveUnder (rootOf folder) fileKind source destination
                 |> ignore)
             |> ignore
 
@@ -1498,14 +1547,14 @@ module LibraryConflictCopyMoveTests =
                 use editor = new FileStream(source, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)
 
                 Assert.Throws<IOException> (fun () ->
-                    LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source destination
+                    moveUnder (rootOf folder) fileKind source destination
                     |> ignore)
                 |> ignore
 
                 Assert.That(File.Exists(destination), Is.False)
 
             Assert.That(File.ReadAllText(source), Is.EqualTo "b0")
-            Assert.That(LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source destination, Is.True)
+            Assert.That(moveUnder (rootOf folder) fileKind source destination, Is.True)
             Assert.That(File.ReadAllText(destination), Is.EqualTo "b0")
         finally
             removeFolder folder
@@ -1525,13 +1574,13 @@ module LibraryConflictCopyMoveTests =
                 use editor = new FileStream(Path.Combine(source, "a.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)
 
                 Assert.Catch<Exception> (fun () ->
-                    LibraryFilesystem.moveToConflictCopy (rootOf folder) folderKind source destination
+                    moveUnder (rootOf folder) folderKind source destination
                     |> ignore)
                 |> ignore
 
                 Assert.That(Directory.Exists(destination), Is.False)
 
-            Assert.That(LibraryFilesystem.moveToConflictCopy (rootOf folder) folderKind source destination, Is.True)
+            Assert.That(moveUnder (rootOf folder) folderKind source destination, Is.True)
             Assert.That(File.ReadAllText(Path.Combine(destination, "a.txt")), Is.EqualTo "a")
         finally
             removeFolder folder
@@ -1549,7 +1598,7 @@ module LibraryConflictCopyMoveTests =
             File.WriteAllText(source, "e1")
             LibraryFilesystem.beforeDisplace <- fun path -> File.WriteAllText(path, "e2, saved during the move")
 
-            Assert.That(LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source destination, Is.True)
+            Assert.That(moveUnder (rootOf folder) fileKind source destination, Is.True)
             Assert.That(File.ReadAllText(destination), Is.EqualTo "e2, saved during the move")
             Assert.That(File.Exists(source), Is.False)
         finally
@@ -1565,9 +1614,9 @@ module LibraryConflictCopyMoveTests =
             let source = Path.Combine(folder, "Photos")
             let destination = Path.Combine(folder, conflictName "Photos" (Guid.NewGuid()) 0)
 
-            Assert.That(LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source destination, Is.False)
+            Assert.That(moveUnder (rootOf folder) fileKind source destination, Is.False)
             Directory.CreateDirectory(source) |> ignore
-            Assert.That(LibraryFilesystem.moveToConflictCopy (rootOf folder) fileKind source destination, Is.False)
+            Assert.That(moveUnder (rootOf folder) fileKind source destination, Is.False)
             Assert.That(Directory.Exists(source), Is.True)
 
             Assert.That(
