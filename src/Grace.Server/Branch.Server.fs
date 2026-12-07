@@ -2561,7 +2561,7 @@ module Branch =
 
                             let referenceActorProxy = Reference.CreateActorProxy referenceGuid repositoryId (getCorrelationId context)
 
-                            let referenceDto = referenceActorProxy.Get(getCorrelationId context)
+                            let! referenceDto = referenceActorProxy.Get(getCorrelationId context)
                             return referenceDto
                         }
 
