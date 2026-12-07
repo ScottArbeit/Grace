@@ -19,10 +19,14 @@ open System.Threading.Tasks
 /// One file to upload and finalize: its blocks, its manifest, and the upload session that carries it.
 type DedupeIndexFile = { SessionId: Guid; Blocks: ContentBlockFormat.EncodedContentBlock array; Manifest: FileManifest; Bytes: byte array }
 
-/// A monotonic clock a test moves by hand. Timers built from it still run on real time, so moving the clock past a
-/// deadline models a deadline timer that has not fired yet.
+/// A monotonic clock a test moves by hand, with timers the test controls, so no case depends on wall time. A 250 ms
+/// timer is a poll's delay between checks: the clock moves past it, plus `PauseDuringDelay`, and it fires at once. Any
+/// other timer, such as a poll's deadline, never fires, which models a deadline timer that runs late.
 type ManualTimestampClock() =
     inherit TimeProvider()
+
+    /// How much further the clock moves during each poll delay, beyond the delay itself, as a pause under load would.
+    member val PauseDuringDelay = TimeSpan.Zero with get, set
 
     /// The current timestamp, in `Stopwatch` ticks.
     member val Ticks = 0L with get, set
@@ -37,6 +41,19 @@ type ManualTimestampClock() =
             )
 
     override this.GetTimestamp() = this.Ticks
+
+    override this.CreateTimer(callback, state, dueTime, _period) =
+        if dueTime = TimeSpan.FromMilliseconds(250.0) then
+            this.Advance(dueTime + this.PauseDuringDelay)
+
+            ThreadPool.QueueUserWorkItem(fun _ -> callback.Invoke state)
+            |> ignore
+
+        { new ITimer with
+            member _.Change(_, _) = true
+            member _.Dispose() = ()
+            member _.DisposeAsync() = ValueTask.CompletedTask
+        }
 
 /// The kinds of keyed record behind the dedupe index.
 type DedupeRecordKind =
@@ -1714,52 +1731,67 @@ type DedupeIndexActorTests() =
         }
 
     /// A poll accepts a check's result only if the budget has not passed by the monotonic clock, even while the deadline's
-    /// timer has not fired yet, as a late timer would leave it. Here the injected clock moves past a 30 s budget while the
-    /// real 30 s timer is still far off.
+    /// timer has not fired, as a late timer would leave it, and starts no check once the budget has passed. The injected
+    /// clock's deadline timer never fires and its delays fire at once, so every case is decided by the clock and by how
+    /// many checks started, never by wall time.
     [<Test>]
     member _.PollingRejectsAResultThatArrivesAfterTheBudgetBeforeTheTimerFires() =
         task {
             let poll = Measurement.DedupeIndexMeasurement.pollUntilWithinAsync
             let budget = TimeSpan.FromSeconds(30.0)
-            let stopwatch = Diagnostics.Stopwatch.StartNew()
 
-            let lateClock = ManualTimestampClock()
+            /// Polls a fresh clock, set up by `prepare`, with `answer`, and returns the result and how many checks started.
+            let run (prepare: ManualTimestampClock -> unit) (answer: ManualTimestampClock -> int -> bool) =
+                task {
+                    let clock = ManualTimestampClock()
+                    let startedAt = clock.GetTimestamp()
+                    prepare clock
+                    let checks = ref 0
 
-            let! lateHeld =
-                poll lateClock (lateClock.GetTimestamp()) budget (fun _ ->
-                    lateClock.Advance(TimeSpan.FromSeconds(31.0))
-                    Task.FromResult true)
+                    let! held =
+                        poll clock startedAt budget (fun _ ->
+                            checks.Value <- checks.Value + 1
+                            Task.FromResult(answer clock checks.Value))
+
+                    return held, checks.Value
+                }
+
+            let! lateHeld, lateChecks =
+                run ignore (fun clock _ ->
+                    clock.Advance(TimeSpan.FromSeconds(31.0))
+                    true)
 
             Assert.That(lateHeld, Is.False, "A true accepted after the budget by the monotonic clock is a timeout")
+            Assert.That(lateChecks, Is.EqualTo 1)
 
-            let inTimeClock = ManualTimestampClock()
-
-            let! inTimeHeld =
-                poll inTimeClock (inTimeClock.GetTimestamp()) budget (fun _ ->
-                    inTimeClock.Advance(TimeSpan.FromSeconds(29.0))
-                    Task.FromResult true)
+            let! inTimeHeld, inTimeChecks =
+                run ignore (fun clock _ ->
+                    clock.Advance(TimeSpan.FromSeconds(29.0))
+                    true)
 
             Assert.That(inTimeHeld, Is.True, "A true accepted within the budget holds")
+            Assert.That(inTimeChecks, Is.EqualTo 1)
 
-            let expiredClock = ManualTimestampClock()
-            let checks = ref 0
-
-            let! expiredHeld =
-                poll expiredClock (expiredClock.GetTimestamp()) budget (fun _ ->
-                    checks.Value <- checks.Value + 1
-                    expiredClock.Advance(TimeSpan.FromSeconds(31.0))
-                    Task.FromResult false)
+            let! expiredHeld, expiredChecks =
+                run ignore (fun clock _ ->
+                    clock.Advance(TimeSpan.FromSeconds(31.0))
+                    false)
 
             Assert.That(expiredHeld, Is.False)
-            Assert.That(checks.Value, Is.EqualTo 1, "Polling stops once the budget has passed, without waiting for the timer")
+            Assert.That(expiredChecks, Is.EqualTo 1, "Polling stops once the budget has passed")
 
-            let spentClock = ManualTimestampClock()
-            let startedAt = spentClock.GetTimestamp()
-            spentClock.Advance(TimeSpan.FromSeconds(31.0))
-            let! spentHeld = poll spentClock startedAt budget (fun _ -> Task.FromResult true)
+            let! retryHeld, retryChecks = run ignore (fun _ check -> check >= 3)
+            Assert.That(retryHeld, Is.True, "Checks retry after each delay while the budget lasts")
+            Assert.That(retryChecks, Is.EqualTo 3)
+
+            let! pausedHeld, pausedChecks = run (fun clock -> clock.PauseDuringDelay <- TimeSpan.FromSeconds(31.0)) (fun _ check -> check >= 2)
+
+            Assert.That(pausedHeld, Is.False, "A budget spent during the delay admits no result")
+            Assert.That(pausedChecks, Is.EqualTo 1, "No check starts after the budget passes during a delay")
+
+            let! spentHeld, spentChecks = run (fun clock -> clock.Advance(TimeSpan.FromSeconds(31.0))) (fun _ _ -> true)
             Assert.That(spentHeld, Is.False, "A budget spent before polling starts admits no result")
-
-            Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5.0)), "No case waits for the real 30 s timer")
+            Assert.That(spentChecks, Is.Zero, "No check starts when the budget is already spent")
         }
 
     /// Measures the stored size of one manifest record as its block list and scope list grow, as the Cosmos grain

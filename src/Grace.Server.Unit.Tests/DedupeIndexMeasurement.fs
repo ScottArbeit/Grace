@@ -54,8 +54,9 @@ module DedupeIndexMeasurement =
     /// returns whether it held in time. In time means by `clock`'s monotonic elapsed time when the check's result is
     /// accepted, not merely before the deadline's timer fires, which can run late. The deadline's token goes into every
     /// check and every delay, and each check's await stops at the deadline even if the check ignores its token, as a
-    /// Cosmos client awaiting its own initialization can. A check that completes after the budget counts as a timeout,
-    /// whatever it returns; it may keep running in the background.
+    /// Cosmos client awaiting its own initialization can. No check starts once the budget has passed, on the first try or
+    /// after a delay. A check that completes after the budget counts as a timeout, whatever it returns; it may keep
+    /// running in the background.
     let pollUntilWithinAsync (clock: TimeProvider) (startedAt: int64) (budget: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
         task {
             let inTime () = clock.GetElapsedTime startedAt <= budget
@@ -64,12 +65,18 @@ module DedupeIndexMeasurement =
 
             let check () =
                 task {
-                    let! result = (isDone deadline.Token).WaitAsync(deadline.Token)
+                    if
+                        deadline.IsCancellationRequested
+                        || not (inTime ())
+                    then
+                        return false
+                    else
+                        let! result = (isDone deadline.Token).WaitAsync(deadline.Token)
 
-                    return
-                        result
-                        && not deadline.IsCancellationRequested
-                        && inTime ()
+                        return
+                            result
+                            && not deadline.IsCancellationRequested
+                            && inTime ()
                 }
 
             try
