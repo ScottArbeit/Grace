@@ -35,6 +35,8 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
     let documents = Dictionary<DedupeRecordKind * string, obj>()
     let documentBytes = Dictionary<DedupeRecordKind * string, int64>()
     let writes = Dictionary<DedupeRecordKind, int>()
+    let reads = Dictionary<DedupeRecordKind, int>()
+    let unreadActivations = HashSet<DedupeRecordKind * string>()
     let metadataGrains = Dictionary<string, IContentBlockMetadataActor>()
     let metadataProxies = Dictionary<string, IContentBlockMetadataActor>()
     let manifestGrains = Dictionary<string, IDedupeManifestActor>()
@@ -69,25 +71,43 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
             | "Create" -> box Task.CompletedTask
             | name -> failwith $"Unexpected reminder call {name}.")
 
-    /// A stored grain document for one record, kept as the Cosmos grain document JSON grain storage writes.
+    /// Counts one storage point read of a record of `kind`: an activation's read, or a `ReadStateAsync` reload.
+    let countRead (kind: DedupeRecordKind) =
+        reads[kind] <- match reads.TryGetValue kind with
+                       | true, current -> current + 1
+                       | false, _ -> 1
+
+    /// A stored grain document for one record, kept as the Cosmos grain document JSON grain storage writes. A record that
+    /// already has a document keeps it, so a fresh activation reads what the last one wrote.
     let storedDocument (kind: DedupeRecordKind) (key: string) (createEmpty: unit -> 'T) : StoredGrainDocument<'T> =
-        let document =
-            StoredGrainDocument<'T>(
-                (fun state ->
-                    let json = ActorTestHarness.toCosmosGrainDocument state
-                    documentBytes[(kind, key)] <- int64 (Text.Encoding.UTF8.GetByteCount json)
+        match documents.TryGetValue((kind, key)) with
+        | true, existing -> unbox<StoredGrainDocument<'T>> existing
+        | false, _ ->
+            let document =
+                StoredGrainDocument<'T>(
+                    (fun state ->
+                        let json = ActorTestHarness.toCosmosGrainDocument state
+                        documentBytes[(kind, key)] <- int64 (Text.Encoding.UTF8.GetByteCount json)
 
-                    writes[kind] <- match writes.TryGetValue kind with
-                                    | true, current -> current + 1
-                                    | false, _ -> 1
+                        writes[kind] <- match writes.TryGetValue kind with
+                                        | true, current -> current + 1
+                                        | false, _ -> 1
 
-                    box json),
-                (fun json -> ActorTestHarness.fromCosmosGrainDocument<'T> (unbox<string> json)),
-                createEmpty
-            )
+                        box json),
+                    (fun json -> ActorTestHarness.fromCosmosGrainDocument<'T> (unbox<string> json)),
+                    createEmpty
+                )
 
-        documents[(kind, key)] <- box document
-        document
+            document.BeforeRead <- fun () -> countRead kind
+            documents[(kind, key)] <- box document
+            document
+
+    /// Starts one activation's view of the record of `kind` at `key`. Grain storage reads the record when the first
+    /// message reaches a new activation, so that call counts the point read, not this one: here a grain is built when its
+    /// reference is first taken, which for a one-way hint is before delivery.
+    let activateDocument (kind: DedupeRecordKind) (key: string) (document: StoredGrainDocument<'T>) =
+        unreadActivations.Add((kind, key)) |> ignore
+        document.Activate()
 
     /// Activates a grain constructed in the test.
     let activate (grain: Grain) (grainType: string) (key: string) =
@@ -152,7 +172,7 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
     member this.RestartBlockWindows(contentBlockAddress: ContentBlockAddress) =
         let key = DedupeIndex.blockWindowsKey storagePoolId contentBlockAddress
         let document = this.BlockWindowsDocument contentBlockAddress
-        let grain = DedupeIndexActor.DedupeBlockWindowsActor(document.Activate())
+        let grain = DedupeIndexActor.DedupeBlockWindowsActor(activateDocument BlockWindows key document)
         grain.ScheduleRetry <- Some(fun _ -> retries.Add key)
         activate grain "dedupeblockwindows" key
         blockGrains[key] <- grain
@@ -168,6 +188,24 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
         match writes.TryGetValue kind with
         | true, value -> value
         | false, _ -> 0
+
+    /// How many storage point reads records of `kind` made: one per grain activation, plus one per reload.
+    member _.Reads(kind: DedupeRecordKind) =
+        match reads.TryGetValue kind with
+        | true, value -> value
+        | false, _ -> 0
+
+    /// Deactivates every manifest, block-window, and posting grain, as an idle silo collects them. The next call to each
+    /// activates it over its stored record, so it pays that record's point read again.
+    member _.DeactivateIndexGrains() =
+        for key in
+            proxies.Keys
+            |> Seq.filter (fun (grainInterface, _) ->
+                grainInterface = typeof<IDedupeManifestActor>
+                || grainInterface = typeof<IDedupeBlockWindowsActor>
+                || grainInterface = typeof<IDedupeTokenPostingActor>)
+            |> Seq.toArray do
+            proxies.Remove key |> ignore
 
     /// The stored size of every record of `kind` that has been written, by key.
     member _.StoredBytes(kind: DedupeRecordKind) : Map<string, int64> =
@@ -220,12 +258,16 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
         }
 
     /// Wraps a real grain in a counted reference. A method marked `[<OneWay>]` queues and returns at once.
-    member private this.CountedProxy<'T> (interfaceName: string) (target: unit -> obj) =
+    member private this.CountedProxy<'T> (interfaceName: string) (record: (DedupeRecordKind * string) option) (target: unit -> obj) =
         ActorTestHarness.dispatchProxy<'T> (fun methodInfo arguments ->
             let name = $"{interfaceName}.{methodInfo.Name}"
             count name
 
             let call () =
+                match record with
+                | Some activation when unreadActivations.Remove activation -> countRead (fst activation)
+                | _ -> ()
+
                 try
                     this.BeforeCall name arguments
                     invoke methodInfo (target ()) arguments
@@ -255,14 +297,14 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                     let grain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(events.Activate())
                     activate grain "contentblockmetadata" key
                     metadataGrains[key] <- grain :> IContentBlockMetadataActor
-                    box (this.CountedProxy<IContentBlockMetadataActor> "Metadata" (fun () -> box metadataGrains[key]))
+                    box (this.CountedProxy<IContentBlockMetadataActor> "Metadata" None (fun () -> box metadataGrains[key]))
                 elif grainInterface = typeof<IDedupeManifestActor> then
                     let document = storedDocument Manifest key (fun () -> Unchecked.defaultof<DedupeIndex.DedupeManifestRecord>)
 
                     // A deactivated manifest grain is replaced by a fresh activation over its stored record, which is
                     // what the next call reaches, as Orleans does after `DeactivateOnIdle`.
                     let rec start () =
-                        let grain = DedupeIndexActor.DedupeManifestActor(document.Activate())
+                        let grain = DedupeIndexActor.DedupeManifestActor(activateDocument Manifest key document)
 
                         ActorTestHarness.attachGrain grain (GrainId.Create("dedupemanifest", key)) factory (fun () ->
                             deactivations.Add key
@@ -275,21 +317,21 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                         manifestGrains[key] <- grain :> IDedupeManifestActor
 
                     start ()
-                    box (this.CountedProxy<IDedupeManifestActor> "Manifest" (fun () -> box manifestGrains[key]))
+                    box (this.CountedProxy<IDedupeManifestActor> "Manifest" (Some(Manifest, key)) (fun () -> box manifestGrains[key]))
                 elif grainInterface = typeof<IDedupeBlockWindowsActor> then
                     let document = storedDocument BlockWindows key (fun () -> DedupeIndex.DedupeBlockWindowsState.Empty)
-                    let grain = DedupeIndexActor.DedupeBlockWindowsActor(document.Activate())
+                    let grain = DedupeIndexActor.DedupeBlockWindowsActor(activateDocument BlockWindows key document)
                     grain.ScheduleRetry <- Some(fun _ -> retries.Add key)
                     activate grain "dedupeblockwindows" key
                     blockGrains[key] <- grain
 
-                    box (this.CountedProxy<IDedupeBlockWindowsActor> "BlockWindows" (fun () -> box blockGrains[key]))
+                    box (this.CountedProxy<IDedupeBlockWindowsActor> "BlockWindows" (Some(BlockWindows, key)) (fun () -> box blockGrains[key]))
                 elif grainInterface = typeof<IDedupeTokenPostingActor> then
                     let document = storedDocument Posting key (fun () -> DedupeIndex.DedupeTokenPostingState.Empty)
-                    let grain = DedupeIndexActor.DedupeTokenPostingActor(document.Activate())
+                    let grain = DedupeIndexActor.DedupeTokenPostingActor(activateDocument Posting key document)
                     activate grain "dedupetokenposting" key
                     postingGrains[key] <- grain :> IDedupeTokenPostingActor
-                    box (this.CountedProxy<IDedupeTokenPostingActor> "Posting" (fun () -> box postingGrains[key]))
+                    box (this.CountedProxy<IDedupeTokenPostingActor> "Posting" (Some(Posting, key)) (fun () -> box postingGrains[key]))
                 elif grainInterface = typeof<IReminderActor> then
                     box reminder
                 else
@@ -333,16 +375,26 @@ type DedupeIndexActorTests() =
             Properties = Dictionary<string, string>()
         }
 
-    /// A file of `segments`, one content block per segment, as the SDK writes them.
-    let fileOf (segments: byte array array) =
+    /// A file of one content block per entry of `blockChunks`, each block made of the chunks that entry lists.
+    let chunkedFileOf (blockChunks: byte array array array) =
         let blocks =
-            segments
-            |> Array.map (fun bytes ->
-                match ContentBlockFormat.encode [ { PhysicalOffset = 0L; Bytes = bytes } ] with
+            blockChunks
+            |> Array.map (fun chunks ->
+                let mutable physicalOffset = 0L
+
+                let inputs =
+                    [
+                        for bytes in chunks do
+                            let input: ContentBlockFormat.ContentBlockInputChunk = { PhysicalOffset = physicalOffset; Bytes = bytes }
+                            physicalOffset <- physicalOffset + int64 bytes.Length
+                            input
+                    ]
+
+                match ContentBlockFormat.encode inputs with
                 | Ok block -> block
                 | Error error -> failwith $"The test content block did not encode: {error}")
 
-        let bytes = Array.concat segments
+        let bytes = Array.concat (Array.concat blockChunks)
         let mutable offset = 0L
 
         let contentBlocks =
@@ -372,6 +424,13 @@ type DedupeIndexActorTests() =
             Manifest = { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
             Bytes = bytes
         }
+
+    /// A file of `segments`, one single-chunk content block per segment, as the SDK writes them.
+    let fileOf (segments: byte array array) =
+        chunkedFileOf (
+            segments
+            |> Array.map (fun segment -> [| segment |])
+        )
 
     /// One block's distinct bytes.
     let segment label index = Text.Encoding.UTF8.GetBytes($"{label}: block {index}")
@@ -572,6 +631,23 @@ type DedupeIndexActorTests() =
 
     /// Discovery for a file's key chunks, through the real grains.
     let discover (file: DedupeIndexFile) = DedupeIndexActor.discover "discover" storagePoolId (keyChunks file)
+
+    /// Delivers waiting one-way hints, and any they send, in at most `rounds` rounds, and fails if any are still waiting:
+    /// a bounded drain, so upkeep that kept sending hints would fail the test instead of hanging it.
+    let drainWithin (cluster: DedupeIndexCluster) (rounds: int) =
+        task {
+            let mutable ran = 0
+            let mutable round = 0
+
+            while cluster.PendingHints > 0 && round < rounds do
+                let taken = cluster.TakeHints()
+                do! cluster.RunHints taken
+                ran <- ran + taken.Length
+                round <- round + 1
+
+            Assert.That(cluster.PendingHints, Is.Zero, $"Upkeep still had hints waiting after {rounds} rounds.")
+            return ran
+        }
 
     /// Finalize writes the manifest record before it returns and nothing else in the index; the scoped lookup works at
     /// once. Block-window and posting upkeep runs only from the one-way hints, after Finalize has returned.
@@ -1262,6 +1338,218 @@ type DedupeIndexActorTests() =
                 Assert.That(manifestWrites, Is.EqualTo 1)
                 Assert.That(postingReads, Is.EqualTo(min blockCount 256))
                 Assert.That(blockReads, Is.EqualTo(min blockCount 256))
+            })
+
+    /// Counts the dedupe index's application-level I/O for one upload at each size, operation by operation: point reads
+    /// and writes of index records, one-way hints, and index grain calls (#1175). Before discovery every index grain is
+    /// deactivated, so each grain call discovery makes also pays its record's point read, the cold worst case.
+    ///
+    /// The harness has no Cosmos client, so it can't count queries or request units. Queries are covered by
+    /// `SourceScanFindsNoQueryOnAnyPathThatNamesTheIndex`, and `MeasureDedupeIndexRequestUnits` measures request units
+    /// in a hosted run. It also doesn't count the ContentBlockMetadata reads upkeep makes, which are grain calls to
+    /// another record kind; the `Metadata.Get` column counts those calls.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.MeasureIndexIoByUploadSize() =
+        task {
+            let rows = ResizeArray<string>()
+
+            let printRow (row: string) =
+                rows.Add row
+                TestContext.Out.WriteLine row
+
+            printRow
+                "| N blocks | Finalize: awaited index writes M/B/P | Finalize: index reads M/B/P | Finalize: hints queued | After Finalize: writes B/P | After Finalize: reads B/P | After Finalize: Metadata.Get | After Save: writes B/P | After Save: reads B/P | Discovery: key chunks / tokens / blocks named | Discovery: posting reads | Discovery: block-window reads | Discovery: writes | Largest item bytes M/B/P |"
+
+            printRow "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+
+            for blockCount in [ 1; 16; 256; 1024 ] do
+                let cluster = DedupeIndexCluster(storagePoolId)
+
+                do!
+                    cluster.Run (fun () ->
+                        task {
+                            let file = distinctFile $"io by upload size {blockCount}" blockCount
+                            let writes () = cluster.Writes Manifest, cluster.Writes BlockWindows, cluster.Writes Posting
+                            let reads () = cluster.Reads Manifest, cluster.Reads BlockWindows, cluster.Reads Posting
+                            let! actor = upload cluster file
+
+                            Assert.That(writes (), Is.EqualTo((0, 0, 0)), "Uploading blocks writes no index record")
+                            Assert.That(reads (), Is.EqualTo((0, 0, 0)), "Uploading blocks reads no index record")
+
+                            let! _ = handle actor (finalizeCommand file) "finalize"
+                            let finalizeWrites = writes ()
+                            let finalizeReads = reads ()
+                            let finalizeHints = cluster.PendingHints
+                            let metadataReads = cluster.Calls "Metadata.Get"
+
+                            let! _ = drainWithin cluster 8
+                            let (_, finalizedBlockWrites, finalizedPostingWrites) = writes ()
+                            let (_, finalizedBlockReads, finalizedPostingReads) = reads ()
+                            let upkeepMetadataReads = cluster.Calls "Metadata.Get" - metadataReads
+
+                            do! adjustSavedManifests cluster file 1
+                            let! _ = drainWithin cluster 8
+                            let (_, savedBlockWrites, savedPostingWrites) = writes ()
+                            let (_, savedBlockReads, savedPostingReads) = reads ()
+
+                            let accepted = DedupeIndex.acceptedKeyChunkAddresses (keyChunks file)
+                            let acceptedSet = HashSet<string>(accepted)
+
+                            let tokens =
+                                accepted
+                                |> Array.map (DedupeIndex.protectedChunkToken storagePoolId)
+                                |> Array.distinct
+
+                            let blocksNamed =
+                                file.Blocks
+                                |> Array.filter (fun block ->
+                                    block.Chunks
+                                    |> Array.exists (fun chunk -> acceptedSet.Contains chunk.Address))
+                                |> Array.map (fun block -> block.Address)
+                                |> Array.distinct
+
+                            cluster.DeactivateIndexGrains()
+                            let writesBefore, readsBefore = writes (), reads ()
+                            let postingCalls, blockCalls = cluster.Calls "Posting.Get", cluster.Calls "BlockWindows.Get"
+                            let! result = discover file
+                            let (manifestReadsAfter, blockReadsAfter, postingReadsAfter) = reads ()
+                            let (manifestReadsBefore, blockReadsBefore, postingReadsBefore) = readsBefore
+                            let postingGets = cluster.Calls "Posting.Get" - postingCalls
+                            let blockGets = cluster.Calls "BlockWindows.Get" - blockCalls
+                            let discoveryWrites = writes () <> writesBefore
+
+                            let largest kind =
+                                cluster.StoredBytes kind
+                                |> Map.toSeq
+                                |> Seq.map snd
+                                |> Seq.max
+
+                            let (fm, fb, fp) = finalizeWrites
+                            let (frm, frb, frp) = finalizeReads
+
+                            printRow (
+                                $"| {blockCount} | {fm}/{fb}/{fp} | {frm}/{frb}/{frp} | {finalizeHints} | {finalizedBlockWrites - fb}/{finalizedPostingWrites - fp} "
+                                + $"| {finalizedBlockReads - frb}/{finalizedPostingReads - frp} | {upkeepMetadataReads} "
+                                + $"| {savedBlockWrites - finalizedBlockWrites}/{savedPostingWrites - finalizedPostingWrites} "
+                                + $"| {savedBlockReads - finalizedBlockReads}/{savedPostingReads - finalizedPostingReads} "
+                                + $"| {accepted.Length} / {tokens.Length} / {blocksNamed.Length} | {postingGets} ({postingReadsAfter - postingReadsBefore} point) "
+                                + $"| {blockGets} ({blockReadsAfter - blockReadsBefore} point) | {(if discoveryWrites then 1 else 0)} "
+                                + $"| {largest Manifest}/{largest BlockWindows}/{largest Posting} |"
+                            )
+
+                            // Finalize: one awaited index write and one point read, the manifest record's; the rest waits in
+                            // one metadata hint and one index hint per block.
+                            Assert.That(finalizeWrites, Is.EqualTo((1, 0, 0)), "Finalize awaits one manifest write and no other index write")
+                            Assert.That(finalizeReads, Is.EqualTo((1, 0, 0)), "Finalize reads only the manifest record")
+                            Assert.That(finalizeHints, Is.EqualTo(2 * blockCount))
+
+                            // Upkeep after Finalize: one block-window read and write per block, no posting.
+                            Assert.That(finalizedBlockWrites - fb, Is.EqualTo blockCount)
+                            Assert.That(finalizedBlockReads - frb, Is.EqualTo blockCount)
+                            Assert.That(finalizedPostingWrites - fp, Is.Zero)
+                            Assert.That(finalizedPostingReads - frp, Is.Zero)
+
+                            // Upkeep after Save: two block-window writes per block that gains a window (the record holds the
+                            // window before any posting names it, then holds it as posted) and one posting read and write per
+                            // chunk. Upkeep here finishes before Save, so the block-window total is 3N; when Save comes first,
+                            // the index-time write and the first of these coalesce and the total is 2N.
+                            Assert.That(savedBlockWrites - finalizedBlockWrites, Is.EqualTo(2 * blockCount))
+                            Assert.That(savedBlockReads - finalizedBlockReads, Is.Zero)
+                            Assert.That(savedPostingWrites - finalizedPostingWrites, Is.EqualTo blockCount)
+                            Assert.That(savedPostingReads - finalizedPostingReads, Is.EqualTo blockCount)
+
+                            // Discovery: bounded by distinct tokens and the distinct blocks their postings name, and no
+                            // more than MaxDiscoveryKeyChunkAddresses of either here, where each block has one chunk.
+                            Assert.That(accepted.Length, Is.EqualTo(min blockCount Parameters.Storage.MaxDiscoveryKeyChunkAddresses))
+                            Assert.That(postingGets, Is.EqualTo tokens.Length)
+                            Assert.That(blockGets, Is.EqualTo blocksNamed.Length)
+                            Assert.That(postingReadsAfter - postingReadsBefore, Is.EqualTo tokens.Length)
+                            Assert.That(blockReadsAfter - blockReadsBefore, Is.EqualTo blocksNamed.Length)
+                            Assert.That(manifestReadsAfter - manifestReadsBefore, Is.Zero)
+                            Assert.That(discoveryWrites, Is.False, "Discovery of live windows writes nothing")
+                            Assert.That(result.CandidateContentBlocks, Is.Not.Empty)
+
+                            // Item size: every index record stays far under Cosmos' 2 MB item limit.
+                            Assert.That(largest Manifest, Is.LessThan(2L * 1024L * 1024L))
+                            Assert.That(largest BlockWindows, Is.LessThan 2048L)
+                            Assert.That(largest Posting, Is.LessThan 4096L)
+                        })
+
+            Assert.That(rows, Has.Count.EqualTo 6)
+        }
+
+    /// A chunk that many blocks share keeps one posting with at most MaxPostingReferences references, so the posting
+    /// stops growing once it is full. Discovery of that chunk reads one posting and at most that many block-window records.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.MeasurePostingFanOut() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let sharedChunk = segment "the chunk every block shares" 0
+
+                let sharedChunkAddress =
+                    (fileOf [| sharedChunk |]).Blocks[0].Chunks[0]
+                        .Address
+
+                let sharedToken = DedupeIndex.protectedChunkToken storagePoolId sharedChunkAddress
+                let postingKey = DedupeIndex.tokenPostingKey storagePoolId sharedToken
+                let measured = ResizeArray<int * int * int64>()
+                let blockCount = 32
+
+                for index in 1..blockCount do
+                    let file =
+                        chunkedFileOf [| [|
+                                             sharedChunk
+                                             segment "own chunk" index
+                                         |] |]
+
+                    Assert.That(file.Blocks[0].Chunks[0].Address, Is.EqualTo sharedChunkAddress)
+                    let! actor = upload cluster file
+                    let! _ = handle actor (finalizeCommand file) $"finalize-{index}"
+                    do! adjustSavedManifests cluster file 1
+                    let! _ = drainWithin cluster 8
+
+                    let references = (cluster.PostingReferences sharedToken).Length
+                    measured.Add((index, references, (cluster.StoredBytes Posting)[postingKey]))
+                    Assert.That(references, Is.LessThanOrEqualTo DedupeIndex.MaxPostingReferences)
+
+                TestContext.Out.WriteLine "| Blocks sharing the chunk | References in its posting | Posting bytes |"
+                TestContext.Out.WriteLine "|---|---|---|"
+
+                for (blocks, references, bytes) in measured do
+                    if List.contains blocks [ 1; 2; 4; 8; 9; 16; 32 ] then
+                        TestContext.Out.WriteLine $"| {blocks} | {references} | {bytes} |"
+
+                let (_, fullReferences, fullBytes) = measured[DedupeIndex.MaxPostingReferences - 1]
+                Assert.That(fullReferences, Is.EqualTo DedupeIndex.MaxPostingReferences)
+
+                for (_, references, bytes) in
+                    measured
+                    |> Seq.skip DedupeIndex.MaxPostingReferences do
+                    Assert.That(references, Is.EqualTo DedupeIndex.MaxPostingReferences)
+                    Assert.That(abs (bytes - fullBytes), Is.LessThanOrEqualTo 8L, "A full posting stays the same size")
+
+                cluster.DeactivateIndexGrains()
+                let postingCalls, blockCalls = cluster.Calls "Posting.Get", cluster.Calls "BlockWindows.Get"
+                let readsBefore = cluster.Reads Posting, cluster.Reads BlockWindows
+                let! result = DedupeIndexActor.discover "discover" storagePoolId [| sharedChunkAddress |]
+                let postingGets = cluster.Calls "Posting.Get" - postingCalls
+                let blockGets = cluster.Calls "BlockWindows.Get" - blockCalls
+                let (postingReadsBefore, blockReadsBefore) = readsBefore
+
+                TestContext.Out.WriteLine(
+                    $"Discovery of the shared chunk: {postingGets} posting reads ({cluster.Reads Posting - postingReadsBefore} point), "
+                    + $"{blockGets} block-window reads ({cluster.Reads BlockWindows - blockReadsBefore} point), {result.CandidateContentBlocks.Length} candidates"
+                )
+
+                Assert.That(postingGets, Is.EqualTo 1)
+                Assert.That(blockGets, Is.LessThanOrEqualTo DedupeIndex.MaxPostingReferences)
+                Assert.That(cluster.Reads Posting - postingReadsBefore, Is.EqualTo 1)
+                Assert.That(cluster.Reads BlockWindows - blockReadsBefore, Is.EqualTo blockGets)
+                Assert.That(result.CandidateContentBlocks, Is.Not.Empty)
             })
 
     /// Measures the stored size of one manifest record as its block list and scope list grow, as the Cosmos grain
