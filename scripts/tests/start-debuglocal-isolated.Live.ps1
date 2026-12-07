@@ -66,7 +66,7 @@ function Start-Launcher($Stack, [string[]] $Arguments, [string] $Label) {
       $identity = $null
       if ($Arguments -notcontains '-Stop') {
         Import-Module $GateModule
-        $identity = Get-LaunchIdentity -RunId $RunId -State (Read-IsolatedLauncherState -Path $LauncherState) -ProcessTable (Get-ProcessTable) -JobProcessId $PID -JobStartedTicks $jobStartedTicks
+        $identity = Get-LaunchIdentity -RunId $RunId -State (Read-GateLauncherState -Path $LauncherState) -ProcessTable (Get-ProcessTable) -JobProcessId $PID -JobStartedTicks $jobStartedTicks
       }
       [pscustomobject]@{ Ok = $true; Uri = $env:GRACE_SERVER_URI; Token = $env:GRACE_TOKEN; Error = $null; Identity = $identity }
     } catch {

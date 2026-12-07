@@ -30,6 +30,19 @@ function New-Table([int] $Parent = $jobId, [int] $Minute = 1, [string] $CommandL
 function New-State([string] $RunId = $runA, $StartedAtUtc = $t0.AddMinutes(1).ToString('o'), [int] $Minute = 1, [int] $ProcessId = 4200) {
   return [pscustomobject]@{ RunId = $RunId; StartedAtUtc = $StartedAtUtc; Processes = @([pscustomobject]@{ ProcessId = $ProcessId; CreatedTicks = $t0.AddMinutes($Minute).Ticks; Name = 'dotnet.exe' }) }
 }
+<# Returns launcher-state JSON written by hand, so a field can have a type the launcher never writes. #>
+function New-StateJson([string] $RunId = """$runA""", [string] $StartedAtUtc = """$($t0.AddMinutes(1).ToString('o'))""", [string] $Processes = "[{ ""ProcessId"": 4200, ""CreatedTicks"": $($t0.AddMinutes(1).Ticks) }]") {
+  return "{ ""RunId"": $RunId, ""StartedAtUtc"": $StartedAtUtc, ""Processes"": $Processes }"
+}
+$stateFiles = Join-Path $scratch 'state-files'
+New-Item -ItemType Directory -Path $stateFiles -Force | Out-Null
+<# Saves a state as the launcher writes it, or JSON as given, and returns what the gate reads back, or what it threw. #>
+function Read-SavedState($State, [string] $Json) {
+  if ($null -eq $State -and -not $Json) { return $null }
+  $path = Join-Path $stateFiles "$([guid]::NewGuid().ToString('N')).json"
+  if ($Json) { Set-Content -LiteralPath $path -Value $Json -Encoding utf8NoBOM } else { Write-IsolatedLauncherState -Path $path -State $State }
+  try { return Read-GateLauncherState -Path $path } catch { return "threw: $($_.Exception.Message)" }
+}
 
 $notOwned = [ordered]@{
   'the launcher state is missing'                             = @{ State = $null; Table = New-Table }
@@ -39,19 +52,24 @@ $notOwned = [ordered]@{
   'the job''s process id names an older process''s parent'   = @{ State = New-State -Minute -1; Table = New-Table -Minute -1 }
   'no process of the job carries the run''s marker'           = @{ State = New-State; Table = New-Table -CommandLine 'dotnet run -- --grace-isolated-run-id=wt-000000000000' }
   'the launcher state doesn''t record the job''s process'     = @{ State = New-State -ProcessId 4300; Table = New-Table }
+  'the launcher state''s run id is an array, not a string'    = @{ Json = New-StateJson -RunId "[""$runA""]"; Table = New-Table }
+  'the launcher state''s process id is a string, not a number' = @{ Json = New-StateJson -Processes "[{ ""ProcessId"": ""4200"", ""CreatedTicks"": $($t0.AddMinutes(1).Ticks) }]"; Table = New-Table }
 }
 foreach ($case in $notOwned.GetEnumerator()) {
-  $identity = Get-LaunchIdentity -RunId $runA -State $case.Value.State -ProcessTable $case.Value.Table -JobProcessId $jobId -JobStartedTicks $t0.Ticks
-  Assert-That "a launch isn't the gate's when $($case.Key)" ($null -eq $identity)
+  $state = Read-SavedState -State $case.Value['State'] -Json $case.Value['Json']
+  try {
+    $identity = Get-LaunchIdentity -RunId $runA -State $state -ProcessTable $case.Value.Table -JobProcessId $jobId -JobStartedTicks $t0.Ticks
+  } catch { $identity = "threw: $($_.Exception.Message)" }
+  Assert-That "a launch isn't the gate's when $($case.Key)" ($null -eq $identity) "got: $identity"
 }
 
-$identity = Get-LaunchIdentity -RunId $runA -State (New-State) -ProcessTable (New-Table) -JobProcessId $jobId -JobStartedTicks $t0.Ticks
+$identity = Get-LaunchIdentity -RunId $runA -State (Read-SavedState -State (New-State)) -ProcessTable (New-Table) -JobProcessId $jobId -JobStartedTicks $t0.Ticks
 Assert-That 'a launch whose marked process the job started, and which the state records, is the gate''s' ($null -ne $identity -and $identity.StartedTicks -eq $t0.AddMinutes(1).Ticks -and $identity.LauncherProcessId -eq 4200)
-# Before a stop, the gate reads the launcher state from disk. Only a state it fully reads, that names the same run, and
-# that has another valid start time is a relaunch. Anything else leaves the launch unverifiable. Either way the gate
-# refuses that stop.
-$stateFiles = Join-Path $scratch 'state-files'
-New-Item -ItemType Directory -Path $stateFiles -Force | Out-Null
+$handWritten = Get-LaunchIdentity -RunId $runA -State (Read-SavedState -Json (New-StateJson)) -ProcessTable (New-Table) -JobProcessId $jobId -JobStartedTicks $t0.Ticks
+Assert-That 'the hand-written state the checks vary is one the gate accepts as written' ($null -ne $handWritten -and $handWritten.StartedTicks -eq $identity.StartedTicks)
+# Before a stop, the gate reads the launcher state from disk. Only a state it fully reads, whose run id is the JSON string
+# of the same run, and whose start time is a UTC string in a form the launcher writes, with another time, is a relaunch.
+# Anything else leaves the launch unverifiable. Either way the gate refuses that stop.
 $sameState = Join-Path $stateFiles 'same.json'
 Write-IsolatedLauncherState -Path $sameState -State (New-State)
 $relaunchedState = Join-Path $stateFiles 'relaunched.json'
@@ -64,6 +82,18 @@ $noStartState = Join-Path $stateFiles 'no-start.json'
 Set-Content -LiteralPath $noStartState -Value (@{ RunId = $runA; Processes = @() } | ConvertTo-Json) -Encoding utf8NoBOM
 $noRunState = Join-Path $stateFiles 'no-run.json'
 Set-Content -LiteralPath $noRunState -Value (@{ StartedAtUtc = $t0.AddMinutes(1).ToString('o'); Processes = @() } | ConvertTo-Json) -Encoding utf8NoBOM
+# The launcher's stop path reads the state back and rewrites it, and ConvertTo-Json then drops the start's trailing zeros.
+$rewrittenState = Join-Path $stateFiles 'rewritten.json'
+Write-IsolatedLauncherState -Path $rewrittenState -State (New-State)
+Write-IsolatedLauncherState -Path $rewrittenState -State (Read-IsolatedLauncherState -Path $rewrittenState)
+$runArrayState = Join-Path $stateFiles 'run-array.json'
+Set-Content -LiteralPath $runArrayState -Value (New-StateJson -RunId "[""$runA""]") -Encoding utf8NoBOM
+$runArrayRelaunchedState = Join-Path $stateFiles 'run-array-relaunched.json'
+Set-Content -LiteralPath $runArrayRelaunchedState -Value (New-StateJson -RunId "[""$runA""]" -StartedAtUtc """$($t0.AddMinutes(30).ToString('o'))""") -Encoding utf8NoBOM
+$timeOnlyState = Join-Path $stateFiles 'time-only.json'
+Set-Content -LiteralPath $timeOnlyState -Value (New-StateJson -StartedAtUtc '"12:30 PM"') -Encoding utf8NoBOM
+$startArrayState = Join-Path $stateFiles 'start-array.json'
+Set-Content -LiteralPath $startArrayState -Value (New-StateJson -StartedAtUtc "[""$($t0.AddMinutes(30).ToString('o'))""]") -Encoding utf8NoBOM
 
 <# Returns the gate's refusal for the state at $Path, or what it threw, so a check reports instead of crashing. #>
 function Get-RefusalOrError([string] $Path) {
@@ -72,6 +102,9 @@ function Get-RefusalOrError([string] $Path) {
 
 $unverifiable = "^stack $runA's launch can't be verified, so the gate leaves it running: "
 Assert-That 'the gate may stop a launch its launcher state still records, read back from disk' ($null -eq (Get-RefusalOrError $sameState))
+$refusal = Get-RefusalOrError $rewrittenState
+$rewrittenStart = (Get-Content -Raw -LiteralPath $rewrittenState | ConvertFrom-Json -DateKind String).StartedAtUtc
+Assert-That 'the gate may stop a launch whose state the launcher''s stop path read back and rewrote' ($rewrittenStart -ceq '2026-12-06T12:01:00Z' -and $null -eq $refusal) "start: $rewrittenStart; got: $refusal"
 $refusal = Get-RefusalOrError $relaunchedState
 Assert-That 'the gate refuses to stop a stack relaunched from the same worktree' ($refusal -eq "stack $runA was relaunched outside the gate, so the gate leaves it running") "got: $refusal"
 $refusal = Get-RefusalOrError (Join-Path $stateFiles 'missing.json')
@@ -84,6 +117,14 @@ $refusal = Get-RefusalOrError $noStartState
 Assert-That 'a launcher state with no start time is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state has no start time$") "got: $refusal"
 $refusal = Get-RefusalOrError $noRunState
 Assert-That 'a launcher state with no run id is unverifiable, not an error' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
+$refusal = Get-RefusalOrError $runArrayState
+Assert-That 'a launcher state whose run id is an array, with the same start time, is unverifiable, not stoppable' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
+$refusal = Get-RefusalOrError $runArrayRelaunchedState
+Assert-That 'a launcher state whose run id is an array, with another start time, is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state doesn't name run $runA$") "got: $refusal"
+$refusal = Get-RefusalOrError $timeOnlyState
+Assert-That 'a launcher state whose start time is only a time of day is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state has no start time$") "got: $refusal"
+$refusal = Get-RefusalOrError $startArrayState
+Assert-That 'a launcher state whose start time is an array holding a timestamp is unverifiable, not a relaunch' ($refusal -match "${unverifiable}its launcher state has no start time$") "got: $refusal"
 
 # The final stops run one launch at a time; one that throws becomes that launch's failed result, and the next still stops.
 $finalLedger = New-GateLedger

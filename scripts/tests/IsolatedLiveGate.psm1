@@ -4,31 +4,102 @@ Set-StrictMode -Version 3.0
 # belongs to the gate only when the gate's own launcher job started it. The job captures the launch's identity the moment
 # its launch succeeds: the start time the launcher state records, and the marked process the job launched. The gate
 # stops a stack only while the launcher state still records that same launch, so it never stops a stack someone
-# relaunched from that worktree while the gate ran.
+# relaunched from that worktree while the gate ran. Read-GateLauncherState is the only way the gate reads that state.
 
 Import-Module (Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1')
 
-<# Returns a launcher state's StartedAtUtc as UTC ticks, or $null; ConvertFrom-Json may already have made it a DateTime. #>
-function Get-LaunchStartedTicks {
-  param($State)
-  if ($null -eq $State) { return $null }
-  $property = $State.PSObject.Properties['StartedAtUtc']
-  if ($null -eq $property -or $null -eq $property.Value) { return $null }
-  if ($property.Value -is [datetime]) { return $property.Value.ToUniversalTime().Ticks }
-  return [datetime]::Parse([string] $property.Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime().Ticks
+# ----- Reading the launcher state -----
+# The gate reads the launcher state's JSON itself, with no type coercion: ConvertFrom-Json turns a round-trip timestamp
+# into a DateTime, and PowerShell casts a one-element array to its element, so neither can tell a field the launcher
+# wrote from one that only converts to it.
+
+<# Returns $Object's property named exactly $Name, or $null when it has none, or more than one in any casing. #>
+function Get-JsonProperty {
+  param([Parameter(Mandatory)] $Object, [Parameter(Mandatory)][string] $Name)
+  $found = @(foreach ($property in $Object.EnumerateObject()) { if ($property.Name -ieq $Name) { $property } })
+  if ($found.Count -ne 1 -or $found[0].Name -cne $Name) { return $null }
+  return $found[0].Value
+}
+
+<# Returns $Object's property $Name when it is a JSON string, or $null. #>
+function Get-JsonString {
+  param([Parameter(Mandatory)] $Object, [Parameter(Mandatory)][string] $Name)
+  $value = Get-JsonProperty -Object $Object -Name $Name
+  if ($null -eq $value -or $value.ValueKind -ne [Text.Json.JsonValueKind]::String) { return $null }
+  return $value.GetString()
+}
+
+<#
+  Returns the UTC ticks of a start time in a form the launcher writes, or $null for any other text. A launch writes it
+  round-trip ("o") in UTC. A stop reads the state back and rewrites it, and ConvertTo-Json then writes the same UTC time
+  without the fraction's trailing zeros. The text must be exactly one of those two renderings of the time it parses to.
+#>
+function ConvertFrom-LaunchStartedAtUtc {
+  param([AllowNull()][string] $Text)
+  $culture = [Globalization.CultureInfo]::InvariantCulture
+  $rewritten = "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"
+  $parsed = [datetime]::MinValue
+  $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+  if (-not [datetime]::TryParseExact($Text, [string[]] @($rewritten), $culture, $styles, [ref] $parsed)) { return $null }
+  if ($parsed.ToString('o', $culture) -cne $Text -and $parsed.ToString($rewritten, $culture) -cne $Text) { return $null }
+  return $parsed.Ticks
+}
+
+<# Returns $Object's Processes as ProcessId and CreatedTicks records, or $null unless it is a JSON array of objects whose ProcessId and CreatedTicks are JSON integers. #>
+function Get-LaunchProcesses {
+  param([Parameter(Mandatory)] $Object)
+  $value = Get-JsonProperty -Object $Object -Name 'Processes'
+  if ($null -eq $value -or $value.ValueKind -ne [Text.Json.JsonValueKind]::Array) { return $null }
+  $records = [Collections.Generic.List[object]]::new()
+  foreach ($item in $value.EnumerateArray()) {
+    if ($item.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $null }
+    $processId = Get-JsonProperty -Object $item -Name 'ProcessId'
+    $createdTicks = Get-JsonProperty -Object $item -Name 'CreatedTicks'
+    [int] $id = 0
+    [long] $ticks = 0
+    if ($null -eq $processId -or $processId.ValueKind -ne [Text.Json.JsonValueKind]::Number -or -not $processId.TryGetInt32([ref] $id)) { return $null }
+    if ($null -eq $createdTicks -or $createdTicks.ValueKind -ne [Text.Json.JsonValueKind]::Number -or -not $createdTicks.TryGetInt64([ref] $ticks)) { return $null }
+    $records.Add([pscustomobject]@{ ProcessId = $id; CreatedTicks = $ticks })
+  }
+  return , $records.ToArray()
+}
+
+<#
+  Reads the launcher state at $Path, or returns $null when there is none. It returns RunId, StartedTicks, and Processes,
+  each $null unless the launcher wrote that field with exactly its type and form: RunId a JSON string, StartedAtUtc a
+  JSON string in a UTC form the launcher writes, and Processes a JSON array of objects with JSON integer ProcessId and
+  CreatedTicks.
+  It throws when the file isn't one JSON object.
+#>
+function Read-GateLauncherState {
+  param([Parameter(Mandatory)][string] $Path)
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+  $document = [Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($Path))
+  try {
+    $root = $document.RootElement
+    if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw "it isn't a JSON object" }
+    return [pscustomobject]@{
+      RunId        = Get-JsonString -Object $root -Name 'RunId'
+      StartedTicks = ConvertFrom-LaunchStartedAtUtc -Text (Get-JsonString -Object $root -Name 'StartedAtUtc')
+      Processes    = Get-LaunchProcesses -Object $root
+    }
+  } finally {
+    $document.Dispose()
+  }
 }
 
 <#
   Returns the identity of the launch a launcher job just finished, or $null when the job didn't start it. The job calls
-  this right after its launch succeeded, with its own process id and start time. The launch is the job's only when a
-  process carrying the run's marker is the job's child, started after the job, and the launcher state names a launch
-  that began after the job started and records that process. A launch that reused a running stack has an older state.
+  this right after its launch succeeded, with the state Read-GateLauncherState read and its own process id and start
+  time. The launch is the job's only when a process carrying the run's marker is the job's child, started after the job,
+  and the launcher state names the run, a launch that began after the job started, and that process. A launch that
+  reused a running stack has an older state.
 #>
 function Get-LaunchIdentity {
   param([Parameter(Mandatory)][string] $RunId, $State, [object[]] $ProcessTable, [int] $JobProcessId, [long] $JobStartedTicks)
 
-  $startedTicks = Get-LaunchStartedTicks -State $State
-  if ($null -eq $startedTicks -or [string] $State.RunId -ne $RunId -or $startedTicks -lt $JobStartedTicks) { return $null }
+  if ($null -eq $State -or $State.RunId -cne $RunId -or $null -eq $State.StartedTicks -or $null -eq $State.Processes) { return $null }
+  if ($State.StartedTicks -lt $JobStartedTicks) { return $null }
 
   $launched = @($ProcessTable | Where-Object {
       [int] $_.ParentProcessId -eq $JobProcessId -and
@@ -37,9 +108,9 @@ function Get-LaunchIdentity {
     })
   foreach ($process in $launched) {
     $record = ConvertTo-ProcessRecord -Process $process
-    $recorded = @($State.Processes | Where-Object { [int] $_.ProcessId -eq $record.ProcessId -and (Test-SameCreation -Left ([long] $_.CreatedTicks) -Right $record.CreatedTicks) })
+    $recorded = @($State.Processes | Where-Object { $_.ProcessId -eq $record.ProcessId -and (Test-SameCreation -Left $_.CreatedTicks -Right $record.CreatedTicks) })
     if ($recorded.Count -gt 0) {
-      return [pscustomobject]@{ RunId = $RunId; StartedTicks = $startedTicks; LauncherProcessId = $record.ProcessId; LauncherCreatedTicks = $record.CreatedTicks }
+      return [pscustomobject]@{ RunId = $RunId; StartedTicks = $State.StartedTicks; LauncherProcessId = $record.ProcessId; LauncherCreatedTicks = $record.CreatedTicks }
     }
   }
   return $null
@@ -60,25 +131,23 @@ function Register-GateLaunch {
 
 <#
   Returns why the gate must not stop its launch now, or $null when the launcher state still records that launch. Only a
-  state the gate fully reads, that names the same run, and that has another valid start time is a relaunch. A state it
-  can't read, one that is gone, or one without the same run or a valid start time leaves the launch unverifiable.
-  Either way the gate leaves the stack running.
+  state the gate fully reads, whose RunId is the JSON string of the same run, and whose StartedAtUtc is a UTC string in
+  a form the launcher writes, with another time, is a relaunch. A state it can't read, one that is gone, or one without that run id or start
+  time leaves the launch unverifiable. Either way the gate leaves the stack running.
 #>
 function Get-GateStopRefusal {
   param([Parameter(Mandatory)] $Identity, [Parameter(Mandatory)][string] $LauncherStatePath)
 
   $unverifiable = "stack $($Identity.RunId)'s launch can't be verified, so the gate leaves it running"
   try {
-    $state = Read-IsolatedLauncherState -Path $LauncherStatePath
-    $startedTicks = Get-LaunchStartedTicks -State $state
+    $state = Read-GateLauncherState -Path $LauncherStatePath
   } catch {
     return "${unverifiable}: its launcher state couldn't be read: $($_.Exception.Message)"
   }
   if ($null -eq $state) { return "${unverifiable}: it has no launcher state" }
-  $runId = $state.PSObject.Properties['RunId']
-  if ($null -eq $runId -or [string] $runId.Value -cne $Identity.RunId) { return "${unverifiable}: its launcher state doesn't name run $($Identity.RunId)" }
-  if ($null -eq $startedTicks) { return "${unverifiable}: its launcher state has no start time" }
-  if ($startedTicks -ne $Identity.StartedTicks) { return "stack $($Identity.RunId) was relaunched outside the gate, so the gate leaves it running" }
+  if ($state.RunId -cne $Identity.RunId) { return "${unverifiable}: its launcher state doesn't name run $($Identity.RunId)" }
+  if ($null -eq $state.StartedTicks) { return "${unverifiable}: its launcher state has no start time" }
+  if ($state.StartedTicks -ne $Identity.StartedTicks) { return "stack $($Identity.RunId) was relaunched outside the gate, so the gate leaves it running" }
   return $null
 }
 
