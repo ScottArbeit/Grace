@@ -408,9 +408,10 @@ module Branch =
         && Array.isEmpty candidates
         && branchEventCount > 0
 
-    /// Pairs the Branch's Promotion with the snapshot tail, but only when that same Branch read shows no Save, Checkpoint,
-    /// or Commit. Nothing replayable existed when the Promotion was read, so every Reference Watch replays after the tail
-    /// came after it. The caller must still confirm the Promotion's durable root is empty, as a new repository's is.
+    /// Pairs the Branch's Promotion with the snapshot tail, but only when it is the Promotion Repository creation recorded
+    /// and that same Branch read shows no Save, Checkpoint, or Commit. Repository creation records that Promotion before
+    /// any other Reference on the branch, so every Reference Watch replays after the tail came after it. The caller must
+    /// still confirm the Promotion's durable root is empty, as a new repository's is.
     let internal tryCreateInitialPromotionBoundary repositoryId branchId (branchEventCount: int) (branchDto: BranchDto) =
         let promotion = branchDto.LatestPromotion
 
@@ -420,7 +421,7 @@ module Branch =
            && branchDto.LatestSave.ReferenceId = ReferenceId.Empty
            && branchDto.LatestCheckpoint.ReferenceId = ReferenceId.Empty
            && branchDto.LatestCommit.ReferenceId = ReferenceId.Empty
-           && promotion.ReferenceId <> ReferenceId.Empty
+           && promotion.ReferenceId = Grace.Actors.Repository.initialPromotionReferenceId repositoryId
            && promotion.RepositoryId = repositoryId
            && promotion.BranchId = branchId
            && promotion.ReferenceType = ReferenceType.Promotion

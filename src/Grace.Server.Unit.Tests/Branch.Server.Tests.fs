@@ -2897,7 +2897,8 @@ type ReferenceLibraryAnchorProofTests() =
 
 /// #1191 through the real connect boundary route. A new repository's main branch keeps only Created in its durable
 /// Branch stream, because the Reference actor records the initial Promotion. Default Connect selects that Promotion only
-/// when the same Branch read shows nothing replayable and its durable root is empty. The route reaches the Branch and
+/// when the Branch's latest Promotion is the one Repository creation recorded, the same Branch read shows nothing
+/// replayable, and its durable root is empty. The route reaches the Branch and
 /// DirectoryVersion grains through the process-wide grain factory, so these run in the grain test process.
 [<NonParallelizable>]
 type FreshRepositoryDefaultConnectTests() =
@@ -3255,4 +3256,85 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(defaultStatus, Is.EqualTo(400), defaultBody)
             Assert.That(defaultBody, Does.Contain(noOrderedBoundary))
             Assert.That(defaultBranchGets, Is.EqualTo(0))
+        }
+
+    /// A later Promotion of the same empty root, under a new ReferenceId, is not the Promotion Repository creation
+    /// recorded, so default Connect refuses it even though its root, its hashes, and the Branch's slots all look fresh.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LaterPromotionOfTheInitialEmptyRootIsRefused() =
+        task {
+            let laterEmptyPromotion = reference (Guid.Parse("bbbbbbbb-1191-4000-8000-0000000000f1")) ReferenceType.Promotion emptyRoot
+
+            let emitted =
+                [
+                    created
+                    promoted initialPromotion
+                    promoted laterEmptyPromotion
+                ]
+
+            let atGet = projection emitted
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) (persisted emitted) (fun () -> Task.FromResult atGet) [ emptyRoot ]
+
+            Assert.That(atGet.LatestPromotion.ReferenceId, Is.EqualTo(laterEmptyPromotion.ReferenceId))
+            Assert.That(atGet.LatestPromotion.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(BranchDto.IsValidPublicProjection atGet, Is.True, "The Branch can return its projection.")
+            Assert.That(status, Is.EqualTo(400), body)
+            Assert.That(body, Does.Contain(noOrderedBoundary))
+            Assert.That(branchGets, Is.EqualTo(1))
+        }
+
+    /// Connect read the Branch stream before Save A existed. A then persisted and expired before Connect read the Branch,
+    /// so the Branch's Save slot is empty while A's durable Saved event follows cursor 0. A later empty-root Promotion is
+    /// refused. The initial Promotion is accepted, and replaying A after it is correct, because Repository creation
+    /// recorded that Promotion before A could exist.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExpiredSaveAfterTheCursorNeverReplaysOverALaterPromotion() =
+        task {
+            let snapshot = persisted [ created ]
+            let laterEmptyPromotion = reference (Guid.Parse("cccccccc-1191-4000-8000-0000000000f1")) ReferenceType.Promotion emptyRoot
+
+            let expired (emitted: BranchEventType list) = { projection emitted with LatestSave = ReferenceDto.Default }
+
+            let laterPromotionAtGet =
+                expired [ created
+                          promoted initialPromotion
+                          saved save
+                          promoted laterEmptyPromotion ]
+
+            let initialPromotionAtGet =
+                expired [ created
+                          promoted initialPromotion
+                          saved save ]
+
+            let! refusedStatus, refusedBody, _ = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult laterPromotionAtGet) [ emptyRoot ]
+
+            let! acceptedStatus, acceptedBody, _ = runRoute (defaultParameters ()) snapshot (fun () -> Task.FromResult initialPromotionAtGet) [ emptyRoot ]
+
+            Assert.That(laterPromotionAtGet.LatestSave.ReferenceId, Is.EqualTo(ReferenceId.Empty), "A has expired from the Save slot.")
+            Assert.That(refusedStatus, Is.EqualTo(400), refusedBody)
+            Assert.That(refusedBody, Does.Contain(noOrderedBoundary))
+            Assert.That(acceptedStatus, Is.EqualTo(200), acceptedBody)
+
+            let boundary = decodeBoundary acceptedBody
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo("branch-event-v1:0"))
+
+            // Watch later reads the stream with A's Saved event after the cursor and replays A after the empty root.
+            match
+                Grace.Server.Branch.replayReferenceEventsAfterCursor
+                    repositoryId
+                    branchId
+                    repositoryId
+                    branchId
+                    boundary.EventCursor
+                    (persisted [ created; saved save ])
+                with
+            | Ok replay ->
+                Assert.That(
+                    replay.Events
+                    |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
+                    Is.EqualTo([| save.ReferenceId |])
+                )
+            | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
         }
