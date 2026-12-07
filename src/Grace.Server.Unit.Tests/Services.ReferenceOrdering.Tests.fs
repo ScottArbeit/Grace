@@ -196,7 +196,7 @@ type ServicesReferenceOrderingTests() =
             let next = Regex.Match(servicesSource.Substring(start.Index + 1), @"\n    (?:let|///)\s")
             servicesSource.Substring(start.Index, (if next.Success then next.Index + 1 else servicesSource.Length - start.Index))
 
-        let sharedReader = functionBody "queryReferenceDtos"
+        let sharedReader = functionBody "queryReferences"
         let loops = Regex.Matches(sharedReader, @"while\s+([^\r\n]+?)\s+do\b")
 
         Assert.That(loops.Count, Is.GreaterThanOrEqualTo(1), "The shared reader pages through its query.")
@@ -209,8 +209,10 @@ type ServicesReferenceOrderingTests() =
             "The shared reader returns only after draining every page."
         )
 
+        Assert.That(functionBody "queryReferenceDtos", Does.Contain("queryReferences projectReferenceEvents queryDefinition"))
+
         for reader in unorderedReaders do
-            Assert.That(functionBody reader, Does.Contain("queryReferenceDtos queryDefinition"), $"{reader} reads through the draining reader.")
+            Assert.That(functionBody reader, Does.Match(@"\bqueryReference(?:s \w+|Dtos) queryDefinition\b"), $"{reader} reads through the draining reader.")
 
         let createdEvent = document.GetProperty("State")[0]
 

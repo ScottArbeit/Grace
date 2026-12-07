@@ -3423,11 +3423,16 @@ module Services =
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
 
-    /// Runs one single-partition Reference query and projects every matching Reference, deleted ones included, so the
-    /// caller decides what a deletion means.
-    let private queryReferenceDtos (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
+    /// Runs one single-partition Reference query and projects every matching Reference's stored events with `project`,
+    /// deleted References included, so the caller decides what a deletion means.
+    let private queryReferences
+        (project: ReferenceEvent array -> Task<'T>)
+        (queryDefinition: QueryDefinition)
+        (timingName: string)
+        (correlationId: CorrelationId)
+        =
         task {
-            let references = List<ReferenceDto>()
+            let references = List<'T>()
 
             match actorStateStorageProvider with
             | Unknown
@@ -3454,8 +3459,8 @@ module Services =
                         let mutable index = 0
 
                         while index < eventsForAllReferences.Length do
-                            let! referenceDto = projectReferenceEvents eventsForAllReferences[index].State
-                            references.Add(referenceDto)
+                            let! projected = project eventsForAllReferences[index].State
+                            references.Add(projected)
                             index <- index + 1
 
                     if indexMetrics.Length >= 2
@@ -3473,10 +3478,31 @@ module Services =
             return references.ToArray()
         }
 
+    /// Runs one single-partition Reference query and projects every matching Reference, deleted ones included, so the
+    /// caller decides what a deletion means.
+    let private queryReferenceDtos (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
+        queryReferences projectReferenceEvents queryDefinition timingName correlationId
+
+    /// Projects one Reference's stored events together with the CorrelationId of the request that created it, read from
+    /// its Created event's metadata.
+    let internal projectReferenceWithCreatedCorrelationId (referenceEvents: ReferenceEvent array) =
+        task {
+            let! referenceDto = projectReferenceEvents referenceEvents
+
+            let createdCorrelationId =
+                if referenceEvents.Length = 0 then
+                    String.Empty
+                else
+                    referenceEvents[0].Metadata.CorrelationId
+
+            return referenceDto, createdCorrelationId
+        }
+
     /// Gets a branch's References of the given types created at or after `createdAtOrAfter`, an ExtendedIso timestamp
-    /// prefix compared as a string the way Cosmos stores it. Watch replay passes the cursor's whole second, because
-    /// NodaTime trims trailing zeros and string order inside one second can differ from time order. Deleted References
-    /// are returned; the caller filters them and sorts on the parsed creation time.
+    /// prefix compared as a string the way Cosmos stores it, each with the CorrelationId of the request that created it.
+    /// Watch replay passes the cursor's whole second, because NodaTime trims trailing zeros and string order inside one
+    /// second can differ from time order. Deleted References are returned; the caller filters them and sorts on the
+    /// parsed creation time.
     let getReferencesCreatedAtOrAfter
         (referenceTypes: ReferenceType array)
         (repositoryId: RepositoryId)
@@ -3515,7 +3541,7 @@ module Services =
                     definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
                 scopedDefinition
 
-        queryReferenceDtos queryDefinition "getReferencesCreatedAtOrAfter" correlationId
+        queryReferences projectReferenceWithCreatedCorrelationId queryDefinition "getReferencesCreatedAtOrAfter" correlationId
 
     /// Gets a branch's References whose root is the given DirectoryVersion, deleted ones included.
     let getReferencesByDirectoryVersionId

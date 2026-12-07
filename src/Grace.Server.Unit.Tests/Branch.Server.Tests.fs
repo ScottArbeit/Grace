@@ -449,7 +449,16 @@ type BranchActorReferenceRetryTests() =
 
         let cursor = Grace.Server.Branch.referenceEventCursor earlier
 
-        match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId cursor [ durableSave ] [ durableSave ] with
+        match
+            Grace.Server.Branch.replayReferenceEventsAfterCursor
+                repositoryId
+                branchId
+                repositoryId
+                branchId
+                cursor
+                [ durableSave, "durable-save" ]
+                [ durableSave ]
+            with
         | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
         | Ok replay ->
             Assert.That(
@@ -1800,7 +1809,16 @@ type ReferenceEventReplayTests() =
 
     let cursorAt (milliseconds: int64) = Grace.Server.Branch.referenceEventCursor (start.Plus(Duration.FromMilliseconds milliseconds))
 
-    let replay cursor queried slots = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId cursor queried slots
+    /// The CorrelationId the query reads from a Reference's Created event metadata.
+    let createdCorrelationId (referenceDto: ReferenceDto) = $"created-{referenceDto.ReferenceId}"
+
+    /// Pairs each queried Reference with its Created event's CorrelationId, as the replay query returns it.
+    let asQueried (references: ReferenceDto seq) =
+        references
+        |> Seq.map (fun referenceDto -> referenceDto, createdCorrelationId referenceDto)
+
+    let replay cursor (queried: ReferenceDto seq) slots =
+        Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId cursor (asQueried queried) slots
 
     let replayedIds result =
         match result with
@@ -1810,6 +1828,29 @@ type ReferenceEventReplayTests() =
         | Error failure ->
             Assert.Fail($"Expected replay success, got {failure}.")
             Array.empty
+
+    /// Each replayed Reference carries the CorrelationId of the request that created it, read from its Created event's
+    /// metadata in the same query rows; a Reference only a Branch slot supplies has none.
+    [<Test>]
+    member _.ReplayedReferencesCarryTheirCreatedCorrelationId() =
+        let save = referenceAt 1200L ReferenceType.Save
+        let commit = referenceAt 1400L ReferenceType.Commit
+        let slotOnlyCheckpoint = referenceAt 1600L ReferenceType.Checkpoint
+
+        match replay (cursorAt 1000L) [ commit; save ] [ save; slotOnlyCheckpoint ] with
+        | Ok replayed ->
+            Assert.That(
+                replayed.Events
+                |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId, replayEvent.Reference.CorrelationId),
+                Is.EqualTo(
+                    [|
+                        save.ReferenceId, createdCorrelationId save
+                        commit.ReferenceId, createdCorrelationId commit
+                        slotOnlyCheckpoint.ReferenceId, String.Empty
+                    |]
+                )
+            )
+        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
 
     /// Eligible References created after the cursor replay oldest first; ineligible types and older ones don't.
     [<Test>]
@@ -1947,8 +1988,12 @@ type ReferenceEventReplayTests() =
     [<Test>]
     member _.CrossScopeCursorIsTyped() =
         let save = [ referenceAt 1000L ReferenceType.Save ]
-        let crossRepository = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId (Guid.NewGuid()) branchId (cursorAt 0L) save []
-        let crossBranch = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId (Guid.NewGuid()) (cursorAt 0L) save []
+
+        let crossRepository =
+            Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId (Guid.NewGuid()) branchId (cursorAt 0L) (asQueried save) []
+
+        let crossBranch =
+            Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId (Guid.NewGuid()) (cursorAt 0L) (asQueried save) []
 
         match crossRepository with
         | Ok _ -> Assert.Fail("Expected repository-scoped cursor rejection.")
@@ -3412,6 +3457,35 @@ module RecordedReferenceStorage =
 
             { ReferenceType = referenceType; PageSize = pageSize; Pages = pages })
 
+/// Proves the Watch replay query's rows carry the CorrelationId of the request that created each Reference.
+type ReferenceReplayQueryProjectionTests() =
+
+    /// A stored Reference row projects to its Reference and its Created event's CorrelationId, with no further read.
+    [<Test>]
+    member _.ReplayRowsProjectTheCreatedCorrelationId() =
+        task {
+            let save =
+                { ReferenceDto.Default with
+                    ReferenceId = Guid.NewGuid()
+                    RepositoryId = Guid.NewGuid()
+                    BranchId = Guid.NewGuid()
+                    DirectoryId = Guid.NewGuid()
+                    Sha256Hash = Sha256Hash "replay-row-sha256"
+                    Blake3Hash = Blake3Hash "replay-row-blake3"
+                    ReferenceType = ReferenceType.Save
+                    CreatedAt = Instant.FromUtc(2026, 12, 7, 12, 0, 0)
+                }
+
+            let row = RecordedReferenceStorage.storedRow save
+            let created = row.State[0]
+            row.State[ 0 ] <- { created with Metadata = { created.Metadata with CorrelationId = "save-request" } }
+
+            let! referenceDto, createdCorrelationId = Grace.Actors.Services.projectReferenceWithCreatedCorrelationId row.State
+
+            Assert.That(referenceDto.ReferenceId, Is.EqualTo(save.ReferenceId))
+            Assert.That(createdCorrelationId, Is.EqualTo("save-request"))
+        }
+
 /// A PromotionSet grain reference that Orleans can identify, for a turn-simulating test double.
 type IGatedPromotionSetActor =
     inherit Grace.Actors.Interfaces.IPromotionSetActor
@@ -4426,7 +4500,7 @@ type FreshRepositoryDefaultConnectTests() =
                     repositoryId
                     branchId
                     boundary.EventCursor
-                    [ save ]
+                    [ save, "connect-save" ]
                     [ atGet.LatestSave ]
                 with
             | Ok replay -> Assert.That(replay.Events, Is.Empty)
@@ -4670,7 +4744,9 @@ type BranchExactSaveRetryTests() =
                     repositoryId
                     branchId
                     (Grace.Server.Branch.referenceEventCursor basedOn.CreatedAt)
-                    [ references[saveReferenceId] ]
+                    [
+                        references[saveReferenceId], "retried-save"
+                    ]
                     [
                         afterRetry.LatestSave
                         afterRetry.LatestCommit

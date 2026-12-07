@@ -293,8 +293,9 @@ module Branch =
         |> Seq.filter (fun referenceDto -> referenceDto.ReferenceId <> ReferenceId.Empty)
         |> Seq.distinctBy (fun referenceDto -> referenceDto.ReferenceId)
 
-    /// Projects one eligible Reference into the Watch replay contract, with the cursor that names its creation time.
-    let private createReferenceReplayEvent (referenceDto: Reference.ReferenceDto) =
+    /// Projects one eligible Reference into the Watch replay contract, with the cursor that names its creation time and
+    /// the CorrelationId of the request that created it.
+    let private createReferenceReplayEvent (referenceDto: Reference.ReferenceDto) (createdCorrelationId: CorrelationId) =
         { Reference.ReferenceReplayEventDto.Default with
             EventCursor = referenceEventCursor referenceDto.CreatedAt
             Reference =
@@ -309,31 +310,44 @@ module Branch =
                     Blake3Hash = referenceDto.Blake3Hash
                     ReferenceType = referenceDto.ReferenceType
                     ReferenceText = referenceDto.ReferenceText
+                    CorrelationId = createdCorrelationId
                 }
         }
 
     /// Returns the eligible References created after a branch-scoped cursor, oldest first, from a query that may lag and
-    /// the Branch's current latest slots. ScannedThroughCursor is the last returned cursor, or the input cursor when
-    /// nothing is returned, so a client's cursor never moves back.
+    /// the Branch's current latest slots. Each queried Reference comes with the CorrelationId of the request that created
+    /// it; a Reference only a slot supplies has none to offer. ScannedThroughCursor is the last returned cursor, or the
+    /// input cursor when nothing is returned, so a client's cursor never moves back.
     let internal replayReferenceEventsAfterCursor
         repositoryId
         branchId
         cursorRepositoryId
         cursorBranchId
         eventCursor
-        (queried: Reference.ReferenceDto seq)
+        (queried: (Reference.ReferenceDto * CorrelationId) seq)
         (branchSlots: Reference.ReferenceDto seq)
         =
         match tryParseReplayCursor repositoryId branchId cursorRepositoryId cursorBranchId eventCursor with
         | Error failure -> Error failure
         | Ok cursor ->
+            let queried = queried |> Seq.toArray
+            let createdCorrelationIds = Dictionary<ReferenceId, CorrelationId>()
+
+            for referenceDto, createdCorrelationId in queried do
+                createdCorrelationIds[referenceDto.ReferenceId] <- createdCorrelationId
+
+            let createdCorrelationIdOf (referenceDto: Reference.ReferenceDto) =
+                match createdCorrelationIds.TryGetValue referenceDto.ReferenceId with
+                | true, createdCorrelationId -> createdCorrelationId
+                | false, _ -> String.Empty
+
             let events =
-                mergeQueriedAndSlotReferences queried branchSlots
+                mergeQueriedAndSlotReferences (queried |> Seq.map fst) branchSlots
                 |> Seq.filter (fun referenceDto ->
                     isEligibleBranchReference repositoryId branchId referenceDto
                     && referenceDto.CreatedAt > cursor)
                 |> Seq.sortBy (fun referenceDto -> referenceDto.CreatedAt)
-                |> Seq.map createReferenceReplayEvent
+                |> Seq.map (fun referenceDto -> createReferenceReplayEvent referenceDto (createdCorrelationIdOf referenceDto))
                 |> Seq.toArray
 
             Ok
