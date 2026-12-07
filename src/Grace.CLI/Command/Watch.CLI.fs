@@ -1460,6 +1460,13 @@ module Watch =
     /// Names the branch and generation that an in-flight SignalR parent refresh is allowed to update.
     type internal SignalRBranchSubscriptionRefreshAuthority = { BranchId: BranchId; Generation: int64 }
 
+    /// What one SignalR branch registration did. `Registered` ran the registration on the active connection and carries
+    /// the parent branch when there is one; `DeferredUntilReconnect` registered nothing because the connection was not
+    /// active, and the Reconnected handler registers again.
+    type internal SignalRBranchRegistration =
+        | Registered of parentBranch: Grace.Types.Branch.BranchDto option
+        | DeferredUntilReconnect
+
     let private emptySignalRBranchSubscription generation = { BranchId = BranchId.Empty; ParentBranchId = BranchId.Empty; Generation = generation }
 
     let private signalRBranchSubscriptionLock = obj ()
@@ -1578,17 +1585,6 @@ module Watch =
     let private signalRBranchSubscriptionStillTrusted trustedSubscription =
         lock signalRBranchSubscriptionLock (fun () -> signalRBranchSubscription = trustedSubscription)
 
-    /// Clears branch-scoped SignalR trust only when the failing refresh still owns the local subscription authority.
-    let private clearSignalRBranchSubscriptionIfStillTrusted trustedSubscription =
-        lock signalRBranchSubscriptionLock (fun () ->
-            if signalRBranchSubscription = trustedSubscription then
-                let generation = signalRBranchSubscription.Generation + 1L
-                signalRBranchSubscription <- emptySignalRBranchSubscription generation
-                signalRBranchSubscriptionRefreshNeededAfterTransition <- false
-                true
-            else
-                false)
-
     /// Installs the active SignalR parent-branch refresh operation used after branch identity changes.
     let private registerSignalRSubscriptionRefresh refresh =
         lock signalRSubscriptionRefreshLock (fun () -> refreshSignalRBranchSubscriptionsForTransitionCompletion <- refresh)
@@ -1603,10 +1599,13 @@ module Watch =
         refresh ()
 
     /// Refreshes SignalR branch groups after reconnect or branch transition recovery.
-    let private refreshSignalRSubscriptionsForActiveConnection (refresh: unit -> Task<Result<'T, GraceError>>) =
+    /// Only a registration that ran on the active connection counts as recovered, so cursor replay never starts after
+    /// a deferred one.
+    let private refreshSignalRSubscriptionsForActiveConnection (refresh: unit -> Task<Result<SignalRBranchRegistration, GraceError>>) =
         try
             match refresh().GetAwaiter().GetResult() with
-            | Ok _ -> true
+            | Ok (Registered _) -> true
+            | Ok DeferredUntilReconnect -> false
             | Error error ->
                 completeSignalRBranchSubscriptionRefreshWithoutTrust ()
                 logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
@@ -7884,38 +7883,28 @@ module Watch =
                         | Ok returnValue ->
                             let parentBranchDto = returnValue.ReturnValue
 
-                            if trySetSignalRBranchSubscription refreshAuthority parentBranchDto.BranchId then
-                                let trustedSubscription =
-                                    {
-                                        BranchId = refreshAuthority.BranchId
-                                        ParentBranchId = parentBranchDto.BranchId
-                                        Generation = refreshAuthority.Generation
-                                    }
+                            // Trust the parent only after the hub admitted this connection to its group: a promotion that
+                            // arrives while the registration is pending finds no trusted parent and starts no auto-rebase.
+                            if signalRBranchSubscriptionRefreshStillCurrent refreshAuthority then
+                                do! registerParentBranch refreshAuthority.BranchId parentBranchDto.BranchId cancellationToken
 
-                                try
-                                    if signalRBranchSubscriptionStillTrusted trustedSubscription then
-                                        do! registerParentBranch refreshAuthority.BranchId parentBranchDto.BranchId cancellationToken
-
-                                        logToAnsiConsole
-                                            Colors.Highlighted
-                                            $"SignalR Hub connection state: {connectionState ()}. Listening for changes in parent branch {parentBranchDto.BranchName} ({parentBranchDto.BranchId}); connectionId: {connectionId ()}."
-                                with
-                                | ex ->
-                                    clearSignalRBranchSubscriptionIfStillTrusted trustedSubscription
-                                    |> ignore
-
-                                    raise ex
-
-                                return Ok(Some parentBranchDto)
+                                if trySetSignalRBranchSubscription refreshAuthority parentBranchDto.BranchId then
+                                    logToAnsiConsole
+                                        Colors.Highlighted
+                                        $"SignalR Hub connection state: {connectionState ()}. Listening for changes in parent branch {parentBranchDto.BranchName} ({parentBranchDto.BranchId}); connectionId: {connectionId ()}."
+                                else
+                                    logToAnsiConsole
+                                        Colors.Important
+                                        $"Grace Watch ignored stale SignalR parent subscription refresh for branch {refreshAuthority.BranchId}; current branch identity changed before registration completed."
                             else
                                 logToAnsiConsole
                                     Colors.Important
                                     $"Grace Watch ignored stale SignalR parent subscription refresh for branch {refreshAuthority.BranchId}; current branch identity changed before registration completed."
 
-                                return Ok(Some parentBranchDto)
+                            return Ok(Registered(Some parentBranchDto))
                         | Error error when error.Error = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist ->
                             completeSignalRBranchSubscriptionRefreshWithoutTrust ()
-                            return Ok None
+                            return Ok(Registered None)
                         | Error error ->
                             completeSignalRBranchSubscriptionRefreshWithoutTrust ()
                             return Error error
@@ -7926,7 +7915,7 @@ module Watch =
                             Colors.Important
                             $"Grace Watch skipped stale SignalR parent subscription lookup for branch {refreshAuthority.BranchId}; current branch identity changed after current-branch registration."
 
-                        return Ok None
+                        return Ok(Registered None)
                 else
                     completeSignalRBranchSubscriptionRefreshWithoutTrust ()
 
@@ -7934,7 +7923,7 @@ module Watch =
                         Colors.Important
                         $"Grace Watch skipped stale SignalR current-branch subscription registration for branch {refreshAuthority.BranchId}; current branch identity changed before hub registration."
 
-                    return Ok None
+                    return Ok(Registered None)
             }
 
         /// Whether the hub connection can carry a registration now: connected, with an ID.
@@ -7945,7 +7934,7 @@ module Watch =
         /// Leaves registration to the Reconnected handler, which runs the whole sequence once the connection is back.
         let deferToReconnect (reason: string) =
             logToAnsiConsole Colors.Important $"SignalR connection is not active {reason}; Grace Watch registers branch groups again when it reconnects."
-            Ok None
+            Ok DeferredUntilReconnect
 
         /// Runs the sequence on an active connection. A new connection has none of the registrations the old one made,
         /// so the server refuses a parent registration that arrives on it first: when the connection was replaced, the
