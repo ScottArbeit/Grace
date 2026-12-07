@@ -686,7 +686,7 @@ module LibraryBaselineTests =
             let serverUri = $"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}"
             use cancellation = new CancellationTokenSource()
 
-            /// Reads bytes until the received ones end with `terminator`.
+            /// Reads bytes until the received ones end with `terminator`; None when the client closes first.
             let readUntil (stream: NetworkStream) (terminator: string) =
                 let received = ResizeArray<byte>()
                 let ending = Encoding.ASCII.GetBytes(terminator)
@@ -699,65 +699,93 @@ module LibraryBaselineTests =
                 while not (ended ()) && stream.Read(one, 0, 1) = 1 do
                     received.Add one[0]
 
-                Encoding.ASCII.GetString(received.ToArray())
+                if ended () then Some(Encoding.ASCII.GetString(received.ToArray())) else None
 
-            /// Reads one request's head and its whole body, sized or chunked, and returns its request line.
+            /// Reads one request's head and its whole body, sized or chunked, and returns its request line; None when
+            /// the client closes before the request is whole.
             let readRequest (stream: NetworkStream) =
-                let head = readUntil stream "\r\n\r\n"
-                let lines = head.Split("\r\n")
+                match readUntil stream "\r\n\r\n" with
+                | None -> None
+                | Some head ->
+                    let lines = head.Split("\r\n")
 
-                let header (name: string) =
-                    lines
-                    |> Array.tryPick (fun line ->
-                        if line.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase) then
-                            Some(line.Substring(name.Length + 1).Trim())
-                        else
-                            None)
+                    let header (name: string) =
+                        lines
+                        |> Array.tryPick (fun line ->
+                            if line.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase) then
+                                Some(line.Substring(name.Length + 1).Trim())
+                            else
+                                None)
 
-                if header "Expect" = Some "100-continue" then
-                    let continuing = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n")
-                    stream.Write(continuing, 0, continuing.Length)
+                    if header "Expect" = Some "100-continue" then
+                        let continuing = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n")
+                        stream.Write(continuing, 0, continuing.Length)
 
-                match header "Transfer-Encoding", header "Content-Length" with
-                | Some encoding, _ when encoding.Contains("chunked", StringComparison.OrdinalIgnoreCase) -> readUntil stream "0\r\n\r\n" |> ignore
-                | _, Some length ->
-                    let body = Array.zeroCreate<byte> (int length)
-                    let mutable read = 0
+                    let whole =
+                        match header "Transfer-Encoding", header "Content-Length" with
+                        | Some encoding, _ when encoding.Contains("chunked", StringComparison.OrdinalIgnoreCase) -> (readUntil stream "0\r\n\r\n").IsSome
+                        | _, Some length ->
+                            let body = Array.zeroCreate<byte> (int length)
+                            let mutable read = 0
+                            let mutable connected = true
 
-                    while read < body.Length do
-                        read <- read + stream.Read(body, read, body.Length - read)
-                | _ -> ()
+                            while connected && read < body.Length do
+                                let count = stream.Read(body, read, body.Length - read)
 
-                lines[0]
+                                if count = 0 then connected <- false else read <- read + count
+
+                            connected
+                        | _ -> true
+
+                    if whole then Some lines[0] else None
+
+            // The connection being answered, so teardown can close it and end a read the client left waiting.
+            let gate = obj ()
+            let accepted: TcpClient option ref = ref None
 
             let serve =
                 Task.Run (fun () ->
                     try
                         while not cancellation.IsCancellationRequested do
                             use client = listener.AcceptTcpClient()
-                            use stream = client.GetStream()
-                            let line = readRequest stream
+                            lock gate (fun () -> accepted.Value <- Some client)
 
-                            let status, body =
-                                match respond line with
-                                | Some body -> "200 OK", body
-                                | None -> "404 Not Found", line
+                            try
+                                try
+                                    use stream = client.GetStream()
 
-                            let bytes = Encoding.UTF8.GetBytes(body)
+                                    match readRequest stream with
+                                    | None -> ()
+                                    | Some line ->
+                                        let status, body =
+                                            match respond line with
+                                            | Some body -> "200 OK", body
+                                            | None -> "404 Not Found", line
 
-                            let head =
-                                Encoding.ASCII.GetBytes(
-                                    $"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n"
-                                )
+                                        let bytes = Encoding.UTF8.GetBytes(body)
 
-                            stream.Write(head, 0, head.Length)
-                            stream.Write(bytes, 0, bytes.Length)
+                                        let head =
+                                            Encoding.ASCII.GetBytes(
+                                                $"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n"
+                                            )
+
+                                        stream.Write(head, 0, head.Length)
+                                        stream.Write(bytes, 0, bytes.Length)
+                                with
+                                // The client dropped the connection, or teardown closed it.
+                                | :? IOException
+                                | :? SocketException
+                                | :? ObjectDisposedException -> ()
+                            finally
+                                lock gate (fun () -> accepted.Value <- None)
                     with
+                    // Teardown stopped the listener while it waited for a connection.
                     | :? SocketException
                     | :? ObjectDisposedException -> ())
 
             let previous = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
+            let stopped = ref false
 
             try
                 do! action ()
@@ -765,7 +793,19 @@ module LibraryBaselineTests =
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, previous)
                 cancellation.Cancel()
                 listener.Stop()
-                serve.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
+
+                lock gate (fun () ->
+                    accepted.Value
+                    |> Option.iter (fun client -> client.Dispose()))
+
+                stopped.Value <-
+                    (serve :> IAsyncResult)
+                        .AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5.0))
+
+            // Reached only when the action succeeded, so a server that didn't stop can't hide the action's own failure.
+            if not stopped.Value then invalidOp "The loopback Library server didn't stop."
+
+            if serve.IsFaulted then raise serve.Exception
         }
 
     /// Answers the one route a Library apply calls, the catalog read, so apply runs here without a server.

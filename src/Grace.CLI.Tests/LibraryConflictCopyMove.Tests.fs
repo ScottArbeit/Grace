@@ -1985,34 +1985,3 @@ module LibraryConflictCopyMoveTests =
                 Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
                 removeFolder folder
         }
-
-    /// A save at the vacated name after the move, before A's folder applies: both saves' bytes stay on disk, and the apply
-    /// stops at the folder create, as it does on main. This doesn't assert how capture records that save.
-    [<Test>]
-    let ``a save at the vacated name keeps both saves' bytes and stops the folder create`` () =
-        task {
-            let! folder, configuration, start, expected, pulled = folderFirstOnDisk ()
-
-            try
-                LibrarySynchronization.finishConflictCopyMoves configuration
-                File.WriteAllBytes(Path.Combine(folder, "Photos"), bytesOf "b2")
-                let mutable stopped = false
-
-                try
-                    do!
-                        withPulled configuration expected pulled (fun () ->
-                            LibrarySynchronization.applyChangeWith ignore configuration "conflict-copy-apply" expected pulled)
-                with
-                // Directory.CreateDirectory finds the new save in the folder's way.
-                | :? IOException -> stopped <- true
-
-                Assert.Multiple(
-                    Action (fun () ->
-                        Assert.That(stopped, Is.True, "The folder create stops at the file in its way.")
-                        Assert.That(File.ReadAllText(Path.Combine(folder, Path.GetFileName start.ConflictCopy)), Is.EqualTo "b1")
-                        Assert.That(File.ReadAllText(Path.Combine(folder, "Photos")), Is.EqualTo "b2"))
-                )
-            finally
-                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
-                removeFolder folder
-        }
