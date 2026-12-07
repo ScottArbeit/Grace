@@ -3419,3 +3419,193 @@ type FreshRepositoryDefaultConnectTests() =
                 )
             | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
         }
+
+/// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedReferenceActor =
+    inherit Grace.Actors.Interfaces.IReferenceActor
+    inherit Orleans.IGrainBase
+
+/// Covers the `/branch/getReference` route: an authorized request answers the documented `GraceReturnValue` holding one
+/// completed `ReferenceDto` that the SDK decodes.
+[<NonParallelizable>]
+type BranchGetReferenceRouteTests() =
+    let ownerId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000001")
+    let organizationId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000002")
+    let repositoryId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000003")
+    let branchId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000004")
+    let referenceId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000005")
+    let directoryVersionId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000006")
+    let correlationId = "get-reference-route"
+
+    /// Runs the real `GetReference` handler over a Reference grain that returns one stored Reference. The route reaches
+    /// the Branch and Reference grains through the process-wide grain factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.GetReferenceRouteBodyDecodesAsTheRequestedReference() =
+        task {
+            let stored =
+                { ReferenceDto.Default with
+                    ReferenceId = referenceId
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    DirectoryId = directoryVersionId
+                    Sha256Hash = Sha256Hash "get-reference-sha256"
+                    Blake3Hash = Blake3Hash "get-reference-blake3"
+                    ReferenceType = ReferenceType.Commit
+                    ReferenceText = ReferenceText "get reference"
+                    CreatedAt = Instant.FromUtc(2026, 12, 6, 12, 0)
+                }
+
+            let referenceCalls = List<string>()
+
+            let reference =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo _ ->
+                    referenceCalls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult stored)
+                    | name -> failwith $"Unexpected Reference call {name}.")
+
+            let branchCalls = List<string>()
+
+            // #638 reads the requested branch to check it is observable, then the Reference's own branch to check the
+            // Reference is.
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                    branchCalls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "Get" ->
+                        box (
+                            Task.FromResult
+                                { BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
+                        )
+                    | name -> failwith $"Unexpected Branch call {name}.")
+
+            let turns = SimulatedGrainTurns("get-reference", TimeSpan.FromSeconds 30.0)
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+            let referenceGrainId = GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> turns branchGrainId branch)
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                        box (ActorTestHarness.turnGated<IGatedReferenceActor> turns referenceGrainId reference)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            // #638's branch and Reference visibility checks ask whether the caller administers the branch; this caller does
+            // not. The branch is repository-owned and the Reference carries no inherited visibility, so the route still returns it.
+            let evaluator =
+                { new Grace.Server.Security.IGracePermissionEvaluator with
+                    member _.CheckAsync(_, _, _, _) =
+                        Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no branch administration."))
+                }
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            let parameters = GetReferenceParameters()
+            parameters.BranchId <- string branchId
+            parameters.ReferenceId <- string referenceId
+            parameters.CorrelationId <- correlationId
+
+            context.Request.Method <- "POST"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            use activity = (new Activity(correlationId)).Start()
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let! _ = Grace.Server.Branch.GetReference (fun context -> Task.FromResult(Some context)) context
+                            ()
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+
+            let body = Encoding.UTF8.GetString(response.ToArray())
+
+            // The SDK's `Branch.GetReference` reads a success body as `GraceReturnValue<ReferenceDto>` with these options.
+            let decoded, decodeError =
+                try
+                    Some(System.Text.Json.JsonSerializer.Deserialize<GraceReturnValue<ReferenceDto>>(body, Grace.Shared.Constants.JsonSerializerOptions)),
+                    String.Empty
+                with
+                | ex -> None, $"{ex.GetType().FullName}: {ex.Message}"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK), body)
+                    Assert.That(decodeError, Is.Empty, $"The body decodes as GraceReturnValue<ReferenceDto>. Body: {body}")
+                    Assert.That(List.toArray (List.ofSeq referenceCalls), Is.EqualTo([| "Get" |]), "The route makes one Reference actor call.")
+
+                    Assert.That(
+                        List.toArray (List.ofSeq branchCalls),
+                        Is.EqualTo([| "Get"; "Get" |]),
+                        "#638 reads the requested branch, then the Reference's branch."
+                    )
+
+                    match decoded with
+                    | Some returnValue ->
+                        let returned = returnValue.ReturnValue
+
+                        Assert.That(
+                            (returned.ReferenceId,
+                             returned.OwnerId,
+                             returned.OrganizationId,
+                             returned.RepositoryId,
+                             returned.BranchId,
+                             returned.DirectoryId,
+                             returned.ReferenceType,
+                             string returned.ReferenceText,
+                             returned.CreatedAt),
+                            Is.EqualTo(
+                                (referenceId,
+                                 ownerId,
+                                 organizationId,
+                                 repositoryId,
+                                 branchId,
+                                 directoryVersionId,
+                                 ReferenceType.Commit,
+                                 "get reference",
+                                 stored.CreatedAt)
+                            ),
+                            $"The ReturnValue is the requested Reference. Body: {body}"
+                        )
+                    | None -> ())
+            )
+        }
