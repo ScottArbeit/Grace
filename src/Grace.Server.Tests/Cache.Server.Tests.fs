@@ -219,6 +219,23 @@ type ConnectMeasurement =
         ObjectStorageRequests: int
     }
 
+/// Keeps the Cache connect tracer's baseline table where CI shows it: the GitHub job summary, when the run names one.
+module CacheConnectTracerSummary =
+
+    /// The variable GitHub Actions sets to the file behind a job's summary page.
+    [<Literal>]
+    let StepSummaryVariable = "GITHUB_STEP_SUMMARY"
+
+    /// Appends the table to the file `getVariable StepSummaryVariable` names, and does nothing when it names none. It
+    /// never throws: a summary that can't be written mustn't fail or skip the tracer.
+    let appendToStepSummary (getVariable: string -> string) (table: string) =
+        try
+            match getVariable StepSummaryVariable with
+            | path when not (String.IsNullOrWhiteSpace path) -> File.AppendAllText(path, table + Environment.NewLine + Environment.NewLine)
+            | _ -> ()
+        with
+        | _ -> ()
+
 /// Exercises the supported development topology through real Cache, Server, Actor, and Blob boundaries.
 [<NonParallelizable>]
 [<TestFixture>]
@@ -728,11 +745,12 @@ type CacheServerIntegrationTests() =
                     )
                     |> sprintf "| %s |"
 
-                TestContext.Progress.WriteLine(
+                let baseline =
                     String.Join(
                         Environment.NewLine,
                         [
                             $"Cache connect tracer baseline: {sourceHashes.Count} files, {repositorySize} bytes, root ZIP {direct.CliZipBytes} bytes."
+                            ""
                             "| Mode | Elapsed ms | CLI to Server | CLI to Cache | Cache to Server | ZIP downloads | ZIP bytes from object storage | Object storage requests |"
                             "| --- | --- | --- | --- | --- | --- | --- | --- |"
                             row direct
@@ -740,7 +758,11 @@ type CacheServerIntegrationTests() =
                             row warm
                         ]
                     )
-                )
+
+                // Progress shows the table live, Out keeps it in the TRX, and the job summary keeps it on the CI run.
+                TestContext.Progress.WriteLine(baseline)
+                TestContext.Out.WriteLine(baseline)
+                CacheConnectTracerSummary.appendToStepSummary Environment.GetEnvironmentVariable baseline
 
                 Assert.Multiple(
                     Action (fun () ->
@@ -1050,3 +1072,67 @@ type CacheServerIntegrationTests() =
                 cache.WaitForExit()
                 Directory.Delete(cacheRoot, true)
         }
+
+
+namespace Grace.Server.TestDiagnostics
+
+open System
+open System.IO
+open Grace.Server.Tests
+open NUnit.Framework
+
+/// Checks, offline, how the Cache connect tracer writes its baseline table to a GitHub job summary.
+[<TestFixture>]
+type CacheConnectTracerSummaryTests() =
+
+    let table = "| Mode | Elapsed ms |\n| --- | --- |\n| direct | 1 |"
+
+    /// Runs `test` with a fresh temp folder it owns, then deletes the folder.
+    let withTempFolder (test: string -> unit) =
+        let folder = Path.Combine(Path.GetTempPath(), $"grace-step-summary-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(folder) |> ignore
+
+        try
+            test folder
+        finally
+            Directory.Delete(folder, true)
+
+    /// With the variable set, the table is appended after what the summary file already holds.
+    [<Test>]
+    member _.AppendsTheTableToTheNamedSummaryFile() =
+        withTempFolder (fun folder ->
+            let summary = Path.Combine(folder, "summary.md")
+            File.WriteAllText(summary, "earlier step\n")
+
+            let variables = Map.ofList [ CacheConnectTracerSummary.StepSummaryVariable, summary ]
+
+            CacheConnectTracerSummary.appendToStepSummary (fun name -> variables |> Map.tryFind name |> Option.toObj) table
+
+            Assert.That(
+                File.ReadAllText(summary),
+                Is.EqualTo(
+                    "earlier step\n"
+                    + table
+                    + Environment.NewLine
+                    + Environment.NewLine
+                )
+            ))
+
+    /// With the variable unset, as it is locally, nothing is written anywhere.
+    [<Test>]
+    member _.DoesNothingWhenTheVariableIsUnset() =
+        withTempFolder (fun folder ->
+            let summary = Path.Combine(folder, "summary.md")
+            File.WriteAllText(summary, "earlier step\n")
+
+            CacheConnectTracerSummary.appendToStepSummary (fun _ -> null) table
+
+            Assert.That(File.ReadAllText(summary), Is.EqualTo("earlier step\n"))
+            Assert.That(Directory.GetFileSystemEntries(folder), Has.Length.EqualTo(1)))
+
+    /// A summary that can't be written, here because the variable names a folder, doesn't throw.
+    [<Test>]
+    member _.AnUnwritableSummaryDoesNotThrow() =
+        withTempFolder (fun folder ->
+            Assert.DoesNotThrow(fun () -> CacheConnectTracerSummary.appendToStepSummary (fun _ -> folder) table)
+            Assert.That(Directory.GetFileSystemEntries(folder), Is.Empty))
