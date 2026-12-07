@@ -644,3 +644,78 @@ module LibraryConflictCopyMoveTests =
                 for operation in snd recorded do
                     Assert.That(inMovedChain (snd recorded) operation, Is.True, "Recorded."))
         )
+
+    /// S4 once the move is recorded and before A's delete applies on B: the edited item is still live at notes.txt, and
+    /// both of B's edits have the conflict-copy path as SourcePath.
+    let private recordedFolderReplacesEdited () =
+        let start = folderReplacesEdited ()
+        let (_, operations), _ = finishMoves None (start.Disk, start.Operations)
+        start, operations, operations[0].MaterializedBase.Value
+
+    /// Witness correction 4, unlink: after a recorded move, a save at the original path is neither the moved edit's file
+    /// nor a save chained on it. Capture records it as an edit of the item there, so it can't be accepted as an edit of
+    /// the conflict copy and stay at a name the incoming folder needs.
+    [<Test>]
+    let ``after a recorded move a save at the original path isn't matched to the moved chain`` () =
+        let start, operations, notes = recordedFolderReplacesEdited ()
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(predecessorAt operations (Some notes) start.Original, Is.EqualTo None, "Not chained on the moved edit.")
+                Assert.That(savesComparedAt operations (Some notes) start.Original, Is.Empty, "Not taken for the moved edit's bytes.")
+
+                // Before the move, the same file is the edit's own, as on main.
+                Assert.That(
+                    predecessorAt start.Operations (Some notes) start.Original
+                    |> Option.map (fun value -> value.OperationId),
+                    Is.EqualTo(Some start.Chain[1])
+                ))
+        )
+
+    /// At the conflict-copy path the moved chain is matched as usual: by path while that name isn't live on this copy, and
+    /// by item once the copy's own change has applied there. Main's server brings the edited item back under its own id
+    /// (#1143), so the item there is the same item the chain was captured against.
+    [<Test>]
+    let ``at the conflict-copy path a save chains on the moved chain`` () =
+        let start, operations, notes = recordedFolderReplacesEdited ()
+        let restored = named (Path.GetFileName start.ConflictCopy) notes
+
+        let ownApplied =
+            operations
+            |> Array.mapi (fun index operation -> if index = 0 then applied operation else operation)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(
+                    predecessorAt operations None start.ConflictCopy
+                    |> Option.map (fun value -> value.OperationId),
+                    Is.EqualTo(Some start.Chain[1])
+                )
+
+                Assert.That(
+                    savesComparedAt operations None start.ConflictCopy
+                    |> Array.map (fun value -> value.OperationId),
+                    Is.EqualTo(List.toArray start.Chain)
+                )
+
+                Assert.That(
+                    predecessorAt ownApplied (Some restored) start.ConflictCopy
+                    |> Option.map (fun value -> value.OperationId),
+                    Is.EqualTo(Some start.Chain[1]),
+                    "Same item, at the chain's own SourcePath."
+                ))
+        )
+
+    /// Witness correction 4, kept-save fix (#1164): once the delete applies, a deleted item's latest pending save is
+    /// looked for at the moved chain's rewritten SourcePath, not at the deleted item's last name, where a same-bytes save
+    /// would otherwise never be captured.
+    [<Test>]
+    let ``a moved chain's kept save is looked for at its rewritten SourcePath`` () =
+        let start, operations, _ = recordedFolderReplacesEdited ()
+        let latest = operations[1]
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(keptSaveKey operations latest (Some start.Original), Is.EqualTo(Some start.ConflictCopy))
+                Assert.That(keptSaveKey start.Operations start.Operations[1] (Some start.Original), Is.EqualTo(Some start.Original), "Not moved."))
+        )

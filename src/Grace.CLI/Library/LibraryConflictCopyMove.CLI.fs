@@ -231,3 +231,66 @@ module internal LibraryConflictCopyMove =
             Array.append [| moved |] chained
             |> Array.map (fun operation -> operation, withSourcePath destination operation)
             |> Ok
+
+    /// Whether capture may match a file at `relative` to this pending operation by its item. After a recorded move, a
+    /// moved chain is matched by item only at its own SourcePath, so a file at the original path is never taken for it
+    /// or chained onto it.
+    let matchesByItemAt (operations: Operation array) (relative: string) (operation: Operation) =
+        not (inMovedChain operations operation)
+        || pathsEqual operation.SourcePath relative
+
+    /// The item an unapplied save edits, as far as this copy knows: the one it was captured against, or the one its
+    /// create, or the save it chains on, produced (capture's own rule, #1146).
+    let rec editedItemId (operations: Operation array) (operation: Operation) =
+        match operation.MaterializedBase, operation.Accepted with
+        | Some item, _ -> Some item.ItemId
+        | None, Some change -> Some change.Item.ItemId
+        | None, None ->
+            operation.PredecessorId
+            |> Option.bind (find operations)
+            |> Option.bind (editedItemId operations)
+
+    /// The pending saves capture compares a file's bytes with: those captured at its path, or else the pending saves of
+    /// the live item there, leaving out a moved chain away from its own SourcePath.
+    let savesComparedAt (operations: Operation array) (prior: LibraryItemDto option) (relative: string) =
+        let pending =
+            operations
+            |> Array.filter (fun operation ->
+                operation.Direction = "local"
+                && not operation.Terminal)
+
+        let samePath =
+            pending
+            |> Array.filter (fun operation -> pathsEqual operation.SourcePath relative)
+
+        if samePath.Length > 0 then
+            samePath
+        else
+            match prior with
+            | Some prior ->
+                pending
+                |> Array.filter (fun operation ->
+                    (operation.MaterializedBase
+                     |> Option.exists (fun materialized -> materialized.ItemId = prior.ItemId))
+                    && matchesByItemAt operations relative operation)
+            | None -> [||]
+
+    /// The pending save a new capture at `relative` chains on (#1146): the newest one of the live item there, or with
+    /// none live, the newest one captured at this path. A moved chain is left out away from its own SourcePath.
+    let predecessorAt (operations: Operation array) (prior: LibraryItemDto option) (relative: string) =
+        operations
+        |> Array.filter (fun operation ->
+            operation.Direction = "local"
+            && not operation.Terminal
+            && operation.SourceObject.IsSome
+            && (match prior with
+                | Some item ->
+                    editedItemId operations operation = Some item.ItemId
+                    && matchesByItemAt operations relative operation
+                | None -> pathsEqual operation.SourcePath relative))
+        |> Array.tryLast
+
+    /// Where #1164's lookup expects a deleted item's latest pending save: at its rewritten SourcePath when it's in a
+    /// moved chain, otherwise where the deleted item's kept file sits now (`keptPath`).
+    let keptSaveKey (operations: Operation array) (save: Operation) (keptPath: string option) =
+        if inMovedChain operations save then Some save.SourcePath else keptPath
