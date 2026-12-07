@@ -677,7 +677,7 @@ type BranchActorReferenceRetryTests() =
                 bothDisabled
             ] do
             Assert.That(
-                projectionReconstructionReferenceTypes branch,
+                projectionReconstructionReferenceTypes [] branch,
                 Does.Not.Contain(ReferenceType.Promotion),
                 "The paged Promotion lookup, not the latest-by-type read, finds the Promotion."
             )
@@ -1194,7 +1194,7 @@ type BranchActorReferenceRetryTests() =
                 |> disable (EnabledCheckpoint false)
                 |> disable (EnabledCommit false)
 
-            let! projected, reads = projectWith branch None branch (projectionReconstructionReferenceTypes branch) [] []
+            let! projected, reads = projectWith branch None branch (projectionReconstructionReferenceTypes [] branch) [] []
 
             Assert.Multiple (fun () ->
                 Assert.That(projected.LatestSave, Is.EqualTo(ReferenceDto.Default), "LatestSave still names an expired Save after Saves were disabled.")
@@ -1222,8 +1222,9 @@ type BranchActorReferenceRetryTests() =
                 ))
         }
 
-    /// Disabling a type never erases a Save, Checkpoint, or Commit that still exists, and a disabled type whose slot is
-    /// empty is still left out of recomputation (#1190).
+    /// Disabling a type never erases a Save, Checkpoint, or Commit that still exists (#1190). A disabled type whose slot
+    /// is empty is read only when the Branch's durable history once enabled it; a type the history never enabled is
+    /// left out of recomputation.
     [<Test>]
     member _.DisabledTypesKeepLiveSlotsAndSkipEmptyOnes() =
         task {
@@ -1244,13 +1245,30 @@ type BranchActorReferenceRetryTests() =
                     disabledWithLiveSlots
                     None
                     disabledWithLiveSlots
-                    (projectionReconstructionReferenceTypes disabledWithLiveSlots)
+                    (projectionReconstructionReferenceTypes [] disabledWithLiveSlots)
                     []
                     [ liveSave; liveCheckpoint; liveCommit ]
 
-            let emptyDisabledTypes = projectionReconstructionReferenceTypes owningBranch
+            let emptyDisabledTypes = projectionReconstructionReferenceTypes [] owningBranch
+
+            let historyEvent branchEventType = ({ Event = branchEventType; Metadata = EventMetadata.New "enabled-then-disabled" GraceSystemUser }: BranchEvent)
+
+            let enabledThenDisabled =
+                [
+                    historyEvent (EnabledSave true)
+                    historyEvent (EnabledCheckpoint true)
+                    historyEvent (EnabledCommit true)
+                    historyEvent (EnabledSave false)
+                    historyEvent (EnabledCheckpoint false)
+                    historyEvent (EnabledCommit false)
+                ]
+
+            let onceEnabledTypes = projectionReconstructionReferenceTypes enabledThenDisabled owningBranch
 
             Assert.Multiple (fun () ->
+                Assert.That(onceEnabledTypes, Does.Contain(ReferenceType.Save))
+                Assert.That(onceEnabledTypes, Does.Contain(ReferenceType.Checkpoint))
+                Assert.That(onceEnabledTypes, Does.Contain(ReferenceType.Commit))
                 Assert.That(projected.LatestSave, Is.EqualTo(liveSave))
                 Assert.That(projected.LatestCheckpoint, Is.EqualTo(liveCheckpoint))
                 Assert.That(projected.LatestCommit, Is.EqualTo(liveCommit))
@@ -3660,6 +3678,78 @@ type BranchProjectionRebuildTests() =
             Assert.That(queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"One Promotion query and no latest-by-type query: %A{queries}")
         }
 
+    /// A main branch promoted, saved, committed, and checkpointed, then had those types disabled. Its stored events don't
+    /// seed the slots, so Get after reactivation reads each once-enabled type and keeps the live Reference a warm
+    /// activation still names: one latest-by-type query per such type, plus the paged Promotion query.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildKeepsLiveTypedReferencesAfterTheirTypesAreDisabled() =
+        task {
+            let typed referenceType seconds =
+                { promotion seconds [] with ReferenceType = referenceType; ReferenceText = ReferenceText $"{referenceType} {seconds}" }
+
+            let basePromotion = promotion 0L []
+            let save = typed ReferenceType.Save 1L
+            let commit = typed ReferenceType.Commit 2L
+            let checkpoint = typed ReferenceType.Checkpoint 3L
+
+            let! outcome, queries, _, _ =
+                getAfterReactivationWith
+                    [|
+                        ReferenceType.Promotion
+                        ReferenceType.Save
+                        ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                    |]
+                    [
+                        BranchEventType.EnabledSave false
+                        BranchEventType.EnabledCommit false
+                        BranchEventType.EnabledCheckpoint false
+                        BranchEventType.EnabledAutoRebase false
+                    ]
+                    [|
+                        basePromotion
+                        save
+                        commit
+                        checkpoint
+                    |]
+                    (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto ->
+                Assert.Multiple (fun () ->
+                    Assert.That(
+                        branchDto.SaveEnabled
+                        || branchDto.CommitEnabled
+                        || branchDto.CheckpointEnabled,
+                        Is.False
+                    )
+
+                    Assert.That(branchDto.LatestSave.ReferenceId, Is.EqualTo(save.ReferenceId), "LatestSave lost its live Save.")
+                    Assert.That(branchDto.LatestCommit.ReferenceId, Is.EqualTo(commit.ReferenceId), "LatestCommit lost its live Commit.")
+                    Assert.That(branchDto.LatestCheckpoint.ReferenceId, Is.EqualTo(checkpoint.ReferenceId), "LatestCheckpoint lost its live Checkpoint."))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}. Queries read: %A{queries}")
+
+            let typedQueries =
+                queries
+                |> Array.filter (fun query -> query.ReferenceType <> "Promotion")
+                |> Array.map (fun query -> query.ReferenceType, query.Pages)
+                |> Array.sort
+
+            Assert.That(
+                typedQueries,
+                Is.EqualTo(
+                    [|
+                        "Checkpoint", 1
+                        "Commit", 1
+                        "Save", 1
+                    |]
+                ),
+                $"%A{queries}"
+            )
+
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
+        }
+
     /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
     /// Promotions. Get after reactivation projects the terminal step, reading the set once (Get and GetEvents).
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -3924,8 +4014,9 @@ type FreshRepositoryDefaultConnectTests() =
 
     /// Rebuilds a reactivated Branch the way Get does: from its durable Created-only state, the newest Reference of each
     /// reconstructed type, and the newest projectable Promotion. A Rebase's base is read by its ID.
-    let rebuilt (durable: BranchDto) (newest: ReferenceDto list) (latestPromotion: ReferenceDto) (bases: ReferenceDto list) =
-        let referenceTypes = Grace.Actors.Branch.projectionReconstructionReferenceTypes durable
+    let rebuilt (events: BranchEvent list) (newest: ReferenceDto list) (latestPromotion: ReferenceDto) (bases: ReferenceDto list) =
+        let durable = applied events
+        let referenceTypes = Grace.Actors.Branch.projectionReconstructionReferenceTypes events durable
 
         let queried =
             newest
@@ -4034,7 +4125,7 @@ type FreshRepositoryDefaultConnectTests() =
                 | "reactivation-rebuild" ->
                     let rebase = rebaseOnto parentPromotion1 3L
 
-                    rebuilt (applied [ createdEvent ]) [ laterPromotion; rebase ] laterPromotion [ parentPromotion1 ],
+                    rebuilt [ createdEvent ] [ laterPromotion; rebase ] laterPromotion [ parentPromotion1 ],
                     [
                         initialPromotion
                         laterPromotion
@@ -4046,8 +4137,10 @@ type FreshRepositoryDefaultConnectTests() =
                     let rebase = rebaseOnto parentPromotion1 3L
 
                     rebuilt
-                        (applied [ createdEvent
-                                   branchEvent (BranchEventType.EnabledAutoRebase false) ])
+                        [
+                            createdEvent
+                            branchEvent (BranchEventType.EnabledAutoRebase false)
+                        ]
                         [ laterPromotion; rebase ]
                         laterPromotion
                         [ parentPromotion1 ],

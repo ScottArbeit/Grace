@@ -73,27 +73,41 @@ module Branch =
         if not (properties.ContainsKey(nameof ReferenceId)) then
             properties[nameof ReferenceId] <- $"{referenceId}"
 
+    /// Reports whether the Branch's durable history ever enabled the given Reference type, at creation or by a later
+    /// Enabled event. A Branch accepts a Commit, Checkpoint, or Save only while its type is enabled, so a type its history
+    /// never enabled has no Reference of that type on the Branch.
+    let internal wasEnabledInHistory (branchEvents: BranchEvent seq) (referenceType: ReferenceType) =
+        branchEvents
+        |> Seq.exists (fun branchEvent ->
+            match branchEvent.Event, referenceType with
+            | Created (_, _, _, _, _, _, _, permissions), _ -> permissions |> Seq.contains referenceType
+            | EnabledCommit true, ReferenceType.Commit
+            | EnabledCheckpoint true, ReferenceType.Checkpoint
+            | EnabledSave true, ReferenceType.Save -> true
+            | _ -> false)
+
     /// Selects the Reference types whose newest Reference the latest-by-type read returns when the public Branch
-    /// projection is rebuilt. Every Commit, Checkpoint, or Save slot the Branch names is recomputed, even after its type
-    /// was disabled, so a slot whose Reference expired can clear; a disabled type with an empty slot is left out.
-    /// Promotion is never one of them: the paged Promotion lookup finds the newest Promotion the projection may use,
-    /// whatever the Branch's current permissions.
-    let internal projectionReconstructionReferenceTypes (branchDto: BranchDto) =
+    /// projection is rebuilt from `branchDto` and the Branch's durable events. A Commit, Checkpoint, or Save type is read
+    /// while it's enabled, while its slot names a Reference, or when the durable history ever enabled it: its Reference
+    /// events aren't on the Branch, so only the read can say whether a Reference made before the type was disabled is
+    /// still live, and a cold rebuild then finds the Reference a warm activation keeps. A slot whose Reference expired
+    /// can clear. A type the history never enabled is left out. Promotion is never one of them: the paged Promotion
+    /// lookup finds the newest Promotion the projection may use, whatever the Branch's current permissions.
+    let internal projectionReconstructionReferenceTypes (branchEvents: BranchEvent seq) (branchDto: BranchDto) =
         let referenceTypes = List<ReferenceType>()
 
-        if branchDto.CommitEnabled
-           || branchDto.LatestCommit.ReferenceId
-              <> ReferenceId.Empty then
+        let shouldRead enabled (slot: ReferenceDto) referenceType =
+            enabled
+            || slot.ReferenceId <> ReferenceId.Empty
+            || wasEnabledInHistory branchEvents referenceType
+
+        if shouldRead branchDto.CommitEnabled branchDto.LatestCommit ReferenceType.Commit then
             referenceTypes.Add(ReferenceType.Commit)
 
-        if branchDto.CheckpointEnabled
-           || branchDto.LatestCheckpoint.ReferenceId
-              <> ReferenceId.Empty then
+        if shouldRead branchDto.CheckpointEnabled branchDto.LatestCheckpoint ReferenceType.Checkpoint then
             referenceTypes.Add(ReferenceType.Checkpoint)
 
-        if branchDto.SaveEnabled
-           || branchDto.LatestSave.ReferenceId
-              <> ReferenceId.Empty then
+        if shouldRead branchDto.SaveEnabled branchDto.LatestSave ReferenceType.Save then
             referenceTypes.Add(ReferenceType.Save)
 
         if branchDto.TagEnabled then referenceTypes.Add(ReferenceType.Tag)
@@ -592,7 +606,7 @@ module Branch =
                     state.State
                     |> Seq.fold (fun current branchEvent -> current |> BranchDto.UpdateDto branchEvent) BranchDto.Default
 
-                let referenceTypes = projectionReconstructionReferenceTypes branchDto
+                let referenceTypes = projectionReconstructionReferenceTypes state.State branchDto
                 let! queriedReferences = getLatestReferenceByReferenceTypes referenceTypes branchDto.RepositoryId branchDto.BranchId
                 let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
 
