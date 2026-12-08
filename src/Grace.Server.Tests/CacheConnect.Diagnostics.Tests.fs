@@ -58,13 +58,14 @@ module CacheConnectFillTests =
         updateConfiguration configuration
         configuration
 
-    /// Runs an asynchronous Connect producer-path test in an isolated repository and restores global CLI state.
-    let private withConfiguredTempDir action =
+    /// Runs an asynchronous Connect test in a fresh repository under `parent`. Cleanup restores the working directory and
+    /// marks the in-process configuration stale so the next read reloads it from disk; it never writes the configuration
+    /// (or its backup) of the directory the test started in.
+    let private withConfiguredTempDir (parent: string) action =
         task {
-            let tempDir = Path.Combine(Path.GetTempPath(), $"grace-connect-tests-{Guid.NewGuid():N}")
+            let tempDir = Path.Combine(parent, $"copy-{Guid.NewGuid():N}")
             Directory.CreateDirectory(tempDir) |> ignore
             let originalDir = Environment.CurrentDirectory
-            let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
             try
                 Environment.CurrentDirectory <- tempDir
@@ -73,11 +74,7 @@ module CacheConnectFillTests =
                 return! action configuration
             finally
                 Environment.CurrentDirectory <- originalDir
-
-                match previousConfiguration with
-                | Some configuration -> updateConfiguration configuration
-                | None -> resetConfiguration ()
-
+                resetConfiguration ()
                 SqliteConnection.ClearAllPools()
 
                 if Directory.Exists(tempDir) then
@@ -335,7 +332,30 @@ module CacheConnectFillTests =
             Directory.CreateDirectory(stagingDirectory)
             |> ignore
 
+            // A dummy configured directory stands in for the one the test starts in. Its configuration and backup must come
+            // through the test byte for byte: cleanup only resets the in-process configuration and never writes either file.
+            let startingDirectory = Path.Combine(testRoot, "starting-directory")
+            let startingGraceDirectory = Path.Combine(startingDirectory, Constants.GraceConfigDirectory)
+            let startingConfigFile = Path.Combine(startingGraceDirectory, Constants.GraceConfigFileName)
+            let startingBackupFile = Path.Combine(startingGraceDirectory, $"{Constants.GraceConfigFileName}.backup")
+
+            Directory.CreateDirectory(startingGraceDirectory)
+            |> ignore
+
+            saveConfigFile startingConfigFile (GraceConfiguration())
+            File.WriteAllText(startingBackupFile, "dummy backup of a dummy configuration")
+
+            let fileHash (path: string) =
+                SHA256.HashData(File.ReadAllBytes(path))
+                |> Convert.ToHexString
+
+            let startingConfigHash = fileHash startingConfigFile
+            let startingBackupHash = fileHash startingBackupFile
+            let processDirectory = Environment.CurrentDirectory
+
             try
+                Environment.CurrentDirectory <- startingDirectory
+                resetConfiguration ()
                 use signingKey = ECDsa.Create(ECCurve.NamedCurves.nistP256)
                 use upstream = new CacheUpstream("connect-cache-fill-key", signingKey, artifact, zipBytes)
                 let upstreamClient = new HttpClient(upstream, disposeHandler = false)
@@ -398,7 +418,7 @@ module CacheConnectFillTests =
 
                 // Connects one fresh working copy and returns what it did on each ZIP route.
                 let connectCopy () =
-                    withConfiguredTempDir (fun configuration ->
+                    withConfiguredTempDir testRoot (fun configuration ->
                         task {
                             configuration.OwnerId <- ownerId
                             configuration.OrganizationId <- organizationId
@@ -503,7 +523,13 @@ module CacheConnectFillTests =
                 Assert.That(cold, Is.EqualTo({ SourceGets = 1; CacheFills = 1; DirectLookups = 0; DirectOpens = 0 }), "The cold copy fills the Cache once.")
                 Assert.That(warm, Is.EqualTo({ SourceGets = 0; CacheFills = 0; DirectLookups = 0; DirectOpens = 0 }), "The warm copy reuses the stored ZIP.")
                 Assert.That(upstream.Redemptions, Is.EqualTo(1), "The Cache redeems one fill permit.")
+
+                Assert.That(Environment.CurrentDirectory, Is.EqualTo(startingDirectory), "Each copy restores the starting directory.")
+                Assert.That(fileHash startingConfigFile, Is.EqualTo(startingConfigHash), "The starting directory's configuration is unchanged.")
+                Assert.That(fileHash startingBackupFile, Is.EqualTo(startingBackupHash), "The starting directory's configuration backup is unchanged.")
             finally
+                Environment.CurrentDirectory <- processDirectory
+                resetConfiguration ()
                 SqliteConnection.ClearAllPools()
 
                 if Directory.Exists(testRoot) then
