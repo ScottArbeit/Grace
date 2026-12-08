@@ -816,7 +816,7 @@ module internal LibraryLocalState =
                  ]) = 1
         | _ -> false
 
-    /// Bounds classified terminal history while retaining the applied tip, unclassified echoes and every pending originating-create dependency.
+    /// Bounds classified terminal history while retaining the applied tip, unclassified echoes and every pending save's predecessor.
     let pruneClassified dbPath repositoryId retainedCount =
         let current = readRepository dbPath repositoryId |> Option.get
         let operations = readOperations dbPath repositoryId
@@ -824,7 +824,7 @@ module internal LibraryLocalState =
         let origins =
             operations
             |> Array.filter (fun operation -> not operation.Terminal)
-            |> Array.choose (fun operation -> operation.OriginatingCreateId)
+            |> Array.choose (fun operation -> operation.PredecessorId)
             |> Set.ofArray
 
         let terminal =

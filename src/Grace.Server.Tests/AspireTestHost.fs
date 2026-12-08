@@ -2389,6 +2389,13 @@ module AspireTestHost =
             do! sendServiceBusMessageAsync state message
         }
 
+    /// Receives one message for at most waitTime, returning None when the subscription stays empty.
+    let private receiveOptionalMessageAsync (receiver: ServiceBusReceiver) (waitTime: TimeSpan) =
+        task {
+            let! message = receiver.ReceiveMessageAsync(waitTime)
+            return Option.ofObj message
+        }
+
     /// Tries to resolve wait for grace event without failing the caller.
     let tryWaitForGraceEventAsync (state: TestHostState) (timeout: TimeSpan) (predicate: Events.GraceEvent -> bool) =
         task {
@@ -2400,34 +2407,30 @@ module AspireTestHost =
             let sw = Stopwatch.StartNew()
             let lastBodies = ResizeArray<string>()
             let maxBodies = 10
-            let mutable found: Events.GraceEvent option = None
 
-            while found.IsNone && sw.Elapsed < timeout do
-                let remaining = timeout - sw.Elapsed
+            let tryMatch (message: ServiceBusReceivedMessage) =
+                let body = message.Body.ToString()
 
-                let waitTime =
-                    if remaining < TimeSpan.FromSeconds(1.0) then
-                        remaining
-                    else
-                        TimeSpan.FromSeconds(1.0)
+                if lastBodies.Count >= maxBodies then lastBodies.RemoveAt(0)
 
-                let! message = receiver.ReceiveMessageAsync(waitTime)
+                lastBodies.Add(body)
 
-                if not (isNull message) then
-                    let body = message.Body.ToString()
+                try
+                    let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(body, Constants.JsonSerializerOptions)
 
-                    if lastBodies.Count >= maxBodies then lastBodies.RemoveAt(0)
+                    if predicate graceEvent then Some graceEvent else None
+                with
+                | ex ->
+                    Console.WriteLine($"Service Bus test subscription message was not a GraceEvent: {ex.Message}; Body={body}")
+                    None
 
-                    lastBodies.Add(body)
-
-                    try
-                        let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(body, Constants.JsonSerializerOptions)
-
-                        if predicate graceEvent then found <- Some graceEvent
-                    with
-                    | ex -> Console.WriteLine($"Service Bus test subscription message was not a GraceEvent: {ex.Message}; Body={body}")
-
-            return found
+            return!
+                ServiceBusReceiveBudget.receiveUntilAsync
+                    (TimeSpan.FromSeconds(1.0))
+                    timeout
+                    (fun () -> sw.Elapsed)
+                    (receiveOptionalMessageAsync receiver)
+                    tryMatch
         }
 
     /// Waits for for grace event to become observable in the test host.
@@ -2452,20 +2455,22 @@ module AspireTestHost =
             use _receiver = receiver
 
             let sw = Stopwatch.StartNew()
-            let mutable found: (Events.GraceEvent * ServiceBusReceivedMessage) option = None
 
-            while found.IsNone && sw.Elapsed < timeout do
-                let remaining = timeout - sw.Elapsed
-                let waitTime = min remaining (TimeSpan.FromSeconds(1.0))
-                let! message = receiver.ReceiveMessageAsync(waitTime)
+            let tryMatch (message: ServiceBusReceivedMessage) =
+                try
+                    let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(message.Body.ToArray(), Constants.JsonSerializerOptions)
 
-                if not (isNull message) then
-                    try
-                        let graceEvent = JsonSerializer.Deserialize<Events.GraceEvent>(message.Body.ToArray(), Constants.JsonSerializerOptions)
+                    if predicate graceEvent then Some(graceEvent, message) else None
+                with
+                | _ -> None
 
-                        if predicate graceEvent then found <- Some(graceEvent, message)
-                    with
-                    | _ -> ()
+            let! found =
+                ServiceBusReceiveBudget.receiveUntilAsync
+                    (TimeSpan.FromSeconds(1.0))
+                    timeout
+                    (fun () -> sw.Elapsed)
+                    (receiveOptionalMessageAsync receiver)
+                    tryMatch
 
             return
                 found

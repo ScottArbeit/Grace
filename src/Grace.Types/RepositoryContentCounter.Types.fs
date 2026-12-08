@@ -179,6 +179,11 @@ module RepositoryContentCounter =
             /// a retry replays the original change instead of decrementing again. At most `MaximumPendingRemovals`.
             [<Id(11u)>]
             PendingRemovals: RepositoryContentCounterCompletedChange list
+            /// How many of `Count`'s holders are Library content, which has no DirectoryVersion edge. It moves only in the
+            /// snapshot write of a newly applied Library tracked add. `None` means unknown: a counter stored before this
+            /// field existed. It is never defaulted to zero and never backfilled, and no count decision reads it yet.
+            [<Id(12u)>]
+            LibraryHolderCount: int64 option
         }
 
         /// Preserves the established read name while the durable snapshot stores the contract's `Count` field.
@@ -211,6 +216,8 @@ module RepositoryContentCounter =
                 PendingMeterChanges = []
                 PendingMeterChangeCount = 0
                 PendingRemovals = []
+                // A counter with no stored document has no holders at all, so its Library subtotal is known exactly.
+                LibraryHolderCount = Some 0L
             }
 
         /// Replaces the pending meter changes and their stored count together, so the count the query filters on
@@ -300,8 +307,9 @@ module RepositoryContentCounter =
                 }
 
     /// Reads and writes the counter's stored document. Grace's F# JSON options require every record field, so a
-    /// document stored before `PendingRemovals` existed gets that one field as an empty list; every other field stays
-    /// required, and the document written is exactly the `RepositoryContentCounterDto`.
+    /// document stored before `PendingRemovals` existed gets that one field as an empty list, and one without
+    /// `LibraryHolderCount` reads it as unknown; every other field stays required, and the document written is exactly
+    /// the `RepositoryContentCounterDto`.
     type RepositoryContentCounterStateJsonConverter() =
         inherit System.Text.Json.Serialization.JsonConverter<RepositoryContentCounterState>()
 
@@ -314,12 +322,17 @@ module RepositoryContentCounter =
                     else
                         StringComparison.Ordinal
 
-                let hasPendingRemovals =
+                let hasProperty name =
                     document
-                    |> Seq.exists (fun property -> String.Equals(property.Key, "PendingRemovals", comparison))
+                    |> Seq.exists (fun property -> String.Equals(property.Key, name, comparison))
 
-                if not hasPendingRemovals then
+                if not (hasProperty "PendingRemovals") then
                     document["PendingRemovals"] <- System.Text.Json.Nodes.JsonArray()
+
+                // A document stored before the field existed lacks it, and reads as unknown, never as zero. An unknown
+                // subtotal is written as null and reads back the same way.
+                if not (hasProperty "LibraryHolderCount") then
+                    document["LibraryHolderCount"] <- null
 
                 RepositoryContentCounterState(System.Text.Json.JsonSerializer.Deserialize<RepositoryContentCounterDto>(document, options))
             | _ -> raise (System.Text.Json.JsonException("A repository content counter document must be a JSON object."))

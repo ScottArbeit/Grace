@@ -703,7 +703,9 @@ module Common =
         [<Key(8)>]
         member val Files: List<FileVersion> = List<FileVersion>() with get, set
 
-        [<Key(9)>]
+        /// The total size of this directory's own files. Always written to JSON: the shared options skip 0, which would
+        /// read back as InitialDirectorySize (-1, "not computed") and change the parent's directory hash preimage.
+        [<Key(9); JsonIgnore(Condition = JsonIgnoreCondition.Never)>]
         member val Size: int64 = InitialDirectorySize with get, set
 
         [<Key(10)>]
@@ -842,7 +844,8 @@ module Common =
         [<Key(8)>]
         member val Files: List<LocalFileVersion> = List<LocalFileVersion>() with get, set
 
-        [<Key(9)>]
+        /// The total size of this directory's own files. Always written to JSON so that 0 does not read back as -1.
+        [<Key(9); JsonIgnore(Condition = JsonIgnoreCondition.Never)>]
         member val Size: int64 = InitialDirectorySize with get, set
 
         [<Key(10)>]

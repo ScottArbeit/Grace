@@ -437,6 +437,9 @@ type LibraryActorTests() =
         |> List.map (fun letter -> String.replicate 220 (string letter))
         |> String.concat "/"
 
+    /// Builds a portable repository-relative folder path of exactly this many UTF-8 bytes, in segments of 200 bytes.
+    let folderOfBytes (bytes: int) = String.init bytes (fun index -> if index % 201 = 200 then "/" else "p")
+
     /// The parent edge for items directly under longRoot.
     let longRootParent = { Kind = "root"; LibraryPath = Some longRoot; ItemId = None }
 
@@ -557,6 +560,49 @@ type LibraryActorTests() =
                 repositoryId.ToString("D")
             )
             .Value
+
+    /// Submits a content-bearing CreateFile again under an operation whose permanent receipt is already stored, and
+    /// returns the answer with the store, so a test can check what the retry read and wrote. The store has no upload
+    /// session and the actor has no grain factory, and this process has no Orleans client, so a retry that read its
+    /// upload would fail.
+    let replayContentChange (receipt: LibraryReceiptDocument) (seed: LibraryMemoryTestStorage -> unit) =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+
+            let actor, storage, provider =
+                memoryActor (controlWith catalog 1L 1 1) (fun storage ->
+                    storage.Store(
+                        "Grace.Library.Receipt.v2",
+                        LibraryRecords.key [ repositoryId.ToString("D")
+                                             "operation"
+                                             operationId.ToString("D") ],
+                        receipt
+                    )
+
+                    seed storage)
+
+            use _provider = provider
+
+            let command =
+                LibraryChangeCommand.CreateFile(
+                    operationId,
+                    receipt.RequestHash,
+                    { Kind = "root"; LibraryPath = Some "Library"; ItemId = None },
+                    "report.txt",
+                    Guid.Parse("918d5491-fc38-4010-886c-17541171670f")
+                )
+
+            let! answer = actor.Submit command "user:test" authorization "corr-content-replay"
+            return answer, storage, catalog
+        }
+
+    /// The Library record types a replay must not read: the current item, its name slot, and stored content.
+    let currentRecordTypes =
+        [
+            "Grace.Library.Item.v2"
+            "Grace.Library.Slot.v2"
+            "Grace.Library.Content.v2"
+        ]
 
     /// Verifies current denial prevents both permanent catalog and item receipt disclosure inside the actor turn.
     [<Test>]
@@ -711,6 +757,107 @@ type LibraryActorTests() =
             Assert.That(submitStorage.ReadCount, Is.GreaterThan(0))
         }
 
+    /// #1276 "Library uses the same deadline": "A retry of an already-recorded Library operation returns its original
+    /// receipt without reopening or rechecking the upload." Main returns a stored preparedContentExpired rejection of a
+    /// content change as it was recorded. Submit reads control once to repair any saved decision (repairPending,
+    /// RepositoryLibrary.Actor.fs:586-591) and the receipt once (:1175), and reads and writes nothing else: no upload,
+    /// no current item, slot or content.
+    [<Test>]
+    member _.ARetriedContentChangeReturnsItsRecordedRejectionWithoutReadingTheUpload() =
+        task {
+            let receiptFor (catalog: LibraryCatalogDto) =
+                {
+                    OperationId = operationId
+                    RequestHash = "create-file-request"
+                    Outcome = OutcomeKind.Rejected
+                    Change = None
+                    ReasonCode = Some RejectionReason.PreparedContentExpired
+                    CurrentLibraryCatalog = Some catalog
+                }
+
+            let initialCatalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+            let rejected = receiptFor initialCatalog
+
+            let stored =
+                { SchemaVersion = 1; OperationId = operationId; RequestHash = rejected.RequestHash; Outcome = LibraryOperationOutcome.RejectedChange rejected }
+
+            let! answer, storage, _ = replayContentChange stored ignore
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answer, Is.EqualTo(Ok rejected: Result<LibraryOperationReceiptDto, string>), "The recorded rejection")
+                    Assert.That(storage.WriteCount, Is.Zero, "No writes")
+                    Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
+                    Assert.That(storage.ReadCount "Grace.Library.Receipt.v2", Is.EqualTo 1, "One receipt read")
+
+                    for recordType in currentRecordTypes do
+                        Assert.That(storage.ReadCount recordType, Is.Zero, $"No {recordType} read"))
+            )
+        }
+
+    /// #1276 "Library uses the same deadline": "A retry of an already-recorded Library operation returns its original
+    /// receipt without reopening or rechecking the upload." Main answers a retry of an accepted content change from
+    /// its receipt and the journal record it names (resolveOutcome, RepositoryLibrary.Actor.fs:189-209): one control
+    /// read, one receipt read, one journal read, and no upload, current item, slot or content read, and no write.
+    [<Test>]
+    member _.ARetriedContentChangeReturnsItsAcceptedReceiptWithoutReadingTheUpload() =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+
+            let change =
+                {
+                    OperationId = operationId
+                    ChangeKind = ChangeKind.CreateFile
+                    AcceptedAt = timestamp
+                    AcceptedBy = "user:test"
+                    LibraryCatalogVersion = catalog.Version
+                    Item =
+                        { liveItem itemId ItemKind.File { Kind = "root"; LibraryPath = Some "Library"; ItemId = None } "report.txt" (Guid.NewGuid()) with
+                            Content =
+                                Some
+                                    {
+                                        ContentVersionId = contentVersionId
+                                        Blake3Hash = "blake3:report"
+                                        Sha256Hash = String.replicate 64 "a"
+                                        Size = 24L
+                                        CreatedAt = timestamp
+                                    }
+                        }
+                    Conflict = None
+                }
+
+            let requestHash = "create-file-request"
+
+            let stored = { SchemaVersion = 1; OperationId = operationId; RequestHash = requestHash; Outcome = LibraryOperationOutcome.AcceptedChange 1L }
+
+            let journal = { acceptedRecord 1L with RequestHash = requestHash; Change = change }
+
+            let! answer, storage, _ =
+                replayContentChange stored (fun storage -> storage.Store(LibraryRecords.changeType, LibraryRecords.changeKey repositoryId 1L, journal))
+
+            let expected =
+                {
+                    OperationId = operationId
+                    RequestHash = requestHash
+                    Outcome = OutcomeKind.Accepted
+                    Change = Some change
+                    ReasonCode = None
+                    CurrentLibraryCatalog = None
+                }
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answer, Is.EqualTo(Ok expected: Result<LibraryOperationReceiptDto, string>), "The original accepted receipt")
+                    Assert.That(storage.WriteCount, Is.Zero, "No writes")
+                    Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
+                    Assert.That(storage.ReadCount "Grace.Library.Receipt.v2", Is.EqualTo 1, "One receipt read")
+                    Assert.That(storage.ReadCount LibraryRecords.changeType, Is.EqualTo 1, "One journal read")
+
+                    for recordType in currentRecordTypes do
+                        Assert.That(storage.ReadCount recordType, Is.Zero, $"No {recordType} read"))
+            )
+        }
+
     /// Conflict names stay portable for Unicode input, huge extensions, and numbered retries.
     [<Test>]
     member _.ConflictNamesRemainBoundedAndDeterministicAcrossRetries() =
@@ -719,8 +866,8 @@ type LibraryActorTests() =
             + "."
             + String.replicate 300 "x"
 
-        let first = Grace.Shared.Validation.Library.conflictName original operationId 0
-        let second = Grace.Shared.Validation.Library.conflictName original operationId 12
+        let first = Grace.Shared.Validation.Library.conflictName "Library" original operationId 0
+        let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 12
 
         Assert.Multiple(
             Action (fun () ->
@@ -740,8 +887,8 @@ type LibraryActorTests() =
     [<TestCase("COM¹puter", 230)>]
     member _.ConflictNameNeverCutsTheStemToADeviceName(stem: string, extensionLength: int) =
         let original = stem + "." + String.replicate extensionLength "a"
-        let first = Grace.Shared.Validation.Library.conflictName original operationId 0
-        let second = Grace.Shared.Validation.Library.conflictName original operationId 1
+        let first = Grace.Shared.Validation.Library.conflictName "Library" original operationId 0
+        let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 1
 
         Assert.Multiple(
             Action (fun () ->
@@ -750,6 +897,237 @@ type LibraryActorTests() =
                 Assert.That(Library.normalizeName second, Is.EqualTo(Ok second: Result<string, string>))
                 Assert.That(first, Does.StartWith(stem + ".aaa"))
                 Assert.That(first, Does.EndWith(".conflict-6aa16ee48")))
+        )
+
+    /// #1126: a file whose path is 1,010 bytes gets a conflict-copy name whose full path fits the 1,024-byte limit. The
+    /// stem is shortened only as far as it must be, and the suffix, a retry's number, and the extension all stay.
+    [<Test>]
+    member _.ConflictCopyNearThePathLimitShortensTheStemToFit() =
+        let parent = folderOfBytes 900
+        let name = String.replicate 105 "n" + ".txt"
+        let first = Library.conflictName parent name operationId 0
+        let retry = Library.conflictName parent name operationId 12
+        let firstPath = parent + "/" + first
+        let retryPath = parent + "/" + retry
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1010))
+                Assert.That(Encoding.UTF8.GetByteCount firstPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Encoding.UTF8.GetByteCount retryPath, Is.EqualTo(Library.MaximumPathBytes))
+
+                Assert.That(
+                    first,
+                    Is.EqualTo(
+                        String.replicate 100 "n"
+                        + ".conflict-6aa16ee48.txt"
+                    )
+                )
+
+                Assert.That(
+                    retry,
+                    Is.EqualTo(
+                        String.replicate 97 "n"
+                        + ".conflict-6aa16ee48.12.txt"
+                    )
+                )
+
+                Assert.That(Library.normalizeRepositoryRelativePath firstPath, Is.EqualTo(Ok firstPath: Result<string, string>))
+                Assert.That(Library.normalizeRepositoryRelativePath retryPath, Is.EqualTo(Ok retryPath: Result<string, string>)))
+        )
+
+    /// #1126: shortening a stem never splits a character. Each case leaves 101 bytes for the stem, which no whole number
+    /// of these characters fills, so the stem keeps as many whole characters as fit.
+    [<TestCase("é", 2)>]
+    [<TestCase("€", 3)>]
+    [<TestCase("😀", 4)>]
+    member _.ConflictCopyNearThePathLimitCutsOnACharacterBoundary(character: string, characterBytes: int) =
+        let parent = folderOfBytes 899
+
+        let name =
+            String.replicate (120 / characterBytes) character
+            + ".txt"
+
+        let copy = Library.conflictName parent name operationId 0
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(character), Is.EqualTo(characterBytes))
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+
+                Assert.That(
+                    copy,
+                    Is.EqualTo(
+                        String.replicate (101 / characterBytes) character
+                        + ".conflict-6aa16ee48.txt"
+                    )
+                )
+
+                Assert.That(copy.Contains("�", StringComparison.Ordinal), Is.False)
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + copy), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
+        )
+
+    /// #1126: the shortest stem is empty, so a folder that leaves exactly enough room for the suffix and the extension
+    /// still takes the copy. One byte longer, nothing fits: the name is the one the segment limit alone gives, whose
+    /// path is over the limit, so the server refuses it and the client keeps that copy where it is and reports it.
+    [<Test>]
+    member _.ConflictCopyWhoseFolderLeavesNoRoomKeepsItsOrdinaryName() =
+        let name = "a.txt"
+        let roomy = folderOfBytes 1000
+        let crowded = folderOfBytes 1001
+        let fits = Library.conflictName roomy name operationId 0
+        let kept = Library.conflictName crowded name operationId 0
+        let keptPath = crowded + "/" + kept
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(fits, Is.EqualTo(".conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount(roomy + "/" + fits), Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Encoding.UTF8.GetByteCount(crowded + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(kept, Is.EqualTo(Library.conflictName "Library" name operationId 0))
+                Assert.That(kept, Is.EqualTo("a.conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount keptPath, Is.GreaterThan(Library.MaximumPathBytes))
+
+                Assert.That(
+                    Library.normalizeRepositoryRelativePath keptPath
+                    |> Result.isError,
+                    Is.True
+                ))
+        )
+
+    /// #1126: when the path limit cuts a stem to a Windows device name, the stem loses one more character instead, so
+    /// the copy keeps its extension and stays a name Grace accepts.
+    [<Test>]
+    member _.ConflictCopyNearThePathLimitNeverCutsTheStemToADeviceName() =
+        let parent = folderOfBytes 997
+        let copy = Library.conflictName parent "Console.txt" operationId 0
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(copy, Is.EqualTo("Co.conflict-6aa16ee48.txt"))
+                Assert.That(Library.normalizeRepositoryRelativePath (parent + "/" + copy), Is.EqualTo(Ok(parent + "/" + copy): Result<string, string>)))
+        )
+
+    /// #1126 review: when the ordinary conflict name already dropped a long extension, because keeping it would cut
+    /// the stem to a device name, the path limit shortens that same whole-name stem. Here the original path fits at
+    /// 1,014 bytes, and the copy's path fits at 1,024 instead of passing the limit at 1,029.
+    [<Test>]
+    member _.ConflictCopyThatDroppedItsExtensionShortensItsWholeNameToFitThePath() =
+        let parent = folderOfBytes 773
+        let name = "Console." + String.replicate 232 "a"
+        let copy = Library.conflictName parent name operationId 0
+        let copyPath = parent + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1014))
+
+                Assert.That(
+                    copy,
+                    Is.EqualTo(
+                        "Console."
+                        + String.replicate 223 "a"
+                        + ".conflict-6aa16ee48"
+                    )
+                )
+
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
+        )
+
+    /// #1126 review: a conflict copy of an accepted "CON .txt" keeps its extension, under the shortest cut of the stem
+    /// that isn't a device name. Under a 998-byte folder the source path is 1,007 bytes and the copy's is exactly 1,024;
+    /// with room to spare the copy keeps the extension too.
+    [<Test>]
+    member _.ConflictCopyOfADeviceNameAndASpaceKeepsItsExtension() =
+        let parent = folderOfBytes 998
+        let copy = Library.conflictName parent "CON .txt" operationId 0
+        let copyPath = parent + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/CON .txt"), Is.EqualTo(1007))
+                Assert.That(copy, Is.EqualTo("CO.conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>))
+                Assert.That(Library.conflictName "Library" "CON .txt" operationId 0, Is.EqualTo("CO.conflict-6aa16ee48.txt")))
+        )
+
+    /// #1126 review: keeping conflict names clear of a device name and a space doesn't change which names Grace accepts.
+    /// Names it accepted before, such as "CON .txt", still pass, so slot keys and catalog checks over stored names can
+    /// always be recomputed.
+    [<Test>]
+    member _.GeneralNameValidationStillAcceptsADeviceNameAndASpace() =
+        Assert.Multiple(
+            Action (fun () ->
+                for name in
+                    [
+                        "CON .txt"
+                        "Con   .txt"
+                        "COM¹ .txt"
+                        "LPT9 .txt"
+                    ] do
+                    Assert.That(Library.normalizeName name, Is.EqualTo(Ok name: Result<string, string>), name))
+        )
+
+    /// #1126 review: an earlier Library root named "CON .txt" doesn't stop a disjoint root from being added, and can
+    /// itself be removed.
+    [<Test>]
+    member _.AnAcceptedRootNamedADeviceAndASpaceDoesNotBlockTheCatalog() =
+        let current = { longRootCatalog with Libraries = [| "CON .txt" |] }
+        let added = Library.addLibrary current.Version (Guid.NewGuid()) "Notes" timestamp "user:test" current
+        let removed = Library.removeLibrary current.Version (Guid.NewGuid()) "CON .txt" timestamp "user:test" current
+
+        let librariesOf result =
+            match result with
+            | Ok (catalog: LibraryCatalogDto) -> catalog.Libraries
+            | Error reason -> [| $"refused: %A{reason}" |]
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(librariesOf added, Is.EqualTo([| "CON .txt"; "Notes" |]))
+                Assert.That(librariesOf removed, Is.EqualTo(Array.empty<string>)))
+        )
+
+    /// #1126 review: when the path limit cuts a stem to a device name followed by a space, as "Con a.txt" cut to "Con ",
+    /// the stem keeps losing characters until no spelling of a device name is left, for every reserved name.
+    [<TestCase("CON")>]
+    [<TestCase("Con")>]
+    [<TestCase("PRN")>]
+    [<TestCase("AUX")>]
+    [<TestCase("NUL")>]
+    [<TestCase("COM1")>]
+    [<TestCase("COM9")>]
+    [<TestCase("COM¹")>]
+    [<TestCase("LPT1")>]
+    [<TestCase("LPT9")>]
+    [<TestCase("LPT³")>]
+    member _.ConflictCopyNearThePathLimitNeverCutsTheStemToADeviceNameAndASpace(device: string) =
+        let name = device + " a.txt"
+        // Leaves room for exactly the device name and its space in the stem.
+        let parent = folderOfBytes (999 - Encoding.UTF8.GetByteCount device)
+        let copy = Library.conflictName parent name operationId 0
+        let copyPath = parent + "/" + copy
+
+        let expectedStem =
+            Globalization
+                .StringInfo(device)
+                .SubstringByTextElements(
+                    0,
+                    Globalization
+                        .StringInfo(
+                            device
+                        )
+                        .LengthInTextElements
+                    - 1
+                )
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(copy, Is.EqualTo(expectedStem + ".conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
         )
 
     /// Directory moves reject a descendant path that exceeds the repository-relative UTF-8 limit.
@@ -1243,7 +1621,7 @@ type LibraryActorTests() =
             let fileId = Guid.NewGuid()
             let file = liveItem fileId ItemKind.File longRootParent "Photos" (Guid.NewGuid())
             let operation = Guid.NewGuid()
-            let firstChoice = Grace.Shared.Validation.Library.conflictName "Photos" operation 0
+            let firstChoice = Grace.Shared.Validation.Library.conflictName longRoot "Photos" operation 0
             let taken = liveItem (Guid.NewGuid()) ItemKind.File longRootParent firstChoice (Guid.NewGuid())
 
             let seed storage =
@@ -1266,7 +1644,7 @@ type LibraryActorTests() =
                     Assert.That(item.ItemKind, Is.EqualTo(ItemKind.Directory))
                     Assert.That(item.ItemId, Is.EqualTo(LibraryDecision.deterministicGuid repositoryId operation "item"))
                     Assert.That(item.Namespace.Value.Parent, Is.EqualTo(longRootParent))
-                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName "Photos" operation 1))
+                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName longRoot "Photos" operation 1))
 
                     Assert.That(
                         receipt.Change.Value.Conflict,
@@ -1276,6 +1654,714 @@ type LibraryActorTests() =
                     Assert.That(control.ItemRecordCount, Is.EqualTo(3))
                     Assert.That(control.SlotRecordCount, Is.EqualTo(3))
                     Assert.That(receiptOf again, Is.EqualTo(receipt)))
+            )
+        }
+
+    /// #1134: Grace's name identity rule keeps the original spelling's distinctions. Photos and PHOTOS are one name; S and
+    /// ſ (U+017F), and I and ı (U+0131), are two, for sibling names and for root parents. Pairs whose case mapping some
+    /// hosts' ICU doesn't know yet, such as U+019B and U+A7DC, are one name on every host, because the pinned
+    /// table decides them, not the host.
+    [<Test>]
+    member _.SlotKeyFollowsThePinnedNameIdentityRule() =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = rootParent "Media"
+        let key = LibraryDecision.slotKey
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(key media "ſ", Is.Not.EqualTo(key media "S"))
+                Assert.That(key media "ı", Is.Not.EqualTo(key media "I"))
+                Assert.That(key media "PHOTOS", Is.EqualTo(key media "Photos"))
+                Assert.That(key (rootParent "ſ") "Photos", Is.Not.EqualTo(key (rootParent "S") "Photos"))
+                Assert.That(key (rootParent "MEDIA") "Photos", Is.EqualTo(key media "Photos"))
+                Assert.That(key media "\u019B", Is.EqualTo(key media "\uA7DC"))
+                Assert.That(key media "\uA7CF", Is.EqualTo(key media "\uA7CE"))
+                Assert.That(key media "\uA7D3", Is.EqualTo(key media "\uA7D2"))
+                Assert.That(key media "\uA7D5", Is.EqualTo(key media "\uA7D4"))
+                Assert.That(LibraryDecision.sameName "ſ" "S", Is.False)
+                Assert.That(LibraryDecision.sameName "Photos" "PHOTOS", Is.True)
+                Assert.That(LibraryDecision.sameName "\u019B" "\uA7DC", Is.True)
+                Assert.That(LibraryDecision.parentsEqual (rootParent "media") media, Is.True)
+                Assert.That(LibraryDecision.parentsEqual (rootParent "ſ") (rootParent "S"), Is.False))
+        )
+
+    /// #1134: the generated table records where it came from and holds exactly what the rule promises: every simple
+    /// uppercase mapping of Unicode 17.0.0's UnicodeData.txt except the two that take a non-ASCII letter to an ASCII one.
+    [<Test>]
+    member _.NameIdentityTableIsPinnedToItsSource() =
+        let pairs =
+            LibraryNameIdentityTable.Mappings.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+            |> Array.map (fun pair ->
+                let parts = pair.Split(':')
+                Convert.ToInt32(parts[0], 16), Convert.ToInt32(parts[1], 16))
+
+        let codePoints = pairs |> Array.map fst
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(LibraryNameIdentityTable.RuleVersion, Is.EqualTo(1))
+                Assert.That(LibraryNameIdentityTable.UnicodeVersion, Is.EqualTo("17.0.0"))
+                Assert.That(LibraryNameIdentityTable.SourceFile, Is.EqualTo("https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt"))
+                Assert.That(LibraryNameIdentityTable.SourceSha256, Is.EqualTo("2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c"))
+                Assert.That(pairs.Length, Is.EqualTo(LibraryNameIdentityTable.MappingCount))
+                Assert.That(pairs.Length, Is.EqualTo(1503))
+                Assert.That(codePoints, Is.Ordered.Ascending)
+                Assert.That(codePoints, Is.Unique)
+
+                Assert.That(
+                    pairs
+                    |> Array.filter (fun (codePoint, upper) -> codePoint > 0x7F && upper <= 0x7F),
+                    Is.Empty
+                )
+
+                Assert.That(
+                    pairs
+                    |> Array.filter (fun (codePoint, upper) -> codePoint = upper),
+                    Is.Empty
+                )
+
+                Assert.That(codePoints, Does.Not.Contain(0x017F))
+                Assert.That(codePoints, Does.Not.Contain(0x0131))
+                Assert.That(pairs, Does.Contain((0x0073, 0x0053)))
+                Assert.That(pairs, Does.Contain((0x019B, 0xA7DC)))
+                Assert.That(pairs, Does.Contain((0xA7CF, 0xA7CE)))
+                Assert.That(pairs, Does.Contain((0x10D70, 0x10D50))))
+        )
+
+    /// #1134: checks every Unicode scalar value that makes a valid one-character name, not a sample. Two such names share
+    /// a slot key exactly when the pinned table gives them the same identity. The rule maps one code point at a time, so
+    /// longer names follow. The test also lists every group of names that the host's OrdinalIgnoreCase, the comparison
+    /// slot keys used before, judges differently from the pinned rule. That list depends on the host's ICU; the keys
+    /// don't.
+    [<Test>]
+    member _.EveryOneCharacterNameSharesAKeyExactlyWithTheNamesThePinnedRuleCallsEqual() =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let pinnedUppercase = Dictionary<int, int>()
+
+        for pair in LibraryNameIdentityTable.Mappings.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) do
+            let parts = pair.Split(':')
+            pinnedUppercase.Add(Convert.ToInt32(parts[0], 16), Convert.ToInt32(parts[1], 16))
+
+        let pinnedIdentity (name: string) =
+            name.EnumerateRunes()
+            |> Seq.map (fun rune ->
+                match pinnedUppercase.TryGetValue rune.Value with
+                | true, upper -> Rune(upper).ToString()
+                | false, _ -> rune.ToString())
+            |> String.concat ""
+
+        let media = rootParent "Media"
+        let keyByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
+        let identityByKey = Dictionary<string, string>(StringComparer.Ordinal)
+        let firstByOrdinalIgnoreCase = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        let firstByIdentity = Dictionary<string, string>(StringComparer.Ordinal)
+        let mismatches = List<string>()
+        let oldRuleDisagreements = List<string>()
+        let mutable checkedNames = 0
+
+        // Normalization throws, rather than returning an error, for some code points such as noncharacters. Those can't
+        // name a slot, so they are skipped here.
+        let tryNormalizeName text =
+            try
+                Library.normalizeName text
+            with
+            | :? ArgumentException as ex -> Error ex.Message
+
+        let codePoints (name: string) =
+            name.EnumerateRunes()
+            |> Seq.map (fun rune -> $"U+{rune.Value:X4}")
+            |> String.concat " "
+
+        for scalar in 0..0x10FFFF do
+            if Rune.IsValid scalar then
+                match tryNormalizeName (Rune(scalar).ToString()) with
+                | Ok name ->
+                    checkedNames <- checkedNames + 1
+                    let identity = pinnedIdentity name
+                    let key = LibraryDecision.slotKey media name
+
+                    match keyByIdentity.TryGetValue identity with
+                    | true, existing when existing <> key -> mismatches.Add($"U+{scalar:X4} has a different key from a name the table calls equal.")
+                    | true, _ -> ()
+                    | false, _ -> keyByIdentity[identity] <- key
+
+                    match identityByKey.TryGetValue key with
+                    | true, other when other <> identity -> mismatches.Add($"U+{scalar:X4} shares a key with a name the table calls different.")
+                    | true, _ -> ()
+                    | false, _ -> identityByKey[key] <- identity
+
+                    match firstByOrdinalIgnoreCase.TryGetValue name with
+                    | true, first when pinnedIdentity first <> identity ->
+                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to OrdinalIgnoreCase, different to the rule")
+                    | true, _ -> ()
+                    | false, _ -> firstByOrdinalIgnoreCase[name] <- name
+
+                    match firstByIdentity.TryGetValue identity with
+                    | true, first when not (String.Equals(first, name, StringComparison.OrdinalIgnoreCase)) ->
+                        oldRuleDisagreements.Add($"{codePoints first} = {codePoints name} to the rule, different to OrdinalIgnoreCase")
+                    | true, _ -> ()
+                    | false, _ -> firstByIdentity[identity] <- name
+                | Error _ -> ()
+
+        TestContext.Out.WriteLine($"{oldRuleDisagreements.Count} groups where this host's OrdinalIgnoreCase and the pinned rule disagree:")
+
+        for disagreement in oldRuleDisagreements do
+            TestContext.Out.WriteLine(disagreement)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(checkedNames, Is.GreaterThan(1000000))
+                Assert.That(mismatches, Is.Empty, $"{mismatches.Count} characters don't follow the pinned rule."))
+        )
+
+    /// #1134: slot keys are durable record addresses, so every process computes the same key for the same spelling, under
+    /// any culture or globalization mode. The expected keys are pinned, which also catches a key built from a
+    /// process-seeded hash or from the host's casing data. The names include pairs some hosts' ICU doesn't case yet.
+    [<Test>]
+    member _.SlotKeysAreTheSameInEveryProcess() =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = rootParent "Media"
+        let folder = { Kind = "item"; LibraryPath = None; ItemId = Some(Guid.Parse("0d4b3bd5-1f0e-4f4b-9a55-6c5d2c4f1e7a")) }
+
+        let cases =
+            [
+                "Media/Photos", media, "Photos", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "Media/PHOTOS", media, "PHOTOS", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "Media/photos", media, "photos", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "MEDIA/Photos", rootParent "MEDIA", "Photos", "08c4f970b88d04abee849ba367a2ed0f277006e274ad89b3ab56043a9614f3eb"
+                "Media/S", media, "S", "c112bd9c8fa5d2e9736fadf79721becd3e63688c2a2b5a4e27266f0e36342f8e"
+                "Media/s", media, "s", "c112bd9c8fa5d2e9736fadf79721becd3e63688c2a2b5a4e27266f0e36342f8e"
+                "Media/ſ", media, "ſ", "5c0c30d46d1cfbc6ede0619817457c26e2c6f2f0c17149bf4a2dab696f49f61b"
+                "ſ/Photos", rootParent "ſ", "Photos", "81982b1880a247d98dc5a2e734983d3baafb8f79ee20f72bf78c09cb029eb7e2"
+                "Media/Ärger", media, "Ärger", "5df36a64f79e92e5523bd4f10d7a3a7ae8eb4f69a62ad746e5c5906fa3f65c2c"
+                "Media/ÄRGER", media, "ÄRGER", "5df36a64f79e92e5523bd4f10d7a3a7ae8eb4f69a62ad746e5c5906fa3f65c2c"
+                "Media/Garay capital", media, Rune(0x10D50).ToString(), "a22e83dbbbf4e87bb97c26734fc6f5ad6f0a344f3828dd67672668e6f30bcc73"
+                "Media/Garay small", media, Rune(0x10D70).ToString(), "a22e83dbbbf4e87bb97c26734fc6f5ad6f0a344f3828dd67672668e6f30bcc73"
+                "Media/U+019B", media, "\u019B", "a40c55dd86f33dfb9f1164fa4a749efbd22466f90c05386fb3eba009c1a3c4c5"
+                "Media/U+A7DC", media, "\uA7DC", "a40c55dd86f33dfb9f1164fa4a749efbd22466f90c05386fb3eba009c1a3c4c5"
+                "Media/U+A7CE", media, "\uA7CE", "eb0c1885464b321d969529298e9ee18207dc8ace0daee4afa47255824b8bca31"
+                "Media/U+A7CF", media, "\uA7CF", "eb0c1885464b321d969529298e9ee18207dc8ace0daee4afa47255824b8bca31"
+                "folder/写真", folder, "写真", "fc6578db8c46bf144d1d1e9883bb7d416e940faf956795b233d42c28e3cc3a2c"
+            ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                for label, parent, name, expected in cases do
+                    let actual = LibraryDecision.slotKey parent name
+                    TestContext.Out.WriteLine($"{label} {actual}")
+                    Assert.That(actual, Is.EqualTo(expected), label))
+        )
+
+    /// #1134: the current culture never changes a slot key. Turkish, Azerbaijani and Lithuanian have their own casing
+    /// rules for i and I, and Greek for sigma, so a key that went through culture-aware casing would move here.
+    [<TestCase("")>]
+    [<TestCase("tr-TR")>]
+    [<TestCase("az-Latn-AZ")>]
+    [<TestCase("lt-LT")>]
+    [<TestCase("el-GR")>]
+    [<TestCase("ja-JP")>]
+    member _.SlotKeysDontDependOnTheCurrentCulture(cultureName: string) =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+
+        let names =
+            [
+                "Photos"
+                "IMAGE"
+                "image"
+                "ıI"
+                "İi"
+                "ſS"
+                "ΣΑΣ"
+                "σας"
+                "\u019B\uA7DC"
+            ]
+
+        let media = rootParent "Media"
+        let underInvariant = names |> List.map (LibraryDecision.slotKey media)
+        // A process in globalization-invariant mode has only the invariant culture, so there is nothing to switch to.
+        let culture =
+            try
+                Globalization.CultureInfo.GetCultureInfo(cultureName)
+            with
+            | :? Globalization.CultureNotFoundException ->
+                Assert.Inconclusive($"This process can't create the {cultureName} culture.")
+                Globalization.CultureInfo.InvariantCulture
+
+        let savedCulture = Globalization.CultureInfo.CurrentCulture
+        let savedUiCulture = Globalization.CultureInfo.CurrentUICulture
+
+        try
+            Globalization.CultureInfo.CurrentCulture <- culture
+            Globalization.CultureInfo.CurrentUICulture <- culture
+            let underCulture = names |> List.map (LibraryDecision.slotKey media)
+            Assert.That(underCulture, Is.EqualTo(underInvariant))
+        finally
+            Globalization.CultureInfo.CurrentCulture <- savedCulture
+            Globalization.CultureInfo.CurrentUICulture <- savedUiCulture
+
+    /// #1134: a slot key starts with the version of the name identity rule. A key made under any other version of the
+    /// rule is a different address, so a record written under another version is never read as this version's slot for
+    /// a name that version may judge differently. Changing the rule version therefore re-keys every slot, which needs a
+    /// data reset or a migration.
+    [<Test>]
+    member _.SlotKeyCarriesTheNameIdentityRuleVersion() =
+        let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+        let media = rootParent "Media"
+        let identity = LibraryDecision.slotIdentity media "Photos"
+        let currentVersion = $"name-rule:{LibraryNameIdentityTable.RuleVersion}"
+        let encodedVersion = $"{currentVersion.Length}:{currentVersion}"
+
+        let keyUnder (version: int) =
+            let otherVersion = $"name-rule:{version}"
+
+            identity.Replace(encodedVersion, $"{otherVersion.Length}:{otherVersion}")
+            |> Encoding.UTF8.GetBytes
+            |> Security.Cryptography.SHA256.HashData
+            |> Convert.ToHexString
+            |> fun value -> value.ToLowerInvariant()
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(identity, Does.StartWith(encodedVersion))
+                Assert.That(keyUnder LibraryNameIdentityTable.RuleVersion, Is.EqualTo(LibraryDecision.slotKey media "Photos"))
+                Assert.That(keyUnder 2, Is.Not.EqualTo(LibraryDecision.slotKey media "Photos"))
+                Assert.That(keyUnder 0, Is.Not.EqualTo(LibraryDecision.slotKey media "Photos")))
+        )
+
+    /// #1134: a slot record found at a name's key whose stored name the rule calls a different name is never treated as
+    /// that name's slot. Here the record says ſ but sits at S's key, as a record written under an older rule that folded
+    /// ſ into S would. The create fails loudly instead of overwriting the record or placing S on top of ſ.
+    [<Test>]
+    member _.SlotRecordForANameTheRuleCallsDifferentIsNeverTakenForThisName() =
+        task {
+            let longS = liveItem (Guid.NewGuid()) ItemKind.Directory longRootParent "ſ" (Guid.NewGuid())
+
+            let seed (storage: LibraryMemoryTestStorage) =
+                seedItem storage longS
+
+                storage.Store(
+                    "Grace.Library.Slot.v2",
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "slot"
+                                         LibraryDecision.slotKey longRootParent "S" ],
+                    { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = "ſ"; OccupantItemId = Some longS.ItemId }; LastCursor = 1L }
+                )
+
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) seed
+            use _provider = provider
+
+            let! failure =
+                task {
+                    try
+                        let! _ = actor.Submit (createDirectory (Guid.NewGuid()) "S") "user:test" authorization "corr-folded-record"
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(failure.IsSome, Is.True, "The create must fail.")
+                    Assert.That(failure.Value.Message, Does.Contain("slot hash collision"))
+                    Assert.That(control.CommittedCursor, Is.EqualTo(1L))
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(1))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(1)))
+            )
+        }
+
+    /// #1134: S and ſ are different names under the rule, as they are on Windows, so each gets its own slot and both
+    /// creates are accepted. Creating s afterward lands on the slot S already holds, so it adds no slot. These are actor
+    /// identity assertions; whether a local filesystem can hold both names is a separate client check.
+    [<Test>]
+    member _.SiblingsThatOnlyToUpperInvariantFoldsTogetherEachGetASlot() =
+        task {
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 0L 0 0) ignore
+            use _provider = provider
+
+            let! upper = actor.Submit (createDirectory (Guid.NewGuid()) "S") "user:test" authorization "corr-upper-s"
+            let! longS = actor.Submit (createDirectory (Guid.NewGuid()) "ſ") "user:test" authorization "corr-long-s"
+            let! lower = actor.Submit (createDirectory (Guid.NewGuid()) "s") "user:test" authorization "corr-lower-s"
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That((receiptOf upper).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That((receiptOf longS).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That((receiptOf lower).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(2), "s shares S's slot; ſ has its own.")
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(2), "Creating directory s merges into directory S."))
+            )
+        }
+
+    /// #1134: renaming a file between two spellings the pinned rule calls one name is a case-only rename, on every host.
+    /// U+019B and U+A7DC are one name under the rule even where the host's ICU doesn't pair them, so the rename meets
+    /// the slot the file already holds and is refused like Photos to PHOTOS, and no second slot appears. A host comparer
+    /// that didn't pair them would have moved the file to a second slot for the same name.
+    [<Test>]
+    member _.RenameBetweenSpellingsThePinnedRuleCallsEqualFindsTheSameSlot() =
+        task {
+            let rename (fromName: string) (toName: string) =
+                task {
+                    let namespaceVersion = Guid.NewGuid()
+                    let file = liveItem (Guid.NewGuid()) ItemKind.File longRootParent fromName namespaceVersion
+                    let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) (fun storage -> seedOccupant storage file)
+                    use _provider = provider
+
+                    let command =
+                        LibraryChangeCommand.Rename(
+                            Guid.NewGuid(),
+                            $"rename-{toName}",
+                            file.ItemId,
+                            { ItemId = file.ItemId; ExpectedNamespaceVersion = namespaceVersion },
+                            toName
+                        )
+
+                    let! receipt = actor.Submit command "user:test" authorization $"corr-rename-{toName}"
+                    return receiptOf receipt, storedControl storage
+                }
+
+            let! lambda, lambdaControl = rename "\u019B" "\uA7DC"
+            let! photos, photosControl = rename "Photos" "PHOTOS"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(lambda.ReasonCode, Is.EqualTo(Some RejectionReason.SlotOccupied))
+                    Assert.That(lambdaControl.SlotRecordCount, Is.EqualTo(1))
+                    Assert.That(lambdaControl.CommittedCursor, Is.EqualTo(1L))
+                    Assert.That(photos.ReasonCode, Is.EqualTo(Some RejectionReason.SlotOccupied), "The same refusal as a case-only rename.")
+                    Assert.That(photosControl.SlotRecordCount, Is.EqualTo(1)))
+            )
+        }
+
+    /// #1134: a root parent's identity in a slot key goes through the same rule, so two spellings of one configured root
+    /// lead to one slot. Creating PHOTOS under MEDIA after Photos under media merges into the first folder.
+    [<Test>]
+    member _.RootSpellingsThePinnedRuleCallsEqualLeadToOneSlot() =
+        task {
+            let catalog = { longRootCatalog with Libraries = [| "Media" |] }
+            let actor, storage, provider = memoryActor (controlWith catalog 0L 0 0) ignore
+            use _provider = provider
+
+            let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+
+            let create root (name: string) = LibraryChangeCommand.CreateDirectory(Guid.NewGuid(), $"create-{root}-{name}", rootParent root, name)
+
+            let! first = actor.Submit (create "media" "Photos") "user:test" authorization "corr-root-lower"
+            let! second = actor.Submit (create "MEDIA" "PHOTOS") "user:test" authorization "corr-root-upper"
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That((receiptOf first).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That((receiptOf second).Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(1))
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(1)))
+            )
+        }
+
+    /// #1134: the catalog refuses a root that the pinned rule calls the same path as, or a path inside, a configured root.
+    /// U+019B and U+A7DC are one name under the rule even where the host's ICU doesn't pair them, so admitting both would
+    /// put two roots in one slot namespace. S and ſ (U+017F) are two names under the rule and stay two roots.
+    [<Test>]
+    member _.CatalogRefusesARootThePinnedRuleCallsAConfiguredRoot() =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+            let actor, _, provider = memoryActor (controlWith catalog 0L 0 0) ignore
+            use _provider = provider
+            let mutable version = catalog.Version
+
+            let add (root: string) =
+                task {
+                    let operation = Guid.NewGuid()
+                    let! result = actor.ChangeCatalog true version root operation $"add-{operation:N}" "user:test" authorization true $"corr-{operation:N}"
+
+                    match result with
+                    | Ok change ->
+                        version <- change.LibraryCatalog.Version
+                        return change
+                    | Error reason -> return failwith $"ChangeCatalog failed: {reason}"
+                }
+
+            let! lambda = add "ƛ"
+            let! alias = add "Ƛ"
+            let! inside = add "Ƛ/Photos"
+            let! upper = add "S"
+            let! longS = add "ſ"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(lambda.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(alias.ReasonCode, Is.EqualTo(Some CatalogRejectionReason.LibraryOverlap), "U+A7DC is U+019B under the rule.")
+                    Assert.That(inside.ReasonCode, Is.EqualTo(Some CatalogRejectionReason.LibraryOverlap), "U+A7DC/Photos is inside U+019B.")
+                    Assert.That(upper.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(longS.Outcome, Is.EqualTo(OutcomeKind.Accepted), "ſ and S are two names under the rule.")
+                    Assert.That(longS.LibraryCatalog.Libraries, Is.EquivalentTo([| "ƛ"; "S"; "ſ" |])))
+            )
+        }
+
+    /// #1134: a configured root is found by any spelling the pinned rule calls its name, and items under it record the
+    /// catalog's spelling. With U+019B configured, creating Photos under U+A7DC lands in U+019B, and creating Photos under
+    /// U+019B afterwards merges into that same folder.
+    [<Test>]
+    member _.RootSpellingThePinnedRuleCallsEqualResolvesToTheConfiguredRoot() =
+        task {
+            let catalog = { longRootCatalog with Libraries = [| "ƛ" |] }
+            let actor, storage, provider = memoryActor (controlWith catalog 0L 0 0) ignore
+            use _provider = provider
+            let rootParent path = { Kind = "root"; LibraryPath = Some path; ItemId = None }
+
+            let create root (name: string) =
+                let operation = Guid.NewGuid()
+                LibraryChangeCommand.CreateDirectory(operation, $"create-{operation:N}", rootParent root, name)
+
+            let! viaAlias = actor.Submit (create "Ƛ" "Photos") "user:test" authorization "corr-root-alias"
+            let! viaCatalog = actor.Submit (create "ƛ" "Photos") "user:test" authorization "corr-root-catalog"
+            let viaAlias = receiptOf viaAlias
+            let viaCatalog = receiptOf viaCatalog
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(viaAlias.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(viaAlias.Change.Value.Item.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some "ƛ"))
+                    Assert.That(viaCatalog.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(viaCatalog.Change.Value.Item.ItemId, Is.EqualTo(viaAlias.Change.Value.Item.ItemId))
+                    Assert.That(control.SlotRecordCount, Is.EqualTo(1))
+                    Assert.That(control.ItemRecordCount, Is.EqualTo(1)))
+            )
+        }
+
+    /// #1134 compatibility limit, not a migration: a slot record written by an earlier build sits at the address that
+    /// build computed, and this build never reads that address. The legacy address below is main's slot key before
+    /// #1134 (both parts ToUpperInvariant, no rule version). Through the production paths, the legacy name looks vacant,
+    /// so a create adds a second item under the same name; the record-count capacity still counts the legacy record; and
+    /// deleting the legacy item by its ID vacates the slot that now belongs to the duplicate, which stays live.
+    [<Test>]
+    member _.LegacySlotRecordIsNotFoundUnderTheVersionedKey() =
+        task {
+            let legacySlotKey (root: string) (name: string) =
+                let encode (value: string) = $"{Encoding.UTF8.GetByteCount value}:{value}"
+
+                encode (
+                    "root:"
+                    + root
+                        .Normalize(NormalizationForm.FormC)
+                        .ToUpperInvariant()
+                )
+                + encode (
+                    name
+                        .Normalize(NormalizationForm.FormC)
+                        .ToUpperInvariant()
+                )
+                |> Encoding.UTF8.GetBytes
+                |> Security.Cryptography.SHA256.HashData
+                |> Convert.ToHexString
+                |> fun value -> value.ToLowerInvariant()
+
+            let slotRecord key =
+                let storageKey =
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "slot"
+                                         key ]
+
+                fun (storage: LibraryMemoryTestStorage) -> storage.TryGet<LibraryCurrentSlotDocument>("Grace.Library.Slot.v2", storageKey)
+
+            let legacyKey = legacySlotKey longRoot "Photos"
+            let currentKey = LibraryDecision.slotKey longRootParent "Photos"
+            let legacyVersion = Guid.NewGuid()
+            let legacyContent = { ContentVersionId = Guid.NewGuid(); Blake3Hash = "blake3"; Sha256Hash = "sha256"; Size = 1L; CreatedAt = timestamp }
+
+            let legacy =
+                { liveItem (Guid.NewGuid()) ItemKind.File longRootParent "Photos" legacyVersion with
+                    Content = Some legacyContent
+                    ContentRevision = Some "cursor-1"
+                }
+
+            let seed (storage: LibraryMemoryTestStorage) =
+                seedItem storage legacy
+
+                storage.Store(
+                    "Grace.Library.Slot.v2",
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "slot"
+                                         legacyKey ],
+                    { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = "Photos"; OccupantItemId = Some legacy.ItemId }; LastCursor = 1L }
+                )
+
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) seed
+            use _provider = provider
+
+            let! created = actor.Submit (createDirectory (Guid.NewGuid()) "Photos") "user:test" authorization "corr-legacy-create"
+            let created = receiptOf created
+            let duplicateId = created.Change.Value.Item.ItemId
+            let afterCreate = storedControl storage
+
+            let delete =
+                LibraryChangeCommand.Delete(
+                    Guid.NewGuid(),
+                    "delete-legacy",
+                    legacy.ItemId,
+                    { ItemId = legacy.ItemId; ExpectedNamespaceVersion = legacyVersion },
+                    Some { ItemId = legacy.ItemId; ExpectedContentVersionId = legacyContent.ContentVersionId; ExpectedContentRevision = "cursor-1" }
+                )
+
+            let! deleted = actor.Submit delete "user:test" authorization "corr-legacy-delete"
+            let deleted = receiptOf deleted
+            let currentSlot = slotRecord currentKey storage
+            let legacySlot = slotRecord legacyKey storage
+
+            let duplicate =
+                storage.TryGet<LibraryCurrentItemDocument>(
+                    "Grace.Library.Item.v2",
+                    LibraryRecords.key [ repositoryId.ToString("D")
+                                         "item"
+                                         duplicateId.ToString("D") ]
+                )
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(legacyKey, Is.Not.EqualTo(currentKey))
+                    // Lookup: the legacy name looks vacant, so the create makes a second item named Photos.
+                    Assert.That(created.Outcome, Is.EqualTo(OutcomeKind.Accepted))
+                    Assert.That(duplicateId, Is.Not.EqualTo(legacy.ItemId))
+                    // Capacity: the legacy record still counts.
+                    Assert.That(afterCreate.SlotRecordCount, Is.EqualTo(2))
+                    Assert.That(afterCreate.ItemRecordCount, Is.EqualTo(2))
+                    // Delete by item ID: the legacy item's delete vacates the duplicate's slot; the duplicate stays live.
+                    Assert.That(deleted.Outcome, Is.EqualTo(OutcomeKind.Accepted), $"%A{deleted.ReasonCode}")
+
+                    Assert.That(
+                        currentSlot
+                        |> Option.map (fun record -> record.Slot.OccupantItemId),
+                        Is.EqualTo(Some(None: LibraryItemId option))
+                    )
+
+                    Assert.That(
+                        duplicate
+                        |> Option.map (fun record -> record.Item.Tombstone.IsNone),
+                        Is.EqualTo(Some true)
+                    )
+                    // The legacy record is never touched.
+                    Assert.That(
+                        legacySlot
+                        |> Option.map (fun record -> record.Slot.OccupantItemId),
+                        Is.EqualTo(Some(Some legacy.ItemId))
+                    ))
+            )
+        }
+
+    /// #1134: an edit of a deleted file finds the root it was deleted from the way create finds a root. The file was
+    /// deleted under U+019B; that root was removed and U+A7DC, the same name under the pinned rule, configured. The
+    /// restore takes U+A7DC as the file's live root instead of calling the file's folder gone. This test actor has no
+    /// upload sessions, so a full record count stops the restore at its slot check, before the upload is read; a
+    /// restore that never found its root stops earlier, as ItemTombstoned.
+    [<Test>]
+    member _.RestoreFindsItsRootByThePinnedRule() =
+        task {
+            let restoreUnder (configuredRoot: string) =
+                task {
+                    let deletedFrom = { Kind = "root"; LibraryPath = Some "ƛ"; ItemId = None }
+                    let content = { ContentVersionId = Guid.NewGuid(); Blake3Hash = "blake3"; Sha256Hash = "sha256"; Size = 1L; CreatedAt = timestamp }
+
+                    let deleted =
+                        { liveItem (Guid.NewGuid()) ItemKind.File deletedFrom "notes.txt" (Guid.NewGuid()) with
+                            Namespace = None
+                            Content = Some content
+                            ContentRevision = Some "cursor-1"
+                            Tombstone =
+                                Some
+                                    {
+                                        DeletedAt = timestamp
+                                        DeletedBy = "user:test"
+                                        DeleteCursor = "cursor-1"
+                                        LastNamespace = { Parent = deletedFrom; Name = "notes.txt"; NamespaceVersion = Guid.NewGuid() }
+                                        LastContentVersionId = Some content.ContentVersionId
+                                    }
+                        }
+
+                    let catalog = { longRootCatalog with Libraries = [| configuredRoot |] }
+
+                    let actor, _, provider = memoryActor (controlWith catalog 1L 1 LibraryDecision.MaximumRecordCount) (fun storage -> seedItem storage deleted)
+
+                    use _provider = provider
+
+                    let edit =
+                        LibraryChangeCommand.UpdateContent(
+                            Guid.NewGuid(),
+                            "restore-notes",
+                            deleted.ItemId,
+                            None,
+                            { ItemId = deleted.ItemId; ExpectedContentVersionId = content.ContentVersionId; ExpectedContentRevision = "cursor-1" },
+                            Guid.NewGuid()
+                        )
+
+                    return! actor.Submit edit "user:test" authorization $"corr-restore-{configuredRoot}"
+                }
+
+            let describe (result: Result<LibraryOperationReceiptDto, string>) =
+                match result with
+                | Ok receipt -> $"receipt {receipt.Outcome} %A{receipt.ReasonCode}"
+                | Error reason -> reason
+
+            let! underSameSpelling = restoreUnder "ƛ"
+            let! underRuleEqualSpelling = restoreUnder "Ƛ"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(describe underSameSpelling, Does.Contain("capacity"), "Control: the root is configured as deleted.")
+                    Assert.That(describe underRuleEqualSpelling, Does.Contain("capacity"), "U+A7DC is the deleted file's root under the rule."))
+            )
+        }
+
+    /// #1134: removing a Library checks for live items under the same stored entry it takes out of the catalog. The
+    /// removal selector is the existing comparison, so which entry a spelling selects depends on the host; this test
+    /// holds only that the checked entry and the removed entry are one. The catalog holds a pair the pinned rule calls
+    /// one name, as a catalog admitted before admission used the rule could.
+    [<Test>]
+    member _.RemovalChecksTheEntryItRemoves() =
+        let catalog = { longRootCatalog with Libraries = [| "ƛ"; "Ƛ" |] }
+
+        Assert.Multiple(
+            Action (fun () ->
+                for spelling in [ "ƛ"; "Ƛ" ] do
+                    let target = Library.libraryToRemove catalog spelling
+                    let label = $"U+{int spelling[0]:X4}"
+                    Assert.That(target.IsSome, Is.True, label)
+
+                    match Library.removeLibrary catalog.Version (Guid.NewGuid()) spelling timestamp "user:test" catalog with
+                    | Ok after ->
+                        let expected =
+                            catalog.Libraries
+                            |> Array.filter (fun library -> Some library <> target)
+
+                        Assert.That(after.Libraries, Is.EqualTo(expected), label)
+                    | Error reason -> Assert.Fail($"{label}: removal failed: {reason}"))
+        )
+
+    /// #1134: a saved removal finishes by the exact stored entry its turn checked, whichever host finishes it. The turn
+    /// checked U+A7DC in a catalog that also holds U+019B, the same name under the pinned rule. A host whose
+    /// case-insensitive comparison pairs the two, as globalization-invariant mode does, must still remove U+A7DC and
+    /// leave U+019B, so run this in that mode too.
+    [<Test>]
+    member _.SavedRemovalFinishesByTheEntryItChecked() =
+        task {
+            let catalog = { longRootCatalog with Libraries = [| "ƛ"; "Ƛ" |] }
+
+            let pending =
+                LibraryPendingDecision.CatalogChange(Guid.NewGuid(), "request-remove", catalog.Version, Guid.NewGuid(), false, "Ƛ", timestamp, "user:test")
+
+            let actor, storage, provider = memoryActor { controlWith catalog 0L 0 0 with Pending = Some pending } ignore
+            use _provider = provider
+
+            let! repaired = actor.GetCatalog "catalog-read"
+            let control = storedControl storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(repaired.Libraries, Is.EqualTo([| "ƛ" |]), "U+019B stays; U+A7DC, the checked entry, is removed.")
+                    Assert.That(control.Pending, Is.EqualTo(None)))
             )
         }
 
@@ -1366,18 +2452,198 @@ type LibraryActorTests() =
             )
         }
 
-    /// A conflict copy is held to the same 1,024-byte path limit as the name it came from. This name fits, but its
-    /// conflict-copy name doesn't.
+    /// #1126: a conflict copy is held to the same 1,024-byte path limit as the name it came from. This name fits with
+    /// 10 bytes to spare, and its conflict copy is placed under a shortened stem that fits too.
     [<Test>]
-    member _.ConflictCopyOfACreateRejectsAPathOverLimit() =
+    member _.ConflictCopyOfACreateNearThePathLimitIsPlaced() =
         task {
             let name = String.replicate 130 "n"
             let file = liveItem (Guid.NewGuid()) ItemKind.File longRootParent name (Guid.NewGuid())
             let actor, _, provider = memoryActor (controlWith longRootCatalog 1L 1 1) (fun storage -> seedOccupant storage file)
             use _provider = provider
+            let operation = Guid.NewGuid()
 
-            let! result = actor.Submit (createDirectory (Guid.NewGuid()) name) "user:test" authorization "corr-conflict-long"
+            let! result = actor.Submit (createDirectory operation name) "user:test" authorization "corr-conflict-long"
+            let receipt = receiptOf result
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+                    let placed = receipt.Change.Value.Item.Namespace.Value.Name
+                    Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName longRoot name operation 0))
+                    Assert.That(Encoding.UTF8.GetByteCount(longRoot + "/" + placed), Is.EqualTo(Library.MaximumPathBytes)))
+            )
+        }
+
+    /// #1126: when a Library's own path leaves no room for even the conflict-copy suffix, the server doesn't place the
+    /// copy; it refuses the change as too long, which the submitting copy reports.
+    [<Test>]
+    member _.ConflictCopyWhoseFolderLeavesNoRoomIsRefused() =
+        task {
+            let root = folderOfBytes 1010
+            let parent = { Kind = "root"; LibraryPath = Some root; ItemId = None }
+            let catalog = { longRootCatalog with Libraries = [| root |] }
+            let file = liveItem (Guid.NewGuid()) ItemKind.File parent "a" (Guid.NewGuid())
+            let actor, _, provider = memoryActor (controlWith catalog 1L 1 1) (fun storage -> seedOccupant storage file)
+            use _provider = provider
+            let operation = Guid.NewGuid()
+            let create = LibraryChangeCommand.CreateDirectory(operation, $"create-no-room-{operation:N}", parent, "a")
+
+            let! result = actor.Submit create "user:test" authorization "corr-conflict-no-room"
             Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
+        }
+
+    /// Submits a folder create at a name a file already holds, in a Library of the given path, and returns the receipt.
+    member private _.ConflictCopyIn (root: string) (name: string) operation =
+        task {
+            let parent = { Kind = "root"; LibraryPath = Some root; ItemId = None }
+            let catalog = { longRootCatalog with Libraries = [| root |] }
+            let file = liveItem (Guid.NewGuid()) ItemKind.File parent name (Guid.NewGuid())
+            let actor, _, provider = memoryActor (controlWith catalog 1L 1 1) (fun storage -> seedOccupant storage file)
+            use _provider = provider
+            let create = LibraryChangeCommand.CreateDirectory(operation, $"create-conflict-{operation:N}", parent, name)
+            let! result = actor.Submit create "user:test" authorization "corr-conflict-in"
+            return receiptOf result
+        }
+
+    /// #1126 review: the server places a conflict copy whose ordinary name dropped a long extension, by shortening that
+    /// whole-name stem, where it once refused the copy's 1,029-byte path.
+    [<Test>]
+    member this.ConflictCopyThatDroppedItsExtensionIsPlacedNearThePathLimit() =
+        task {
+            let root = folderOfBytes 773
+            let name = "Console." + String.replicate 232 "a"
+            let operation = Guid.NewGuid()
+            let! receipt = this.ConflictCopyIn root name operation
+            Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    let placed = receipt.Change.Value.Item.Namespace.Value.Name
+                    Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName root name operation 0))
+                    Assert.That(Encoding.UTF8.GetByteCount(root + "/" + placed), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
+            )
+        }
+
+    /// #1126 review: the server never places a conflict copy whose stem the path limit cut to a device name and a space,
+    /// which Windows would open as the device.
+    [<Test>]
+    member this.ConflictCopyNearThePathLimitIsNeverPlacedAtADeviceNameAndASpace() =
+        task {
+            let root = folderOfBytes 996
+            let operation = Guid.NewGuid()
+            let! receipt = this.ConflictCopyIn root "Con a.txt" operation
+            let suffix = ($".conflict-{operation:N}")[0..18]
+            Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo("Co" + suffix + ".txt"))
+        }
+
+    /// The slot key main stores for "CON .txt" under longRoot, under the #1233 name-identity rule. It's captured here,
+    /// not computed by slotKey, so a stored slot is seeded the way an earlier accepted change left it, whatever slotKey
+    /// does now.
+    static member val private CapturedDeviceNameSlotKey = "cbb147b115ec251c17788683a7af91ea29c50489a181d09d6f946d65082c224e"
+
+    /// Submits one change to a file named "CON .txt", a name Grace accepts, whose item and slot records are seeded as an
+    /// earlier accepted change left them. Returns the receipt's outcome, or why the turn failed, with the stored control
+    /// record and the file's old slot as they stand afterward.
+    member private _.ChangeOfAcceptedDeviceNameAndASpace
+        (change: Guid -> LibraryNamespacePreconditionDto -> LibraryContentPreconditionDto -> LibraryChangeCommand)
+        =
+        task {
+            let name = "CON .txt"
+            let fileId = Guid.NewGuid()
+            let namespaceVersion = Guid.NewGuid()
+            let contentVersionId = Guid.NewGuid()
+
+            let content =
+                {
+                    ContentVersionId = contentVersionId
+                    Blake3Hash = String.replicate 64 "a"
+                    Sha256Hash = String.replicate 64 "b"
+                    Size = 3L
+                    CreatedAt = timestamp
+                }
+
+            let file = { liveItem fileId ItemKind.File longRootParent name namespaceVersion with Content = Some content; ContentRevision = Some "cursor-1" }
+
+            let slotRecordKey =
+                LibraryRecords.key [ repositoryId.ToString("D")
+                                     "slot"
+                                     LibraryActorTests.CapturedDeviceNameSlotKey ]
+
+            let seed (storage: LibraryMemoryTestStorage) =
+                seedItem storage file
+
+                storage.Store(
+                    "Grace.Library.Slot.v2",
+                    slotRecordKey,
+                    { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = name; OccupantItemId = Some fileId }; LastCursor = 1L }
+                )
+
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) seed
+            use _provider = provider
+
+            let command =
+                change
+                    fileId
+                    { ItemId = fileId; ExpectedNamespaceVersion = namespaceVersion }
+                    { ItemId = fileId; ExpectedContentVersionId = contentVersionId; ExpectedContentRevision = "cursor-1" }
+
+            let! outcome =
+                task {
+                    try
+                        let! result = actor.Submit command "user:test" authorization "corr-device"
+
+                        return
+                            result
+                            |> Result.map (fun receipt -> receipt.Outcome)
+                    with
+                    | ex -> return Error ex.Message
+                }
+
+            let oldSlot =
+                storage
+                    .TryGet<LibraryCurrentSlotDocument>(
+                        "Grace.Library.Slot.v2",
+                        slotRecordKey
+                    )
+                    .Value
+
+            return outcome, storedControl storage, oldSlot
+        }
+
+    /// Asserts that a change to the "CON .txt" file was accepted and fully projected: the cursor moved, the decision
+    /// cleared, and the old name's slot is vacant.
+    static member private AssertFinished(outcome: Result<string, string>, control: LibraryControlDocument, oldSlot: LibraryCurrentSlotDocument) =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(outcome, Is.EqualTo(Ok OutcomeKind.Accepted: Result<string, string>), $"%A{outcome}")
+                Assert.That(control.CommittedCursor, Is.EqualTo(2L))
+                Assert.That(control.Pending, Is.EqualTo(None: LibraryPendingDecision option))
+                Assert.That(oldSlot.Slot.OccupantItemId, Is.EqualTo(None: Guid option)))
+        )
+
+    /// #1126 review: a file already named "CON .txt" can be renamed. The decision's projection recomputes the old name's
+    /// slot key, frees that slot, and clears the pending decision.
+    [<Test>]
+    member this.AnAcceptedDeviceNameAndASpaceCanBeRenamed() =
+        task {
+            let! finished =
+                this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition _ ->
+                    LibraryChangeCommand.Rename(Guid.NewGuid(), "rename-device", fileId, precondition, "Notes.txt"))
+
+            LibraryActorTests.AssertFinished finished
+        }
+
+    /// #1126 review: a file already named "CON .txt" can be deleted, with the same projection as a rename.
+    [<Test>]
+    member this.AnAcceptedDeviceNameAndASpaceCanBeDeleted() =
+        task {
+            let! finished =
+                this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition contentPrecondition ->
+                    LibraryChangeCommand.Delete(Guid.NewGuid(), "delete-device", fileId, precondition, Some contentPrecondition))
+
+            LibraryActorTests.AssertFinished finished
         }
 
     /// A create that meets a name whose conflict copy would cut the stem to a device name still keeps both. Before
@@ -1401,7 +2667,10 @@ type LibraryActorTests() =
                 Action (fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
 
-                    Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName name operation 0)))
+                    Assert.That(
+                        receipt.Change.Value.Item.Namespace.Value.Name,
+                        Is.EqualTo(Grace.Shared.Validation.Library.conflictName "Library" name operation 0)
+                    ))
             )
         }
 
@@ -1878,9 +3147,26 @@ type LibraryActorTests() =
     /// The Library root the #1144 stories place folders under.
     member private _.SharedRoot = { Kind = "root"; LibraryPath = Some "Shared"; ItemId = None }
 
-    /// #1144 seeding: a catalog whose only Library is "Shared", and control committed at cursor 10.
-    member private this.DeletedTree(depth: int, occupant: string) =
-        let catalog = { longRootCatalog with Libraries = [| "Shared" |] }
+    /// #1144 seeding: a catalog whose only Library is "Shared", and control committed at cursor 10. #1134 cases can name
+    /// the configured root and the spelling of it the tree was deleted under, the outer folder's name, the name of the
+    /// folder or file another copy put there, and the file's name.
+    member private this.DeletedTree
+        (
+            depth: int,
+            occupant: string,
+            ?configuredRoot: string,
+            ?deletedRoot: string,
+            ?outerName: string,
+            ?occupantName: string,
+            ?fileName: string
+        ) =
+        let configuredRoot = defaultArg configuredRoot "Shared"
+        let configuredParent = { this.SharedRoot with LibraryPath = Some configuredRoot }
+        let deletedParent = { this.SharedRoot with LibraryPath = Some(defaultArg deletedRoot configuredRoot) }
+        let outerName = defaultArg outerName "F1"
+        let occupantName = defaultArg occupantName outerName
+        let fileName = defaultArg fileName "notes.txt"
+        let catalog = { longRootCatalog with Libraries = [| configuredRoot |] }
         let storage = LibraryMemoryTestStorage()
 
         let folderIds =
@@ -1893,7 +3179,7 @@ type LibraryActorTests() =
 
         let parentOf level =
             if level = 0 then
-                this.SharedRoot
+                deletedParent
             else
                 { Kind = "item"; LibraryPath = None; ItemId = Some folderIds[level - 1] }
 
@@ -1924,7 +3210,7 @@ type LibraryActorTests() =
             seedSlot storage { Parent = ns.Parent; Name = ns.Name; OccupantItemId = None }
 
         let file =
-            { liveItem fileId ItemKind.File (parentOf depth) "notes.txt" (Guid.NewGuid()) with
+            { liveItem fileId ItemKind.File (parentOf depth) fileName (Guid.NewGuid()) with
                 Content =
                     Some
                         {
@@ -1940,14 +3226,15 @@ type LibraryActorTests() =
         seedDeleted file 2L
 
         for level in depth .. -1 .. 1 do
-            seedDeleted (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) $"F{level}" (Guid.NewGuid())) (int64 (3 + depth - level))
+            let name = if level = 1 then outerName else $"F{level}"
+            seedDeleted (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) name (Guid.NewGuid())) (int64 (3 + depth - level))
 
         match occupant with
-        | "folder" -> seedOccupant storage (liveItem occupantId ItemKind.Directory this.SharedRoot "F1" (Guid.NewGuid()))
+        | "folder" -> seedOccupant storage (liveItem occupantId ItemKind.Directory configuredParent occupantName (Guid.NewGuid()))
         | "file" ->
             seedOccupant
                 storage
-                { file with ItemId = occupantId; Namespace = Some { Parent = this.SharedRoot; Name = "F1"; NamespaceVersion = Guid.NewGuid() } }
+                { file with ItemId = occupantId; Namespace = Some { Parent = configuredParent; Name = occupantName; NamespaceVersion = Guid.NewGuid() } }
         | _ -> ()
 
         let items = depth + 1 + (if occupant = "none" then 0 else 1)
@@ -2115,7 +3402,7 @@ type LibraryActorTests() =
             let folder = this.ItemIn storage folderIds[0]
             let file = this.ItemIn storage fileId
             let folderChange = (Array.head (this.Journaled storage)).Change
-            let expectedName = Validation.Library.conflictName "F1" (LibraryDecision.operationId edit) 0
+            let expectedName = Validation.Library.conflictName "Shared" "F1" (LibraryDecision.operationId edit) 0
 
             Assert.Multiple(
                 Action (fun () ->
@@ -2543,7 +3830,7 @@ type LibraryActorTests() =
 
             let conflicted =
                 "Shared/"
-                + Validation.Library.conflictName outerName operationId 0
+                + Validation.Library.conflictName "Shared" outerName operationId 0
                 + "/"
                 + String.concat "/" names[1..]
                 + "/notes.txt"
@@ -2592,6 +3879,115 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1134: a file and its two folders were deleted under one spelling of the root, and the catalog now holds another
+    /// spelling the name identity rule calls the same name. The edit brings both folders back, and the outer one, in
+    /// storage and in the change other copies apply, records the catalog's spelling, the way create records it.
+    member private this.FoldersComeBackUnderTheConfiguredRoot(deletedRoot: string, configuredRoot: string) =
+        task {
+            let storage, folderIds, fileId, _ = this.DeletedTree(2, "none", configuredRoot = configuredRoot, deletedRoot = deletedRoot)
+            let actor, provider = actorOver storage LibraryTestGrainFactory.Instance.Value
+            use _provider = provider
+            let! result = actor.Submit (this.EditOf fileId) "user:test" authorization "corr-configured-root"
+            let receipt = receiptOf result
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            let outer = this.ItemIn storage folderIds[0]
+            let firstChange = (Array.head (this.Journaled storage)).Change.Item
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(outer.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some configuredRoot), "Stored outer folder")
+                    Assert.That(firstChange.ItemId, Is.EqualTo folderIds[0])
+                    Assert.That(firstChange.Namespace.Value.Parent.LibraryPath, Is.EqualTo(Some configuredRoot), "Journaled outer folder")
+
+                    Assert.That(
+                        (this.ItemIn storage fileId)
+                            .Namespace
+                            .Value
+                            .Parent
+                            .ItemId,
+                        Is.EqualTo(Some folderIds[1])
+                    )
+
+                    Assert.That((storedControl storage).SlotRecordCount, Is.EqualTo 3, "Restoring at free names adds no record."))
+            )
+        }
+
+    /// #1134: the tree was deleted under U+017F, and the catalog holds only S, which the name identity rule calls a
+    /// different name, though comparing ToUpperInvariant results calls them equal. The edit finds no root, so it's
+    /// refused as itemTombstoned, and nothing comes back.
+    member private this.NoRestoreUnderADistinctRoot() =
+        task {
+            let storage, folderIds, fileId, _ = this.DeletedTree(2, "none", configuredRoot = "S", deletedRoot = "ſ")
+            let actor, provider = actorOver storage LibraryTestGrainFactory.Instance.Value
+            use _provider = provider
+            let! result = actor.Submit (this.EditOf fileId) "user:test" authorization "corr-distinct-root"
+            let receipt = receiptOf result
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+                    for folderId in folderIds do
+                        Assert.That((this.ItemIn storage folderId).Tombstone.IsSome, Is.True)
+
+                    Assert.That((this.ItemIn storage fileId).Tombstone.IsSome, Is.True)
+                    Assert.That(this.Journaled storage, Is.Empty))
+            )
+        }
+
+    /// #1134: the file's folder was deleted as U+019B, and another copy made a live folder U+A7DC, the same name under
+    /// the name identity rule, so the file goes into that folder. Its path is checked by the live folder's name, as copies
+    /// will write it: 1,024 bytes under U+019B, and 1,025 under U+A7DC, which is one too many, so the edit is refused as
+    /// pathTooLong and nothing comes back. Checked by the deleted folder's name instead, the edit was accepted and copies
+    /// then couldn't write the file.
+    member private this.RestoreIntoALiveFolderChecksItsName(liveName: string) =
+        task {
+            let root =
+                String.concat
+                    "/"
+                    [
+                        String.replicate 255 "a"
+                        String.replicate 255 "b"
+                        String.replicate 255 "c"
+                        "r"
+                    ]
+
+            let deletedName = "ƛ"
+            let fileName = String.replicate 251 "n"
+            let livePath = $"{root}/{liveName}/{fileName}"
+            Assert.That(Encoding.UTF8.GetByteCount $"{root}/{deletedName}/{fileName}", Is.EqualTo 1024)
+            let tooLong = Encoding.UTF8.GetByteCount livePath > 1024
+
+            let storage, _, fileId, occupantId =
+                this.DeletedTree(1, "folder", configuredRoot = root, outerName = deletedName, occupantName = liveName, fileName = fileName)
+
+            let actor, provider = actorOver storage LibraryTestGrainFactory.Instance.Value
+            use _provider = provider
+            let! result = actor.Submit (this.EditOf fileId) "user:test" authorization "corr-live-folder"
+            let receipt = receiptOf result
+            let file = this.ItemIn storage fileId
+
+            let placed =
+                file.Namespace
+                |> Option.bind (fun ns -> ns.Parent.ItemId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    if tooLong then
+                        Assert.That(
+                            receipt.ReasonCode,
+                            Is.EqualTo(Some RejectionReason.PathTooLong),
+                            $"Got {receipt.Outcome} {receipt.ReasonCode}, with the file placed under {placed}."
+                        )
+
+                        Assert.That(file.Tombstone.IsSome, Is.True)
+                        Assert.That(this.Journaled storage, Is.Empty)
+                    else
+                        Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+                        Assert.That(placed, Is.EqualTo(Some occupantId)))
+            )
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -2604,6 +4000,11 @@ type LibraryActorTests() =
         | "deadline-passes" -> this.DeadlinePassesDuringTheRestore() :> Task
         | "restore-operation-taken" -> this.RestoreOperationTaken() :> Task
         | "restore-operation-taken-long-path" -> this.RestoreOperationTakenOverALongPath() :> Task
+        | "configured-root-case" -> this.FoldersComeBackUnderTheConfiguredRoot("sHaReD", "Shared") :> Task
+        | "configured-root-pinned" -> this.FoldersComeBackUnderTheConfiguredRoot("ƛ", "Ƛ") :> Task
+        | "distinct-root" -> this.NoRestoreUnderADistinctRoot() :> Task
+        | "live-folder-same-length" -> this.RestoreIntoALiveFolderChecksItsName("ƛ") :> Task
+        | "live-folder-too-long" -> this.RestoreIntoALiveFolderChecksItsName("Ƛ") :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
@@ -2656,3 +4057,16 @@ type LibraryActorTests() =
     /// #1144 review: a taken restore operation refuses the edit before a path refusal could write a receipt.
     [<Test>]
     member _.ATakenRestoreOperationRefusesTheEditBeforeAPathRefusal() = folderRestoreInChild "restore-operation-taken-long-path"
+
+    /// #1134: folders deleted under a case variant, or a spelling the name identity rule calls the same name, come back
+    /// under the configured root's spelling.
+    [<TestCase("configured-root-case"); TestCase("configured-root-pinned")>]
+    member _.FoldersComeBackUnderTheConfiguredRootSpelling(scenario: string) = folderRestoreInChild scenario
+
+    /// #1134: a tree deleted under U+017F doesn't come back through a catalog that holds only S.
+    [<Test>]
+    member _.ATreeDeletedUnderADistinctRootDoesNotComeBack() = folderRestoreInChild "distinct-root"
+
+    /// #1134: an edit that goes into another copy's live folder checks its path by that folder's own name.
+    [<TestCase("live-folder-same-length"); TestCase("live-folder-too-long")>]
+    member _.AnEditIntoAnotherCopysFolderChecksThePathByThatFoldersName(scenario: string) = folderRestoreInChild scenario

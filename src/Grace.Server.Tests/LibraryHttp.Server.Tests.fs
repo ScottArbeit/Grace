@@ -485,7 +485,7 @@ module LibraryContentReuseServerTests =
 
                 Assert.That(
                     second.Change.Value.Item.Namespace.Value.Name,
-                    Is.EqualTo(Grace.Shared.Validation.Library.conflictName "notes.txt" second.OperationId 0)
+                    Is.EqualTo(Grace.Shared.Validation.Library.conflictName "Library" "notes.txt" second.OperationId 0)
                 )
 
                 Assert.That(second.Change.Value.Item.Content, Is.Not.EqualTo(original.Content)))

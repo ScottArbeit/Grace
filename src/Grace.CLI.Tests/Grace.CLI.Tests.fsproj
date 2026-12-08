@@ -49,6 +49,7 @@
     <Compile Include="LibraryLocalState.Tests.fs" />
     <Compile Include="LibraryWatch.Tests.fs" />
     <Compile Include="LibraryBaseline.Tests.fs" />
+    <Compile Include="LibraryNameCollision.Tests.fs" />
     <Compile Include="Doctor.CLI.Tests.fs" />
     <Compile Include="CommandOutputContract.CLI.Tests.fs" />
     <Compile Include="CurrentStateCapture.CLI.Tests.fs" />
@@ -74,7 +75,7 @@
 		<PackageReference Include="FsUnit" Version="8.0.0" />
 		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
 		<PackageReference Include="NUnit" Version="5.0.0" />
-		<PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
+		<PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
 		<PackageReference Include="NUnit.Analyzers" Version="4.15.0">
 			<PrivateAssets>all</PrivateAssets>
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

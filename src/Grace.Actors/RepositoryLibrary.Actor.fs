@@ -126,7 +126,7 @@ type RepositoryLibraryActor
                 with
             | Some (record, etag) when
                 LibraryDecision.parentsEqual record.Slot.Parent parent
-                && String.Equals(record.Slot.Name, LibraryDecision.normalizeName name, StringComparison.OrdinalIgnoreCase)
+                && LibraryDecision.sameName record.Slot.Name (LibraryDecision.normalizeName name)
                 ->
                 return Some(record, etag)
             | Some _ -> return invalidOp "A Library slot hash collision was detected."
@@ -211,13 +211,14 @@ type RepositoryLibraryActor
         }
 
     /// Rewrites a root parent to the catalog's stored spelling of that root, so items and slots placed under a root
-    /// always record the same spelling whatever case a caller used. Item parents are returned unchanged.
+    /// always record the same spelling whatever spelling of the same name a caller used. Roots match under Grace's name
+    /// identity rule, the rule slot keys use. Item parents are returned unchanged.
     let canonicalParent (catalog: LibraryCatalogDto) (parent: LibraryParentDto) =
         match parent.Kind, parent.LibraryPath with
         | "root", Some path ->
             match
                 catalog.Libraries
-                |> Array.tryFind (LibraryValidation.pathsEqual path)
+                |> Array.tryFind (LibraryValidation.sameNameIdentity path)
                 with
             | Some stored -> { parent with LibraryPath = Some stored }
             | None -> parent
@@ -230,13 +231,13 @@ type RepositoryLibraryActor
                 match current.Kind, current.LibraryPath, current.ItemId with
                 | "root", Some root, None when
                     catalog.Libraries
-                    |> Array.exists (LibraryValidation.pathsEqual root)
+                    |> Array.exists (LibraryValidation.sameNameIdentity root)
                     ->
                     // Paths use the catalog's own spelling of the root, which can differ from the caller's in case and
-                    // therefore in UTF-8 length.
+                    // therefore in UTF-8 length. Roots match under the name identity rule, as in canonicalParent.
                     return
                         catalog.Libraries
-                        |> Array.find (LibraryValidation.pathsEqual root)
+                        |> Array.find (LibraryValidation.sameNameIdentity root)
                 | "item", None, Some itemId when Set.contains itemId visited -> return invalidOp "The Library parent graph contains a cycle."
                 | "item", None, Some itemId ->
                     match! readItem repositoryId itemId with
@@ -405,7 +406,7 @@ type RepositoryLibraryActor
                 item.Namespace.IsNone
                 || not (
                     LibraryDecision.parentsEqual prior.Parent item.Namespace.Value.Parent
-                    && String.Equals(prior.Name, item.Namespace.Value.Name, StringComparison.OrdinalIgnoreCase)
+                    && LibraryDecision.sameName prior.Name item.Namespace.Value.Name
                 )
                 ->
                 do! writeSlot repositoryId record.Cursor { Parent = prior.Parent; Name = prior.Name; OccupantItemId = None }
@@ -416,7 +417,7 @@ type RepositoryLibraryActor
                 record.PriorNamespace.IsNone
                 || not (
                     LibraryDecision.parentsEqual record.PriorNamespace.Value.Parent ns.Parent
-                    && String.Equals(record.PriorNamespace.Value.Name, ns.Name, StringComparison.OrdinalIgnoreCase)
+                    && LibraryDecision.sameName record.PriorNamespace.Value.Name ns.Name
                 )
                 ->
                 do! writeSlot repositoryId record.Cursor { Parent = ns.Parent; Name = ns.Name; OccupantItemId = Some item.ItemId }
@@ -523,13 +524,21 @@ type RepositoryLibraryActor
             return! resolveOutcome repositoryId receipt.OperationId receipt.RequestHash receipt.Outcome
         }
 
-    /// Applies one catalog add or remove through the shared rules in Library.Validation. Deciding a change and finishing
-    /// a saved one both use it, so they can't disagree about the resulting catalog.
+    /// Decides one catalog add or remove of a requested path through the shared rules in Library.Validation.
     let catalogAfter add expectedVersion chosenVersion path acceptedAt principalId catalog =
         if add then
             LibraryValidation.addLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
         else
             LibraryValidation.removeLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
+
+    /// Applies a saved catalog decision. An add applies its normalized path through the same rules that decided it. A
+    /// removal saved the exact stored entry its turn checked for live items, and removes exactly that entry, so the
+    /// host that finishes it can't select a different entry for the same spelling.
+    let catalogCompleting add expectedVersion chosenVersion path acceptedAt principalId catalog =
+        if add then
+            LibraryValidation.addLibrary expectedVersion chosenVersion path acceptedAt principalId catalog
+        else
+            LibraryValidation.removeLibraryEntry expectedVersion chosenVersion path acceptedAt principalId catalog
 
     /// Completes a saved catalog decision and records its exact public result.
     let completeCatalogPending
@@ -546,7 +555,7 @@ type RepositoryLibraryActor
         principalId
         =
         task {
-            match catalogAfter add expectedVersion chosenVersion path acceptedAt principalId control.Catalog with
+            match catalogCompleting add expectedVersion chosenVersion path acceptedAt principalId control.Catalog with
             | Error _ -> return invalidOp "The saved Library catalog decision no longer matches control."
             | Ok catalog ->
                 let result = { OperationId = operationId; Outcome = OutcomeKind.Accepted; LibraryCatalog = catalog; ReasonCode = None; RecordedAt = acceptedAt }
@@ -651,14 +660,15 @@ type RepositoryLibraryActor
         }
 
     /// Chooses the first deterministic vacant sibling for a conflict copy, and reports whether that name already has a
-    /// slot record.
-    let chooseConflictSlot repositoryId parent originalName operationId =
+    /// slot record. `parentPath` is the parent's repository-relative path, so the name fits the Library path limit
+    /// whenever any stem does (#1126).
+    let chooseConflictSlot repositoryId parent parentPath originalName operationId =
         let rec loop attempt =
             task {
                 if attempt >= 100000 then
                     return invalidOp "No bounded conflict-copy destination was available."
                 else
-                    let candidate = Grace.Shared.Validation.Library.conflictName originalName operationId attempt
+                    let candidate = Grace.Shared.Validation.Library.conflictName parentPath originalName operationId attempt
 
                     match! readOccupant repositoryId parent candidate with
                     | recorded, None -> return candidate, recorded
@@ -677,12 +687,15 @@ type RepositoryLibraryActor
         let rec loop (current: LibraryParentDto) =
             task {
                 match current.Kind, current.LibraryPath, current.ItemId with
-                | "root", Some root, None when
-                    catalog.Libraries
-                    |> Array.exists (LibraryValidation.pathsEqual root)
-                    ->
-                    let! path = resolveParentPath repositoryId catalog current
-                    return Some(current, path, [])
+                | "root", Some root, None ->
+                    // #1134: a root is found under the name identity rule, the way create finds it, and folders and the
+                    // file come back under the catalog's spelling of it, which is also its path.
+                    match
+                        catalog.Libraries
+                        |> Array.tryFind (LibraryValidation.sameNameIdentity root)
+                        with
+                    | Some configured -> return Some({ current with LibraryPath = Some configured }, configured, [])
+                    | None -> return None
                 | "item", None, Some folderId ->
                     match! readItem repositoryId folderId with
                     | Some (record, _) when
@@ -725,9 +738,15 @@ type RepositoryLibraryActor
                             match occupant with
                             | None -> return restored last.Name recorded None
                             | Some (occupant, _) when occupant.Item.ItemKind = ItemKind.Directory ->
-                                return Some({ Kind = "item"; LibraryPath = None; ItemId = Some occupant.Item.ItemId }, abovePath + "/" + last.Name, steps)
+                                // #1134: the file goes into that live folder, so its path uses the folder's own name, as
+                                // copies will write it. The name identity rule can call a spelling of another length the
+                                // same name.
+                                match occupant.Item.Namespace with
+                                | Some live ->
+                                    return Some({ Kind = "item"; LibraryPath = None; ItemId = Some occupant.Item.ItemId }, abovePath + "/" + live.Name, steps)
+                                | None -> return invalidOp "The Library parent does not identify a live directory."
                             | Some (occupant, _) ->
-                                let! conflictName, conflictRecorded = chooseConflictSlot repositoryId above last.Name operationId
+                                let! conflictName, conflictRecorded = chooseConflictSlot repositoryId above abovePath last.Name operationId
 
                                 return
                                     restored
@@ -1083,6 +1102,16 @@ type RepositoryLibraryActor
                                 else
                                     // Removing a root needs no live item under it. A live item's parent is always live, so
                                     // the root's direct children decide it; tombstones don't count. Adding loads nothing.
+                                    // The check looks under the same stored entry the removal takes out of the catalog, and
+                                    // the saved decision carries that exact entry, so finishing it never selects again.
+                                    let savedPath =
+                                        if add then
+                                            normalized
+                                        else
+                                            match LibraryValidation.libraryToRemove control.Catalog normalized with
+                                            | Some removed -> removed
+                                            | None -> invalidOp "A Library removal passed validation without a configured entry to remove."
+
                                     let! occupied =
                                         if add then
                                             Task.FromResult false
@@ -1094,7 +1123,7 @@ type RepositoryLibraryActor
                                                     LibraryQueries.hasLiveChildren
                                                         services
                                                         repositoryId
-                                                        (canonicalParent control.Catalog { Kind = "root"; LibraryPath = Some normalized; ItemId = None })
+                                                        { Kind = "root"; LibraryPath = Some savedPath; ItemId = None }
                                                         CancellationToken.None
                                             }
 
@@ -1108,7 +1137,7 @@ type RepositoryLibraryActor
                                                 expectedVersion,
                                                 chosenVersion,
                                                 add,
-                                                normalized,
+                                                savedPath,
                                                 acceptedAt,
                                                 principalId
                                             )
@@ -1126,7 +1155,7 @@ type RepositoryLibraryActor
                                                 expectedVersion
                                                 chosenVersion
                                                 add
-                                                normalized
+                                                savedPath
                                                 acceptedAt
                                                 principalId
 
@@ -1269,7 +1298,7 @@ type RepositoryLibraryActor
                                                         acceptedRecord cursor requestHash correlationId change existing.Namespace false false
                                                         |> submit
                                                 | Some existing ->
-                                                    let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent name operationId
+                                                    let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent parentPath name operationId
 
                                                     match LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName) with
                                                     | Some reason ->
@@ -1332,7 +1361,8 @@ type RepositoryLibraryActor
                                                         match occupant with
                                                         | None -> return last.Name, recorded, None
                                                         | Some occupantId ->
-                                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent last.Name operationId
+                                                            let! conflictName, conflictRecorded =
+                                                                chooseConflictSlot repositoryId parent parentPath last.Name operationId
 
                                                             return
                                                                 conflictName,
@@ -1513,8 +1543,8 @@ type RepositoryLibraryActor
                                                 |> submit
                                         | Ok location ->
                                             let ns = current.Item.Namespace.Value
-                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId ns.Parent ns.Name operationId
                                             let! parentPath = resolveParentPath repositoryId control.Catalog ns.Parent
+                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId ns.Parent parentPath ns.Name operationId
                                             let placement = LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName)
                                             let conflictItemId = LibraryDecision.deterministicGuid repositoryId operationId "conflict-item"
 
