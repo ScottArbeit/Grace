@@ -567,7 +567,8 @@
       description: >-
         Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root
         is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the
-        latest Promotion and otherwise falls back to the branch base. Sha256Hash is accepted but not read.
+        later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at
+        the same time. Sha256Hash is accepted but not read.
       operationId: GetReferenceMaterializationBoundary
       requestBody:
         required: true
@@ -594,8 +595,8 @@
       summary: Resolve a Save, Commit, or Checkpoint Watch boundary or establish a baseline.
       description: >-
         Returns an exact cursor only when the full local root tuple matches a Save, Commit, or Checkpoint for the same
-        repository and branch. Created and Rebased branch bases, every other Reference kind, and unmatched roots return
-        the same immutable-snapshot tail baseline without materializing history, even when the tuple matches.
+        repository and branch. Branch bases, every other Reference kind, and unmatched roots return the cursor of the
+        branch's newest Reference as their baseline without materializing history, even when the tuple matches.
       operationId: ResolveReferenceEventBoundary
       requestBody:
         required: true
@@ -639,7 +640,7 @@
                   <<: *getBranchExample
                   CursorRepositoryId: 46a7e2f4-58ad-43e8-883e-33c564b4a98b
                   CursorBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  EventCursor: branch-event-v1:42
+                  EventCursor: reference-v1:2026-12-07T12:00:00.123Z
       responses:
         '200':
           $ref: './Branch.Components.OpenAPI.yaml#/ReferenceReplayResponse'

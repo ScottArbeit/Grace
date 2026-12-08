@@ -437,6 +437,9 @@ type LibraryActorTests() =
         |> List.map (fun letter -> String.replicate 220 (string letter))
         |> String.concat "/"
 
+    /// Builds a portable repository-relative folder path of exactly this many UTF-8 bytes, in segments of 200 bytes.
+    let folderOfBytes (bytes: int) = String.init bytes (fun index -> if index % 201 = 200 then "/" else "p")
+
     /// The parent edge for items directly under longRoot.
     let longRootParent = { Kind = "root"; LibraryPath = Some longRoot; ItemId = None }
 
@@ -557,6 +560,49 @@ type LibraryActorTests() =
                 repositoryId.ToString("D")
             )
             .Value
+
+    /// Submits a content-bearing CreateFile again under an operation whose permanent receipt is already stored, and
+    /// returns the answer with the store, so a test can check what the retry read and wrote. The store has no upload
+    /// session and the actor has no grain factory, and this process has no Orleans client, so a retry that read its
+    /// upload would fail.
+    let replayContentChange (receipt: LibraryReceiptDocument) (seed: LibraryMemoryTestStorage -> unit) =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+
+            let actor, storage, provider =
+                memoryActor (controlWith catalog 1L 1 1) (fun storage ->
+                    storage.Store(
+                        "Grace.Library.Receipt.v2",
+                        LibraryRecords.key [ repositoryId.ToString("D")
+                                             "operation"
+                                             operationId.ToString("D") ],
+                        receipt
+                    )
+
+                    seed storage)
+
+            use _provider = provider
+
+            let command =
+                LibraryChangeCommand.CreateFile(
+                    operationId,
+                    receipt.RequestHash,
+                    { Kind = "root"; LibraryPath = Some "Library"; ItemId = None },
+                    "report.txt",
+                    Guid.Parse("918d5491-fc38-4010-886c-17541171670f")
+                )
+
+            let! answer = actor.Submit command "user:test" authorization "corr-content-replay"
+            return answer, storage, catalog
+        }
+
+    /// The Library record types a replay must not read: the current item, its name slot, and stored content.
+    let currentRecordTypes =
+        [
+            "Grace.Library.Item.v2"
+            "Grace.Library.Slot.v2"
+            "Grace.Library.Content.v2"
+        ]
 
     /// Verifies current denial prevents both permanent catalog and item receipt disclosure inside the actor turn.
     [<Test>]
@@ -711,6 +757,107 @@ type LibraryActorTests() =
             Assert.That(submitStorage.ReadCount, Is.GreaterThan(0))
         }
 
+    /// #1276 "Library uses the same deadline": "A retry of an already-recorded Library operation returns its original
+    /// receipt without reopening or rechecking the upload." Main returns a stored preparedContentExpired rejection of a
+    /// content change as it was recorded. Submit reads control once to repair any saved decision (repairPending,
+    /// RepositoryLibrary.Actor.fs:586-591) and the receipt once (:1175), and reads and writes nothing else: no upload,
+    /// no current item, slot or content.
+    [<Test>]
+    member _.ARetriedContentChangeReturnsItsRecordedRejectionWithoutReadingTheUpload() =
+        task {
+            let receiptFor (catalog: LibraryCatalogDto) =
+                {
+                    OperationId = operationId
+                    RequestHash = "create-file-request"
+                    Outcome = OutcomeKind.Rejected
+                    Change = None
+                    ReasonCode = Some RejectionReason.PreparedContentExpired
+                    CurrentLibraryCatalog = Some catalog
+                }
+
+            let initialCatalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+            let rejected = receiptFor initialCatalog
+
+            let stored =
+                { SchemaVersion = 1; OperationId = operationId; RequestHash = rejected.RequestHash; Outcome = LibraryOperationOutcome.RejectedChange rejected }
+
+            let! answer, storage, _ = replayContentChange stored ignore
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answer, Is.EqualTo(Ok rejected: Result<LibraryOperationReceiptDto, string>), "The recorded rejection")
+                    Assert.That(storage.WriteCount, Is.Zero, "No writes")
+                    Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
+                    Assert.That(storage.ReadCount "Grace.Library.Receipt.v2", Is.EqualTo 1, "One receipt read")
+
+                    for recordType in currentRecordTypes do
+                        Assert.That(storage.ReadCount recordType, Is.Zero, $"No {recordType} read"))
+            )
+        }
+
+    /// #1276 "Library uses the same deadline": "A retry of an already-recorded Library operation returns its original
+    /// receipt without reopening or rechecking the upload." Main answers a retry of an accepted content change from
+    /// its receipt and the journal record it names (resolveOutcome, RepositoryLibrary.Actor.fs:189-209): one control
+    /// read, one receipt read, one journal read, and no upload, current item, slot or content read, and no write.
+    [<Test>]
+    member _.ARetriedContentChangeReturnsItsAcceptedReceiptWithoutReadingTheUpload() =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+
+            let change =
+                {
+                    OperationId = operationId
+                    ChangeKind = ChangeKind.CreateFile
+                    AcceptedAt = timestamp
+                    AcceptedBy = "user:test"
+                    LibraryCatalogVersion = catalog.Version
+                    Item =
+                        { liveItem itemId ItemKind.File { Kind = "root"; LibraryPath = Some "Library"; ItemId = None } "report.txt" (Guid.NewGuid()) with
+                            Content =
+                                Some
+                                    {
+                                        ContentVersionId = contentVersionId
+                                        Blake3Hash = "blake3:report"
+                                        Sha256Hash = String.replicate 64 "a"
+                                        Size = 24L
+                                        CreatedAt = timestamp
+                                    }
+                        }
+                    Conflict = None
+                }
+
+            let requestHash = "create-file-request"
+
+            let stored = { SchemaVersion = 1; OperationId = operationId; RequestHash = requestHash; Outcome = LibraryOperationOutcome.AcceptedChange 1L }
+
+            let journal = { acceptedRecord 1L with RequestHash = requestHash; Change = change }
+
+            let! answer, storage, _ =
+                replayContentChange stored (fun storage -> storage.Store(LibraryRecords.changeType, LibraryRecords.changeKey repositoryId 1L, journal))
+
+            let expected =
+                {
+                    OperationId = operationId
+                    RequestHash = requestHash
+                    Outcome = OutcomeKind.Accepted
+                    Change = Some change
+                    ReasonCode = None
+                    CurrentLibraryCatalog = None
+                }
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answer, Is.EqualTo(Ok expected: Result<LibraryOperationReceiptDto, string>), "The original accepted receipt")
+                    Assert.That(storage.WriteCount, Is.Zero, "No writes")
+                    Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
+                    Assert.That(storage.ReadCount "Grace.Library.Receipt.v2", Is.EqualTo 1, "One receipt read")
+                    Assert.That(storage.ReadCount LibraryRecords.changeType, Is.EqualTo 1, "One journal read")
+
+                    for recordType in currentRecordTypes do
+                        Assert.That(storage.ReadCount recordType, Is.Zero, $"No {recordType} read"))
+            )
+        }
+
     /// Conflict names stay portable for Unicode input, huge extensions, and numbered retries.
     [<Test>]
     member _.ConflictNamesRemainBoundedAndDeterministicAcrossRetries() =
@@ -719,8 +866,8 @@ type LibraryActorTests() =
             + "."
             + String.replicate 300 "x"
 
-        let first = Grace.Shared.Validation.Library.conflictName original operationId 0
-        let second = Grace.Shared.Validation.Library.conflictName original operationId 12
+        let first = Grace.Shared.Validation.Library.conflictName "Library" original operationId 0
+        let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 12
 
         Assert.Multiple(
             Action (fun () ->
@@ -740,8 +887,8 @@ type LibraryActorTests() =
     [<TestCase("COM¹puter", 230)>]
     member _.ConflictNameNeverCutsTheStemToADeviceName(stem: string, extensionLength: int) =
         let original = stem + "." + String.replicate extensionLength "a"
-        let first = Grace.Shared.Validation.Library.conflictName original operationId 0
-        let second = Grace.Shared.Validation.Library.conflictName original operationId 1
+        let first = Grace.Shared.Validation.Library.conflictName "Library" original operationId 0
+        let second = Grace.Shared.Validation.Library.conflictName "Library" original operationId 1
 
         Assert.Multiple(
             Action (fun () ->
@@ -750,6 +897,237 @@ type LibraryActorTests() =
                 Assert.That(Library.normalizeName second, Is.EqualTo(Ok second: Result<string, string>))
                 Assert.That(first, Does.StartWith(stem + ".aaa"))
                 Assert.That(first, Does.EndWith(".conflict-6aa16ee48")))
+        )
+
+    /// #1126: a file whose path is 1,010 bytes gets a conflict-copy name whose full path fits the 1,024-byte limit. The
+    /// stem is shortened only as far as it must be, and the suffix, a retry's number, and the extension all stay.
+    [<Test>]
+    member _.ConflictCopyNearThePathLimitShortensTheStemToFit() =
+        let parent = folderOfBytes 900
+        let name = String.replicate 105 "n" + ".txt"
+        let first = Library.conflictName parent name operationId 0
+        let retry = Library.conflictName parent name operationId 12
+        let firstPath = parent + "/" + first
+        let retryPath = parent + "/" + retry
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1010))
+                Assert.That(Encoding.UTF8.GetByteCount firstPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Encoding.UTF8.GetByteCount retryPath, Is.EqualTo(Library.MaximumPathBytes))
+
+                Assert.That(
+                    first,
+                    Is.EqualTo(
+                        String.replicate 100 "n"
+                        + ".conflict-6aa16ee48.txt"
+                    )
+                )
+
+                Assert.That(
+                    retry,
+                    Is.EqualTo(
+                        String.replicate 97 "n"
+                        + ".conflict-6aa16ee48.12.txt"
+                    )
+                )
+
+                Assert.That(Library.normalizeRepositoryRelativePath firstPath, Is.EqualTo(Ok firstPath: Result<string, string>))
+                Assert.That(Library.normalizeRepositoryRelativePath retryPath, Is.EqualTo(Ok retryPath: Result<string, string>)))
+        )
+
+    /// #1126: shortening a stem never splits a character. Each case leaves 101 bytes for the stem, which no whole number
+    /// of these characters fills, so the stem keeps as many whole characters as fit.
+    [<TestCase("é", 2)>]
+    [<TestCase("€", 3)>]
+    [<TestCase("😀", 4)>]
+    member _.ConflictCopyNearThePathLimitCutsOnACharacterBoundary(character: string, characterBytes: int) =
+        let parent = folderOfBytes 899
+
+        let name =
+            String.replicate (120 / characterBytes) character
+            + ".txt"
+
+        let copy = Library.conflictName parent name operationId 0
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(character), Is.EqualTo(characterBytes))
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+
+                Assert.That(
+                    copy,
+                    Is.EqualTo(
+                        String.replicate (101 / characterBytes) character
+                        + ".conflict-6aa16ee48.txt"
+                    )
+                )
+
+                Assert.That(copy.Contains("�", StringComparison.Ordinal), Is.False)
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + copy), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
+        )
+
+    /// #1126: the shortest stem is empty, so a folder that leaves exactly enough room for the suffix and the extension
+    /// still takes the copy. One byte longer, nothing fits: the name is the one the segment limit alone gives, whose
+    /// path is over the limit, so the server refuses it and the client keeps that copy where it is and reports it.
+    [<Test>]
+    member _.ConflictCopyWhoseFolderLeavesNoRoomKeepsItsOrdinaryName() =
+        let name = "a.txt"
+        let roomy = folderOfBytes 1000
+        let crowded = folderOfBytes 1001
+        let fits = Library.conflictName roomy name operationId 0
+        let kept = Library.conflictName crowded name operationId 0
+        let keptPath = crowded + "/" + kept
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(fits, Is.EqualTo(".conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount(roomy + "/" + fits), Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Encoding.UTF8.GetByteCount(crowded + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(kept, Is.EqualTo(Library.conflictName "Library" name operationId 0))
+                Assert.That(kept, Is.EqualTo("a.conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount keptPath, Is.GreaterThan(Library.MaximumPathBytes))
+
+                Assert.That(
+                    Library.normalizeRepositoryRelativePath keptPath
+                    |> Result.isError,
+                    Is.True
+                ))
+        )
+
+    /// #1126: when the path limit cuts a stem to a Windows device name, the stem loses one more character instead, so
+    /// the copy keeps its extension and stays a name Grace accepts.
+    [<Test>]
+    member _.ConflictCopyNearThePathLimitNeverCutsTheStemToADeviceName() =
+        let parent = folderOfBytes 997
+        let copy = Library.conflictName parent "Console.txt" operationId 0
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(copy, Is.EqualTo("Co.conflict-6aa16ee48.txt"))
+                Assert.That(Library.normalizeRepositoryRelativePath (parent + "/" + copy), Is.EqualTo(Ok(parent + "/" + copy): Result<string, string>)))
+        )
+
+    /// #1126 review: when the ordinary conflict name already dropped a long extension, because keeping it would cut
+    /// the stem to a device name, the path limit shortens that same whole-name stem. Here the original path fits at
+    /// 1,014 bytes, and the copy's path fits at 1,024 instead of passing the limit at 1,029.
+    [<Test>]
+    member _.ConflictCopyThatDroppedItsExtensionShortensItsWholeNameToFitThePath() =
+        let parent = folderOfBytes 773
+        let name = "Console." + String.replicate 232 "a"
+        let copy = Library.conflictName parent name operationId 0
+        let copyPath = parent + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.EqualTo(1014))
+
+                Assert.That(
+                    copy,
+                    Is.EqualTo(
+                        "Console."
+                        + String.replicate 223 "a"
+                        + ".conflict-6aa16ee48"
+                    )
+                )
+
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
+        )
+
+    /// #1126 review: a conflict copy of an accepted "CON .txt" keeps its extension, under the shortest cut of the stem
+    /// that isn't a device name. Under a 998-byte folder the source path is 1,007 bytes and the copy's is exactly 1,024;
+    /// with room to spare the copy keeps the extension too.
+    [<Test>]
+    member _.ConflictCopyOfADeviceNameAndASpaceKeepsItsExtension() =
+        let parent = folderOfBytes 998
+        let copy = Library.conflictName parent "CON .txt" operationId 0
+        let copyPath = parent + "/" + copy
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/CON .txt"), Is.EqualTo(1007))
+                Assert.That(copy, Is.EqualTo("CO.conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.EqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>))
+                Assert.That(Library.conflictName "Library" "CON .txt" operationId 0, Is.EqualTo("CO.conflict-6aa16ee48.txt")))
+        )
+
+    /// #1126 review: keeping conflict names clear of a device name and a space doesn't change which names Grace accepts.
+    /// Names it accepted before, such as "CON .txt", still pass, so slot keys and catalog checks over stored names can
+    /// always be recomputed.
+    [<Test>]
+    member _.GeneralNameValidationStillAcceptsADeviceNameAndASpace() =
+        Assert.Multiple(
+            Action (fun () ->
+                for name in
+                    [
+                        "CON .txt"
+                        "Con   .txt"
+                        "COM¹ .txt"
+                        "LPT9 .txt"
+                    ] do
+                    Assert.That(Library.normalizeName name, Is.EqualTo(Ok name: Result<string, string>), name))
+        )
+
+    /// #1126 review: an earlier Library root named "CON .txt" doesn't stop a disjoint root from being added, and can
+    /// itself be removed.
+    [<Test>]
+    member _.AnAcceptedRootNamedADeviceAndASpaceDoesNotBlockTheCatalog() =
+        let current = { longRootCatalog with Libraries = [| "CON .txt" |] }
+        let added = Library.addLibrary current.Version (Guid.NewGuid()) "Notes" timestamp "user:test" current
+        let removed = Library.removeLibrary current.Version (Guid.NewGuid()) "CON .txt" timestamp "user:test" current
+
+        let librariesOf result =
+            match result with
+            | Ok (catalog: LibraryCatalogDto) -> catalog.Libraries
+            | Error reason -> [| $"refused: %A{reason}" |]
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(librariesOf added, Is.EqualTo([| "CON .txt"; "Notes" |]))
+                Assert.That(librariesOf removed, Is.EqualTo(Array.empty<string>)))
+        )
+
+    /// #1126 review: when the path limit cuts a stem to a device name followed by a space, as "Con a.txt" cut to "Con ",
+    /// the stem keeps losing characters until no spelling of a device name is left, for every reserved name.
+    [<TestCase("CON")>]
+    [<TestCase("Con")>]
+    [<TestCase("PRN")>]
+    [<TestCase("AUX")>]
+    [<TestCase("NUL")>]
+    [<TestCase("COM1")>]
+    [<TestCase("COM9")>]
+    [<TestCase("COM¹")>]
+    [<TestCase("LPT1")>]
+    [<TestCase("LPT9")>]
+    [<TestCase("LPT³")>]
+    member _.ConflictCopyNearThePathLimitNeverCutsTheStemToADeviceNameAndASpace(device: string) =
+        let name = device + " a.txt"
+        // Leaves room for exactly the device name and its space in the stem.
+        let parent = folderOfBytes (999 - Encoding.UTF8.GetByteCount device)
+        let copy = Library.conflictName parent name operationId 0
+        let copyPath = parent + "/" + copy
+
+        let expectedStem =
+            Globalization
+                .StringInfo(device)
+                .SubstringByTextElements(
+                    0,
+                    Globalization
+                        .StringInfo(
+                            device
+                        )
+                        .LengthInTextElements
+                    - 1
+                )
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(Encoding.UTF8.GetByteCount(parent + "/" + name), Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(copy, Is.EqualTo(expectedStem + ".conflict-6aa16ee48.txt"))
+                Assert.That(Encoding.UTF8.GetByteCount copyPath, Is.LessThanOrEqualTo(Library.MaximumPathBytes))
+                Assert.That(Library.normalizeRepositoryRelativePath copyPath, Is.EqualTo(Ok copyPath: Result<string, string>)))
         )
 
     /// Directory moves reject a descendant path that exceeds the repository-relative UTF-8 limit.
@@ -1243,7 +1621,7 @@ type LibraryActorTests() =
             let fileId = Guid.NewGuid()
             let file = liveItem fileId ItemKind.File longRootParent "Photos" (Guid.NewGuid())
             let operation = Guid.NewGuid()
-            let firstChoice = Grace.Shared.Validation.Library.conflictName "Photos" operation 0
+            let firstChoice = Grace.Shared.Validation.Library.conflictName longRoot "Photos" operation 0
             let taken = liveItem (Guid.NewGuid()) ItemKind.File longRootParent firstChoice (Guid.NewGuid())
 
             let seed storage =
@@ -1266,7 +1644,7 @@ type LibraryActorTests() =
                     Assert.That(item.ItemKind, Is.EqualTo(ItemKind.Directory))
                     Assert.That(item.ItemId, Is.EqualTo(LibraryDecision.deterministicGuid repositoryId operation "item"))
                     Assert.That(item.Namespace.Value.Parent, Is.EqualTo(longRootParent))
-                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName "Photos" operation 1))
+                    Assert.That(item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName longRoot "Photos" operation 1))
 
                     Assert.That(
                         receipt.Change.Value.Conflict,
@@ -2074,18 +2452,198 @@ type LibraryActorTests() =
             )
         }
 
-    /// A conflict copy is held to the same 1,024-byte path limit as the name it came from. This name fits, but its
-    /// conflict-copy name doesn't.
+    /// #1126: a conflict copy is held to the same 1,024-byte path limit as the name it came from. This name fits with
+    /// 10 bytes to spare, and its conflict copy is placed under a shortened stem that fits too.
     [<Test>]
-    member _.ConflictCopyOfACreateRejectsAPathOverLimit() =
+    member _.ConflictCopyOfACreateNearThePathLimitIsPlaced() =
         task {
             let name = String.replicate 130 "n"
             let file = liveItem (Guid.NewGuid()) ItemKind.File longRootParent name (Guid.NewGuid())
             let actor, _, provider = memoryActor (controlWith longRootCatalog 1L 1 1) (fun storage -> seedOccupant storage file)
             use _provider = provider
+            let operation = Guid.NewGuid()
 
-            let! result = actor.Submit (createDirectory (Guid.NewGuid()) name) "user:test" authorization "corr-conflict-long"
+            let! result = actor.Submit (createDirectory operation name) "user:test" authorization "corr-conflict-long"
+            let receipt = receiptOf result
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+                    let placed = receipt.Change.Value.Item.Namespace.Value.Name
+                    Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName longRoot name operation 0))
+                    Assert.That(Encoding.UTF8.GetByteCount(longRoot + "/" + placed), Is.EqualTo(Library.MaximumPathBytes)))
+            )
+        }
+
+    /// #1126: when a Library's own path leaves no room for even the conflict-copy suffix, the server doesn't place the
+    /// copy; it refuses the change as too long, which the submitting copy reports.
+    [<Test>]
+    member _.ConflictCopyWhoseFolderLeavesNoRoomIsRefused() =
+        task {
+            let root = folderOfBytes 1010
+            let parent = { Kind = "root"; LibraryPath = Some root; ItemId = None }
+            let catalog = { longRootCatalog with Libraries = [| root |] }
+            let file = liveItem (Guid.NewGuid()) ItemKind.File parent "a" (Guid.NewGuid())
+            let actor, _, provider = memoryActor (controlWith catalog 1L 1 1) (fun storage -> seedOccupant storage file)
+            use _provider = provider
+            let operation = Guid.NewGuid()
+            let create = LibraryChangeCommand.CreateDirectory(operation, $"create-no-room-{operation:N}", parent, "a")
+
+            let! result = actor.Submit create "user:test" authorization "corr-conflict-no-room"
             Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
+        }
+
+    /// Submits a folder create at a name a file already holds, in a Library of the given path, and returns the receipt.
+    member private _.ConflictCopyIn (root: string) (name: string) operation =
+        task {
+            let parent = { Kind = "root"; LibraryPath = Some root; ItemId = None }
+            let catalog = { longRootCatalog with Libraries = [| root |] }
+            let file = liveItem (Guid.NewGuid()) ItemKind.File parent name (Guid.NewGuid())
+            let actor, _, provider = memoryActor (controlWith catalog 1L 1 1) (fun storage -> seedOccupant storage file)
+            use _provider = provider
+            let create = LibraryChangeCommand.CreateDirectory(operation, $"create-conflict-{operation:N}", parent, name)
+            let! result = actor.Submit create "user:test" authorization "corr-conflict-in"
+            return receiptOf result
+        }
+
+    /// #1126 review: the server places a conflict copy whose ordinary name dropped a long extension, by shortening that
+    /// whole-name stem, where it once refused the copy's 1,029-byte path.
+    [<Test>]
+    member this.ConflictCopyThatDroppedItsExtensionIsPlacedNearThePathLimit() =
+        task {
+            let root = folderOfBytes 773
+            let name = "Console." + String.replicate 232 "a"
+            let operation = Guid.NewGuid()
+            let! receipt = this.ConflictCopyIn root name operation
+            Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    let placed = receipt.Change.Value.Item.Namespace.Value.Name
+                    Assert.That(placed, Is.EqualTo(Grace.Shared.Validation.Library.conflictName root name operation 0))
+                    Assert.That(Encoding.UTF8.GetByteCount(root + "/" + placed), Is.LessThanOrEqualTo(Library.MaximumPathBytes)))
+            )
+        }
+
+    /// #1126 review: the server never places a conflict copy whose stem the path limit cut to a device name and a space,
+    /// which Windows would open as the device.
+    [<Test>]
+    member this.ConflictCopyNearThePathLimitIsNeverPlacedAtADeviceNameAndASpace() =
+        task {
+            let root = folderOfBytes 996
+            let operation = Guid.NewGuid()
+            let! receipt = this.ConflictCopyIn root "Con a.txt" operation
+            let suffix = ($".conflict-{operation:N}")[0..18]
+            Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo("Co" + suffix + ".txt"))
+        }
+
+    /// The slot key main stores for "CON .txt" under longRoot, under the #1233 name-identity rule. It's captured here,
+    /// not computed by slotKey, so a stored slot is seeded the way an earlier accepted change left it, whatever slotKey
+    /// does now.
+    static member val private CapturedDeviceNameSlotKey = "cbb147b115ec251c17788683a7af91ea29c50489a181d09d6f946d65082c224e"
+
+    /// Submits one change to a file named "CON .txt", a name Grace accepts, whose item and slot records are seeded as an
+    /// earlier accepted change left them. Returns the receipt's outcome, or why the turn failed, with the stored control
+    /// record and the file's old slot as they stand afterward.
+    member private _.ChangeOfAcceptedDeviceNameAndASpace
+        (change: Guid -> LibraryNamespacePreconditionDto -> LibraryContentPreconditionDto -> LibraryChangeCommand)
+        =
+        task {
+            let name = "CON .txt"
+            let fileId = Guid.NewGuid()
+            let namespaceVersion = Guid.NewGuid()
+            let contentVersionId = Guid.NewGuid()
+
+            let content =
+                {
+                    ContentVersionId = contentVersionId
+                    Blake3Hash = String.replicate 64 "a"
+                    Sha256Hash = String.replicate 64 "b"
+                    Size = 3L
+                    CreatedAt = timestamp
+                }
+
+            let file = { liveItem fileId ItemKind.File longRootParent name namespaceVersion with Content = Some content; ContentRevision = Some "cursor-1" }
+
+            let slotRecordKey =
+                LibraryRecords.key [ repositoryId.ToString("D")
+                                     "slot"
+                                     LibraryActorTests.CapturedDeviceNameSlotKey ]
+
+            let seed (storage: LibraryMemoryTestStorage) =
+                seedItem storage file
+
+                storage.Store(
+                    "Grace.Library.Slot.v2",
+                    slotRecordKey,
+                    { SchemaVersion = 1; Slot = { Parent = longRootParent; Name = name; OccupantItemId = Some fileId }; LastCursor = 1L }
+                )
+
+            let actor, storage, provider = memoryActor (controlWith longRootCatalog 1L 1 1) seed
+            use _provider = provider
+
+            let command =
+                change
+                    fileId
+                    { ItemId = fileId; ExpectedNamespaceVersion = namespaceVersion }
+                    { ItemId = fileId; ExpectedContentVersionId = contentVersionId; ExpectedContentRevision = "cursor-1" }
+
+            let! outcome =
+                task {
+                    try
+                        let! result = actor.Submit command "user:test" authorization "corr-device"
+
+                        return
+                            result
+                            |> Result.map (fun receipt -> receipt.Outcome)
+                    with
+                    | ex -> return Error ex.Message
+                }
+
+            let oldSlot =
+                storage
+                    .TryGet<LibraryCurrentSlotDocument>(
+                        "Grace.Library.Slot.v2",
+                        slotRecordKey
+                    )
+                    .Value
+
+            return outcome, storedControl storage, oldSlot
+        }
+
+    /// Asserts that a change to the "CON .txt" file was accepted and fully projected: the cursor moved, the decision
+    /// cleared, and the old name's slot is vacant.
+    static member private AssertFinished(outcome: Result<string, string>, control: LibraryControlDocument, oldSlot: LibraryCurrentSlotDocument) =
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(outcome, Is.EqualTo(Ok OutcomeKind.Accepted: Result<string, string>), $"%A{outcome}")
+                Assert.That(control.CommittedCursor, Is.EqualTo(2L))
+                Assert.That(control.Pending, Is.EqualTo(None: LibraryPendingDecision option))
+                Assert.That(oldSlot.Slot.OccupantItemId, Is.EqualTo(None: Guid option)))
+        )
+
+    /// #1126 review: a file already named "CON .txt" can be renamed. The decision's projection recomputes the old name's
+    /// slot key, frees that slot, and clears the pending decision.
+    [<Test>]
+    member this.AnAcceptedDeviceNameAndASpaceCanBeRenamed() =
+        task {
+            let! finished =
+                this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition _ ->
+                    LibraryChangeCommand.Rename(Guid.NewGuid(), "rename-device", fileId, precondition, "Notes.txt"))
+
+            LibraryActorTests.AssertFinished finished
+        }
+
+    /// #1126 review: a file already named "CON .txt" can be deleted, with the same projection as a rename.
+    [<Test>]
+    member this.AnAcceptedDeviceNameAndASpaceCanBeDeleted() =
+        task {
+            let! finished =
+                this.ChangeOfAcceptedDeviceNameAndASpace (fun fileId precondition contentPrecondition ->
+                    LibraryChangeCommand.Delete(Guid.NewGuid(), "delete-device", fileId, precondition, Some contentPrecondition))
+
+            LibraryActorTests.AssertFinished finished
         }
 
     /// A create that meets a name whose conflict copy would cut the stem to a device name still keeps both. Before
@@ -2109,7 +2667,10 @@ type LibraryActorTests() =
                 Action (fun () ->
                     Assert.That(receipt.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
 
-                    Assert.That(receipt.Change.Value.Item.Namespace.Value.Name, Is.EqualTo(Grace.Shared.Validation.Library.conflictName name operation 0)))
+                    Assert.That(
+                        receipt.Change.Value.Item.Namespace.Value.Name,
+                        Is.EqualTo(Grace.Shared.Validation.Library.conflictName "Library" name operation 0)
+                    ))
             )
         }
 
@@ -2841,7 +3402,7 @@ type LibraryActorTests() =
             let folder = this.ItemIn storage folderIds[0]
             let file = this.ItemIn storage fileId
             let folderChange = (Array.head (this.Journaled storage)).Change
-            let expectedName = Validation.Library.conflictName "F1" (LibraryDecision.operationId edit) 0
+            let expectedName = Validation.Library.conflictName "Shared" "F1" (LibraryDecision.operationId edit) 0
 
             Assert.Multiple(
                 Action (fun () ->
@@ -3269,7 +3830,7 @@ type LibraryActorTests() =
 
             let conflicted =
                 "Shared/"
-                + Validation.Library.conflictName outerName operationId 0
+                + Validation.Library.conflictName "Shared" outerName operationId 0
                 + "/"
                 + String.concat "/" names[1..]
                 + "/notes.txt"

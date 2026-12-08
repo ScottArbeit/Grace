@@ -42,7 +42,7 @@ module LibraryNameCollisionTests =
     /// Publishes bytes to a Library file that sync expects to be absent, as sync does for an incoming new file.
     let private publishNew (folder: Folder) (name: string) (bytes: byte array) =
         let staged = Path.Combine(folder.Staging, $"{Guid.NewGuid():N}.tmp")
-        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged (Path.Combine(folder.Library, name)) None bytes
+        LibraryFilesystem.publishAtomic ignore (Guid.NewGuid()) staged (Path.Combine(folder.Library, name)) None bytes folder.Root
 
     /// Lists the file names in the Library folder exactly as the filesystem spells them.
     let private entries (folder: Folder) =

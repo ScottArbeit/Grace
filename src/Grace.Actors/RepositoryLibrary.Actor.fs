@@ -660,14 +660,15 @@ type RepositoryLibraryActor
         }
 
     /// Chooses the first deterministic vacant sibling for a conflict copy, and reports whether that name already has a
-    /// slot record.
-    let chooseConflictSlot repositoryId parent originalName operationId =
+    /// slot record. `parentPath` is the parent's repository-relative path, so the name fits the Library path limit
+    /// whenever any stem does (#1126).
+    let chooseConflictSlot repositoryId parent parentPath originalName operationId =
         let rec loop attempt =
             task {
                 if attempt >= 100000 then
                     return invalidOp "No bounded conflict-copy destination was available."
                 else
-                    let candidate = Grace.Shared.Validation.Library.conflictName originalName operationId attempt
+                    let candidate = Grace.Shared.Validation.Library.conflictName parentPath originalName operationId attempt
 
                     match! readOccupant repositoryId parent candidate with
                     | recorded, None -> return candidate, recorded
@@ -745,7 +746,7 @@ type RepositoryLibraryActor
                                     return Some({ Kind = "item"; LibraryPath = None; ItemId = Some occupant.Item.ItemId }, abovePath + "/" + live.Name, steps)
                                 | None -> return invalidOp "The Library parent does not identify a live directory."
                             | Some (occupant, _) ->
-                                let! conflictName, conflictRecorded = chooseConflictSlot repositoryId above last.Name operationId
+                                let! conflictName, conflictRecorded = chooseConflictSlot repositoryId above abovePath last.Name operationId
 
                                 return
                                     restored
@@ -1297,7 +1298,7 @@ type RepositoryLibraryActor
                                                         acceptedRecord cursor requestHash correlationId change existing.Namespace false false
                                                         |> submit
                                                 | Some existing ->
-                                                    let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent name operationId
+                                                    let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent parentPath name operationId
 
                                                     match LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName) with
                                                     | Some reason ->
@@ -1360,7 +1361,8 @@ type RepositoryLibraryActor
                                                         match occupant with
                                                         | None -> return last.Name, recorded, None
                                                         | Some occupantId ->
-                                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent last.Name operationId
+                                                            let! conflictName, conflictRecorded =
+                                                                chooseConflictSlot repositoryId parent parentPath last.Name operationId
 
                                                             return
                                                                 conflictName,
@@ -1541,8 +1543,8 @@ type RepositoryLibraryActor
                                                 |> submit
                                         | Ok location ->
                                             let ns = current.Item.Namespace.Value
-                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId ns.Parent ns.Name operationId
                                             let! parentPath = resolveParentPath repositoryId control.Catalog ns.Parent
+                                            let! conflictName, conflictRecorded = chooseConflictSlot repositoryId ns.Parent parentPath ns.Name operationId
                                             let placement = LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName)
                                             let conflictItemId = LibraryDecision.deterministicGuid repositoryId operationId "conflict-item"
 

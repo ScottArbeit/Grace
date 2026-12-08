@@ -39,31 +39,48 @@ type FixedFeedResponse<'T>(rows: 'T array) =
     override _.StatusCode = HttpStatusCode.OK
     override _.Diagnostics = null
 
-/// Serves predetermined pages in order; it evaluates no query.
-type FixedFeedIterator<'T>(pages: 'T array list) =
+/// Serves predetermined pages in order and reports each page it serves; it evaluates no query.
+type FixedFeedIterator<'T>(pages: 'T array list, onRead: unit -> unit) =
     inherit FeedIterator<'T>()
     let remaining = Queue<'T array>(pages)
     override _.HasMoreResults = remaining.Count > 0
-    override _.ReadNextAsync(_cancellationToken: CancellationToken) = Task.FromResult(new FixedFeedResponse<'T>(remaining.Dequeue()) :> FeedResponse<'T>)
 
-/// A Cosmos container stand-in that records every QueryDefinition it receives and answers with predetermined pages.
-/// Every member the reference-list path doesn't use throws.
-type RecordingReferenceContainer(answer: QueryDefinition -> obj array list) =
+    override _.ReadNextAsync(_cancellationToken: CancellationToken) =
+        onRead ()
+        Task.FromResult(new FixedFeedResponse<'T>(remaining.Dequeue()) :> FeedResponse<'T>)
+
+/// A Cosmos container stand-in that records every QueryDefinition it receives, with its request options and how many
+/// pages were read from it, and answers with predetermined pages. Every member the Reference paths don't use throws.
+type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions -> obj array list) =
     inherit Container()
+    let gate = obj ()
     let received = List<QueryDefinition>()
+    let receivedOptions = List<QueryRequestOptions>()
+    let pagesRead = List<int>()
     let notUsed () : 'a = raise (NotSupportedException("Not used by the reference-list witness."))
 
     /// The query definitions received, in order.
-    member _.Received = received
+    member _.Received = lock gate (fun () -> received.ToArray())
 
-    override _.GetItemQueryIterator<'T>(queryDefinition: QueryDefinition, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator<'T> =
-        received.Add(queryDefinition)
+    /// The request options each query was opened with, in the order the queries were received.
+    member _.ReceivedOptions = lock gate (fun () -> receivedOptions.ToArray())
+
+    /// How many pages were read from each query, in the order the queries were received.
+    member _.PagesRead = lock gate (fun () -> pagesRead.ToArray())
+
+    override _.GetItemQueryIterator<'T>(queryDefinition: QueryDefinition, _continuationToken: string, requestOptions: QueryRequestOptions) : FeedIterator<'T> =
+        let index =
+            lock gate (fun () ->
+                received.Add(queryDefinition)
+                receivedOptions.Add(requestOptions)
+                pagesRead.Add(0)
+                received.Count - 1)
 
         let pages =
-            answer queryDefinition
+            answer queryDefinition requestOptions
             |> List.map (Array.map (fun row -> row :?> 'T))
 
-        new FixedFeedIterator<'T>(pages) :> FeedIterator<'T>
+        new FixedFeedIterator<'T>(pages, (fun () -> lock gate (fun () -> pagesRead[index] <- pagesRead[index] + 1))) :> FeedIterator<'T>
 
     override _.GetItemQueryIterator<'T>(_queryText: string, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator<'T> = notUsed ()
 
@@ -466,7 +483,7 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
             ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
 
-            let container = RecordingReferenceContainer(answer maxCount)
+            let container = RecordingReferenceContainer(fun queryDefinition _ -> answer maxCount queryDefinition)
 
             let branchDto =
                 { Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }

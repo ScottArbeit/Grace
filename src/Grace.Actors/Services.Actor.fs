@@ -2661,7 +2661,9 @@ module Services =
     ///
     /// The first qualifying row fixes the boundary second. Rows from that second can be out of order in the text, so reading
     /// continues through every page until a row from an older second (or the end) shows the boundary second is exhausted.
-    let internal findNewestQualifyingReferenceAsync (qualifies: ReferenceDto -> bool) (source: ReferencePageSource) =
+    /// Pages are read only while no qualifying row has been found or the boundary second may continue, and qualifies runs
+    /// only for a row that would be newer than the current answer.
+    let internal findNewestQualifyingReferenceWithAsync (qualifies: ReferenceDto -> Task<bool>) (source: ReferencePageSource) =
         task {
             let mutable newest: ReferenceDto option = None
             let mutable boundarySecond = Int64.MaxValue
@@ -2677,16 +2679,81 @@ module Services =
                     if newest.IsSome
                        && recordedSecond referenceDto < boundarySecond then
                         finished <- true
-                    elif qualifies referenceDto then
-                        match newest with
-                        | Some current when not (isNewerReference referenceDto current) -> ()
-                        | _ ->
-                            newest <- Some referenceDto
-                            boundarySecond <- min boundarySecond (recordedSecond referenceDto)
+                    else
+                        let couldBeNewest =
+                            match newest with
+                            | Some current -> isNewerReference referenceDto current
+                            | None -> true
+
+                        if couldBeNewest then
+                            let! qualified = qualifies referenceDto
+
+                            if qualified then
+                                newest <- Some referenceDto
+                                boundarySecond <- min boundarySecond (recordedSecond referenceDto)
 
                     index <- index + 1
 
             return newest
+        }
+
+    /// Finds the newest Reference that passes a synchronous rule; see findNewestQualifyingReferenceWithAsync.
+    let internal findNewestQualifyingReferenceAsync (qualifies: ReferenceDto -> bool) (source: ReferencePageSource) =
+        findNewestQualifyingReferenceWithAsync (fun referenceDto -> Task.FromResult(qualifies referenceDto)) source
+
+    /// Finds the newest qualifying Reference of each given type in one source of mixed types, ordered by the stored
+    /// timestamp text DESC. Each type follows findNewestQualifyingReferenceWithAsync's rule: its first qualifying row fixes
+    /// its boundary second, and the type is settled once a row from an older second shows that second is exhausted.
+    /// Pages are read only while some type is unsettled, so a type with no qualifying row reads the source to its end.
+    let internal findNewestQualifyingReferenceOfEachTypeAsync
+        (qualifies: ReferenceDto -> bool)
+        (referenceTypes: ReferenceType array)
+        (source: ReferencePageSource)
+        =
+        task {
+            let newest = Dictionary<ReferenceType, ReferenceDto>()
+            let boundarySeconds = Dictionary<ReferenceType, int64>()
+
+            let isSettled rowSecond referenceType =
+                match boundarySeconds.TryGetValue referenceType with
+                | true, boundarySecond -> rowSecond < boundarySecond
+                | false, _ -> false
+
+            let mutable finished = referenceTypes.Length = 0
+
+            while not finished && source.HasMoreResults() do
+                let! page = source.ReadNextAsync()
+                let mutable index = 0
+
+                while not finished && index < page.Length do
+                    let referenceDto = page[index]
+                    let rowSecond = recordedSecond referenceDto
+
+                    if
+                        referenceTypes
+                        |> Array.forall (isSettled rowSecond)
+                    then
+                        finished <- true
+                    elif
+                        referenceTypes
+                        |> Array.contains referenceDto.ReferenceType
+                        && not (isSettled rowSecond referenceDto.ReferenceType)
+                    then
+                        let couldBeNewest =
+                            match newest.TryGetValue referenceDto.ReferenceType with
+                            | true, current -> isNewerReference referenceDto current
+                            | false, _ -> true
+
+                        if couldBeNewest && qualifies referenceDto then
+                            newest[referenceDto.ReferenceType] <- referenceDto
+
+                            boundarySeconds[referenceDto.ReferenceType] <- match boundarySeconds.TryGetValue referenceDto.ReferenceType with
+                                                                           | true, boundarySecond -> min boundarySecond rowSecond
+                                                                           | false, _ -> rowSecond
+
+                    index <- index + 1
+
+            return newest :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
     /// Gets a list of references that match a provided SHA-256 hash.
@@ -3127,89 +3194,166 @@ module Services =
     /// Gets the latest reference for a given ReferenceType in a branch.
     let getLatestReferenceByReferenceTypes (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
         task {
-            let referenceDtos = ConcurrentDictionary<ReferenceType, ReferenceDto>(referenceTypes.Length, referenceTypes.Length)
+            if referenceTypes.Length = 0 then
+                // No type to read: an empty result, and no query. ConcurrentDictionary rejects a zero concurrency level.
+                return Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+            else
+                let referenceDtos = ConcurrentDictionary<ReferenceType, ReferenceDto>(referenceTypes.Length, referenceTypes.Length)
 
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                // Collect per-task metrics in thread-safe bags to avoid concurrent mutation of a single StringBuilder.
-                let indexMetricsBag = ConcurrentBag<string>()
-                let requestChargeBag = ConcurrentBag<string>()
-
-                try
-                    // Run queries in parallel; each task adds metrics to the concurrent bags.
-                    do!
-                        Parallel.ForEachAsync(
-                            referenceTypes,
-                            Constants.ParallelOptions,
-                            (fun referenceType ct ->
-                                ValueTask(
-                                    task {
-                                        let queryDefinition =
-                                            QueryDefinition(
-                                                """
-                                                SELECT c.State
-                                                FROM c
-                                                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                                    AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
-                                                    AND c.GrainType = @grainType
-                                                    AND c.PartitionKey = @partitionKey
-                                                ORDER BY c.State[0].Metadata.Timestamp DESC
-                                                """
-                                            )
-                                                .WithParameter("@branchId", branchId)
-                                                .WithParameter("@referenceType", getDiscriminatedUnionCaseName referenceType)
-                                                .WithParameter("@grainType", StateName.Reference)
-                                                .WithParameter("@partitionKey", repositoryId)
-
-                                        let readPage (iterator: FeedIterator<ReferenceEventValue>) =
-                                            task {
-                                                let! results = iterator.ReadNextAsync()
-                                                // Save metrics into concurrent bags (thread-safe).
-                                                indexMetricsBag.Add(results.IndexMetrics)
-                                                requestChargeBag.Add($"{results.RequestCharge:F3}")
-                                                return results
-                                            }
-
-                                        let! latestReference =
-                                            findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery readPage queryDefinition)
-
-                                        match latestReference with
-                                        | Some referenceDto ->
-                                            referenceDtos.TryAdd(referenceType, referenceDto)
-                                            |> ignore
-                                        | None -> ()
-                                    }
-                                ))
-                        )
-
-                    // Merge collected metrics after parallel work and set Activity tags.
-                    let indexMetricsSb = stringBuilderPool.Get()
-                    let requestChargeSb = stringBuilderPool.Get()
+                match actorStateStorageProvider with
+                | Unknown -> ()
+                | AzureCosmosDb ->
+                    // Collect per-task metrics in thread-safe bags to avoid concurrent mutation of a single StringBuilder.
+                    let indexMetricsBag = ConcurrentBag<string>()
+                    let requestChargeBag = ConcurrentBag<string>()
 
                     try
-                        for m in indexMetricsBag do
-                            indexMetricsSb.Append($"{m}, ") |> ignore
+                        // Run queries in parallel; each task adds metrics to the concurrent bags.
+                        do!
+                            Parallel.ForEachAsync(
+                                referenceTypes,
+                                Constants.ParallelOptions,
+                                (fun referenceType ct ->
+                                    ValueTask(
+                                        task {
+                                            let queryDefinition =
+                                                QueryDefinition(
+                                                    """
+                                                    SELECT c.State
+                                                    FROM c
+                                                    WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                                                        AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
+                                                        AND c.GrainType = @grainType
+                                                        AND c.PartitionKey = @partitionKey
+                                                    ORDER BY c.State[0].Metadata.Timestamp DESC
+                                                    """
+                                                )
+                                                    .WithParameter("@branchId", branchId)
+                                                    .WithParameter("@referenceType", getDiscriminatedUnionCaseName referenceType)
+                                                    .WithParameter("@grainType", StateName.Reference)
+                                                    .WithParameter("@partitionKey", repositoryId)
 
-                        for r in requestChargeBag do
-                            requestChargeSb.Append($"{r}, ") |> ignore
+                                            let readPage (iterator: FeedIterator<ReferenceEventValue>) =
+                                                task {
+                                                    let! results = iterator.ReadNextAsync()
+                                                    // Save metrics into concurrent bags (thread-safe).
+                                                    indexMetricsBag.Add(results.IndexMetrics)
+                                                    requestChargeBag.Add($"{results.RequestCharge:F3}")
+                                                    return results
+                                                }
 
-                        if (indexMetricsSb.Length >= 2)
-                           && (requestChargeSb.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
-                                .SetTag("indexMetrics", $"{indexMetricsSb.Remove(indexMetricsSb.Length - 2, 2)}")
-                                .SetTag("requestCharge", $"{requestChargeSb.Remove(requestChargeSb.Length - 2, 2)}")
-                            |> ignore
+                                            let! latestReference =
+                                                findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery readPage queryDefinition)
+
+                                            match latestReference with
+                                            | Some referenceDto ->
+                                                referenceDtos.TryAdd(referenceType, referenceDto)
+                                                |> ignore
+                                            | None -> ()
+                                        }
+                                    ))
+                            )
+
+                        // Merge collected metrics after parallel work and set Activity tags.
+                        let indexMetricsSb = stringBuilderPool.Get()
+                        let requestChargeSb = stringBuilderPool.Get()
+
+                        try
+                            for m in indexMetricsBag do
+                                indexMetricsSb.Append($"{m}, ") |> ignore
+
+                            for r in requestChargeBag do
+                                requestChargeSb.Append($"{r}, ") |> ignore
+
+                            if (indexMetricsSb.Length >= 2)
+                               && (requestChargeSb.Length >= 2)
+                               && Activity.Current <> null then
+                                Activity
+                                    .Current
+                                    .SetTag("indexMetrics", $"{indexMetricsSb.Remove(indexMetricsSb.Length - 2, 2)}")
+                                    .SetTag("requestCharge", $"{requestChargeSb.Remove(requestChargeSb.Length - 2, 2)}")
+                                |> ignore
+                        finally
+                            stringBuilderPool.Return(indexMetricsSb)
+                            stringBuilderPool.Return(requestChargeSb)
                     finally
-                        stringBuilderPool.Return(indexMetricsSb)
-                        stringBuilderPool.Return(requestChargeSb)
-                finally
-                    ()
-            | MongoDB -> ()
+                        ()
+                | MongoDB -> ()
 
-            return referenceDtos :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+                return referenceDtos :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+        }
+
+    /// Gets the newest live Reference of each given type in a branch through one query over all of them, newest first.
+    /// The query reads pages until each type's newest is settled, so a type with no live Reference reads every Reference
+    /// of the given types on the branch. An empty type list opens no query.
+    let getLatestReferenceOfEachTypeInOneQuery (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
+        task {
+            match actorStateStorageProvider with
+            | AzureCosmosDb when referenceTypes.Length > 0 ->
+                let indexMetrics = stringBuilderPool.Get()
+                let requestCharge = stringBuilderPool.Get()
+
+                try
+                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
+                        task {
+                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+
+                            indexMetrics.Append($"{results.IndexMetrics}, ")
+                            |> ignore
+
+                            requestCharge.Append($"{results.RequestCharge:F3}, ")
+                            |> ignore
+
+                            return results
+                        }
+
+                    // Stored ReferenceType casing differs from the case name ("save"), so each type compares case-insensitively.
+                    let typeFilter =
+                        referenceTypes
+                        |> Array.mapi (fun index _ -> $"STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType{index}, true)")
+                        |> String.concat " OR "
+
+                    let scopedDefinition =
+                        QueryDefinition(
+                            $"""
+                            SELECT c.State
+                            FROM c
+                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                                AND ({typeFilter})
+                                AND c.GrainType = @grainType
+                                AND c.PartitionKey = @partitionKey
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
+                            """
+                        )
+                            .WithParameter("@branchId", branchId)
+                            .WithParameter("@grainType", StateName.Reference)
+                            .WithParameter("@partitionKey", repositoryId)
+
+                    let queryDefinition =
+                        referenceTypes
+                        |> Array.indexed
+                        |> Array.fold
+                            (fun (definition: QueryDefinition) (index, referenceType) ->
+                                definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
+                            scopedDefinition
+
+                    let! latestReferences =
+                        findNewestQualifyingReferenceOfEachTypeAsync isNotDeletedReference referenceTypes (openReferenceQuery readPage queryDefinition)
+
+                    if (indexMetrics.Length >= 2)
+                       && (requestCharge.Length >= 2)
+                       && Activity.Current <> null then
+                        Activity
+                            .Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
+
+                    return latestReferences
+                finally
+                    stringBuilderPool.Return(indexMetrics)
+                    stringBuilderPool.Return(requestCharge)
+            | _ -> return Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
     /// Gets the latest reference for a given ReferenceType in a branch.
@@ -3333,6 +3477,74 @@ module Services =
             | MongoDB -> return None
         }
 
+    /// The most Promotion References findLatestPromotion reads in one page.
+    let internal promotionPageSize = 100
+
+    /// Opens a branch's Promotions newest first, in pages of at most promotionPageSize rows from the repository's
+    /// partition, and returns what search finds in them; search reads only the pages it needs.
+    let internal findLatestPromotion (search: ReferencePageSource -> Task<ReferenceDto option>) (repositoryId: RepositoryId) (branchId: BranchId) =
+        task {
+            match actorStateStorageProvider with
+            | Unknown -> return None
+            | AzureCosmosDb ->
+                let indexMetrics = stringBuilderPool.Get()
+                let requestCharge = stringBuilderPool.Get()
+
+                try
+                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
+                        task {
+                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+
+                            indexMetrics.Append($"{results.IndexMetrics}, ")
+                            |> ignore
+
+                            requestCharge.Append($"{results.RequestCharge:F3}, ")
+                            |> ignore
+
+                            return results
+                        }
+
+                    let queryDefinition =
+                        QueryDefinition(
+                            """
+                            SELECT c.State
+                            FROM c
+                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                                AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
+                                AND c.GrainType = @grainType
+                                AND c.PartitionKey = @partitionKey
+                            ORDER BY c.State[0].Metadata.Timestamp DESC
+                            """
+                        )
+                            .WithParameter("@branchId", branchId)
+                            .WithParameter("@referenceType", getDiscriminatedUnionCaseName ReferenceType.Promotion)
+                            .WithParameter("@grainType", StateName.Reference)
+                            .WithParameter("@partitionKey", repositoryId)
+
+                    let requestOptions = QueryRequestOptions(PartitionKey = PartitionKey(string repositoryId), MaxItemCount = promotionPageSize)
+#if DEBUG
+                    requestOptions.PopulateIndexMetrics <- true
+#endif
+                    use iterator = cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(queryDefinition, requestOptions = requestOptions)
+
+                    let! latestPromotion = search (referencePageSource iterator (fun () -> readPage iterator))
+
+                    if (indexMetrics.Length >= 2)
+                       && (requestCharge.Length >= 2)
+                       && Activity.Current <> null then
+                        Activity
+                            .Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
+
+                    return latestPromotion
+                finally
+                    stringBuilderPool.Return(indexMetrics)
+                    stringBuilderPool.Return(requestCharge)
+            | MongoDB -> return None
+        }
+
     /// Gets the latest commit from a branch.
     let getLatestCommit = getLatestReferenceByType ReferenceType.Commit
 
@@ -3350,6 +3562,151 @@ module Services =
 
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
+
+    /// Runs one single-partition Reference query and projects every matching Reference's stored events with `project`,
+    /// deleted References included, so the caller decides what a deletion means.
+    let private queryReferences
+        (project: ReferenceEvent array -> Task<'T>)
+        (queryDefinition: QueryDefinition)
+        (timingName: string)
+        (correlationId: CorrelationId)
+        =
+        task {
+            let references = List<'T>()
+
+            match actorStateStorageProvider with
+            | Unknown
+            | MongoDB -> ()
+            | AzureCosmosDb ->
+                let indexMetrics = stringBuilderPool.Get()
+                let requestCharge = stringBuilderPool.Get()
+
+                try
+                    let iterator = cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+
+                    while iterator.HasMoreResults do
+                        addTiming TimingFlag.BeforeStorageQuery timingName correlationId
+                        let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
+                        addTiming TimingFlag.AfterStorageQuery timingName correlationId
+
+                        indexMetrics.Append($"{results.IndexMetrics}, ")
+                        |> ignore
+
+                        requestCharge.Append($"{results.RequestCharge:F3}, ")
+                        |> ignore
+
+                        let eventsForAllReferences = results.Resource |> Seq.toArray
+                        let mutable index = 0
+
+                        while index < eventsForAllReferences.Length do
+                            let! projected = project eventsForAllReferences[index].State
+                            references.Add(projected)
+                            index <- index + 1
+
+                    if indexMetrics.Length >= 2
+                       && requestCharge.Length >= 2
+                       && Activity.Current <> null then
+                        Activity
+                            .Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
+                finally
+                    stringBuilderPool.Return(indexMetrics)
+                    stringBuilderPool.Return(requestCharge)
+
+            return references.ToArray()
+        }
+
+    /// Runs one single-partition Reference query and projects every matching Reference, deleted ones included, so the
+    /// caller decides what a deletion means.
+    let private queryReferenceDtos (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
+        queryReferences projectReferenceEvents queryDefinition timingName correlationId
+
+    /// Projects one Reference's stored events together with the CorrelationId of the request that created it, read from
+    /// its Created event's metadata.
+    let internal projectReferenceWithCreatedCorrelationId (referenceEvents: ReferenceEvent array) =
+        task {
+            let! referenceDto = projectReferenceEvents referenceEvents
+
+            let createdCorrelationId =
+                if referenceEvents.Length = 0 then
+                    String.Empty
+                else
+                    referenceEvents[0].Metadata.CorrelationId
+
+            return referenceDto, createdCorrelationId
+        }
+
+    /// Gets a branch's References of the given types created at or after `createdAtOrAfter`, an ExtendedIso timestamp
+    /// prefix compared as a string the way Cosmos stores it, each with the CorrelationId of the request that created it.
+    /// Watch replay passes the cursor's whole second, because NodaTime trims trailing zeros and string order inside one
+    /// second can differ from time order. Deleted References are returned; the caller filters them and sorts on the
+    /// parsed creation time.
+    let getReferencesCreatedAtOrAfter
+        (referenceTypes: ReferenceType array)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (createdAtOrAfter: string)
+        (correlationId: CorrelationId)
+        =
+        // Stored ReferenceType casing differs from the case name ("save"), so each type compares case-insensitively.
+        let typeFilter =
+            referenceTypes
+            |> Array.mapi (fun index _ -> $"STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType{index}, true)")
+            |> String.concat " OR "
+
+        let scopedDefinition =
+            QueryDefinition(
+                $"""
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND ({typeFilter})
+                    AND c.State[0].Metadata.Timestamp >= @createdAtOrAfter
+                    AND c.GrainType = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@createdAtOrAfter", createdAtOrAfter)
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        let queryDefinition =
+            referenceTypes
+            |> Array.indexed
+            |> Array.fold
+                (fun (definition: QueryDefinition) (index, referenceType) ->
+                    definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
+                scopedDefinition
+
+        queryReferences projectReferenceWithCreatedCorrelationId queryDefinition "getReferencesCreatedAtOrAfter" correlationId
+
+    /// Gets a branch's References whose root is the given DirectoryVersion, deleted ones included.
+    let getReferencesByDirectoryVersionId
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (directoryVersionId: DirectoryVersionId)
+        (correlationId: CorrelationId)
+        =
+        let queryDefinition =
+            QueryDefinition(
+                """
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND STRINGEQUALS(c.State[0].Event.created.DirectoryId, @directoryVersionId, true)
+                    AND c.GrainType = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@directoryVersionId", $"{directoryVersionId}")
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        queryReferenceDtos queryDefinition "getReferencesByDirectoryVersionId" correlationId
 
     /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
     let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
