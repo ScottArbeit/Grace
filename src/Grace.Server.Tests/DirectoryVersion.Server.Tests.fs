@@ -313,7 +313,12 @@ type DirectoryVersionServer() =
 
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "/" [ child ]
 
-            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ child; root ]
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync child
+            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync root
+
+            // Visibility: publish the created root through a Save Reference so the reads below can observe it.
+            let! referenceResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            do! BranchServerTestHelpers.assertOk referenceResponse
 
             let! fetched = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId rootId
             DirectoryVersionServerTestHelpers.assertDirectoryVersionDto root fetched
@@ -405,8 +410,17 @@ type DirectoryVersionServer() =
             let first, second, sharedPrefix =
                 DirectoryVersionServerTestHelpers.createSameSha256PrefixDirectoryPair repositoryId $"ambiguous-directory-sha/{Guid.NewGuid():N}"
 
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ first; second ])
+                )
+
+            do! DirectoryVersionServerTestHelpers.assertOk saveResponse
+
+            // Visibility: save a separate root over the pair and publish it through a Save Reference so the pair is observable.
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ first; second ]
-            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ first; second; root ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ root ]
 
             let getByShaParameters = DirectoryVersionServerTestHelpers.getBySha256HashParameters repositoryId first.DirectoryVersionId (Sha256Hash sharedPrefix)
 
@@ -429,7 +443,19 @@ type DirectoryVersionServer() =
 
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion rootId repositoryId "/" [ child ]
 
-            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ child; root ]
+            let! saveResponse =
+                Client.PostAsync(
+                    "/directory/saveDirectoryVersions",
+                    createJsonContent (DirectoryVersionServerTestHelpers.saveParameters repositoryId [ child; root ])
+                )
+
+            do! DirectoryVersionServerTestHelpers.assertOk saveResponse
+            let! saveReturnValue = deserializeContent<GraceReturnValue<string>> saveResponse
+            Assert.That(saveReturnValue.ReturnValue, Is.EqualTo("Uploaded new directory versions."))
+
+            // Visibility: publish the saved root through a Save Reference so the reads below can observe it.
+            let! referenceResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            do! BranchServerTestHelpers.assertOk referenceResponse
 
             let! fetchedRoot = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId rootId
             DirectoryVersionServerTestHelpers.assertDirectoryVersionDto root fetchedRoot
