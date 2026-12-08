@@ -78,7 +78,9 @@ module ValidationResult =
 
     /// Implements the Orleans grain for validation result actor.
     type ValidationResultActor
-        ([<PersistentState(StateName.ValidationResult, Constants.GraceActorStorage)>] state: IPersistentState<List<ValidationResultEvent>>) =
+        (
+            [<PersistentState(StateName.ValidationResult, Constants.GraceActorStorage)>] state: IPersistentState<List<ValidationResultEvent>>
+        ) =
         inherit Grain()
 
         static let actorName = ActorName.ValidationResult
@@ -110,7 +112,9 @@ module ValidationResult =
                     state.State.Add(validationResultEvent)
                     do! state.WriteStateAsync()
 
-                    validationResult <- validationResult |> ValidationResultDto.UpdateDto validationResultEvent
+                    validationResult <-
+                        validationResult
+                        |> ValidationResultDto.UpdateDto validationResultEvent
 
                     let graceEvent = GraceEvent.ValidationResultEvent validationResultEvent
                     do! publishGraceEvent graceEvent validationResultEvent.Metadata
@@ -121,7 +125,8 @@ module ValidationResult =
                             .enhance (nameof ValidationResultId, validationResult.ValidationResultId)
 
                     return Ok graceReturnValue
-                with ex ->
+                with
+                | ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to apply event for ValidationResultId: {ValidationResultId}.",
@@ -148,7 +153,8 @@ module ValidationResult =
             member this.Exists correlationId =
                 this.correlationId <- correlationId
 
-                not <| validationResult.ValidationResultId.Equals(ValidationResultId.Empty)
+                not
+                <| validationResult.ValidationResultId.Equals(ValidationResultId.Empty)
                 |> returnTask
 
             /// Returns the current ValidationResult actor state snapshot.
@@ -165,7 +171,8 @@ module ValidationResult =
             member this.GetEvents correlationId =
                 this.correlationId <- correlationId
 
-                state.State :> IReadOnlyList<ValidationResultEvent> |> returnTask
+                state.State :> IReadOnlyList<ValidationResultEvent>
+                |> returnTask
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
