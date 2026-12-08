@@ -1359,7 +1359,7 @@ paths:
       tags:
         - Branches
       summary: Resolve a Connect materialization boundary.
-      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the latest Promotion and otherwise falls back to the branch base. Sha256Hash is accepted but not read.
+      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
       operationId: GetReferenceMaterializationBoundary
       requestBody:
         required: true
@@ -1392,7 +1392,7 @@ paths:
       tags:
         - Branches
       summary: Resolve a Save, Commit, or Checkpoint Watch boundary or establish a baseline.
-      description: Returns an exact cursor only when the full local root tuple matches a Save, Commit, or Checkpoint for the same repository and branch. Created and Rebased branch bases, every other Reference kind, and unmatched roots return the same immutable-snapshot tail baseline without materializing history, even when the tuple matches.
+      description: Returns an exact cursor only when the full local root tuple matches a Save, Commit, or Checkpoint for the same repository and branch. Branch bases, every other Reference kind, and unmatched roots return the cursor of the branch's newest Reference as their baseline without materializing history, even when the tuple matches.
       operationId: ResolveReferenceEventBoundary
       requestBody:
         required: true
@@ -1449,7 +1449,7 @@ paths:
                   IncludeDeleted: false
                   CursorRepositoryId: 46a7e2f4-58ad-43e8-883e-33c564b4a98b
                   CursorBranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  EventCursor: branch-event-v1:42
+                  EventCursor: reference-v1:2026-12-07T12:00:00.123Z
       responses:
         '200':
           $ref: '#/components/responses/ReferenceReplayResponse'
@@ -7915,7 +7915,7 @@ components:
       format: uuid
       example: 33a4e36b-828f-4fae-9343-50b6560dc842
     GetReferenceMaterializationBoundaryParameters:
-      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the latest Promotion and otherwise falls back to the branch base. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
@@ -8046,7 +8046,7 @@ components:
         - ReferenceText
         - CorrelationId
     ReferenceReplayEventApiDto:
-      description: One eligible Reference event paired with its opaque durable branch-event cursor.
+      description: One eligible Reference paired with the opaque cursor of its creation.
       type: object
       additionalProperties: false
       properties:
@@ -8060,7 +8060,7 @@ components:
         - EventCursor
         - Reference
     ReferenceReplayApiDto:
-      description: Eligible Reference events and the exact closure of one immutable branch-event snapshot.
+      description: Eligible References created after the cursor, oldest first, and the cursor that closes the response.
       type: object
       additionalProperties: false
       properties:

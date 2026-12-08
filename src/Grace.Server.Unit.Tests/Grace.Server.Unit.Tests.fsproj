@@ -65,6 +65,7 @@
     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
     <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
     <Compile Include="UploadSession.DedupeWrites.Actor.Tests.fs" />
+    <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
     <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="PermissionUnavailable.Server.Tests.fs" />
@@ -84,6 +85,7 @@
     <Compile Include="Branch.ReferenceListHandler.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
     <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
+    <Compile Include="NameCache.Server.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
     <Compile Include="Policy.Determinism.Tests.fs" />
     <Compile Include="Policy.Validation.Derived.Tests.fs" />
