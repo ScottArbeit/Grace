@@ -57,16 +57,16 @@ type BranchReferenceDestinationActorTests() =
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.SaveOnBranchCreatesItsReferenceOnThatBranch() =
         task {
-            let recordedCreates = List<ReferenceCommand>()
-            let requestedReferenceKeys = List<Guid>()
+            let recordedCreates = List<Guid * ReferenceCommand>()
 
-            let reference =
+            /// The Reference grain double for one grain key; Handle records that key with the command it received.
+            let reference (referenceKey: Guid) =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "Exists" -> box (Task.FromResult false)
                     | "Handle" ->
                         let command = arguments[0] :?> ReferenceCommand
-                        recordedCreates.Add command
+                        recordedCreates.Add((referenceKey, command))
 
                         let referenceDto =
                             match command with
@@ -105,9 +105,8 @@ type BranchReferenceDestinationActorTests() =
                 ActorTestHarness.grainFactory (fun grainInterface key ->
                     if grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
                         let referenceKey = unbox<Guid> key
-                        requestedReferenceKeys.Add referenceKey
                         let grainId = GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceKey))
-                        box (ActorTestHarness.turnGated<IRecordingReferenceActor> referenceTurns grainId reference)
+                        box (ActorTestHarness.turnGated<IRecordingReferenceActor> referenceTurns grainId (reference referenceKey))
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -152,9 +151,10 @@ type BranchReferenceDestinationActorTests() =
             | Error error -> Assert.Fail($"Expected the Save on Branch A to succeed, got {error}.")
 
             Assert.That(recordedCreates.Count, Is.EqualTo(1), "The Save must send exactly one Reference command.")
-            Assert.That(requestedReferenceKeys, Has.Member(referenceId), "The Reference command must go to the Reference grain for the saved ReferenceId.")
+            let handledReferenceKey, recordedCreate = recordedCreates[0]
+            Assert.That(handledReferenceKey, Is.EqualTo(referenceId), "The Reference command must go to the Reference grain for the saved ReferenceId.")
 
-            match recordedCreates[0] with
+            match recordedCreate with
             | ReferenceCommand.Create (createdReferenceId,
                                        createdOwnerId,
                                        createdOrganizationId,
