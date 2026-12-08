@@ -861,6 +861,8 @@ type UploadSessionActorTests() =
         let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
         let startedAt = clock.Read()
         let started = step "start" (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
+        // Each non-progress step runs after the last progress, so a step wrongly counted as progress would move the deadline.
+        clock.Advance(Duration.FromMinutes 1L)
         let registered = step "intent" started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
         clock.Advance(Duration.FromMinutes 50L)
         let confirmedAt = clock.Read()
@@ -887,6 +889,7 @@ type UploadSessionActorTests() =
         clock.Advance(Duration.FromMinutes 5L)
         let claimedAt = clock.Read()
         let claimed = step "new reuse range" discovered claimCommand
+        clock.Advance(Duration.FromMinutes 1L)
         let claimReplayed = step "replayed claim" claimed claimCommand
         clock.Advance(Duration.FromMinutes 30L)
         let finalizedAt = clock.Read()
