@@ -833,6 +833,102 @@ type UploadSessionActorTests() =
         for expectedState, recorded in openSessions do
             Assert.That(isDueAt openClock recorded, Is.True, $"A {expectedState} session is due at its deadline.")
 
+    /// #1276, Reminder decision A: one cleanup Reminder per session, moved only by genuine progress. Each Start, first
+    /// block confirmation, new reuse range and first finalize moves it once, to one hour after itself. A replayed or
+    /// repeated confirmation, a read, an intent, discovery and replays move nothing, so a caller makes no Reminder write
+    /// for them. Expire moves nothing, and a closed session refuses progress, so it never reopens.
+    [<Test>]
+    member _.OnlyGenuineProgressMovesTheCleanupReminder() =
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
+        let clock = UploadSessionInactivityClock(timestamp)
+        let fileBytes = Text.Encoding.UTF8.GetBytes("a block an upload confirms and finalizes")
+        let block = encodedBlock fileBytes
+        let manifest = manifestFor fileBytes [| block |]
+        let moves = ResizeArray<string * Instant option>()
+
+        // Decides `command` now, records where it moves the Reminder, and returns the session with its events.
+        let step name (session: UploadSessionDto, events: UploadSessionEvent list) command =
+            let decision =
+                UploadSessionActor.decideCommand events session command { metadata $"corr-{name}" with Timestamp = clock.Read() }
+                |> decisionOrFail $"Expected {name} to be accepted"
+
+            moves.Add((name, UploadSessionActor.inactivityReminderMove events decision.Events))
+            decision.Session, events @ decision.Events
+
+        let confirmCommand operationId = UploadSessionCommand.ConfirmBlockUploaded(confirm operationId block.Address block.Payload)
+        let claimCommand = claim "op-claim" reuseHint (reuseMetadata 7L [| reusableMetadataRange |])
+        let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
+        let startedAt = clock.Read()
+        let started = step "start" (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
+        let registered = step "intent" started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
+        clock.Advance(Duration.FromMinutes 50L)
+        let confirmedAt = clock.Read()
+        let confirmed = step "first confirmation" registered (confirmCommand "op-block-confirm")
+        clock.Advance(Duration.FromMinutes 10L)
+        let replayed = step "replayed confirmation" confirmed (confirmCommand "op-block-confirm")
+        let reconfirmed = step "repeated confirmation" replayed (confirmCommand "op-block-confirm-again")
+        // A status read or upload-URI read decides nothing: it records no events.
+        moves.Add(("read", UploadSessionActor.inactivityReminderMove (snd reconfirmed) []))
+        clock.Advance(Duration.FromMinutes 10L)
+
+        let discovered =
+            step
+                "discovery"
+                reconfirmed
+                (UploadSessionCommand.IssueDedupeDiscovery
+                    {
+                        OperationId = "op-discovery"
+                        ExpiresAt = clock.Read().Plus(Duration.FromMinutes 10L)
+                        MinimumReuseRunLength = minimumReuseRunLength
+                        Hints = [| reuseHint |]
+                    })
+
+        clock.Advance(Duration.FromMinutes 5L)
+        let claimedAt = clock.Read()
+        let claimed = step "new reuse range" discovered claimCommand
+        let claimReplayed = step "replayed claim" claimed claimCommand
+        clock.Advance(Duration.FromMinutes 30L)
+        let finalizedAt = clock.Read()
+        let finalized = step "first finalize" claimReplayed finalizeCommand
+        clock.Advance(Duration.FromMinutes 10L)
+
+        step "replayed finalize" finalized finalizeCommand
+        |> ignore
+
+        Assert.That(
+            moves |> Seq.toArray,
+            Is.EqualTo [| "start", Some(startedAt.Plus hour)
+                          "intent", None
+                          "first confirmation", Some(confirmedAt.Plus hour)
+                          "replayed confirmation", None
+                          "repeated confirmation", None
+                          "read", None
+                          "discovery", None
+                          "new reuse range", Some(claimedAt.Plus hour)
+                          "replayed claim", None
+                          "first finalize", Some(finalizedAt.Plus hour)
+                          "replayed finalize", None |],
+            "Each genuine progress moves the Reminder once, to one hour after itself; nothing else moves it."
+        )
+
+        // Expire moves nothing, and the closed session refuses the progress that would.
+        moves.Clear()
+        let openSession = step "start" (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
+        let openSession = step "intent" openSession (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
+        clock.Advance(Duration.FromHours 2.0)
+        let expired = step "expire" openSession (UploadSessionCommand.Expire "op-expire")
+        Assert.That(moves[2], Is.EqualTo(("expire", (None: Instant option))), "Expire moves nothing.")
+
+        let afterExpire =
+            UploadSessionActor.decideCommand
+                (snd expired)
+                (fst expired)
+                (confirmCommand "op-late-confirm")
+                { metadata "corr-late" with Timestamp = clock.Read() }
+
+        Assert.That(Result.isError afterExpire, Is.True, "A closed session refuses progress, so nothing reopens it.")
+
     /// Verifies that finalized Session Rejects Lifecycle Mutation.
     [<Test>]
     member _.FinalizedSessionRejectsLifecycleMutation() =

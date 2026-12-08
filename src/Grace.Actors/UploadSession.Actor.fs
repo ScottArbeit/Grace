@@ -1562,6 +1562,16 @@ module UploadSession =
           Some deadline -> now >= deadline
         | _ -> false
 
+    /// Where one accepted decision moves the session's single cleanup Reminder (#1276): the new inactivity deadline when
+    /// `decidedEvents` record genuine progress, so the caller makes exactly one Reminder write to that instant, or None,
+    /// so it makes none. A replay or a read decides no events and never moves it; neither do a repeated confirmation,
+    /// discovery, an upload intent, Abandon or Expire. Progress stamped no later than earlier progress leaves the
+    /// deadline, so it moves nothing. It reads no clock and does no I/O.
+    let internal inactivityReminderMove (recordedEvents: seq<UploadSessionEvent>) (decidedEvents: UploadSessionEvent list) =
+        match inactivityDeadline recordedEvents, inactivityDeadline (Seq.append recordedEvents decidedEvents) with
+        | before, Some after when before <> Some after -> Some after
+        | _ -> None
+
     /// Implements the Orleans grain for session actor.
     type UploadSessionActor([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
         inherit Grain()
