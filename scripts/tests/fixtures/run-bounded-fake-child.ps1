@@ -4,16 +4,19 @@ A synthetic child process for run-bounded.Tests.ps1. It prints fake data only.
 
 .DESCRIPTION
 Each mode imitates one way a validation child behaves: interleaved output on both streams, a startup failure, an
-unhandled exception, a hang, a hang that ignores Ctrl+C, a forced exit, grandchildren, fake secret-shaped values, and
-a flood of long lines. Every process writes its ID to <PidDirectory>/<id>.pid so the test can check it stopped.
+unhandled exception, a hang, a hang that ignores Ctrl+C, a forced exit, grandchildren, fake secret-shaped values in
+allowed lines and in held-back lines, and floods of output. Every process creates one empty <guid>.started file in
+-StateDirectory, so the test can wait until all of them have started. The files are never used to find or stop a
+process; the test stops processes only through the job object it put them in.
 #>
 param(
     [Parameter(Mandatory)]
-    [ValidateSet("interleaved", "startup-failure", "throw", "hang", "hang-ignore-interrupt", "kill-self", "spawn", "spawn-hang", "secrets", "flood")]
+    [ValidateSet("interleaved", "startup-failure", "throw", "hang", "hang-ignore-interrupt", "kill-self", "spawn", "spawn-hang", "secrets", "flood",
+        "more-secrets", "flood-forever", "huge-line", "spawn-locked", "locked-hang")]
     [string]$Mode,
 
     [Parameter(Mandatory)]
-    [string]$PidDirectory,
+    [string]$StateDirectory,
 
     [int]$ExitCode = 0,
 
@@ -26,20 +29,21 @@ $ErrorActionPreference = "Stop"
 
 function Write-FakeOut([string]$Text) { [Console]::Out.WriteLine($Text) }
 function Write-FakeErr([string]$Text) { [Console]::Error.WriteLine($Text) }
+function Get-StartedCount { @(Get-ChildItem -LiteralPath $StateDirectory -Filter *.started).Count }
 
-[IO.File]::WriteAllText((Join-Path $PidDirectory "$PID.pid"), "$PID")
+[IO.File]::WriteAllText((Join-Path $StateDirectory "$([guid]::NewGuid().ToString('N')).started"), "")
 
 # Starts two grandchildren that ignore Ctrl+C and share this process's output pipes, and waits until they are running.
 function Start-Grandchildren {
-    $before = @(Get-ChildItem -LiteralPath $PidDirectory -Filter *.pid).Count
+    $before = Get-StartedCount
     foreach ($index in 1..2) {
         Start-Process -FilePath ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoNewWindow -ArgumentList @(
-            "-NoProfile", "-NonInteractive", "-File", $PSCommandPath, "-Mode", "hang-ignore-interrupt", "-PidDirectory", $PidDirectory
+            "-NoProfile", "-NonInteractive", "-File", "`"$PSCommandPath`"", "-Mode", "hang-ignore-interrupt", "-StateDirectory", "`"$StateDirectory`""
         ) | Out-Null
     }
 
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while (@(Get-ChildItem -LiteralPath $PidDirectory -Filter *.pid).Count -lt $before + 2) {
+    while ((Get-StartedCount) -lt $before + 2) {
         if ([DateTime]::UtcNow -gt $deadline) { throw "The grandchildren did not start." }
         Start-Sleep -Milliseconds 100
     }
@@ -104,26 +108,105 @@ switch ($Mode) {
         while ($true) { Start-Sleep -Milliseconds 200 }
     }
     "secrets" {
-        $jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlMTI1NiJ9.ZmFrZXNpZ25hdHVyZTEyNTY"
-        Write-FakeOut "  Failed Grace.Fake.Tests.SecretsStayHidden [3 ms]"
+        # Allowed lines whose fields carry fake secret-shaped or plain-word values. Each must be replaced by fixed text.
+        $environmentValue = $env:FAKE1256_SERVICE_TOKEN
+        Write-FakeOut "  Failed fake passphrase here [3 ms]"
+        Write-FakeOut "  Failed Grace.Fake.Tests.ghp_FAKEgithub1256TokenABCDEFGHIJKLMNOP [4 ms]"
+        Write-FakeOut "Using CosmosDB database '$environmentValue' and container 'FAKEcontainerKey1256abcdefghijklmnop'."
+        Write-FakeOut "Now listening on: http://fake1256hostsecret:5996"
+        Write-FakeOut "Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 5 ms - eyJhbGciOiJIUzI1NiJ9.dll (fakeframework1256)"
+        Write-FakeErr "Unhandled exception. grace_pat_FAKEpat1256value: leaked"
+        Write-FakeErr "FAKEfileKey1256abcdefghijklmnopqrst.fs(3,1): error FAKEKEY1256: The value 'FAKEmessage1256secret' is not defined."
+        Write-FakeErr "Grace pub-sub: provider FAKEprovider1256secret; namespace fake1256.servicebus.windows.net; topic grace_pat_FAKEtopic1256; subscription FAKEsubKey1256abcdefghijklmnopqrstuvw; authentication managed identity."
+
+        # Lines that are not on the allow-list, on both streams. None may be printed.
         Write-FakeOut "  Error Message:"
         Write-FakeOut "   Connection failed for Endpoint=sb://fake1256.servicebus.windows.net/;SharedAccessKeyName=FakePolicy;SharedAccessKey=FAKEsak1256QwErTyUiOp0987="
         Write-FakeOut "   Request header Authorization: Bearer FAKEbearer1256abcdef"
-        Write-FakeOut "   Token $jwt rejected"
-        Write-FakeOut "  Stack Trace:"
-        Write-FakeOut "     at Grace.Fake.Tests.SecretsStayHidden() in FakeTests.fs:line 7"
-        Write-FakeErr "Unhandled exception. System.Exception: grace_pat_v1_RkFLRTEyNTY.fakepat1256fakepat.RkFLRVBBVDEyNTY leaked"
+        Write-FakeOut "   Token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlMTI1NiJ9.ZmFrZXNpZ25hdHVyZTEyNTY rejected"
+        Write-FakeOut "noise: https://fake1256.blob.core.windows.net/c/b?sv=2024-01-01&sig=FAKEsig1256Signature%3D"
+        Write-FakeOut "noise: Q0FGRWtleTEyNTZGQUtFa2V5MTI1NkZBS0VrZXkxMjU2RkFLRWtleTEyNTY0NTY3ODkwYWJj"
+        Write-FakeOut ("noise: the configured value was {0}" -f $environmentValue)
         Write-FakeErr "noise: DefaultEndpointsProtocol=https;AccountName=fake1256;AccountKey=FAKEaccountKey1256/abc+def==;EndpointSuffix=core.windows.net"
         Write-FakeErr "noise: GRACE_TOKEN=FAKEgraceToken1256value"
         Write-FakeErr "noise: x-api-key: FAKEapikey1256"
-        Write-FakeOut "noise: https://fake1256.blob.core.windows.net/c/b?sv=2024-01-01&sig=FAKEsig1256Signature%3D"
-        Write-FakeOut "noise: ghp_FAKEgithub1256TokenABCDEFGHIJKLMNOP"
-        Write-FakeOut "noise: Q0FGRWtleTEyNTZGQUtFa2V5MTI1NkZBS0VrZXkxMjU2RkFLRWtleTEyNTY0NTY3ODkwYWJj"
-        Write-FakeOut "  Failed Grace.Fake.Tests.EnvironmentValueStaysHidden [1 ms]"
-        Write-FakeOut "  Error Message:"
-        Write-FakeOut ("   the configured value was {0}" -f $env:FAKE1256_SERVICE_TOKEN)
-        Write-FakeErr ("noise: raw {0}" -f $env:FAKE1256_SERVICE_TOKEN)
+        Write-FakeErr ("noise: raw {0}" -f $environmentValue)
         exit 1
+    }
+    "more-secrets" {
+        # Allowed lines whose fields carry userinfo, query values, and parameter values.
+        Write-FakeOut "Now listening on: http://fakeuser1256:FAKEuserinfo1256pw@127.0.0.1:5999/fake-path?fake=FAKEquery1256"
+        Write-FakeOut '  Failed Grace.Fake.Tests.Params(password: "FAKEparam1256secret") [2 ms]'
+        Write-FakeErr "Unhandled exception. System.Exception: login to https://u:FAKEuserinfo1256exception@fake.example failed"
+        Write-FakeErr "Grace pub-sub: provider AzureServiceBus; namespace https://u:FAKEuserinfo1256ns@fake.example; topic fake-topic; subscription fake-sub; authentication connection string."
+
+        # Lines that are not on the allow-list, on both streams. None may be printed.
+        Write-FakeOut '   Server=fake1256;Password="FAKE quoted1256 secret value";Database=fake'
+        Write-FakeOut "   ClientSecret="
+        Write-FakeOut "   FAKEsplit1256value"
+        Write-FakeOut '   Password="FAKEmulti1256 start'
+        Write-FakeOut '   FAKEmulti1256end" after the quote'
+        Write-FakeErr "noise: -----BEGIN PRIVATE KEY-----"
+        Write-FakeErr "noise: FAKEpem1256line"
+        Write-FakeErr "noise: -----END PRIVATE KEY-----"
+        Write-FakeErr "noise: https://fakeuser1256:FAKEuserinfo1256noise@fake.example/"
+        exit 1
+    }
+    "flood-forever" {
+        # Writes as fast as the reader allows, on both streams, until it is stopped. Every 2,000 lines it records how
+        # many it has written in flood.progress, so the test can see that output is still flowing.
+        $line = "noise: " + ("y" * 200)
+        $progress = Join-Path $StateDirectory "flood.progress"
+        for ($written = 1L; ; $written++) {
+            [Console]::Out.WriteLine($line)
+            [Console]::Error.WriteLine($line)
+            if ($written % 2000 -eq 0) {
+                try { [IO.File]::WriteAllText($progress, "$written") } catch [IO.IOException] { }
+            }
+        }
+    }
+    "huge-line" {
+        # 200 million characters with no line break, then a normal line.
+        $chunk = "z" * 1MB
+        foreach ($index in 1..200) { [Console]::Out.Write($chunk) }
+        [Console]::Out.WriteLine()
+        Write-FakeOut "Application started."
+        exit 0
+    }
+    "spawn-locked" {
+        Start-Process -FilePath ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -NoNewWindow -ArgumentList @(
+            "-NoProfile", "-NonInteractive", "-File", "`"$PSCommandPath`"", "-Mode", "locked-hang", "-StateDirectory", "`"$StateDirectory`""
+        ) | Out-Null
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while (-not (Test-Path -LiteralPath (Join-Path $StateDirectory "locked.ready"))) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw "The locked grandchild did not start." }
+            Start-Sleep -Milliseconds 100
+        }
+
+        Write-FakeOut "Spawned a grandchild that denies access to itself."
+        exit 0
+    }
+    "locked-hang" {
+        # Denies every access right to everyone on this process, so another unelevated process can't open it. Only a
+        # job's kill-on-close or termination can still stop it.
+        Add-Type -Namespace GraceRunBoundedFake -Name Security -MemberDefinition @"
+[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out System.IntPtr descriptor, out uint size);
+[DllImport("advapi32.dll", SetLastError = true)]
+public static extern bool SetKernelObjectSecurity(System.IntPtr handle, uint information, System.IntPtr descriptor);
+[DllImport("kernel32.dll")]
+public static extern System.IntPtr GetCurrentProcess();
+"@
+        $descriptor = [IntPtr]::Zero
+        $size = 0
+        if (-not [GraceRunBoundedFake.Security]::ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(D;;GA;;;WD)", 1, [ref]$descriptor, [ref]$size)) { throw "SDDL conversion failed." }
+        if (-not [GraceRunBoundedFake.Security]::SetKernelObjectSecurity([GraceRunBoundedFake.Security]::GetCurrentProcess(), 4, $descriptor)) { throw "Locking the process failed." }
+        [IO.File]::WriteAllText((Join-Path $StateDirectory "locked.ready"), "")
+        # It ends itself after five minutes, far longer than any case waits, so even a failed containment can't leave
+        # it running for good.
+        $deadline = [DateTime]::UtcNow.AddMinutes(5)
+        while ([DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        exit 0
     }
     "flood" {
         Write-FakeOut ("Application started. " + ("x" * 5000))

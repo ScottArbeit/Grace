@@ -1,210 +1,342 @@
 <#
 .SYNOPSIS
-Runs one local validation or demo command and reports bounded, redacted diagnostics, then stops every process it
+Runs one local validation or demo command and reports bounded, fixed-field diagnostics, then stops every process it
 started.
 
 .DESCRIPTION
 Local demos and hosted validation runs start processes whose output can be long and can carry credentials. This
-script runs one command and prints only:
+script runs one command on Windows and prints only fixed text, names from lists in this script, and measured numbers.
+It never prints its own arguments, the command's arguments, or any text taken from child output, and it reads no
+environment variable's value.
 
-- what it started: the label, the program's file name, the argument count, the process ID, and the time limit;
-- child lines that match a fixed allow-list: startup status and resource names (the Grace pub-sub summary, the Cosmos
-  DB database and container, listening addresses), test outcomes (failed test names, each failure's error message, and
-  the totals), build results and compiler errors, and unhandled exceptions;
-- how many lines it held back;
-- when the run fails: the last lines it held back from each stream;
-- the teardown result and the exit code.
+- What it started: the program (dotnet.exe, pwsh.exe, or powershell.exe; otherwise "<program not shown>"), the
+  argument count, the process ID, and the time limit.
+- One fixed status line for each child line on the allow-list:
+  - startup: the Grace pub-sub provider and authentication mode, that a Cosmos DB database and container are in use,
+    listening addresses on a loopback or any-address host (scheme, host, and port), and "Application started.";
+  - build: "Build succeeded." or "Build FAILED.", warning and error counts, and each compiler error's code when its
+    prefix is FS, CS, MSB, NU, NETSDK, or BC;
+  - tests: that a test failed, assembly outcome counts, and totals;
+  - unhandled exceptions: the exception's type when it is a common System exception.
+  A child value that isn't on its list is replaced by fixed text such as "<not shown>"; test, resource, file, and
+  assembly names are never printed. At most 200 such lines are printed.
+- How many lines it held back from each stream, and how many were longer than 400 characters.
+- The teardown result and the exit code.
 
-Every line it prints is stripped of control characters, redacted, and cut to 400 characters. Redaction replaces
-authorization headers, bearer tokens, connection-string keys, URL query secrets, JWTs, Grace and GitHub tokens, long
-key-shaped strings, values assigned to secret-named settings, and the literal value of every secret-named environment
-variable. The command's arguments are never printed. At most 200 allow-listed lines are printed, and the failure tail
-has at most 20 lines per stream.
+The run owns every process its command starts, including descendants whose parent has exited: the script places itself
+in a new job object that kills its members when the script's process ends, and at teardown it stops every member except
+itself. A member it can't open or stop counts as still running. Containers and other resources that a child asks a
+service to create are not processes of the run; the command must remove them itself. Other platforms are refused,
+because none of them gives the script a way to confirm teardown.
 
-The run owns every process its command starts, including descendants whose parent has exited. On Windows the script
-places itself in a new job object that kills its members when the script's process ends, and at teardown it stops
-every member except itself. On Linux the command runs in its own session through /usr/bin/setsid, and teardown signals
-that process group. A descendant that starts its own session leaves the group, and a Linux run whose script process is
-killed outright leaves its group running. macOS is not supported. Containers and other resources that a child asks a
-service to create are not processes of the run; the command must remove them itself.
+Exit codes: the command's own exit code, whatever it is. When the script ends the run itself it prints a fixed
+"run-bounded:" reason line on stderr and exits 124 (the -TimeoutSeconds limit), 130 (Ctrl+C), or 125 (an invalid
+option, a command that could not be started, or a teardown it could not confirm). A command that exits 0 still yields
+125 when teardown can't be confirmed. On Ctrl+C the command receives the interrupt and has -GraceSeconds to exit before
+the rest is stopped.
 
-Exit codes: the command's own exit code; 124 when -TimeoutSeconds passed; 125 when this script could not start the
-command or could not confirm teardown; 130 when the run was interrupted with Ctrl+C. On Ctrl+C the command receives the
-interrupt (on Linux the script forwards SIGINT to the group) and has -GraceSeconds to exit before the rest is stopped.
-
-Run it as its own process, with the command after "--". The script reads the command from its process arguments, so
-MSBuild-style arguments such as -p:Name=Value reach the command unchanged.
+Run it as its own process with "pwsh -File", with the command after "--". The script reads the command from its process
+arguments, so arguments such as -p:Name=Value, empty arguments, and arguments with spaces reach the command unchanged.
 
 .EXAMPLE
-pwsh -NoProfile -File ./scripts/run-bounded.ps1 -Label "Grace.Server.Tests" -TimeoutSeconds 3600 -- dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
+pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 3600 -- dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
 
 .EXAMPLE
-pwsh -NoProfile -File ./scripts/run-bounded.ps1 -Label "DebugLocal AppHost" -TimeoutSeconds 600 -GraceSeconds 30 -- dotnet run --project src/Grace.Aspire.AppHost --launch-profile DebugLocal
+pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 600 -GraceSeconds 30 -- dotnet run --project src/Grace.Aspire.AppHost --launch-profile DebugLocal
 #>
 
 # There is no param block on purpose: PowerShell would bind the command's own arguments (-c, -p:Name=Value) to this
-# script's parameters. Options before "--" are parsed below; the command comes from the process arguments.
+# script's parameters. Options and the command are read from the process arguments below.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 
 $MaxLineLength = 400
+$MaxCaptureLength = 4096
+$QueueCapacity = 1024
 $MaxAllowedLines = 200
-$TailLines = 20
-$FailureDetailLines = 8
 $DrainMilliseconds = 2000
 
 $ExitTimedOut = 124
 $ExitRunnerFailure = 125
 $ExitInterrupted = 130
 
-# Child lines that may be printed, after redaction. Everything else is counted and held back.
-$AllowedPatterns = @(
-    '^\s*(Passed|Failed|Skipped)!\s+-\s' # dotnet test assembly summary
-    '^\s*Failed\s+\S' # a failed test (VSTest)
-    '^\s*(Total tests|Passed|Failed|Skipped|Total time):\s' # VSTest totals
-    '^\s*Test Run (Successful|Failed|Aborted)'
-    '^\s*Build (succeeded|FAILED)'
-    '^\s*\d+ (Warning|Error)\(s\)'
-    ':\s*error\s+[A-Z]+\d+\s*:' # compiler and MSBuild errors
-    '^\s*Grace pub-sub: provider\s' # Grace.Server messaging startup summary
-    "^\s*Using CosmosDB database '"
-    '\bNow listening on:\s'
-    '\bApplication started\.'
-    '^\s*Unhandled exception\.'
-    '^\s*[\w.]*Exception:\s'
-)
+# A run that this script ends or refuses. Its message is fixed text and is the only exception text ever printed.
+class RunBoundedFailure : System.Exception {
+    RunBoundedFailure([string]$Reason) : base($Reason) {}
+}
 
-# A failed test's error message is printed; see Write-ChildLine.
-$FailedTestPattern = '^\s*Failed\s+\S'
-$ErrorMessagePattern = '^\s*Error Message:\s*$'
-$StackTracePattern = '^\s*Stack Trace:'
-
-$SecretNamePattern = '(?i)(token|secret|password|passwd|pwd|connectionstring|connection_string|apikey|api_key|accountkey|account_key|accesskey|access_key|private_?key|credential|sas|signature)'
-
-$Redactions = @(
-    @{ Pattern = '(?i)\b((?:Proxy-)?Authorization|x-api-key|api-key|Ocp-Apim-Subscription-Key|Cookie|Set-Cookie)(["'']?\s*[:=]\s*)\S.*$'; Replacement = '$1$2<redacted>' }
-    @{ Pattern = '(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}'; Replacement = '$1 <redacted>' }
-    @{ Pattern = '(?i)\b(AccountKey|SharedAccessKey|SharedAccessSignature|Password|Pwd|ClientSecret|Client_Secret|AccessKey|Secret|Token|ApiKey|Sig)\s*=\s*[^;\s"''&]+'; Replacement = '$1=<redacted>' }
-    @{ Pattern = 'grace_pat_v1_[A-Za-z0-9._-]+'; Replacement = '<redacted-grace-pat>' }
-    @{ Pattern = '\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*'; Replacement = '<redacted-jwt>' }
-    @{ Pattern = '\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'; Replacement = '<redacted-token>' }
-    @{ Pattern = '(?i)([?&](?:sig|t|token|code|key|access_token|id_token|password|secret|client_secret)=)[^&\s"''#]+'; Replacement = '$1<redacted>' }
-    @{ Pattern = "(?i)\b([A-Za-z0-9_.-]*$SecretNamePattern[A-Za-z0-9_.-]*)(\s*[:=]\s*)([""']?)[^\s""';,]+"; Replacement = '$1$3$4<redacted>' }
-    # Key-shaped strings: standard base64 with padding or + and /, or any long mixed-case alphanumeric run.
-    @{ Pattern = '(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[0-9])(?:[A-Za-z0-9+/]{40,}={1,2}|[A-Za-z0-9]*[+/][A-Za-z0-9+/]{39,}|[A-Za-z0-9]{64,})(?![A-Za-z0-9+/=_-])'; Replacement = '<redacted-key>' }
-)
-
-$lastShortened = $false
+function Stop-Run([string]$Reason) { throw [RunBoundedFailure]::new($Reason) }
 
 function Write-StdOut([string]$Text) { [Console]::Out.WriteLine($Text) }
 function Write-StdErr([string]$Text) { [Console]::Error.WriteLine($Text) }
 
-# Literal values of secret-named environment variables, longest first, so a child that prints one is redacted even
-# without a recognizable key next to it. The values stay in memory and are never printed.
-$EnvironmentSecrets = @(
-    [Environment]::GetEnvironmentVariables().GetEnumerator() |
-        Where-Object { $_.Key -match $SecretNamePattern -and ([string]$_.Value).Length -ge 8 } |
-        ForEach-Object { [string]$_.Value } |
-        Sort-Object -Property Length -Descending -Unique
-)
+#region Fixed status projection of allowed lines
 
-# Strips control characters, redacts, and limits length: every line this script prints goes through here.
-function Get-SafeText([string]$Text) {
-    if ($null -eq $Text) { return "" }
-
-    $safe = $Text -replace '\x1B\[[0-9;?]*[ -/]*[@-~]', '' -replace '[\x00-\x08\x0B-\x1F\x7F]', ''
-    foreach ($value in $EnvironmentSecrets) {
-        $safe = $safe.Replace($value, "<redacted-env>")
-    }
-
-    foreach ($redaction in $Redactions) {
-        $safe = $safe -replace $redaction.Pattern, $redaction.Replacement
-    }
-
-    $script:lastShortened = $safe.Length -gt $MaxLineLength
-    if ($script:lastShortened) {
-        $safe = "{0}... (+{1} characters)" -f $safe.Substring(0, $MaxLineLength), ($safe.Length - $MaxLineLength)
-    }
-
-    $safe
+# Every name the runner prints comes from these lists, never from child output. A child line can only select a name;
+# a value that isn't on its list is replaced by fixed text. Counts, ports, and compiler error numbers are printed as
+# the digits they matched.
+$TrustedNames = @{
+    Outcome = @("Passed", "Failed", "Skipped")
+    TestRun = @("Successful", "Failed", "Aborted")
+    Build = @("succeeded", "FAILED")
+    Count = @("Total tests", "Passed", "Failed", "Skipped")
+    Severity = @("Warning", "Error")
+    CompilerPrefix = @("FS", "CS", "MSB", "NU", "NETSDK", "BC")
+    # The cases of GracePubSubSystem in Grace.Types.
+    PubSubProvider = @("UnknownPubSubProvider", "AzureEventHubs", "AzureServiceBus", "AwsSqs", "GoogleCloudPubSub")
+    Authentication = @("managed identity", "connection string")
+    Scheme = @("http", "https")
+    Host = @("localhost", "127.0.0.1", "[::1]", "0.0.0.0", "[::]")
+    ExceptionType = @(
+        "System.Exception", "System.AggregateException", "System.ArgumentException", "System.ArgumentNullException",
+        "System.ArgumentOutOfRangeException", "System.FormatException", "System.InvalidOperationException",
+        "System.NotImplementedException", "System.NotSupportedException", "System.NullReferenceException",
+        "System.ObjectDisposedException", "System.OperationCanceledException", "System.TimeoutException",
+        "System.UnauthorizedAccessException", "System.Collections.Generic.KeyNotFoundException", "System.IO.IOException",
+        "System.IO.FileNotFoundException", "System.IO.DirectoryNotFoundException", "System.Net.Http.HttpRequestException",
+        "System.Net.Sockets.SocketException", "System.Threading.Tasks.TaskCanceledException")
+    Program = @("dotnet.exe", "pwsh.exe", "powershell.exe")
 }
 
-function Get-Options([object[]]$Arguments) {
-    $options = @{ Label = $null; TimeoutSeconds = 0; GraceSeconds = 10 }
-    $index = 0
-    while ($index -lt $Arguments.Count -and [string]$Arguments[$index] -ne "--") {
-        $name = [string]$Arguments[$index]
-        if ($index + 1 -ge $Arguments.Count) { throw "Option '$name' needs a value." }
-        $value = [string]$Arguments[$index + 1]
-        switch -Exact ($name.ToLowerInvariant()) {
-            "-label" { $options.Label = $value }
-            "-timeoutseconds" { $options.TimeoutSeconds = [int]::Parse($value, [Globalization.CultureInfo]::InvariantCulture) }
-            "-graceseconds" { $options.GraceSeconds = [int]::Parse($value, [Globalization.CultureInfo]::InvariantCulture) }
-            default { throw "Unknown option '$name'. Options are -Label, -TimeoutSeconds, and -GraceSeconds, followed by -- and the command." }
+# Returns the entry of trusted list $Set that equals $Value, or $null.
+function Select-Trusted([string]$Value, [string]$Set) {
+    foreach ($name in $TrustedNames[$Set]) {
+        if ([string]::Equals($name, $Value, [StringComparison]::Ordinal)) { return $name }
+    }
+
+    $null
+}
+
+function Get-TrustedOrText([string]$Value, [string]$Set, [string]$Text) {
+    $name = Select-Trusted $Value $Set
+    if ($null -eq $name) { $Text } else { $name }
+}
+
+# Returns the line to print for an allowed child line, built only from fixed text, trusted names, and matched digits,
+# or $null when the line is not on the allow-list.
+function Get-StatusLine([string]$Line) {
+    if ($Line -match '^\s*(?<outcome>\w+)!\s+-\s+Failed:\s*(?<f>\d{1,9}),\s*Passed:\s*(?<p>\d{1,9}),\s*Skipped:\s*(?<s>\d{1,9}),\s*Total:\s*(?<t>\d{1,9})\b') {
+        $outcome = Get-TrustedOrText $Matches.outcome "Outcome" "<outcome not shown>"
+        return "{0}! - Failed: {1}, Passed: {2}, Skipped: {3}, Total: {4}" -f $outcome, [long]$Matches.f, [long]$Matches.p, [long]$Matches.s, [long]$Matches.t
+    }
+
+    if ($Line -match '^\s*(?<key>Total tests|Passed|Failed|Skipped):\s*(?<value>\d{1,9})\s*$') {
+        return "{0}: {1}" -f (Get-TrustedOrText $Matches.key "Count" "<count not shown>"), [long]$Matches.value
+    }
+
+    if ($Line -match '^\s*Failed\s+[^\s:!]') { return "A test failed (name not shown)." }
+
+    if ($Line -match '^\s*Test Run (?<result>\w+)') {
+        $result = Select-Trusted $Matches.result "TestRun"
+        if ($null -ne $result) { return "Test Run $result." }
+        return $null
+    }
+
+    if ($Line -match '^\s*Build (?<result>\w+)\.?\s*$') {
+        $result = Select-Trusted $Matches.result "Build"
+        if ($null -ne $result) { return "Build $result." }
+        return $null
+    }
+
+    if ($Line -match '^\s*(?<count>\d{1,9}) (?<kind>\w+)\(s\)\s*$') {
+        $kind = Select-Trusted $Matches.kind "Severity"
+        if ($null -ne $kind) { return "{0} {1}(s)" -f [long]$Matches.count, $kind }
+        return $null
+    }
+
+    if ($Line -match ':\s*error\s+(?<prefix>[A-Z]{1,10})(?<number>\d{1,6})\s*:') {
+        $prefix = Select-Trusted $Matches.prefix "CompilerPrefix"
+        if ($null -eq $prefix) { return "Compiler error (code not shown)." }
+        return "Compiler error {0}{1}." -f $prefix, $Matches.number
+    }
+
+    if ($Line -match '^\s*Grace pub-sub: provider (?<provider>[^;.\s]+)(?<rest>.*)$') {
+        $provider = Get-TrustedOrText $Matches.provider "PubSubProvider" "<not shown>"
+        if ($Matches.rest -match '; authentication (?<auth>[a-z ]+)\.\s*$') {
+            return "Grace pub-sub: provider {0}; names not shown; authentication {1}." -f $provider, (Get-TrustedOrText $Matches.auth "Authentication" "<not shown>")
         }
 
-        $index += 2
+        return "Grace pub-sub: provider $provider."
     }
 
-    if ([string]::IsNullOrWhiteSpace($options.Label)) { throw "Give the run a -Label." }
-    if ($options.TimeoutSeconds -lt 0 -or $options.GraceSeconds -lt 0) { throw "-TimeoutSeconds and -GraceSeconds can't be negative." }
-    $options
+    if ($Line -match '^\s*Using CosmosDB database ') { return "Using CosmosDB database and container (names not shown)." }
+
+    if ($Line -match '\bNow listening on:\s*(?<url>\S+)') {
+        $url = $Matches.url
+        $uri = $null
+        if ([Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri)) {
+            $scheme = Select-Trusted $uri.Scheme "Scheme"
+            $hostName = Select-Trusted $uri.Host "Host"
+            if ($null -ne $scheme -and $null -ne $hostName) {
+                $address = "{0}://{1}:{2}" -f $scheme, $hostName, $uri.Port
+                return "Now listening on: $address"
+            }
+        }
+
+        return "Now listening on: <address not shown>"
+    }
+
+    if ($Line -match '\bApplication started\.') { return "Application started." }
+
+    if ($Line -match '^\s*Unhandled exception\.\s*(?:(?<type>[^\s:]{1,200})\s*:)?') {
+        $type = Select-Trusted $Matches['type'] "ExceptionType"
+        if ($null -eq $type) { return "Unhandled exception (type not shown)." }
+        return "Unhandled exception. $type"
+    }
+
+    $null
 }
 
-# The command is everything after the first "--" that follows this script in the process arguments. Reading the
-# process arguments, not $args, keeps arguments such as -p:Name=Value whole, and it refuses a run that isn't its own
-# process: joining a job and exiting would otherwise take the caller's session with it.
-function Get-ChildCommand {
+#endregion
+
+#region Arguments
+
+# The process arguments must be "pwsh [options] -File <this script> [runner options] -- <command> [arguments]", and no
+# other script may be on the call stack. Anything else is refused: joining a job and exiting would otherwise take the
+# caller's process with it.
+function Get-Invocation {
+    foreach ($frame in Get-PSCallStack) {
+        if ($frame.ScriptName -and -not [string]::Equals($frame.ScriptName, $PSCommandPath, [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Run "run this script as its own process: pwsh -NoProfile -File run-bounded.ps1 [options] -- <command> [arguments]."
+        }
+    }
+
     $processArguments = [Environment]::GetCommandLineArgs()
-    $scriptIndex = -1
-    for ($index = 0; $index -lt $processArguments.Count; $index++) {
-        try {
-            $candidate = [IO.Path]::GetFullPath($processArguments[$index])
-        } catch {
+    $valueOptions = @("config", "configurationname", "configurationfile", "custompipename", "encodedarguments", "ea", "ep", "ex",
+        "executionpolicy", "if", "inp", "inputformat", "o", "of", "outputformat", "settings", "settingsfile", "w",
+        "windowstyle", "wd", "workingdirectory")
+    $commandOptions = @("c", "command", "cwa", "commandwithargs", "e", "ec", "encodedcommand")
+    $operand = -1
+    for ($index = 1; $index -lt $processArguments.Count; $index++) {
+        $argument = $processArguments[$index]
+        if ($argument -match '^(?:-|--|/)(?<name>[A-Za-z]+)$') {
+            $name = $Matches.name.ToLowerInvariant()
+            if ($name -in "f", "fi", "fil", "file") { $operand = $index + 1; break }
+            if ($name -in $commandOptions) { break }
+            if ($name -in $valueOptions) { $index++ }
             continue
         }
 
-        if ([string]::Equals($candidate, $PSCommandPath, [StringComparison]::OrdinalIgnoreCase)) {
-            $scriptIndex = $index
-            break
+        $operand = $index
+        break
+    }
+
+    $isThisScript = $false
+    if ($operand -gt 0 -and $operand -lt $processArguments.Count) {
+        try {
+            $isThisScript = [string]::Equals([IO.Path]::GetFullPath($processArguments[$operand]), $PSCommandPath, [StringComparison]::OrdinalIgnoreCase)
+        } catch {
+            $isThisScript = $false
         }
     }
 
-    if ($scriptIndex -lt 0) {
-        throw "Run this script as its own process: pwsh -NoProfile -File run-bounded.ps1 -Label <label> -- <command> [arguments]."
+    if (-not $isThisScript) {
+        Stop-Run "run this script as its own process: pwsh -NoProfile -File run-bounded.ps1 [options] -- <command> [arguments]."
     }
 
     $script:ownProcess = $true
-    $separator = [Array]::IndexOf($processArguments, "--", $scriptIndex + 1)
+    if (-not $IsWindows) { Stop-Run "bounded runs support Windows only." }
+
+    $separator = [Array]::IndexOf($processArguments, "--", $operand + 1)
     if ($separator -lt 0 -or $separator -eq $processArguments.Count - 1) {
-        throw "Put the command after --: run-bounded.ps1 -Label <label> -- <command> [arguments]."
+        Stop-Run "put the command after --: run-bounded.ps1 [options] -- <command> [arguments]."
     }
 
-    , ($processArguments[($separator + 1)..($processArguments.Count - 1)])
+    $options = @{ TimeoutSeconds = 0; GraceSeconds = 10 }
+    $runnerArguments = @(if ($separator -gt $operand + 1) { $processArguments[($operand + 1)..($separator - 1)] })
+    for ($index = 0; $index -lt $runnerArguments.Count; $index += 2) {
+        $position = $index + 1
+        $name = $runnerArguments[$index].ToLowerInvariant()
+        if ($name -notin "-timeoutseconds", "-graceseconds") {
+            Stop-Run "option $position is not -TimeoutSeconds or -GraceSeconds."
+        }
+
+        if ($index + 1 -ge $runnerArguments.Count) { Stop-Run "option $position needs a value." }
+        $value = $runnerArguments[$index + 1]
+        $number = 0
+        $limit = if ($name -eq "-timeoutseconds") { 86400 } else { 3600 }
+        if (-not [int]::TryParse($value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or $number -gt $limit) {
+            Stop-Run ("option {0} needs a whole number from 0 to {1}." -f $position, $limit)
+        }
+
+        if ($name -eq "-timeoutseconds") { $options.TimeoutSeconds = $number } else { $options.GraceSeconds = $number }
+    }
+
+    @{ Options = $options; Command = @($processArguments[($separator + 1)..($processArguments.Count - 1)]) }
 }
+
+#endregion
 
 $nativeSource = @'
 using System;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 
 public sealed class GraceBoundedLine
 {
     public bool IsError;
     public string Text; // null marks the end of the stream
+    public long Length; // the line's full length; Text keeps at most the first maxCapture characters
 }
 
+// Reads both streams on their own threads into a bounded queue. A full queue stops the readers, so the child blocks on
+// its next write instead of growing this process's memory, and no line keeps more than maxCapture characters.
 public static class GraceBoundedPump
 {
-    public static BlockingCollection<GraceBoundedLine> Attach(Process process)
+    public static BlockingCollection<GraceBoundedLine> Start(Process process, int maxCapture, int capacity)
     {
-        var lines = new BlockingCollection<GraceBoundedLine>();
-        process.OutputDataReceived += (sender, e) => lines.Add(new GraceBoundedLine { IsError = false, Text = e.Data });
-        process.ErrorDataReceived += (sender, e) => lines.Add(new GraceBoundedLine { IsError = true, Text = e.Data });
+        var lines = new BlockingCollection<GraceBoundedLine>(capacity);
+        Read(process.StandardOutput, false, lines, maxCapture);
+        Read(process.StandardError, true, lines, maxCapture);
         return lines;
+    }
+
+    static void Read(StreamReader reader, bool isError, BlockingCollection<GraceBoundedLine> lines, int maxCapture)
+    {
+        var thread = new Thread(() =>
+        {
+            var buffer = new char[8192];
+            var current = new StringBuilder();
+            long length = 0;
+            try
+            {
+                int count;
+                while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        char c = buffer[i];
+                        if (c == '\n')
+                        {
+                            lines.Add(new GraceBoundedLine { IsError = isError, Text = current.ToString(), Length = length });
+                            current.Clear();
+                            length = 0;
+                        }
+                        else if (c != '\r')
+                        {
+                            length++;
+                            if (current.Length < maxCapture) current.Append(c);
+                        }
+                    }
+                }
+
+                if (length > 0) lines.Add(new GraceBoundedLine { IsError = isError, Text = current.ToString(), Length = length });
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                lines.Add(new GraceBoundedLine { IsError = isError, Text = null });
+            }
+        });
+        thread.IsBackground = true;
+        thread.Start();
     }
 }
 
@@ -243,6 +375,8 @@ public static class GraceBoundedJob
     const uint KillOnJobClose = 0x2000;
     const int ProcessTerminate = 0x0001;
     const int ProcessQueryLimitedInformation = 0x1000;
+    const int Synchronize = 0x00100000;
+    const int ErrorInvalidParameter = 87;
     const int ErrorMoreData = 234;
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -275,29 +409,26 @@ public static class GraceBoundedJob
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
 
-    const int Synchronize = 0x00100000;
-    const uint WaitTimeout = 0x102;
-
     // Held until this process exits. Closing it would kill every member, this process included.
     static IntPtr job = IntPtr.Zero;
 
     public static void JoinNewJob()
     {
         var created = CreateJobObjectW(IntPtr.Zero, null);
-        if (created == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObject failed");
+        if (created == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
 
         var limits = new ExtendedLimitInformation();
         limits.BasicLimitInformation.LimitFlags = KillOnJobClose;
         if (!SetInformationJobObject(created, JobObjectExtendedLimitInformation, ref limits, Marshal.SizeOf(typeof(ExtendedLimitInformation))))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "SetInformationJobObject failed");
+            throw new Win32Exception(Marshal.GetLastWin32Error());
 
         if (!AssignProcessToJobObject(created, GetCurrentProcess()))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject failed");
+            throw new Win32Exception(Marshal.GetLastWin32Error());
 
         job = created;
     }
 
-    public static int[] Members()
+    static int[] Members()
     {
         for (int capacity = 256; ; capacity *= 4)
         {
@@ -310,7 +441,7 @@ public static class GraceBoundedJob
                 {
                     int error = Marshal.GetLastWin32Error();
                     if (error == ErrorMoreData) continue;
-                    throw new Win32Exception(error, "QueryInformationJobObject failed");
+                    throw new Win32Exception(error);
                 }
 
                 int assigned = Marshal.ReadInt32(buffer, 0);
@@ -329,7 +460,8 @@ public static class GraceBoundedJob
         }
     }
 
-    // Members other than this process that have not exited yet. A member can stay listed briefly after it exits.
+    // Members other than this process that may still be running. A member that has exited can stay listed briefly and
+    // is left out. A member this process can't open or check is counted as running: it can't be shown to have stopped.
     public static int[] RunningMembers()
     {
         int self = Process.GetCurrentProcess().Id;
@@ -338,12 +470,17 @@ public static class GraceBoundedJob
         {
             if (id == self) continue;
             IntPtr handle = OpenProcess(Synchronize | ProcessQueryLimitedInformation, false, id);
-            if (handle == IntPtr.Zero) continue;
+            if (handle == IntPtr.Zero)
+            {
+                if (Marshal.GetLastWin32Error() != ErrorInvalidParameter) running.Add(id);
+                continue;
+            }
+
             try
             {
                 bool inJob;
-                if (IsProcessInJob(handle, job, out inJob) && inJob && WaitForSingleObject(handle, 0) == WaitTimeout)
-                    running.Add(id);
+                if (!IsProcessInJob(handle, job, out inJob)) { running.Add(id); continue; }
+                if (inJob && WaitForSingleObject(handle, 0) != 0) running.Add(id);
             }
             finally
             {
@@ -373,6 +510,7 @@ public static class GraceBoundedJob
 }
 '@
 
+$invocation = $null
 $options = $null
 $ownProcess = $false
 $process = $null
@@ -382,19 +520,14 @@ $outcome = $null
 $finished = $false
 $startedAt = $null
 $streamState = @{
-    $false = @{ Name = "stdout"; Prefix = "[out] "; Ended = $false; HeldBack = 0; Tail = [Collections.Generic.Queue[string]]::new(); Detail = 0 }
-    $true = @{ Name = "stderr"; Prefix = "[err] "; Ended = $false; HeldBack = 0; Tail = [Collections.Generic.Queue[string]]::new(); Detail = 0 }
+    $false = @{ Prefix = "[out] "; Ended = $false; HeldBack = 0 }
+    $true = @{ Prefix = "[err] "; Ended = $false; HeldBack = 0 }
 }
 $allowedPrinted = 0
 $allowedDropped = 0
-$truncated = 0
+$longLines = 0
 
-function Add-HeldBack($State, [string]$SafeText) {
-    $State.HeldBack++
-    $State.Tail.Enqueue($SafeText)
-    while ($State.Tail.Count -gt $TailLines) { [void]$State.Tail.Dequeue() }
-}
-
+# Prints an allowed line's fixed-field projection on the stream it came from, or counts the line as held back.
 function Write-ChildLine($Item) {
     $state = $streamState[$Item.IsError]
     if ($null -eq $Item.Text) {
@@ -402,79 +535,36 @@ function Write-ChildLine($Item) {
         return
     }
 
-    $safe = Get-SafeText $Item.Text
-    if ($script:lastShortened) { $script:truncated++ }
+    if ($Item.Length -gt $MaxLineLength) { $script:longLines++ }
+    $clean = $Item.Text -replace '\x1B\[[0-9;?]*[ -/]*[@-~]', '' -replace '[\x00-\x08\x0B-\x1F\x7F]', ''
+    $printed = Get-StatusLine $clean
 
-    # VSTest prints a failed test as "Failed <name>", "Error Message:", the message, then "Stack Trace:". The header and
-    # up to $FailureDetailLines message lines are printed; the stack trace is not.
-    $allowed = $false
-    $ended = [string]::IsNullOrWhiteSpace($safe) -or $safe -match $StackTracePattern -or $safe -match $FailedTestPattern
-    if ($state.Detail -eq -1 -and $safe -match $ErrorMessagePattern) {
-        $state.Detail = $FailureDetailLines
-        $allowed = $true
-    } elseif ($state.Detail -gt 0 -and -not $ended) {
-        $state.Detail--
-        $allowed = $true
-    } else {
-        $state.Detail = 0
-        foreach ($pattern in $AllowedPatterns) {
-            if ($safe -match $pattern) {
-                $allowed = $true
-                break
-            }
-        }
-
-        if ($safe -match $FailedTestPattern) { $state.Detail = -1 }
-    }
-
-    if (-not $allowed) {
-        Add-HeldBack $state $safe
+    if ($null -eq $printed) {
+        $state.HeldBack++
     } elseif ($script:allowedPrinted -ge $MaxAllowedLines) {
         $script:allowedDropped++
-        Add-HeldBack $state $safe
+        $state.HeldBack++
     } else {
         $script:allowedPrinted++
-        if ($Item.IsError) { Write-StdErr ($state.Prefix + $safe) } else { Write-StdOut ($state.Prefix + $safe) }
+        if ($Item.IsError) { Write-StdErr ($state.Prefix + $printed) } else { Write-StdOut ($state.Prefix + $printed) }
     }
 }
 
-# Reads whatever the child has written, up to $Milliseconds or until both streams end.
+# Reads what the child has written for up to $Milliseconds, or until both streams end. It always returns by the
+# deadline, however fast the child writes.
 function Receive-ChildLines([int]$Milliseconds) {
     if ($null -eq $lines) { return }
     $deadline = [DateTime]::UtcNow.AddMilliseconds($Milliseconds)
     $item = $null
-    while (-not ($streamState[$false].Ended -and $streamState[$true].Ended)) {
+    do {
+        if ($streamState[$false].Ended -and $streamState[$true].Ended) { return }
         $remaining = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if (-not $lines.TryTake([ref]$item, $remaining)) { return }
         Write-ChildLine $item
-    }
+    } while ([DateTime]::UtcNow -lt $deadline)
 }
 
-function Get-OwnedProcessIds {
-    if ($IsWindows) {
-        @([GraceBoundedJob]::RunningMembers())
-    } elseif ($null -ne $process) {
-        # Every member of the child's process group, the child included until it is reaped.
-        $groupId = [string]$process.Id
-        @(Get-ChildItem -LiteralPath /proc -Directory | Where-Object { $_.Name -match '^\d+$' } | ForEach-Object {
-                try {
-                    $stat = [IO.File]::ReadAllText("/proc/$($_.Name)/stat")
-                    $fields = $stat.Substring($stat.LastIndexOf(')') + 2).Split(' ')
-                    if ($fields[0] -ne 'Z' -and $fields[2] -eq $groupId) { [int]$_.Name }
-                } catch {
-                    # The process exited while it was being read.
-                }
-            })
-    } else {
-        @()
-    }
-}
-
-function Send-GroupSignal([string]$Signal) {
-    if ($null -ne $process) {
-        & /bin/kill -s $Signal -- "-$($process.Id)" 2>$null
-    }
-}
+function Get-OwnedProcessIds { @([GraceBoundedJob]::RunningMembers()) }
 
 # Waits about 100 ms, reading child output meanwhile if any stream is still open.
 function Wait-Tick {
@@ -493,60 +583,36 @@ function Wait-OwnedProcessesGone([int]$Seconds) {
 }
 
 # Stops every process the run owns and returns how many were running when teardown began and how many remain.
-function Stop-OwnedProcesses([string]$Signal, [int]$GraceSeconds) {
+function Stop-OwnedProcesses {
     $before = @(Get-OwnedProcessIds).Count
     if ($before -eq 0) { return @{ Before = 0; Remaining = 0 } }
 
-    if ($IsWindows) {
-        # Termination is asynchronous; a member that started meanwhile is stopped on the next pass.
-        $deadline = [DateTime]::UtcNow.AddSeconds(10)
-        while (@(Get-OwnedProcessIds).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
-            foreach ($id in @(Get-OwnedProcessIds)) { [void][GraceBoundedJob]::TerminateMember($id) }
-            Wait-Tick
-        }
-    } else {
-        if ($Signal) {
-            Send-GroupSignal $Signal
-            Wait-OwnedProcessesGone $GraceSeconds
-        }
-
-        if (@(Get-OwnedProcessIds).Count -gt 0) {
-            Send-GroupSignal "KILL"
-            Wait-OwnedProcessesGone 5
-        }
+    # Termination is asynchronous; a member that started meanwhile is stopped on the next pass.
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (@(Get-OwnedProcessIds).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+        foreach ($id in @(Get-OwnedProcessIds)) { [void][GraceBoundedJob]::TerminateMember($id) }
+        Wait-Tick
     }
 
     @{ Before = $before; Remaining = @(Get-OwnedProcessIds).Count }
 }
 
 try {
-    $command = Get-ChildCommand
-    $options = Get-Options $args
-    $label = Get-SafeText $options.Label
-
-    if (-not $IsWindows -and -not $IsLinux) {
-        throw "Bounded runs support Windows and Linux. This platform has no supported way to own the command's processes."
-    }
+    $invocation = Get-Invocation
+    $options = $invocation.Options
+    $command = $invocation.Command
 
     $resolved = Get-Command -Name $command[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $resolved) {
-        throw "The command '$(Get-SafeText ([IO.Path]::GetFileName($command[0])))' was not found."
-    }
+    if ($null -eq $resolved) { Stop-Run "the command could not be started." }
 
     Add-Type -TypeDefinition $nativeSource -Language CSharp
-    $startInfo = [Diagnostics.ProcessStartInfo]::new()
-    if ($IsWindows) {
+    try {
         [GraceBoundedJob]::JoinNewJob()
-        $startInfo.FileName = $resolved.Source
-    } else {
-        foreach ($tool in "/usr/bin/setsid", "/bin/kill") {
-            if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw "Bounded runs on Linux need $tool." }
-        }
-
-        $startInfo.FileName = "/usr/bin/setsid"
-        $startInfo.ArgumentList.Add($resolved.Source)
+    } catch {
+        Stop-Run "the job object that owns the command's processes could not be created."
     }
 
+    $startInfo = [Diagnostics.ProcessStartInfo]::new($resolved.Source)
     for ($index = 1; $index -lt $command.Count; $index++) {
         $startInfo.ArgumentList.Add($command[$index])
     }
@@ -560,17 +626,20 @@ try {
 
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
-    $lines = [GraceBoundedPump]::Attach($process)
+    Write-StdOut "== run-bounded =="
+    try {
+        [void]$process.Start()
+    } catch {
+        Stop-Run "the command could not be started."
+    }
 
-    Write-StdOut "== $label =="
-    [void]$process.Start()
     $startedAt = [DateTime]::UtcNow
+    $lines = [GraceBoundedPump]::Start($process, $MaxCaptureLength, $QueueCapacity)
     $process.StandardInput.Close()
-    $process.BeginOutputReadLine()
-    $process.BeginErrorReadLine()
 
+    $program = Get-TrustedOrText ([IO.Path]::GetFileName($resolved.Source)) "Program" "<program not shown>"
     $limit = if ($options.TimeoutSeconds -gt 0) { "{0}s" -f $options.TimeoutSeconds } else { "none" }
-    Write-StdOut ("Started: {0} with {1} argument(s); process {2}; time limit {3}." -f (Get-SafeText ([IO.Path]::GetFileName($resolved.Source))), ($command.Count - 1), $process.Id, $limit)
+    Write-StdOut ("Started: {0} with {1} argument(s); process {2}; time limit {3}." -f $program, ($command.Count - 1), $process.Id, $limit)
 
     while (-not $process.HasExited) {
         if ($options.TimeoutSeconds -gt 0 -and ([DateTime]::UtcNow - $startedAt).TotalSeconds -ge $options.TimeoutSeconds) {
@@ -582,7 +651,7 @@ try {
     }
 
     if ($null -eq $outcome) {
-        $process.WaitForExit(0) | Out-Null
+        $process.WaitForExit()
         $outcome = "exited"
         $exitCode = $process.ExitCode
         # A descendant that still holds the output pipes keeps the streams open; teardown closes them.
@@ -590,11 +659,16 @@ try {
     }
 
     $finished = $true
+} catch [RunBoundedFailure] {
+    $finished = $true
+    $outcome = "failed"
+    $exitCode = $ExitRunnerFailure
+    Write-StdErr ("run-bounded: failed: {0}" -f $_.Exception.Message)
 } catch {
     $finished = $true
     $outcome = "failed"
     $exitCode = $ExitRunnerFailure
-    Write-StdErr ("run-bounded: {0}" -f (Get-SafeText $_.Exception.Message))
+    Write-StdErr ("run-bounded: failed: unexpected {0}." -f $_.Exception.GetType().Name)
 } finally {
     # Reached without $finished only when the run was stopped (Ctrl+C).
     if (-not $finished) {
@@ -604,54 +678,45 @@ try {
 
     $teardown = $null
     try {
-        if ($null -ne $process -and $null -ne $startedAt) {
-            switch ($outcome) {
-                "interrupted" {
-                    # On Windows the command shares this console and received the Ctrl+C itself.
-                    if (-not $IsWindows) { Send-GroupSignal "INT" }
-                    Wait-OwnedProcessesGone $options.GraceSeconds
-                    $teardown = Stop-OwnedProcesses "TERM" $options.GraceSeconds
-                }
-                "timed out" {
-                    $exitCode = $ExitTimedOut
-                    $teardown = Stop-OwnedProcesses "TERM" $options.GraceSeconds
-                }
-                default { $teardown = Stop-OwnedProcesses "TERM" $options.GraceSeconds }
+        if ($null -ne $startedAt) {
+            if ($outcome -eq "interrupted") {
+                # The command shares this console and received the Ctrl+C itself.
+                Wait-OwnedProcessesGone $options.GraceSeconds
             }
 
+            $teardown = Stop-OwnedProcesses
             Receive-ChildLines $DrainMilliseconds
         }
     } catch {
-        Write-StdErr ("run-bounded: teardown failed: {0}" -f (Get-SafeText $_.Exception.Message))
         $teardown = @{ Before = -1; Remaining = -1 }
     }
 
-    $out = $streamState[$false]
-    $err = $streamState[$true]
     if ($null -ne $startedAt) {
-        Write-StdOut ("Held back: {0} stdout line(s), {1} stderr line(s); {2} line(s) shortened to {3} characters." -f $out.HeldBack, $err.HeldBack, $truncated, $MaxLineLength)
+        Write-StdOut ("Held back: {0} stdout line(s), {1} stderr line(s); {2} line(s) longer than {3} characters." -f $streamState[$false].HeldBack, $streamState[$true].HeldBack, $longLines, $MaxLineLength)
         if ($allowedDropped -gt 0) {
             Write-StdOut ("Allowed-line limit of {0} reached; {1} more allowed line(s) held back." -f $MaxAllowedLines, $allowedDropped)
         }
     }
 
-    if ($exitCode -ne 0) {
-        foreach ($state in $out, $err) {
-            if ($state.Tail.Count -gt 0) {
-                Write-StdErr ("Last {0} of {1} held-back {2} line(s):" -f $state.Tail.Count, $state.HeldBack, $state.Name)
-                foreach ($line in $state.Tail) { Write-StdErr ("  " + $line) }
-            }
-        }
-    }
-
+    $confirmed = $null -eq $teardown -or $teardown.Remaining -eq 0
     if ($null -ne $teardown) {
-        if ($teardown.Remaining -eq 0) {
+        if ($confirmed) {
             Write-StdOut ("Teardown: stopped {0} owned process(es); 0 remain." -f $teardown.Before)
         } else {
             Write-StdOut "Teardown: could not confirm that every owned process stopped."
             if ($exitCode -eq 0) { $exitCode = $ExitRunnerFailure }
         }
     }
+
+    switch ($outcome) {
+        "timed out" {
+            $exitCode = $ExitTimedOut
+            Write-StdErr "run-bounded: stopped: the time limit was reached."
+        }
+        "interrupted" { Write-StdErr "run-bounded: stopped: interrupted with Ctrl+C." }
+    }
+
+    if (-not $confirmed) { Write-StdErr "run-bounded: failed: teardown could not confirm that every owned process stopped." }
 
     switch ($outcome) {
         "exited" { Write-StdOut ("Result: the command exited with code {0}; exit code {1}." -f $process.ExitCode, $exitCode) }
