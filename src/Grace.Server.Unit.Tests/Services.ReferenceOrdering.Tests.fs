@@ -156,10 +156,63 @@ type ServicesReferenceOrderingTests() =
     member _.NewestFirstReferenceQueriesOrderByTheStoredCreatedEventTimestamp() =
         let document = storedReferenceDocument ()
 
+        // Whole-set reads return every match unordered, and their callers sort on the parsed creation time (#1197).
+        let unorderedReaders =
+            set [ "getReferencesCreatedAtOrAfter"
+                  "getReferencesByDirectoryVersionId" ]
+
         // Boundary-second reads are unordered; they are checked against their top query separately.
         let queries =
             referenceQueries ()
-            |> Array.filter (fun query -> not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal)))
+            |> Array.filter (fun query ->
+                not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal))
+                && not (unorderedReaders.Contains query.FunctionName))
+
+        let unorderedQueries =
+            referenceQueries ()
+            |> Array.filter (fun query -> unorderedReaders.Contains query.FunctionName)
+
+        Assert.That(
+            unorderedQueries
+            |> Array.map (fun query -> query.FunctionName),
+            Is.EquivalentTo(unorderedReaders)
+        )
+
+        for query in unorderedQueries do
+            Assert.That(
+                Regex.IsMatch(query.QueryText, @"\b(TOP|OFFSET|LIMIT)\b", RegexOptions.IgnoreCase),
+                Is.False,
+                $"{query.FunctionName} returns every match, so its query never limits rows."
+            )
+
+        // Each whole-set reader hands its query to the one shared reader, which drains every page: its loop runs while
+        // the iterator has results and nothing else, and it returns only after the loop.
+        let servicesSource = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Services.Actor.fs")))
+
+        /// The source of one module-level Services function, up to the next module-level definition.
+        let functionBody (name: string) =
+            let start = Regex.Match(servicesSource, $@"\n    let\s+(?:internal\s+|private\s+)?{name}\b")
+            Assert.That(start.Success, Is.True, $"Services defines {name}.")
+            let next = Regex.Match(servicesSource.Substring(start.Index + 1), @"\n    (?:let|///)\s")
+            servicesSource.Substring(start.Index, (if next.Success then next.Index + 1 else servicesSource.Length - start.Index))
+
+        let sharedReader = functionBody "queryReferences"
+        let loops = Regex.Matches(sharedReader, @"while\s+([^\r\n]+?)\s+do\b")
+
+        Assert.That(loops.Count, Is.GreaterThanOrEqualTo(1), "The shared reader pages through its query.")
+        Assert.That(loops[0].Groups[1].Value, Is.EqualTo("iterator.HasMoreResults"), "Only the iterator ends the page loop.")
+        Assert.That(sharedReader, Does.Not.Contain("MaxItemCount"), "The shared reader sets no row cap of its own.")
+
+        Assert.That(
+            Regex.IsMatch(sharedReader, @"\breturn\b(?!\s+references\.ToArray\(\))"),
+            Is.False,
+            "The shared reader returns only after draining every page."
+        )
+
+        Assert.That(functionBody "queryReferenceDtos", Does.Contain("queryReferences projectReferenceEvents queryDefinition"))
+
+        for reader in unorderedReaders do
+            Assert.That(functionBody reader, Does.Match(@"\bqueryReference(?:s \w+|Dtos) queryDefinition\b"), $"{reader} reads through the draining reader.")
 
         let createdEvent = document.GetProperty("State")[0]
 
@@ -180,12 +233,20 @@ type ServicesReferenceOrderingTests() =
                     "getReferencesByType"
                     "getLatestReference"
                     "getLatestReferenceByReferenceTypes"
+                    "getLatestReferenceOfEachTypeInOneQuery"
                     "getLatestReferenceByType"
                     // #638 moved getLatestPromotion's query here; getLatestPromotion supplies its authority predicate.
                     "getLatestPromotionByPredicate"
+                    "findLatestPromotion"
                 |]
             )
         )
+
+        // The paged Promotion reader reads bounded pages from one partition, so each page it reads costs a bounded amount.
+        let pagedPromotionReader = functionBody "findLatestPromotion"
+        Assert.That(pagedPromotionReader, Does.Contain("PartitionKey = PartitionKey(string repositoryId)"))
+        Assert.That(pagedPromotionReader, Does.Contain("MaxItemCount = promotionPageSize"))
+        Assert.That(pagedPromotionReader, Does.Not.Match(@"\bTOP\b"), "The paged Promotion reader never caps its rows.")
 
         Assert.Multiple(
             Action (fun () ->
@@ -867,5 +928,93 @@ type ServicesReferenceSelectionTests() =
                     )
                     // Seven boundary-second rows span pages 1 to 4; page 4 also holds the first older row, so page 5 is never read.
                     Assert.That(pagesRead, Is.EqualTo(4)))
+            )
+        }
+
+    /// One mixed-type source finds each type's newest by recorded time, through a misordered boundary second, and stops
+    /// reading once every type is settled; a type with no qualifying row reads the source to its end.
+    [<Test>]
+    member _.OneMixedQueryFindsTheNewestOfEachType() =
+        task {
+            let typed number referenceType createdAt = { reference number createdAt with ReferenceType = referenceType }
+
+            let newestSave = typed 1 ReferenceType.Save (at 200_000_000L)
+            let wholeSecondSave = typed 2 ReferenceType.Save second
+            let newestCommit = typed 3 ReferenceType.Commit (at 120_000_000L)
+            let olderCommit = typed 4 ReferenceType.Commit (at 100_000_000L)
+            let deletedCheckpoint = { typed 5 ReferenceType.Checkpoint nextSecond with DeletedAt = Some nextSecond }
+            let liveCheckpoint = typed 6 ReferenceType.Checkpoint previousSecond
+            let olderSave = typed 7 ReferenceType.Save (previousSecond.Plus(Duration.FromSeconds(-1L)))
+            let oldestSave = typed 8 ReferenceType.Save (previousSecond.Plus(Duration.FromSeconds(-2L)))
+
+            let store =
+                [|
+                    newestSave
+                    wholeSecondSave
+                    newestCommit
+                    olderCommit
+                    deletedCheckpoint
+                    liveCheckpoint
+                    olderSave
+                    oldestSave
+                |]
+
+            let read (referenceTypes: ReferenceType array) =
+                task {
+                    let reads = List<string>()
+
+                    let! newest =
+                        findNewestQualifyingReferenceOfEachTypeAsync
+                            isNotDeletedReference
+                            referenceTypes
+                            (pageSource reads "page" (paged 2 (storedTextNewestFirst store)))
+
+                    return
+                        newest
+                        |> Seq.map (fun pair -> pair.Key, pair.Value.ReferenceId)
+                        |> Seq.sortBy fst
+                        |> Seq.toArray,
+                        reads.Count
+                }
+
+            let! all, allPages =
+                read [| ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                        ReferenceType.Save |]
+
+            let! withMissingTag, missingPages =
+                read [| ReferenceType.Save
+                        ReferenceType.Tag |]
+
+            let! none, nonePages = read Array.empty
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        all,
+                        Is.EqualTo(
+                            [|
+                                ReferenceType.Commit, newestCommit.ReferenceId
+                                ReferenceType.Checkpoint, liveCheckpoint.ReferenceId
+                                ReferenceType.Save, newestSave.ReferenceId
+                            |]
+                            |> Array.sortBy fst
+                        )
+                    )
+                    // The Checkpoint settles at the older-second row on page 4, which is the last page read.
+                    Assert.That(allPages, Is.EqualTo(4))
+
+                    Assert.That(
+                        withMissingTag,
+                        Is.EqualTo(
+                            [|
+                                ReferenceType.Save, newestSave.ReferenceId
+                            |]
+                        )
+                    )
+
+                    Assert.That(missingPages, Is.EqualTo(4))
+                    Assert.That(none, Is.Empty)
+                    Assert.That(nonePages, Is.EqualTo(0)))
             )
         }

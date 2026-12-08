@@ -1066,6 +1066,16 @@ type OpenApiRouteCoverageTests() =
                     { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = value }
                 |]
 
+        /// Serializes one real item, then drops its DirectoryVersion.Size, which Grace always writes.
+        let withoutDirectoryVersionSize (item: Grace.Types.DirectoryVersion.DirectoryVersionDto) =
+            let envelope = Nodes.JsonNode.Parse(serializeBranchQueryEnvelope "/branch/listContents" contentsParameters [| item |])
+
+            let returnValue = envelope["ReturnValue"]
+            let returnedItem = returnValue[0]
+            let directoryVersion = returnedItem[ "DirectoryVersion" ].AsObject()
+            directoryVersion.Remove("Size") |> ignore
+            envelope.ToJsonString()
+
         let invalidContents =
             [
                 "a never-created directory version with a real hash", corruptedDefault (fun value -> value.Sha256Hash <- sha256Hash)
@@ -1077,6 +1087,8 @@ type OpenApiRouteCoverageTests() =
                     value.Blake3Hash <- blake3Hash
                     value.Size <- 12L
                     value.HashesValidated <- true)
+                // Grace always writes DirectoryVersion.Size, including 0 (#1215), so a real item without it is not one.
+                "a real directory version without Size", withoutDirectoryVersionSize deletedItem
             ]
         // The fixtures must reach every case the schema has to accept, or a passing check proves nothing.
         use version = JsonDocument.Parse(snd envelopes[0])
@@ -1119,7 +1131,16 @@ type OpenApiRouteCoverageTests() =
             "The item record writes HashesValidated even when false."
         )
 
-        Assert.That(has (deleted.GetProperty("DirectoryVersion")) "Size", Is.False, "A directory version with Size 0 omits Size.")
+        Assert.That(
+            has (deleted.GetProperty("DirectoryVersion")) "Size"
+            && deleted
+                .GetProperty("DirectoryVersion")
+                .GetProperty("Size")
+                .GetInt64() = 0L,
+            Is.True,
+            "A directory version with Size 0 writes Size as 0."
+        )
+
         Assert.That(has (deleted.GetProperty("DirectoryVersion")) "HashesValidated", Is.False, "An unvalidated directory version omits HashesValidated.")
 
         Assert.That(
@@ -1205,6 +1226,32 @@ type OpenApiRouteCoverageTests() =
             ] do
             let lines = File.ReadAllLines(artifactPath)
             let artifact = Path.GetFileName artifactPath
+
+            // DirectoryVersion.Size is always written, including 0, and -1 means "not computed" (#1215). A default would
+            // tell clients an absent Size is 0, which a parent's hash check would then trust.
+            match bundledComponent lines "schemas" "BranchContentsDirectoryVersionDetail" with
+            | None -> Assert.Fail($"{artifact} must define BranchContentsDirectoryVersionDetail.")
+            | Some detailBody ->
+                Assert.That(schemaRequired detailBody 6, Does.Contain("Size"), $"{artifact} BranchContentsDirectoryVersionDetail must require Size.")
+
+                match childKeyBody detailBody "properties" 6
+                      |> Option.bind (fun (properties, indent) -> childKeyBody properties "Size" indent)
+                    with
+                | None -> Assert.Fail($"{artifact} BranchContentsDirectoryVersionDetail must declare Size.")
+                | Some (sizeBody, sizeIndent) ->
+                    let keys = sizeBody |> Array.choose yamlKey
+
+                    Assert.That(
+                        keys,
+                        Does.Not.Contain(("default", sizeIndent)),
+                        $"{artifact} BranchContentsDirectoryVersionDetail.Size must not declare a default."
+                    )
+
+                    Assert.That(
+                        sizeBody |> Array.map (fun line -> line.Trim()),
+                        Does.Contain("minimum: -1"),
+                        $"{artifact} BranchContentsDirectoryVersionDetail.Size must allow -1, the not-computed value."
+                    )
 
             for path, json in envelopes do
                 match

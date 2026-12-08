@@ -201,7 +201,9 @@ module ActorProxy =
         /// Creates an ActorProxy for an OrganizationName actor, and adds the correlationId to the server's MemoryCache so
         ///   it's available in the OnActivateAsync() method.
         let CreateActorProxy (ownerId: OwnerId) (organizationName: OrganizationName) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IOrganizationNameActor>($"{ownerId}|{organizationName}", correlationId)
+            let grain =
+                orleansClient.CreateActorProxyWithCorrelationId<IOrganizationNameActor>($"{ownerId}|{normalizeNameForKey organizationName}", correlationId)
+
             let orleansContext = Dictionary<string, obj>()
             orleansContext.Add(Constants.ActorNameProperty, ActorName.OrganizationName)
             memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
@@ -280,7 +282,12 @@ module ActorProxy =
         /// Creates an ActorProxy for a RepositoryName actor, and adds the correlationId to the server's MemoryCache so
         ///   it's available in the OnActivateAsync() method.
         let CreateActorProxy (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryName: RepositoryName) (correlationId: string) =
-            let grain = orleansClient.CreateActorProxyWithCorrelationId<IRepositoryNameActor>($"{ownerId}|{organizationId}|{repositoryName}", correlationId)
+            let grain =
+                orleansClient.CreateActorProxyWithCorrelationId<IRepositoryNameActor>(
+                    $"{ownerId}|{organizationId}|{normalizeNameForKey repositoryName}",
+                    correlationId
+                )
+
             let orleansContext = Dictionary<string, obj>()
             orleansContext.Add(nameof OrganizationId, organizationId)
             orleansContext.Add(Constants.ActorNameProperty, ActorName.RepositoryName)

@@ -230,7 +230,7 @@ module Reference =
 
             { newReferenceDto with UpdatedAt = Some referenceEvent.Metadata.Timestamp }
 
-    /// Couples one materialized branch root to the opaque server event position represented by that root.
+    /// Couples one materialized branch root to the opaque cursor of the Reference that supplies it.
     [<CLIMutable; GenerateSerializer>]
     type ReferenceMaterializationBoundaryDto =
         {
@@ -253,11 +253,11 @@ module Reference =
                 EventCursor = String.Empty
             }
 
-    /// Classifies why a Watch replay cursor cannot name a valid interval in the requested branch event stream.
+    /// Classifies why a Watch replay cursor cannot name a valid interval in the requested branch's References. A cursor
+    /// newer than every Reference is valid: it replays nothing.
     type ReferenceReplayCursorFailure =
         | Malformed = 0
         | UnsupportedVersion = 1
-        | Future = 2
         | RepositoryMismatch = 3
         | BranchMismatch = 4
 
@@ -307,7 +307,7 @@ module Reference =
             | ReferenceType.External
             | ReferenceType.Rebase -> false
 
-    /// Carries one eligible Reference event together with its opaque durable branch-event cursor.
+    /// Carries one eligible Reference together with its opaque cursor, which names the Reference's creation time.
     [<CLIMutable; GenerateSerializer>]
     type ReferenceReplayEventDto =
         {
@@ -318,7 +318,7 @@ module Reference =
         /// Represents an initialized replay event for serializers and generated clients.
         static member Default = { EventCursor = String.Empty; Reference = CurrentBranchReferenceNotification.Default }
 
-    /// Closes one immutable branch-event replay interval for a Watch client.
+    /// Closes one Watch replay interval: the eligible References created after the client's cursor, oldest first.
     [<CLIMutable; GenerateSerializer>]
     type ReferenceReplayDto =
         {

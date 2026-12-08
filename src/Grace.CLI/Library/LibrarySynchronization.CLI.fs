@@ -1310,18 +1310,34 @@ module internal LibrarySynchronization =
                        )
                        && not unpreparedRenameTarget
                        && publishedPending.Length <> 1 then
-                        let origin =
-                            if prior.IsSome then
-                                None
-                            else
-                                operations
-                                |> Array.tryFind (fun operation ->
-                                    operation.Direction = "local"
-                                    && not operation.Terminal
-                                    && operation.MaterializedBase.IsNone
-                                    && operation.OriginatingCreateId.IsNone
-                                    && pathsEqual operation.SourcePath relative)
-                                |> Option.map (fun operation -> operation.OperationId)
+                        let recorded = operations
+
+                        /// The item an unapplied save edits, as far as this copy knows: the one it was captured
+                        /// against, or the one its create, or the save it chains on, produced.
+                        let rec editedItemId (operation: PendingOperation) =
+                            match operation.MaterializedBase, operation.Accepted with
+                            | Some item, _ -> Some item.ItemId
+                            | None, Some change -> Some change.Item.ItemId
+                            | None, None ->
+                                operation.PredecessorId
+                                |> Option.bind (fun id ->
+                                    recorded
+                                    |> Array.tryFind (fun value -> value.OperationId = id))
+                                |> Option.bind editedItemId
+
+                        // #1146: a save of a file whose earlier save hasn't applied chains on the newest such save, of
+                        // this item or, with no live item here, at this path. It then edits whatever that save
+                        // produces: the item, or its conflict copy. Saves of a new file chain on its create this way.
+                        let predecessor =
+                            recorded
+                            |> Array.filter (fun operation ->
+                                operation.Direction = "local"
+                                && not operation.Terminal
+                                && operation.SourceObject.IsSome
+                                && (match prior with
+                                    | Some item -> editedItemId operation = Some item.ItemId
+                                    | None -> pathsEqual operation.SourcePath relative))
+                            |> Array.tryLast
 
                         let placement = { Parent = parent; Name = Path.GetFileName(path) }
 
@@ -1332,10 +1348,14 @@ module internal LibrarySynchronization =
                                 let saved = LibraryFilesystem.captureObject configuration relative observed
 
                                 let sourceBase =
-                                    match prior, origin with
-                                    | Some item, _ -> SavedBase.MaterializedItem item
-                                    | _, Some id -> SavedBase.PendingCreate(id, placement)
-                                    | _ -> SavedBase.NewFile placement
+                                    match predecessor, prior with
+                                    | Some predecessor, Some item -> SavedBase.PendingSave(predecessor.OperationId, item)
+                                    | Some predecessor, None ->
+                                        match predecessor.MaterializedBase with
+                                        | Some item -> SavedBase.PendingSave(predecessor.OperationId, item)
+                                        | None -> SavedBase.PendingCreate(predecessor.OperationId, placement)
+                                    | None, Some item -> SavedBase.MaterializedItem item
+                                    | None, None -> SavedBase.NewFile placement
 
                                 OperationWork.SavedFile({ SourcePath = relative; Object = saved; Base = sourceBase }, SavedFileProgress.Captured)
 
@@ -1360,7 +1380,79 @@ module internal LibrarySynchronization =
     /// Captures saved changes after complete object publication, without injecting an interruption.
     let internal captureSaved configuration = captureSavedWith ignore configuration
 
-    /// Freezes saved content or an explicit namespace intent; create successors resolve only from their exact terminal originating create.
+    /// What a local operation's request edits: its materialized base, or nothing for a create. A save chained on an
+    /// earlier save or create edits the item that one produced, so it's Error, naming the predecessor, until that one is
+    /// ready (#1146). A save chained on a save is ready once this copy holds the predecessor's acceptance receipt, which
+    /// submit verified against the frozen request before storing it; it then edits the exact item and version accepted,
+    /// a conflict copy included, without waiting for the predecessor to apply. A save chained on a create still waits
+    /// until the create is terminal.
+    let internal editBase (operations: PendingOperation array) (operation: PendingOperation) =
+        let predecessor id =
+            operations
+            |> Array.tryFind (fun value -> value.OperationId = id)
+
+        match operation.Work with
+        | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) ->
+            match predecessor id
+                  |> Option.bind LibraryOperation.acceptance
+                with
+            | Some receipt when receipt.Change.OperationId = id -> Ok(Some receipt.Change.Item)
+            | _ -> Error id
+        | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _) ->
+            match predecessor id
+                  |> Option.filter (fun value -> value.Terminal)
+                  |> Option.bind (fun value -> value.Accepted)
+                with
+            | Some accepted -> Ok(Some accepted.Item)
+            | None -> Error id
+        | _ -> Ok operation.MaterializedBase
+
+    /// Shapes the one request a local operation submits: an edit of `prior` with its exact content or namespace as the
+    /// precondition, or a create at the operation's placement when there's nothing to edit.
+    let internal changeRequest (configuration: GraceConfiguration) correlationId (operation: PendingOperation) (prior: LibraryItemDto option) uploadSessionId =
+        let request = scoped configuration correlationId (SubmitLibraryChangeParameters())
+        request.OperationId <- operation.OperationId
+        request.ItemKind <- LibraryOperation.kindToWire operation.Kind
+
+        match prior with
+        | Some item when operation.Rename ->
+            request.ChangeKind <- ChangeKind.Rename
+            request.ItemId <- Nullable(item.ItemId)
+            request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
+            request.DestinationName <- operation.Placement.Name
+        | Some item ->
+            request.ChangeKind <- ChangeKind.UpdateContent
+            request.ItemId <- Nullable(item.ItemId)
+
+            request.ContentPrecondition <-
+                Some
+                    {
+                        ItemId = item.ItemId
+                        ExpectedContentVersionId = item.Content.Value.ContentVersionId
+                        ExpectedContentRevision = item.ContentRevision.Value
+                    }
+        | None ->
+            request.ChangeKind <-
+                if operation.Kind = Grace.Types.Common.ItemKind.Directory then
+                    ChangeKind.CreateDirectory
+                else
+                    ChangeKind.CreateFile
+
+            // The server settles a name another copy took first: it merges the same bytes and keeps
+            // different ones as a conflict copy, so a create never needs to look at the name first.
+            request.DestinationParent <- Some operation.Placement.Parent
+            request.DestinationName <- operation.Placement.Name
+
+        uploadSessionId
+        |> Option.iter (fun (id: Guid) -> request.UploadSessionId <- Nullable(id))
+
+        validateChangeShape request
+        |> Result.defaultWith invalidOp
+
+        request
+
+    /// Freezes saved content or an explicit namespace intent; a chained save resolves only from its predecessor's
+    /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance.
     let private submitLocal (configuration: GraceConfiguration) correlationId (operation: PendingOperation) =
         task {
             let mutable operation = operation
@@ -1372,17 +1464,8 @@ module internal LibrarySynchronization =
 
             if operation.Accepted.IsNone then
                 let prior =
-                    match operation.OriginatingCreateId with
-                    | None -> operation.MaterializedBase
-                    | Some id ->
-                        let origin =
-                            readOperations configuration.GraceStatusFile configuration.RepositoryId
-                            |> Array.find (fun value -> value.OperationId = id)
-
-                        if not origin.Terminal then
-                            invalidOp "The originating Library create must materialize before its saved successor can upload."
-
-                        Some origin.Accepted.Value.Item
+                    editBase (readOperations configuration.GraceStatusFile configuration.RepositoryId) operation
+                    |> Result.defaultWith (fun _ -> invalidOp "An earlier save or create of this Library file isn't ready for this one to upload.")
 
                 let current = state configuration
                 do! checkCatalog configuration correlationId current
@@ -1405,44 +1488,14 @@ module internal LibrarySynchronization =
                         match operation.RequestJson with
                         | Some json -> return deserialize<SubmitLibraryChangeParameters> json
                         | None ->
-                            let request = scoped configuration correlationId (SubmitLibraryChangeParameters())
-                            request.OperationId <- operation.OperationId
-                            request.ItemKind <- LibraryOperation.kindToWire operation.Kind
-
-                            match prior with
-                            | Some item when operation.Rename ->
-                                request.ChangeKind <- ChangeKind.Rename
-                                request.ItemId <- Nullable(item.ItemId)
-                                request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
-                                request.DestinationName <- operation.Placement.Name
-                            | Some item ->
-                                request.ChangeKind <- ChangeKind.UpdateContent
-                                request.ItemId <- Nullable(item.ItemId)
-
-                                request.ContentPrecondition <-
-                                    Some
-                                        {
-                                            ItemId = item.ItemId
-                                            ExpectedContentVersionId = item.Content.Value.ContentVersionId
-                                            ExpectedContentRevision = item.ContentRevision.Value
-                                        }
-                            | None ->
-                                request.ChangeKind <-
-                                    if operation.Kind = Grace.Types.Common.ItemKind.Directory then
-                                        ChangeKind.CreateDirectory
-                                    else
-                                        ChangeKind.CreateFile
-
-                                // The server settles a name another copy took first: it merges the same bytes and keeps
-                                // different ones as a conflict copy, so a create never needs to look at the name first.
-                                request.DestinationParent <- Some operation.Placement.Parent
-                                request.DestinationName <- operation.Placement.Name
-
-                            prepared
-                            |> Option.iter (fun value -> request.UploadSessionId <- Nullable(value.UploadSessionId))
-
-                            validateChangeShape request
-                            |> Result.defaultWith invalidOp
+                            let request =
+                                changeRequest
+                                    configuration
+                                    correlationId
+                                    operation
+                                    prior
+                                    (prepared
+                                     |> Option.map (fun value -> value.UploadSessionId))
 
                             let updated = LibraryOperation.freezeRequest (serialize request) operation
                             updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
@@ -1487,27 +1540,64 @@ module internal LibrarySynchronization =
                 updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
 
                 match receipt.Change with
-                | Some _ -> ()
+                | Some _ -> return received
                 | None when operation.Rename && receipt.Outcome = "rejected" ->
                     retireRejectedRename configuration.GraceStatusFile configuration.RepositoryId received
 
-                    raise (
-                        LibrarySyncFailureException(
-                            "Library rename was rejected; its receipt is retained and no local change was applied.",
-                            Some operation.SourcePath,
-                            Some operation.OperationId,
-                            "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
+                    return
+                        raise (
+                            LibrarySyncFailureException(
+                                "Library rename was rejected; its receipt is retained and no local change was applied.",
+                                Some operation.SourcePath,
+                                Some operation.OperationId,
+                                "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
+                            )
                         )
-                    )
                 | None ->
-                    raise (
-                        LibrarySyncFailureException(
-                            $"Library submission returned {receipt.Outcome}: {receipt.ReasonCode}. Saved input remains pending.",
-                            Some operation.SourcePath,
-                            Some operation.OperationId,
-                            "The server rejected this change. Your saved file is kept. Library sync on this copy can't continue past it yet. Version-control work isn't affected."
+                    return
+                        raise (
+                            LibrarySyncFailureException(
+                                $"Library submission returned {receipt.Outcome}: {receipt.ReasonCode}. Saved input remains pending.",
+                                Some operation.SourcePath,
+                                Some operation.OperationId,
+                                "The server rejected this change. Your saved file is kept. Library sync on this copy can't continue past it yet. Version-control work isn't affected."
+                            )
                         )
-                    )
+            else
+                return operation
+        }
+
+    /// Submits, in capture order, each unsubmitted local operation whose edit base is ready, and returns whether it
+    /// submitted any. Readiness is decided from the operations already read plus each acceptance a submit in this pass
+    /// returned, so a save chained on a save submitted earlier in the pass goes in the same pass, with no extra read of
+    /// local or server state.
+    let internal submitReady
+        (cancellationToken: CancellationToken)
+        (submit: PendingOperation -> Tasks.Task<PendingOperation>)
+        (pending: PendingOperation array)
+        =
+        task {
+            let mutable known = pending
+            let mutable submitted = false
+
+            for operation in pending do
+                cancellationToken.ThrowIfCancellationRequested()
+
+                if
+                    operation.Direction = "local"
+                    && not operation.Terminal
+                    && operation.Accepted.IsNone
+                    && Result.isOk (editBase known operation)
+                then
+                    let! received = submit operation
+
+                    known <-
+                        known
+                        |> Array.map (fun value -> if value.OperationId = received.OperationId then received else value)
+
+                    submitted <- true
+
+            return submitted
         }
 
     /// Whether a pending operation is this item's accepted local save holding exactly the bytes at a moved file's
@@ -1906,7 +1996,7 @@ module internal LibrarySynchronization =
                             invalidOp "Library deletion would remove locally changed bytes."
 
                         // A save after that check is put back, not deleted.
-                        if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized then
+                        if LibraryFilesystem.removeFile operation.OperationId priorTarget materialized configuration.RootDirectory then
                             invalidOp "Library deletion would remove locally changed bytes."
                     elif Directory.Exists(priorTarget) then
                         if keptFolder then
@@ -1967,6 +2057,7 @@ module internal LibrarySynchronization =
                             target
                             operation.ExpectedTarget
                             bytes
+                            configuration.RootDirectory
 
                     if
                         priorPath <> targetRelative
@@ -1975,7 +2066,7 @@ module internal LibrarySynchronization =
                         let accepted = requireMovedSource ()
 
                         // A save to the old path after that check is put back, not deleted.
-                        if LibraryFilesystem.removeFile operation.OperationId priorTarget accepted then
+                        if LibraryFilesystem.removeFile operation.OperationId priorTarget accepted configuration.RootDirectory then
                             invalidOp "Accepted Library source changed immediately before rename."
 
                     if LibraryFilesystem.fingerprint target
@@ -2118,7 +2209,7 @@ module internal LibrarySynchronization =
                 setState configuration.GraceStatusFile original "catchingUp"
 
             // The local operation being submitted, so a failure without its own path still names what it affected.
-            let mutable submitting: PendingOperation option = None
+            let submitting: PendingOperation option ref = ref None
 
             try
                 do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
@@ -2140,29 +2231,18 @@ module internal LibrarySynchronization =
                         captureSaved configuration |> ignore
                         let before = state configuration
                         let pending = readOperations configuration.GraceStatusFile configuration.RepositoryId
-                        let mutable submitted = false
-                        let mutable index = 0
 
-                        while index < pending.Length do
-                            cancellationToken.ThrowIfCancellationRequested()
-                            let operation = pending[index]
-
-                            let originReady =
-                                operation.OriginatingCreateId
-                                |> Option.forall (fun id ->
-                                    pending
-                                    |> Array.exists (fun value -> value.OperationId = id && value.Terminal))
-
-                            if operation.Direction = "local"
-                               && not operation.Terminal
-                               && operation.Accepted.IsNone
-                               && originReady then
-                                submitting <- Some operation
-                                do! submitLocal configuration correlationId operation
-                                submitting <- None
-                                submitted <- true
-
-                            index <- index + 1
+                        let! submitted =
+                            submitReady
+                                cancellationToken
+                                (fun operation ->
+                                    task {
+                                        submitting.Value <- Some operation
+                                        let! received = submitLocal configuration correlationId operation
+                                        submitting.Value <- None
+                                        return received
+                                    })
+                                pending
 
                         cancellationToken.ThrowIfCancellationRequested()
                         let! completePull = pull configuration correlationId pagesLeft cancellationToken
@@ -2195,7 +2275,7 @@ module internal LibrarySynchronization =
                     // so switch to the new catalog and go around again.
                     if catalogAdded then
                         catalogSwitches <- catalogSwitches + 1
-                        submitting <- None
+                        submitting.Value <- None
                         do! adoptCatalogWith ignore (fun () -> catalog configuration correlationId) configuration
 
                 let current = state configuration
@@ -2222,7 +2302,7 @@ module internal LibrarySynchronization =
                 return current, pagesLeft.Value = 0 && not caughtUp
             with
             | ex ->
-                finishFailedRun configuration submitting cancellationToken ex
+                finishFailedRun configuration submitting.Value cancellationToken ex
                 return raise ex
         }
 
