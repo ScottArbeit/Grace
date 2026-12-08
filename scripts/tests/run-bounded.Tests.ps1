@@ -566,7 +566,8 @@ function Get-PrintedSecrets($Result, [string[]]$Secrets) {
 }
 
 function Assert-NoSecrets([string]$Id, $Result, [string[]]$Secrets) {
-    $printed = Get-PrintedSecrets $Result $Secrets
+    # @() keeps an empty result (nothing printed, the passing case) a zero-length array instead of $null.
+    $printed = @(Get-PrintedSecrets $Result $Secrets)
     Assert-That $Id ($printed.Count -eq 0) "printed the fake secret(s) $($printed -join ', ')"
 }
 

@@ -146,7 +146,8 @@ function Assert-RunBoundedEnvironmentKeys([string[]]$Keys, [string[]]$Synthetic 
 # the isolated one: the first use of ProcessStartInfo.Environment copies the launcher's whole environment. The suite
 # calls it only after Test-RunBoundedIsolated passed; the harness never calls it and passes an explicit block instead.
 function Set-RunBoundedEnvironment([Diagnostics.ProcessStartInfo]$StartInfo, $Environment, [hashtable]$Synthetic = @{}) {
-    Assert-RunBoundedEnvironmentKeys @($Environment.Keys) @($Synthetic.Keys)
+    # $Environment alone must be exactly the isolated keys, so check it together with the synthetic names it will get.
+    Assert-RunBoundedEnvironmentKeys (@($Environment.Keys) + @($Synthetic.Keys)) @($Synthetic.Keys)
     $StartInfo.Environment.Clear()
     foreach ($key in $Environment.Keys) { $StartInfo.Environment[$key] = $Environment[$key] }
     foreach ($key in $Synthetic.Keys) { $StartInfo.Environment[$key] = $Synthetic[$key] }
