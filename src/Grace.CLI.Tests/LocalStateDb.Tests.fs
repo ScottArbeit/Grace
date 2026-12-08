@@ -894,6 +894,55 @@ module LocalStateDbTests =
                 Assert.That(storedBoundary, Is.EqualTo(Some writerBoundary))
             })
 
+    /// A cursor the server now rejects, such as one from the retired Branch-event format, never blocks Doctor repair:
+    /// the repair write replaces it with the boundary the server just resolved.
+    [<Test; Category("LocalStateRepairWriterExclusion")>]
+    let ``local state repair replaces a rejected branch event cursor`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let staleRoot = Guid.Parse("69696969-8020-4000-8000-696969696969")
+                let staleStatus = { createTestStatus staleRoot (Sha256Hash "stale") 13L with RootDirectoryBlake3Hash = Blake3Hash "stale-blake3" }
+
+                let staleBoundary =
+                    { Grace.Types.Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = staleRoot
+                        Sha256Hash = staleStatus.RootDirectorySha256Hash
+                        Blake3Hash = staleStatus.RootDirectoryBlake3Hash
+                        EventCursor = "branch-event-v1:7"
+                    }
+
+                let! _ =
+                    LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary configuration.GraceStatusFile staleStatus staleBoundary CancellationToken.None
+
+                let repairedRoot = Guid.Parse("6a6a6a6a-8020-4000-8000-6a6a6a6a6a6a")
+                let repairedStatus = { createTestStatus repairedRoot (Sha256Hash "repaired") 14L with RootDirectoryBlake3Hash = Blake3Hash "repaired-blake3" }
+
+                let repairedBoundary =
+                    { staleBoundary with
+                        DirectoryId = repairedRoot
+                        Sha256Hash = repairedStatus.RootDirectorySha256Hash
+                        Blake3Hash = repairedStatus.RootDirectoryBlake3Hash
+                        EventCursor = "reference-v1:2026-12-07T12:00:00.123Z"
+                    }
+
+                let! baseline = LocalStateDb.captureLocalStateRepairBaseline configuration.GraceStatusFile
+
+                let! _ =
+                    LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundaryForLocalStateRepair
+                        configuration.GraceStatusFile
+                        baseline
+                        repairedStatus
+                        repairedBoundary
+                        CancellationToken.None
+
+                let! storedStatus = LocalStateDb.readStatusMeta configuration.GraceStatusFile
+                let! storedBoundary = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
+                Assert.That(storedStatus.RootDirectoryId, Is.EqualTo(repairedRoot))
+                Assert.That(storedBoundary, Is.EqualTo(Some repairedBoundary))
+            })
+
     /// A terminal replay acknowledgement advances the exact cursor and accepted root without rewriting status tables.
     [<Test; Category("CurrentBranchCursorReplay")>]
     let ``remote reference cursor acknowledgement advances exact boundary`` () =

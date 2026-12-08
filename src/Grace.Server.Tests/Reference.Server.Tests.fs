@@ -146,6 +146,23 @@ module ReferenceServerTestHelpers =
                     .ReturnValue
         }
 
+    /// Names each ReferenceId by its label from `named`, in the given order; an ID not in `named` prints as "unlisted".
+    /// The IDs themselves are never printed.
+    let describeReferenceIds (named: (string * ReferenceId) array) (referenceIds: ReferenceId array) =
+        referenceIds
+        |> Array.map (fun referenceId ->
+            match named
+                  |> Array.tryFind (fun (_, namedId) -> namedId = referenceId)
+                with
+            | Some (label, _) -> label
+            | None -> "unlisted")
+        |> String.concat ", "
+
+    /// Writes the #1197 receipt for one bounded list request: the route, its MaxCount, and the labels of the References
+    /// it returned, in the order returned.
+    let writeBoundedListReceipt (scenario: string) (named: (string * ReferenceId) array) (route: string) (maxCount: int) (returned: ReferenceId array) =
+        Common.writeProgressReceipt $"{scenario}: POST {route} MaxCount {maxCount} returned [{describeReferenceIds named returned}]"
+
     /// Lists References through a bounded public list route.
     let listReferencesAsync (route: string) (repositoryId: string) (branchId: BranchId) (maxCount: int) =
         listReferencesWithCancellationAsync route repositoryId branchId maxCount CancellationToken.None
@@ -237,6 +254,30 @@ type ReferenceServer() =
             let! newestThreeSaves = ReferenceServerTestHelpers.listReferenceIdsAsync "/branch/getSaves" repositoryId branch.BranchId 3
             let! newestCheckpoint = ReferenceServerTestHelpers.listReferenceIdsAsync "/branch/getCheckpoints" repositoryId branch.BranchId 1
             let! newestSiblingReference = ReferenceServerTestHelpers.listReferenceIdsAsync "/branch/getReferences" repositoryId siblingBranch.BranchId 1
+
+            // #1197 receipt: the References in creation order, then each bounded request and what it returned, in order.
+            let named =
+                [|
+                    "save1", save1
+                    "save2", save2
+                    "save3", save3
+                    "save4", save4
+                    "checkpoint", checkpoint
+                    "siblingSave", siblingSave
+                |]
+
+            let scenario = "bounded lists"
+            let receipt = ReferenceServerTestHelpers.writeBoundedListReceipt scenario named
+
+            Common.writeProgressReceipt
+                $"{scenario}: created on main test branch, oldest first [{ReferenceServerTestHelpers.describeReferenceIds named branchReferences}]; then on sibling branch [{ReferenceServerTestHelpers.describeReferenceIds named [| siblingSave |]}]"
+
+            receipt "/branch/getReferences" 2 newestTwo
+            receipt "/branch/getSaves" 2 newestTwoSaves
+            receipt "/branch/getSaves" 3 newestThreeSaves
+            receipt "/branch/getCheckpoints" 1 newestCheckpoint
+
+            ReferenceServerTestHelpers.writeBoundedListReceipt $"{scenario} (sibling branch)" named "/branch/getReferences" 1 newestSiblingReference
 
             Assert.Multiple(
                 Action (fun () ->
@@ -409,6 +450,39 @@ type ReferenceServer() =
             let! saves2 = list "/branch/getSaves" 2
             let! saves3 = list "/branch/getSaves" 3
             let! saves4 = list "/branch/getSaves" 4
+
+            // #1197 receipt: the References in recorded-time order with each seed's offset from the boundary second B,
+            // then each bounded request and what it returned, in order.
+            let named =
+                Array.append
+                    (existing
+                     |> Array.map (fun reference -> "branchRebase", reference.ReferenceId))
+                    [|
+                        "olderSecond(B-0.5s)", olderSecond
+                        "wholeSecond(B)", wholeSecond
+                        "oneDigit(B+.1)", oneDigit
+                        "twoDigits(B+.12)", twoDigits
+                        "sixDigits(B+.123456)", sixDigits
+                        "sevenDigits(B+.1234561)", sevenDigits
+                        "checkpoint(B+.9)", checkpoint
+                        "newestWhole(B+1)", newestWhole
+                        "newestLater(B+1.3)", newestLater
+                    |]
+
+            let scenario = "bounded lists within one second"
+            let receipt = ReferenceServerTestHelpers.writeBoundedListReceipt scenario named
+
+            Common.writeProgressReceipt $"{scenario}: oldest first by recorded time [{ReferenceServerTestHelpers.describeReferenceIds named allOldestFirst}]"
+
+            receipt "/branch/getReferences" 100 all
+            receipt "/branch/getReferences" 1 references1
+            receipt "/branch/getReferences" 2 references2
+            receipt "/branch/getReferences" 3 references3
+            receipt "/branch/getReferences" 4 references4
+            receipt "/branch/getSaves" 1 saves1
+            receipt "/branch/getSaves" 2 saves2
+            receipt "/branch/getSaves" 3 saves3
+            receipt "/branch/getSaves" 4 saves4
 
             Assert.Multiple(
                 Action (fun () ->
