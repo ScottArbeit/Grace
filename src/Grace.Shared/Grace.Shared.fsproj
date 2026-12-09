@@ -95,8 +95,8 @@
         <PackageReference Include="MessagePack.Annotations" Version="3.1.12" />
         <PackageReference Include="MessagePack.FSharpExtensions" Version="4.0.0" />
         <PackageReference Include="MessagePack.NodaTime" Version="3.5.12" />
-        <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.0" />
-        <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="11.0.0" />
+        <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.1" />
+        <PackageReference Include="Microsoft.Extensions.ObjectPool" Version="11.0.1" />
         <PackageReference Include="Microsoft.Orleans.Core" Version="10.4.2" />
         <PackageReference Include="Microsoft.Orleans.Sdk" Version="10.4.2" />
         <PackageReference Include="Microsoft.Orleans.Serialization.FSharp" Version="10.4.2" />
@@ -115,7 +115,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Update="FSharp.Core" Version="11.0.101" />
+        <PackageReference Update="FSharp.Core" Version="11.0.102" />
     </ItemGroup>
 
 </Project>
