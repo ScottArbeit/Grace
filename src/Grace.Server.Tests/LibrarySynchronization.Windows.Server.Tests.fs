@@ -4699,6 +4699,69 @@ module LibrarySynchronizationWindowsServerTests =
                     [| "Photos" |]
         }
 
+    /// #1148, file first: A creates the file Photos, and B creates the folder Photos holding a.txt, before either syncs.
+    /// Runs on A, B, A all succeed. Both copies end with A's file at Photos and B's folder, with a.txt, under the
+    /// conflict-copy name of B's create.
+    [<Test>]
+    let ``a file and a folder created with the same name on two copies both survive`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "file-first-folder"
+            use proxy = createdProxy
+            File.WriteAllText(Path.Combine(copyA, "Library", "Photos"), "file from A")
+            let photosB = Path.Combine(copyB, "Library", "Photos")
+            Directory.CreateDirectory(photosB) |> ignore
+            File.WriteAllText(Path.Combine(photosB, "a.txt"), "a.txt from B")
+
+            // The issue's own sequence (#1148, File first), kept on purpose with no extra run. If hosted CI shows B needs
+            // another pass to bring a.txt along, that's a finding against the clause, not something to add here.
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            // B's folder create, the one local folder create whose receipt is a conflict copy of A's file. Its
+            // SourcePath follows the move, so it's found by its receipt, not by the path it was created at.
+            let fileA =
+                Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
+                |> Array.filter (fun item ->
+                    item.Tombstone.IsNone
+                    && item.Namespace
+                       |> Option.exists (fun ns -> ns.Name = "Photos"))
+
+            Assert.That(fileA, Has.Length.EqualTo(1), "A holds one live item named Photos.")
+
+            let createB =
+                let creates =
+                    Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                    |> Array.filter (fun operation ->
+                        operation.Direction = "local"
+                        && operation.Kind = Grace.Types.Common.ItemKind.Directory
+                        && operation.Accepted
+                           |> Option.exists (fun change ->
+                               change.OperationId = operation.OperationId
+                               && change.Conflict
+                                  |> Option.exists (fun conflict -> conflict.OriginalItemId = fileA[0].ItemId)))
+
+                if creates.Length <> 1 then
+                    Assert.Fail($"Expected exactly one folder create on B kept as a conflict copy of A's Photos; found {creates.Length}.")
+
+                creates[0].OperationId
+
+            let copy = conflictCopyName "Photos" createB
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        "Photos", "file from A"
+                        copy + "/a.txt", "a.txt from B"
+                    |]
+                    [| copy |]
+        }
+
     /// #1127, and the case PR #1123 couldn't verify: A edits plan.txt, and B and C each keep a late save as sync replaces
     /// it (#1122). Both kept files get the same conflict-copy name, from A's edit. The second to sync keeps both again,
     /// under its own create's conflict-copy name, and all three copies end with all four versions.
