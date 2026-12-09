@@ -1200,7 +1200,7 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "Before the deadline, the delivery writes no reminder."))
 
     /// #1220: a committed deletion's reminder, delivered once its recorded deadline has passed, answers Ok, so the
-    /// reminder service deletes it, and erases the repository's record. The delivery writes no reminder.
+    /// reminder service deletes it, and erases the repository's record. The delivery adds no reminder entry.
     [<Test>]
     member _.``a repository's committed reminder delivered after its recorded deadline erases it``() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.DeliveredAfterDeadline
@@ -1219,7 +1219,7 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["answeredOk"], Is.True, "After the deadline, the delivery answers Ok, so the service deletes the reminder.")
             Assert.That(Boolean.Parse outcome["erased"], Is.True, "After the deadline, the repository's record is erased.")
             Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository.")
-            Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "The delivery writes no reminder."))
+            Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "The delivery adds no reminder entry."))
 
     /// #1220: a LogicalDeleted stored before deletions recorded their reminder is still erased by a reminder with its
     /// correlation ID, as the #1162 check alone decided then, so a pending deletion from an earlier version isn't lost.
