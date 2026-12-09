@@ -3259,6 +3259,9 @@ type StorageManifestUploadSessionRoutes() =
     /// - A replacement is a create of the copy in its before shape, as setup, then a replace with its after shape,
     ///   matching the ETag that create returned; only the replace's charge is counted.
     /// Not counted: the queries that find each item's id, the reads that copy it, setup creates, and the scratch deletes.
+    /// Each scratch item is deleted by its exact generated id after its measurement, even when the measurement throws;
+    /// nothing else is ever deleted. A scratch item already gone counts as deleted. A failed cleanup never hides the
+    /// measurement's own failure, and fails the test, naming the scratch id and partition key, when the measurement passed.
     ///
     /// Which writes are inserts and which are replacements follows grain storage. Its WriteStateAsync creates the item
     /// when the grain state has no ETag, which is the case until the first write of a record that did not exist, and
@@ -3271,8 +3274,7 @@ type StorageManifestUploadSessionRoutes() =
     /// The before and after shapes come from the stored item. The manifest record and posting creates use it as stored.
     /// The block-window create and the first replace's before shape use it with no windows; the first replace's after
     /// shape and the second's before shape use it with every window unposted; the second replace's after shape is the
-    /// item as stored. The second replace changes only Posted flags, so its before and after are the same size. The
-    /// no-windows shape keeps the stored MetadataVersion, a later value than the create wrote, in the same number shape.
+    /// item as stored, which must have every window's Posted present, a JSON Boolean, and true, or the test fails.
     ///
     /// RUN PROCEDURE. Nothing runs this test today: it is Explicit, and `Validate` runs `validate.ps1 -Full` with no
     /// filter. It runs under the same Aspire test host as the rest of this class. Which sanctioned path may run it is
@@ -3289,7 +3291,8 @@ type StorageManifestUploadSessionRoutes() =
     /// one kind of index request:
     /// - Requests: how many requests of that kind the operation makes.
     /// - Total RU, Max RU: the sum and the largest of their request charges.
-    /// - Largest item: the largest stored item they touch, in bytes.
+    /// - Largest item or payload: for reads, the largest stored item read; for creates and replaces, the largest payload
+    ///   sent, in UTF-8 bytes. A replace row's label also gives its largest before payload.
     /// - Asserted thresholds: the checks the row must pass.
     /// - Proposed budget: an advisory figure Scott has not confirmed.
     /// - Verdict: PASS or FAIL against the asserted thresholds, and "within" or "over" the budget.
@@ -3313,10 +3316,16 @@ type StorageManifestUploadSessionRoutes() =
     /// Discovery and the request-unit replay run after both waits and are outside those bounds. Each of their requests is
     /// bounded only by the test clients' own request timeouts.
     ///
-    /// Caveats:
-    /// - Aspire runs the Cosmos emulator, so these are emulator charges, which approximate the service's.
-    /// - Block-window writes are charged as one create and two replaces per block. That is the case where upkeep
-    ///   finishes before Save. When Save comes first it is one create, with the window unposted, and one replace per block.
+    /// Charges are what the Cosmos endpoint this run connects to reports. Which RU target to measure against is still
+    /// pending, and this test makes no claim that charges from one endpoint match another's.
+    ///
+    /// Modelling assumptions. The test charges a modelled sequence of writes; it does not observe the index's own writes:
+    /// - Ordering: indexing finishes before Save, so each block-window record is written as one create and two replaces.
+    ///   When Save comes first it is one create, with the window unposted, and one replace per block.
+    /// - Fresh keys and successful operations: every record starts missing, and no write fails or retries.
+    /// - The no-windows shape keeps the stored MetadataVersion, a later value than the real create wrote.
+    /// - Each payload has a scratch id instead of the record's id and is compact JSON written by this test, so its bytes
+    ///   can differ from what grain storage sent.
     [<Test; Explicit("Measurement: run only by selecting MeasureDedupeIndexRequestUnits.")>]
     member _.MeasureDedupeIndexRequestUnits() =
         task {
@@ -3481,80 +3490,180 @@ type StorageManifestUploadSessionRoutes() =
                     return id, item
                 }
 
-            /// A copy of a stored item in `shape` under a scratch id, and its JSON.
-            let scratchCopy (shape: Nodes.JsonObject -> unit) (item: Nodes.JsonObject) (scratchId: string) =
+            /// A copy of a stored item in `shape` under a scratch id, the JSON payload sent for it, and that payload's bytes.
+            let scratchCopy (shape: string -> Nodes.JsonObject -> unit) (partitionKey: string) (item: Nodes.JsonObject) (scratchId: string) =
                 let copy = item.DeepClone().AsObject()
-                shape copy
+                shape partitionKey copy
                 copy["id"] <- Nodes.JsonValue.Create scratchId
-                copy, copy.ToJsonString()
+                let payload = Encoding.UTF8.GetBytes(copy.ToJsonString())
+                copy, payload, int64 payload.Length
+
+            /// Deletes the one scratch item a measurement created, by its exact id, and nothing else. Not found counts as
+            /// deleted. Returns a message when the delete fails, and never throws. Its charge is not counted.
+            let deleteScratchAsync (scratchId: string) (partitionKey: string) =
+                task {
+                    try
+                        use! deleted = container.DeleteItemStreamAsync(scratchId, PartitionKey partitionKey)
+
+                        if deleted.IsSuccessStatusCode
+                           || deleted.StatusCode = HttpStatusCode.NotFound then
+                            return None
+                        else
+                            return Some $"Scratch delete of {scratchId} in partition {partitionKey} returned {deleted.StatusCode}."
+                    with
+                    | ex -> return Some $"Scratch delete of {scratchId} in partition {partitionKey} threw: {ex.Message}"
+                }
+
+            /// Runs one scratch measurement, then tries to delete its scratch item whether it succeeded or threw, as a
+            /// create that committed but lost its reply would. The measurement's own exception always wins; a cleanup
+            /// failure after a successful measurement fails the test, naming the scratch id and partition key.
+            let withScratchCleanupAsync (scratchId: string) (partitionKey: string) (measure: unit -> Threading.Tasks.Task<float * int64 * Nodes.JsonNode>) =
+                task {
+                    let mutable result = None
+                    let mutable failure: Runtime.ExceptionServices.ExceptionDispatchInfo = null
+
+                    try
+                        let! measured = measure ()
+                        result <- Some measured
+                    with
+                    | ex -> failure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex
+
+                    let! cleanup = deleteScratchAsync scratchId partitionKey
+
+                    match failure, cleanup, result with
+                    | null, None, Some measured -> return measured
+                    | null, Some message, _ ->
+                        Assert.Fail message
+                        return Unchecked.defaultof<_>
+                    | null, None, None -> return failwith "A scratch measurement returned no result."
+                    | failure, cleanup, _ ->
+                        cleanup
+                        |> Option.iter (fun message -> TestContext.Out.WriteLine $"After a failed measurement: {message}")
+
+                        failure.Throw()
+                        return Unchecked.defaultof<_>
+                }
 
             /// One insert, charged as a create of a scratch copy of the stored item in `shape`: the create's request
-            /// charge, the copy's bytes, and the copy. The read that finds the item and the scratch delete are not charged.
-            let createChargeAsync (shape: Nodes.JsonObject -> unit) (partitionKey: string) =
+            /// charge, the bytes of the payload it sent, and the copy. The read that finds the item and the scratch delete
+            /// are not charged.
+            let createChargeAsync (shape: string -> Nodes.JsonObject -> unit) (partitionKey: string) =
                 task {
                     let! id, item = storedItemAsync partitionKey
                     let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
-                    let copy, json = scratchCopy shape item scratchId
-                    use content = new MemoryStream(Encoding.UTF8.GetBytes json)
-                    use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
-                    use! deleted = container.DeleteItemStreamAsync(scratchId, PartitionKey partitionKey)
-                    Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch create in {partitionKey} returned {created.StatusCode}.")
-                    Assert.That(deleted.IsSuccessStatusCode, Is.True, $"Scratch delete in {partitionKey} returned {deleted.StatusCode}.")
-                    return created.Headers.RequestCharge, int64 (Encoding.UTF8.GetByteCount json), (copy :> Nodes.JsonNode)
+                    let copy, payload, payloadBytes = scratchCopy shape partitionKey item scratchId
+
+                    return!
+                        withScratchCleanupAsync scratchId partitionKey (fun () ->
+                            task {
+                                use content = new MemoryStream(payload)
+                                use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
+
+                                Assert.That(
+                                    created.IsSuccessStatusCode,
+                                    Is.True,
+                                    $"Scratch create of {scratchId} in {partitionKey} returned {created.StatusCode}."
+                                )
+
+                                return created.Headers.RequestCharge, payloadBytes, (copy :> Nodes.JsonNode)
+                            })
                 }
 
             /// One replacement, charged as a replace of a scratch item: a create of the stored item in the `before` shape,
             /// as setup, then a replace with the stored item in the `after` shape, matching the ETag that create returned.
-            /// Returns the replace's request charge, the `after` copy's bytes, and that copy. The read that finds the item,
-            /// the setup create, and the scratch delete are not charged.
-            let replaceChargeAsync (before: Nodes.JsonObject -> unit) (after: Nodes.JsonObject -> unit) (partitionKey: string) =
+            /// Returns the replace's request charge, the bytes of the `after` payload it sent, and that copy; adds the
+            /// `before` payload's bytes to `beforeBytes`. The read that finds the item, the setup create, and the scratch
+            /// delete are not charged.
+            let replaceChargeAsync
+                (beforeBytes: ResizeArray<int64>)
+                (before: string -> Nodes.JsonObject -> unit)
+                (after: string -> Nodes.JsonObject -> unit)
+                (partitionKey: string)
+                =
                 task {
                     let! id, item = storedItemAsync partitionKey
                     let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
-                    let _, beforeJson = scratchCopy before item scratchId
-                    let afterCopy, afterJson = scratchCopy after item scratchId
-                    use beforeContent = new MemoryStream(Encoding.UTF8.GetBytes beforeJson)
-                    use! created = container.CreateItemStreamAsync(beforeContent, PartitionKey partitionKey)
-                    Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch setup create in {partitionKey} returned {created.StatusCode}.")
-                    use afterContent = new MemoryStream(Encoding.UTF8.GetBytes afterJson)
+                    let _, beforePayload, beforePayloadBytes = scratchCopy before partitionKey item scratchId
+                    let afterCopy, afterPayload, afterPayloadBytes = scratchCopy after partitionKey item scratchId
+                    beforeBytes.Add beforePayloadBytes
 
-                    use! replaced =
-                        container.ReplaceItemStreamAsync(
-                            afterContent,
-                            scratchId,
-                            PartitionKey partitionKey,
-                            ItemRequestOptions(IfMatchEtag = created.Headers.ETag)
-                        )
+                    return!
+                        withScratchCleanupAsync scratchId partitionKey (fun () ->
+                            task {
+                                use beforeContent = new MemoryStream(beforePayload)
+                                use! created = container.CreateItemStreamAsync(beforeContent, PartitionKey partitionKey)
 
-                    use! deleted = container.DeleteItemStreamAsync(scratchId, PartitionKey partitionKey)
-                    Assert.That(replaced.IsSuccessStatusCode, Is.True, $"Scratch replace in {partitionKey} returned {replaced.StatusCode}.")
-                    Assert.That(deleted.IsSuccessStatusCode, Is.True, $"Scratch delete in {partitionKey} returned {deleted.StatusCode}.")
-                    return replaced.Headers.RequestCharge, int64 (Encoding.UTF8.GetByteCount afterJson), (afterCopy :> Nodes.JsonNode)
+                                Assert.That(
+                                    created.IsSuccessStatusCode,
+                                    Is.True,
+                                    $"Scratch setup create of {scratchId} in {partitionKey} returned {created.StatusCode}."
+                                )
+
+                                use afterContent = new MemoryStream(afterPayload)
+
+                                use! replaced =
+                                    container.ReplaceItemStreamAsync(
+                                        afterContent,
+                                        scratchId,
+                                        PartitionKey partitionKey,
+                                        ItemRequestOptions(IfMatchEtag = created.Headers.ETag)
+                                    )
+
+                                Assert.That(
+                                    replaced.IsSuccessStatusCode,
+                                    Is.True,
+                                    $"Scratch replace of {scratchId} in {partitionKey} returned {replaced.StatusCode}."
+                                )
+
+                                return replaced.Headers.RequestCharge, afterPayloadBytes, (afterCopy :> Nodes.JsonNode)
+                            })
                 }
 
             /// The stored item as written.
-            let asStored (_: Nodes.JsonObject) = ()
+            let asStored (_: string) (_: Nodes.JsonObject) = ()
 
             /// The block-window record's grain state, `State` in the stored item; its `Windows` array must be present.
-            let blockWindowWindows (item: Nodes.JsonObject) =
+            let blockWindowWindows (partitionKey: string) (item: Nodes.JsonObject) =
                 match item["State"] with
                 | :? Nodes.JsonObject as state ->
                     match state["Windows"] with
                     | :? Nodes.JsonArray as windows -> state, windows
-                    | _ -> failwith "The stored block-window record has no State.Windows array."
-                | _ -> failwith "The stored block-window record has no State object."
+                    | _ -> failwith $"The stored block-window record in {partitionKey} has no State.Windows array."
+                | _ -> failwith $"The stored block-window record in {partitionKey} has no State object."
+
+            /// The stored block-window record must have every window posted: it is the after shape of the replace that marks
+            /// the window posted. A window whose Posted is missing, not a JSON Boolean, or false fails the test.
+            let requirePosted (partitionKey: string) (windows: Nodes.JsonArray) =
+                Assert.That(windows, Is.Not.Empty, $"The stored block-window record in {partitionKey} has the window Save opened.")
+
+                for window in windows do
+                    let posted =
+                        match window with
+                        | :? Nodes.JsonObject as window ->
+                            match window["Posted"] with
+                            | :? Nodes.JsonValue as value when value.GetValueKind() = Text.Json.JsonValueKind.True -> Ok()
+                            | :? Nodes.JsonValue as value when value.GetValueKind() = Text.Json.JsonValueKind.False -> Error "false"
+                            | null -> Error "missing"
+                            | other -> Error $"a JSON {other.GetValueKind()}, not a Boolean"
+                        | _ -> Error "on a window that is not a JSON object"
+
+                    match posted with
+                    | Ok () -> ()
+                    | Error problem ->
+                        Assert.Fail $"The stored block-window record in {partitionKey} has a window whose Posted is {problem}; every window must be posted."
 
             /// A block-window record as Finalize's upkeep first stores it: its chunk addresses and no windows, because no
-            /// saved manifest has made its range active yet. Its MetadataVersion keeps the stored, later value: the same
-            /// shape, a different number.
-            let indexedNoWindows (item: Nodes.JsonObject) =
-                let state, _ = blockWindowWindows item
+            /// saved manifest has made its range active yet. Its MetadataVersion keeps the stored, later value.
+            let indexedNoWindows (partitionKey: string) (item: Nodes.JsonObject) =
+                let state, windows = blockWindowWindows partitionKey item
+                requirePosted partitionKey windows
                 state["Windows"] <- Nodes.JsonArray()
 
-            /// A block-window record as Save's upkeep first stores it: the stored windows, not yet posted.
-            let windowsUnposted (item: Nodes.JsonObject) =
-                let _, windows = blockWindowWindows item
-                Assert.That(windows, Is.Not.Empty, "The stored block-window record has the window Save opened.")
+            /// A block-window record as Save's upkeep first stores it: the stored windows, not yet posted. The stored
+            /// windows must be posted before they are copied unposted.
+            let windowsUnposted (partitionKey: string) (item: Nodes.JsonObject) =
+                let _, windows = blockWindowWindows partitionKey item
+                requirePosted partitionKey windows
 
                 for window in windows do
                     window.AsObject()["Posted"] <- Nodes.JsonValue.Create false
@@ -3578,18 +3687,25 @@ type StorageManifestUploadSessionRoutes() =
             // Finalize: the manifest grain's activation read and its one awaited write. The activation read is an upper
             // bound: during Finalize the record does not exist yet, and a read of a missing item costs less.
             let! manifestRead, manifestBytes, _ = measureAsync readChargeAsync [| manifestKey |]
-            let! manifestCreate, _, _ = measureAsync (createChargeAsync asStored) [| manifestKey |]
+            let! manifestCreate, manifestCreateBytes, _ = measureAsync (createChargeAsync asStored) [| manifestKey |]
 
             // Upkeep after Finalize returns. Each block-window record is created with no windows, replaced when Save opens
             // its window, and replaced again once its posting is written. Each posting is created once.
             let! blockWindowCreate, blockWindowCreateBytes, _ = measureAsync (createChargeAsync indexedNoWindows) blockWindowKeys
-            let! blockWindowOpen, blockWindowOpenBytes, _ = measureAsync (replaceChargeAsync indexedNoWindows windowsUnposted) blockWindowKeys
-            let! blockWindowPosted, blockWindowBytes, _ = measureAsync (replaceChargeAsync windowsUnposted asStored) blockWindowKeys
-            let! postingCreate, postingBytes, _ = measureAsync (createChargeAsync asStored) postingKeys
+            let blockWindowOpenBefore = ResizeArray<int64>()
+            let blockWindowPostedBefore = ResizeArray<int64>()
+
+            let! blockWindowOpen, blockWindowOpenBytes, _ =
+                measureAsync (replaceChargeAsync blockWindowOpenBefore indexedNoWindows windowsUnposted) blockWindowKeys
+
+            let! blockWindowPosted, blockWindowPostedBytes, _ =
+                measureAsync (replaceChargeAsync blockWindowPostedBefore windowsUnposted asStored) blockWindowKeys
+
+            let! postingCreate, postingCreateBytes, _ = measureAsync (createChargeAsync asStored) postingKeys
 
             // Discovery: one posting read per distinct token, one block-window read per distinct block its postings name.
-            let! postingRead, _, postings = measureAsync readChargeAsync postingKeys
-            let! blockWindowRead, _, _ = measureAsync readChargeAsync blockWindowKeys
+            let! postingRead, postingBytes, postings = measureAsync readChargeAsync postingKeys
+            let! blockWindowRead, blockWindowBytes, _ = measureAsync readChargeAsync blockWindowKeys
 
             let itemLimit = 2L * 1024L * 1024L
             let requestLimit = 10000.0
@@ -3626,24 +3742,24 @@ type StorageManifestUploadSessionRoutes() =
                     "MEASURE-TABLE-BEGIN"
                     $"Dedupe index request units: one manifest of {blockCount} one-chunk blocks; discovery of {keyChunkAddresses.Length} key chunks from another repository; {discovery.ReturnValue.CandidateContentBlocks.Length} candidates."
                     ""
-                    "| Operation | Requests | Total RU | Max RU per request | Largest item (B) | Asserted thresholds | Proposed budget (print-only) | Verdict |"
+                    "| Operation | Requests | Total RU | Max RU per request | Largest item or payload (B) | Asserted thresholds | Proposed budget (print-only) | Verdict |"
                     "|---|---|---|---|---|---|---|---|"
                     row "Finalize: manifest record activation read (awaited)" 1 manifestRead manifestBytes 10.0
-                    row "Finalize: manifest record create (awaited)" 1 manifestCreate manifestBytes 200.0
+                    row "Finalize: manifest record create (awaited)" 1 manifestCreate manifestCreateBytes 200.0
                     row "Upkeep: block-window record create, 1 per block (no windows yet)" 1 blockWindowCreate blockWindowCreateBytes 20.0
                     row
-                        "Upkeep: block-window record replace 1 of 2 per block, Save opens the window (no windows to unposted window)"
+                        $"Upkeep: block-window record replace 1 of 2 per block, Save opens the window (no windows to unposted window; before payload up to {Seq.max blockWindowOpenBefore} B)"
                         1
                         blockWindowOpen
                         blockWindowOpenBytes
                         20.0
                     row
-                        "Upkeep: block-window record replace 2 of 2 per block, window marked posted (unposted to posted, same size)"
+                        $"Upkeep: block-window record replace 2 of 2 per block, window marked posted (unposted to posted; before payload up to {Seq.max blockWindowPostedBefore} B)"
                         1
                         blockWindowPosted
-                        blockWindowBytes
+                        blockWindowPostedBytes
                         20.0
-                    row "Upkeep: posting create, 1 per posting" 1 postingCreate postingBytes 20.0
+                    row "Upkeep: posting create, 1 per posting" 1 postingCreate postingCreateBytes 20.0
                     row "Discovery: posting point reads" 1 postingRead postingBytes 10.0
                     row "Discovery: block-window point reads" 1 blockWindowRead blockWindowBytes 10.0
                     $"| Total: Finalize, awaited | 2 | {total manifestRead 1 + total manifestCreate 1:F2} | | | | | |"
