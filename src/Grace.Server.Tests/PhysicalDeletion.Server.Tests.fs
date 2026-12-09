@@ -199,7 +199,6 @@ type PhysicalDeletionAspireTests() =
                                 parameters.CorrelationId <- correlationId
                                 parameters)
 
-                        do! setNoRecoveryPeriodAsync id
                         return id
                     }
             DeleteParameters =
@@ -234,6 +233,75 @@ type PhysicalDeletionAspireTests() =
         | "organization" -> organization
         | "repository" -> repository
         | other -> failwith $"Unknown resource kind {other}."
+
+    /// Holds the host's reminder-service lock while `work` runs, so its ReminderService delivers no Reminder until the
+    /// test has delivered its own (#1220). The service runs only while it holds this lock, and retries each second.
+    let withReminderServicePausedAsync (state: TestHostState) (work: unit -> Task) =
+        task {
+            let holder = $"physical-deletion-test-{Guid.NewGuid():N}"
+            let acquired = ref false
+            let giveUpAt = DateTime.UtcNow.AddMinutes(2.0)
+
+            while not acquired.Value && DateTime.UtcNow < giveUpAt do
+                do!
+                    AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                        task {
+                            let! locked =
+                                client
+                                    .GetGrain<IGlobalLockActor>(LockName.ReminderLock)
+                                    .AcquireLock(holder)
+
+                            acquired.Value <- locked
+                        })
+
+                if not acquired.Value then do! Task.Delay(TimeSpan.FromSeconds(1.0))
+
+            Assert.That(acquired.Value, Is.True, "The reminder service's lock was not acquired.")
+
+            let! failure =
+                task {
+                    try
+                        do! work ()
+                        return None
+                    with
+                    | ex -> return Some ex
+                }
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync state (fun client ->
+                    task {
+                        let! released =
+                            client
+                                .GetGrain<IGlobalLockActor>(LockName.ReminderLock)
+                                .ReleaseLock(holder)
+
+                        Assert.That(released, Is.EqualTo(Ok(): Result<unit, string>), "The reminder service's lock was not released.")
+                    })
+
+            match failure with
+            | Some ex ->
+                System
+                    .Runtime
+                    .ExceptionServices
+                    .ExceptionDispatchInfo
+                    .Capture(ex)
+                    .Throw()
+            | None -> ()
+        }
+
+    /// Runs `work`, which deletes a resource and delivers that delete's Reminder itself. For a repository, it first sets
+    /// no recovery period, and holds the reminder service's lock throughout, so the delivered Reminder is past its
+    /// recorded deadline and the host's ReminderService can't deliver it first (#1220). Other resources run `work` as is.
+    let deliverOwnReminderAsync (state: TestHostState) (resource: DeletableResource) (id: string) (work: unit -> Task) =
+        if resource.Kind = repository.Kind then
+            withReminderServicePausedAsync state (fun () ->
+                task {
+                    do! setNoRecoveryPeriodAsync id
+                    do! work ()
+                })
+            :> Task
+        else
+            work ()
 
     /// Sets the correlation ID on a parameters object built by the resource.
     let withCorrelationId (parameters: obj) (correlationId: string) =
@@ -429,14 +497,14 @@ type PhysicalDeletionAspireTests() =
     /// Logically deletes the repository with force, then delivers the physical-deletion reminder that delete scheduled,
     /// and requires its stored record to be gone. Requests in between pass ValidateIds on the server's cache.
     let eraseRepositoryAsync (state: TestHostState) (repositoryId: string) =
-        task {
-            do! setNoRecoveryPeriodAsync repositoryId
-            let! deleteCorrelationId = deleteAsync repository repositoryId
-            let! reminderId = findReminderAsync state repository deleteCorrelationId
-            do! deliverReminderAsync state reminderId
-            let! after = eventCountsAsync state repository repositoryId
-            Assert.That(after, Is.Empty, "The reminder erased the repository's record.")
-        }
+        deliverOwnReminderAsync state repository repositoryId (fun () ->
+            task {
+                let! deleteCorrelationId = deleteAsync repository repositoryId
+                let! reminderId = findReminderAsync state repository deleteCorrelationId
+                do! deliverReminderAsync state reminderId
+                let! after = eventCountsAsync state repository repositoryId
+                Assert.That(after, Is.Empty, "The reminder erased the repository's record.")
+            })
 
     /// Requires a by-name `POST /repository/get` answer of 200 with `repositoryId` and the current name `currentName`.
     let assertRepositoryNamed (organization: string) (repositoryId: string) (currentName: string) (answer: HttpStatusCode * string) (situation: string) =
@@ -761,17 +829,22 @@ type PhysicalDeletionAspireTests() =
             let! id = resource.Create()
             let! firstDelete = deleteAsync resource id
             do! undeleteAsync resource id
-            let! secondDelete = deleteAsync resource id
-            let! firstReminder = findReminderAsync state resource firstDelete
-            let! secondReminder = findReminderAsync state resource secondDelete
-            let! before = eventCountsAsync state resource id
-            Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminders.")
 
-            do! deliverReminderAsync state firstReminder
-            do! assertKeptAsync state resource id before "the first deletion's reminder erases nothing after a second deletion."
+            do!
+                deliverOwnReminderAsync state resource id (fun () ->
+                    task {
+                        let! secondDelete = deleteAsync resource id
+                        let! firstReminder = findReminderAsync state resource firstDelete
+                        let! secondReminder = findReminderAsync state resource secondDelete
+                        let! before = eventCountsAsync state resource id
+                        Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminders.")
 
-            do! deliverReminderAsync state secondReminder
-            do! assertErasedAsync state resource id "the second deletion's own reminder erases the resource."
+                        do! deliverReminderAsync state firstReminder
+                        do! assertKeptAsync state resource id before "the first deletion's reminder erases nothing after a second deletion."
+
+                        do! deliverReminderAsync state secondReminder
+                        do! assertErasedAsync state resource id "the second deletion's own reminder erases the resource."
+                    })
 
             writeReceipt
                 "replaced-deletion"
@@ -788,15 +861,20 @@ type PhysicalDeletionAspireTests() =
             let! state = AspireTestHost.startAsync testUserId
             let resource = resourceOf kind
             let! id = resource.Create()
-            let! deleteCorrelationId = deleteAsync resource id
-            let! reminderId = findReminderAsync state resource deleteCorrelationId
-            let! before = eventCountsAsync state resource id
-            Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminder, so an erase is visible.")
-            Assert.That(before.Head, Is.GreaterThan 0, $"{kind}: the stored record holds events before the reminder.")
 
-            do! deliverReminderAsync state reminderId
+            do!
+                deliverOwnReminderAsync state resource id (fun () ->
+                    task {
+                        let! deleteCorrelationId = deleteAsync resource id
+                        let! reminderId = findReminderAsync state resource deleteCorrelationId
+                        let! before = eventCountsAsync state resource id
+                        Assert.That(before, Has.Length.EqualTo 1, $"{kind}: one stored record before the reminder, so an erase is visible.")
+                        Assert.That(before.Head, Is.GreaterThan 0, $"{kind}: the stored record holds events before the reminder.")
 
-            do! assertErasedAsync state resource id "a current deletion's reminder erases the resource."
+                        do! deliverReminderAsync state reminderId
+
+                        do! assertErasedAsync state resource id "a current deletion's reminder erases the resource."
+                    })
 
             writeReceipt
                 "current-deletion"
