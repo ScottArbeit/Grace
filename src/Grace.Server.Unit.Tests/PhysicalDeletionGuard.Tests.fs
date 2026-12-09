@@ -305,11 +305,6 @@ type PhysicalDeletionTestReminderProxy() =
                 this.Reminders.Stored[ this.ReminderId ] <- arguments[0] :?> ReminderDto
 
             box (Task.FromResult this.Reminders.Stored[this.ReminderId])
-        | "Delete" ->
-            this.Reminders.Stored.Remove(this.ReminderId)
-            |> ignore
-
-            box Task.CompletedTask
         | name -> failwith $"The test reminder doesn't implement {name}."
 
 /// A RepositoryName grain a test stands in for: the actor's contract, plus the grain context Orleans reads its ID from.
