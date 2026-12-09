@@ -412,12 +412,41 @@ type EndpointAuthorizationManifestTests() =
     member _.DiffPopulateRequiresRepositoryRead() =
         assertRouteSecurity "POST" "/diff/populate" (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
 
-        let startupText = File.ReadAllText(startupPath)
+        // Read only active code: drop block comments and whole-line comments, then track the subRoute prefix the way
+        // parseStartupRoutes does, so a guarded line left in a comment can't stand in for the live registration.
+        let activeLines =
+            Regex
+                .Replace(File.ReadAllText(startupPath), @"\(\*.*?\*\)", String.Empty, RegexOptions.Singleline)
+                .Split('\n')
+            |> Array.map (fun line -> line.Trim())
+            |> Array.filter (fun line -> not (line.StartsWith("//")))
+
+        // subRoute and its path can sit on separate lines, so scan tokens across the joined active text.
+        let tokenRegex = Regex("subRoute\\s+\"(?<prefix>[^\"]+)\"|(?<registration>route \"/populate\"[^\\n]*)")
+        let mutable currentPrefix = String.Empty
+        let populateRegistrations = ResizeArray<string>()
+
+        for matchItem in tokenRegex.Matches(String.Join("\n", activeLines)) do
+            if matchItem.Groups["prefix"].Success then
+                currentPrefix <- matchItem.Groups["prefix"].Value
+            elif currentPrefix = "/diff" then
+                populateRegistrations.Add(matchItem.Groups["registration"].Value)
 
         Assert.That(
-            startupText,
-            Does.Contain("route \"/populate\" (composeHandlers requireRepositoryRead Diff.Populate)"),
-            "Startup.Server.fs must guard /diff/populate with requireRepositoryRead."
+            populateRegistrations,
+            Is.EqualTo(
+                [
+                    "route \"/populate\" (composeHandlers requireRepositoryRead Diff.Populate)"
+                ]
+            ),
+            "Startup.Server.fs must register /diff/populate once, guarded with requireRepositoryRead."
+        )
+
+        Assert.That(
+            activeLines
+            |> Array.exists (fun line -> line.Contains("route \"/populate\" Diff.Populate")),
+            Is.False,
+            "Startup.Server.fs must not keep an unguarded /populate registration."
         )
 
     /// Verifies that scope creation routes require parent write or admin operations.
