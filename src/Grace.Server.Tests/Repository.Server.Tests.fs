@@ -822,16 +822,31 @@ type Repository() =
                 use timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(2.0))
                 do! cliProcess.WaitForExitAsync(timeout.Token)
                 let! output = standardOutput
-                let! error = standardError
+                let! _ = standardError
 
-                Assert.That(cliProcess.ExitCode, Is.Zero, output + error)
+                Assert.That(cliProcess.ExitCode, Is.Zero, "grace connect exited unsuccessfully.")
 
                 let entries =
                     Directory.EnumerateFileSystemEntries(workingCopy)
                     |> Seq.map Path.GetFileName
                     |> Seq.toArray
 
-                Assert.That(entries, Is.EquivalentTo([| Constants.GraceConfigDirectory |]), output + error)
+                Assert.That((entries = [| Constants.GraceConfigDirectory |]), Is.True, "Expected the working copy to contain only .grace.")
+
+                // #1197 receipt: fixed text only. Neither output stream, the paths, the IDs, nor the server address is
+                // printed; stdout is only checked for the CLI's known success line.
+                let wroteConfiguration = "Wrote new Grace configuration file."
+
+                Common.writeProgressReceipt
+                    "real CLI connect: dotnet <grace.dll> connect --owner-id <owner-id> --organization-id <organization-id> --repository-id <repository-id> --server-address <server-address>"
+
+                if
+                    output.Split([| '\r'; '\n' |])
+                    |> Array.exists (fun line -> String.Equals(line, wroteConfiguration, StringComparison.Ordinal))
+                then
+                    Common.writeProgressReceipt "real CLI connect stdout: Wrote new Grace configuration file."
+
+                Common.writeProgressReceipt $"real CLI connect: exit code {cliProcess.ExitCode}; working copy holds [.grace]"
             finally
                 try
                     Directory.Delete(workingCopy, true)

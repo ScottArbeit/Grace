@@ -293,7 +293,16 @@ module RepositoryContentCounter =
                             completed.OperationId = operationId
                             && completed.Operation = RepositoryContentCounterChangeOperation.Added
                             ->
-                            let trackedCounter = { decision.Counter with PendingTrackedAdd = Some completed }
+                            // A tracked add is a Library holder. A newly applied add counts it in the same snapshot as
+                            // the count; a replay applies no event and counts nothing. An unknown subtotal stays unknown.
+                            let libraryHolderCount =
+                                if decision.Events.IsEmpty then
+                                    decision.Counter.LibraryHolderCount
+                                else
+                                    decision.Counter.LibraryHolderCount
+                                    |> Option.map (fun holders -> holders + 1L)
+
+                            let trackedCounter = { decision.Counter with PendingTrackedAdd = Some completed; LibraryHolderCount = libraryHolderCount }
 
                             Ok
                                 { decision with
