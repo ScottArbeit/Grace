@@ -83,14 +83,27 @@ module Diff =
         context |> result400BadRequest graceError
 
     /// Reports whether a Diff actor's Compute result came from state recorded for a different Repository. A diff that
-    /// another Repository's request populated must not be answered to this one (#1243).
+    /// another Repository's request populated must not be answered to this one (#1243). An error counts only when it
+    /// carries an assigned Repository; one whose RepositoryId is missing or empty passes through unchanged.
     let isComputedForAnotherRepository (repositoryId: RepositoryId) (computeResult: GraceResult<string>) =
+        let recordedRepositoryId (properties: Collections.Generic.Dictionary<string, obj>) =
+            match properties.TryGetValue(nameof RepositoryId) with
+            | true, recorded -> Some $"{recorded}"
+            | _ -> None
+
         match computeResult with
         | Ok returnValue ->
-            match returnValue.Properties.TryGetValue(nameof RepositoryId) with
-            | true, recordedRepositoryId -> $"{recordedRepositoryId}" <> $"{repositoryId}"
+            match recordedRepositoryId returnValue.Properties with
+            | Some recorded -> recorded <> $"{repositoryId}"
+            | None -> false
+        | Error graceError ->
+            match recordedRepositoryId graceError.Properties with
+            | Some recorded when
+                not (String.IsNullOrWhiteSpace recorded)
+                && recorded <> $"{RepositoryId.Empty}"
+                ->
+                recorded <> $"{repositoryId}"
             | _ -> false
-        | Error _ -> false
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> DiffParameters>

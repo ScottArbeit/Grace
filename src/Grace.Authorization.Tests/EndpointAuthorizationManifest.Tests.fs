@@ -119,7 +119,9 @@ type EndpointAuthorizationManifestTests() =
                          else
                              handlerText)
                             .Trim([| ' '; '\t'; '\r'; '\n'; '['; ']' |])
+                        // Collapse whitespace, then drop it just inside parentheses, so layout never changes the text.
                         |> fun expression -> Regex.Replace(expression, "\\s+", " ")
+                        |> fun expression -> Regex.Replace(expression, "\\( | \\)", (fun (m: Match) -> m.Value.Trim()))
 
                     routes.Add(currentMethod, fullPath, handler)
 

@@ -595,6 +595,12 @@ type DiffPopulateRepositoryBinding() =
         returnValue.Properties.Add("RepositoryId", $"{repositoryId}")
         Ok returnValue
 
+    /// Builds a Compute error like the Diff actor's, carrying the given recorded RepositoryId text.
+    let computeErrorWith (recordedRepositoryId: string) : Grace.Types.Common.GraceResult<string> =
+        let graceError = Grace.Types.Common.GraceError.Create "Exception while creating diff." (generateCorrelationId ())
+        graceError.Properties.Add("RepositoryId", recordedRepositoryId)
+        Error graceError
+
     /// Verifies that a DirectoryVersion recorded under the authorized Repository is accepted.
     [<Test>]
     member _.``directory version in the authorized repository is accepted``() =
@@ -615,3 +621,23 @@ type DiffPopulateRepositoryBinding() =
         let repositoryId = Guid.NewGuid()
 
         Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId (computeResultFor repositoryId), Is.False)
+
+
+    /// Verifies that a Compute error recorded for the authorized Repository passes through unchanged.
+    [<Test>]
+    member _.``compute error recorded for the authorized repository passes through``() =
+        let repositoryId = Guid.NewGuid()
+
+        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId (computeErrorWith $"{repositoryId}"), Is.False)
+
+    /// Verifies that a Compute error whose Repository was never assigned passes through unchanged.
+    [<Test>]
+    member _.``compute error with unassigned repository passes through``() =
+        let repositoryId = Guid.NewGuid()
+
+        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId (computeErrorWith $"{Grace.Types.Common.RepositoryId.Empty}"), Is.False)
+
+        let missing: Grace.Types.Common.GraceResult<string> =
+            Error(Grace.Types.Common.GraceError.Create "Exception while creating diff." (generateCorrelationId ()))
+
+        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId missing, Is.False)
