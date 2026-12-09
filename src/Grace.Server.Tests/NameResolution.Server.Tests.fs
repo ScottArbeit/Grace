@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open Grace.Server.Tests.Services
 open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Utilities
 open NUnit.Framework
 open System
@@ -104,9 +105,19 @@ type NameResolutionAspireTests() =
             // The CLI runs as a child process, as in Repository.FreshRepositoryGraceConnectLeavesEmptyWorkingCopy, so it
             // can't change this test process's console or configuration. The token reaches only the child's environment.
             let workingCopy = Path.Combine(Path.GetTempPath(), $"grace-1176-connect-{Guid.NewGuid():N}")
+            let mutable cliProcess: Process = null
 
             try
-                Directory.CreateDirectory(workingCopy) |> ignore
+                // Seed the child's configuration in its own working copy, as withExplicitSdkConfigurationForServerAsync
+                // does, so the CLI finds it there instead of searching parent directories for another one.
+                let configurationDirectory = Path.Combine(workingCopy, Constants.GraceConfigDirectory)
+
+                Directory.CreateDirectory(configurationDirectory)
+                |> ignore
+
+                let configuration = GraceConfiguration()
+                configuration.ServerUri <- graceServerBaseAddress
+                saveConfigFile (Path.Combine(configurationDirectory, Constants.GraceConfigFileName)) configuration
 
                 let cliAssembly =
                     Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
@@ -139,27 +150,55 @@ type NameResolutionAspireTests() =
                     ] do
                     startInfo.ArgumentList.Add(argument)
 
-                use cliProcess = new Process(StartInfo = startInfo)
-                Assert.That(cliProcess.Start(), Is.True)
-                let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
-                let standardError = cliProcess.StandardError.ReadToEndAsync()
-                use timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2.0))
+                cliProcess <- new Process(StartInfo = startInfo)
+                Assert.That(cliProcess.Start(), Is.True, "grace connect did not start.")
 
-                try
-                    do! cliProcess.WaitForExitAsync(timeout.Token)
-                with
-                | :? OperationCanceledException ->
-                    cliProcess.Kill(entireProcessTree = true)
-                    Assert.Fail("grace connect did not exit within two minutes.")
+                // One deadline covers the exit and both stream reads.
+                use deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2.0))
 
-                let! output = standardOutput
-                let! _ = standardError
+                let! output =
+                    task {
+                        try
+                            let standardOutput = cliProcess.StandardOutput.ReadToEndAsync(deadline.Token)
+                            let standardError = cliProcess.StandardError.ReadToEndAsync(deadline.Token)
+                            do! cliProcess.WaitForExitAsync(deadline.Token)
+                            let! output = standardOutput
+                            let! _ = standardError
+                            return output
+                        with
+                        | :? OperationCanceledException ->
+                            Assert.Fail("grace connect did not finish within two minutes.")
+                            return String.Empty
+                    }
 
-                Assert.That(cliProcess.ExitCode, Is.Zero, output)
-                Assert.That(returnValueProperty output "OwnerId", Is.EqualTo(second.OwnerId).IgnoreCase, output)
-                Assert.That(returnValueProperty output "OrganizationId", Is.EqualTo(second.OrganizationId).IgnoreCase, output)
-                Assert.That(returnValueProperty output "RepositoryId", Is.EqualTo(second.RepositoryId).IgnoreCase, output)
+                Assert.That(cliProcess.ExitCode, Is.Zero, "grace connect exited unsuccessfully.")
+                Assert.That(returnValueProperty output "OwnerId", Is.EqualTo(second.OwnerId).IgnoreCase, "grace connect reported another OwnerId.")
+
+                Assert.That(
+                    returnValueProperty output "OrganizationId",
+                    Is.EqualTo(second.OrganizationId).IgnoreCase,
+                    "grace connect reported another OrganizationId."
+                )
+
+                Assert.That(
+                    returnValueProperty output "RepositoryId",
+                    Is.EqualTo(second.RepositoryId).IgnoreCase,
+                    "grace connect reported another RepositoryId."
+                )
             finally
+                // Stop the child, if it's still running, and wait a bounded time for it before deleting its directory.
+                if not (isNull cliProcess) then
+                    try
+                        if not cliProcess.HasExited then
+                            cliProcess.Kill(entireProcessTree = true)
+
+                            cliProcess.WaitForExit(TimeSpan.FromSeconds(30.0))
+                            |> ignore
+                    with
+                    | _ -> ()
+
+                    cliProcess.Dispose()
+
                 try
                     Directory.Delete(workingCopy, true)
                 with
