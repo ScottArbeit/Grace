@@ -9818,7 +9818,7 @@ components:
                 Properties:
                   Path: /owner/get
     '403':
-      description: Forbidden. The caller doesn't have the permission this operation needs. For an organization, repository, or branch, a 403 means the caller can see it; a missing or hidden one gets 404 instead.
+      description: Forbidden. The caller doesn't have the permission this operation needs. When the organization, repository, or branch named in the request is missing or hidden from the caller, the shared entity check answers 404 instead.
       content:
         text/plain:
           schema:
