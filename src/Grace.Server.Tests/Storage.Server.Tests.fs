@@ -1107,8 +1107,8 @@ type StorageContentBlockDiscoveryRoutes() =
             let! response = postDiscoveryAsync Client missingRepositoryId requestedChunkAddresses
             let! body = response.Content.ReadAsStringAsync()
 
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
-            Assert.That(body, Does.Contain("provided RepositoryId does not exist"))
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), body)
+            Assert.That(deserialize<GraceError>(body).Error, Is.EqualTo(Grace.Server.Security.EntityNotFound.Message))
             Assert.That(body, Does.Not.Contain("CandidateContentBlocks"))
         }
 
