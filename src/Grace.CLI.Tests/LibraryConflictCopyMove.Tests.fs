@@ -1985,3 +1985,70 @@ module LibraryConflictCopyMoveTests =
                 Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
                 removeFolder folder
         }
+
+    /// S1, file first, on disk and in a real local database: A's file Photos took the name, and B's folder Photos, holding
+    /// a.txt, came back as a conflict copy. The pass sync runs before capture and before A's file applies moves B's folder,
+    /// with a.txt inside, to the receipt's name and records the move. A's file itself isn't applied here.
+    [<Test>]
+    let ``a folder whose name a file took moves with its files to its conflict copy`` () =
+        task {
+            let folder = windowsFolder ()
+            let start = fileFirst false
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- rootOf folder
+            configuration.ObjectDirectory <- Path.Combine(rootOf folder, ".grace", "objects")
+            configuration.GraceStatusFile <- Path.Combine(rootOf folder, "grace-local.db")
+            configuration.RepositoryId <- Guid.NewGuid()
+
+            try
+                do! LibraryLocalState.initialize configuration.GraceStatusFile
+
+                LibraryLocalState.enable
+                    configuration.GraceStatusFile
+                    {
+                        LibraryLocalState.RepositoryId = configuration.RepositoryId
+                        Catalog =
+                            {
+                                RepositoryId = configuration.RepositoryId
+                                Version = Guid.NewGuid()
+                                Libraries = [| "Library" |]
+                                CreatedAt = getCurrentInstant ()
+                                CreatedBy = "library-test"
+                                PreviousVersion = None
+                            }
+                        AppliedCursor = "cursor-2"
+                        BaselinePageToken = None
+                        State = "current"
+                        Paused = false
+                        Baseline = None
+                    }
+
+                for operation in start.Operations do
+                    LibraryLocalState.insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
+
+                Directory.CreateDirectory(Path.Combine(folder, "Photos"))
+                |> ignore
+
+                File.WriteAllText(Path.Combine(folder, "Photos", "a.txt"), "a")
+
+                LibrarySynchronization.finishConflictCopyMoves configuration
+
+                let copy = Path.Combine(folder, Path.GetFileName start.ConflictCopy)
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(Directory.Exists(copy), Is.True)
+                        Assert.That(File.ReadAllText(Path.Combine(copy, "a.txt")), Is.EqualTo "a")
+
+                        Assert.That(
+                            File.Exists(Path.Combine(folder, "Photos"))
+                            || Directory.Exists(Path.Combine(folder, "Photos")),
+                            Is.False
+                        )
+
+                        Assert.That(pendingSources configuration, Is.EqualTo(chainAt start start.ConflictCopy)))
+                )
+            finally
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                removeFolder folder
+        }
