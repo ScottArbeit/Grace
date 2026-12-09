@@ -15,17 +15,76 @@ type EndpointAuthorizationManifestTests() =
 
     let tokenRegex = Regex("(?<method>\\bGET\\b|\\bPOST\\b|\\bPUT\\b)\\s*\\[|(?<kind>subRoute|routef|route)\\s+\"(?<path>[^\"]+)\"", RegexOptions.Multiline)
 
-    /// Parses startup routes.
-    let parseStartupRoutes () =
-        let text = File.ReadAllText(startupPath)
-        let matches = tokenRegex.Matches(text)
+    /// Removes F# comments from source text: nested (* *) block comments by depth, and // line comments, while keeping
+    /// string literals (including "https://..." and triple-quoted strings) intact. Newlines are kept so layout survives.
+    let stripComments (text: string) =
+        let result = Text.StringBuilder(text.Length)
+        let mutable index = 0
+        let mutable blockDepth = 0
+
+        let startsWithAt (token: string) position =
+            position + token.Length <= text.Length
+            && String.CompareOrdinal(text, position, token, 0, token.Length) = 0
+
+        while index < text.Length do
+            if blockDepth > 0 then
+                if startsWithAt "(*" index then
+                    blockDepth <- blockDepth + 1
+                    index <- index + 2
+                elif startsWithAt "*)" index then
+                    blockDepth <- blockDepth - 1
+                    index <- index + 2
+                else
+                    if text[index] = '\n' then result.Append('\n') |> ignore
+                    index <- index + 1
+            elif startsWithAt "\"\"\"" index then
+                let closing = text.IndexOf("\"\"\"", index + 3, StringComparison.Ordinal)
+                let stop = if closing < 0 then text.Length else closing + 3
+                result.Append(text, index, stop - index) |> ignore
+                index <- stop
+            elif text[index] = '"' then
+                let start = index
+                index <- index + 1
+
+                while index < text.Length && text[index] <> '"' do
+                    if text[index] = '\\' then index <- index + 1
+                    index <- index + 1
+
+                index <- min text.Length (index + 1)
+
+                result.Append(text, start, index - start)
+                |> ignore
+            elif startsWithAt "(*)" index then
+                // The multiplication operator section, not a comment.
+                result.Append("(*)") |> ignore
+                index <- index + 3
+            elif startsWithAt "(*" index then
+                blockDepth <- 1
+                index <- index + 2
+            elif startsWithAt "//" index then
+                while index < text.Length && text[index] <> '\n' do
+                    index <- index + 1
+            else
+                result.Append(text[index]) |> ignore
+                index <- index + 1
+
+        result.ToString()
+
+    /// Parses startup route registrations from active (comment-free) code as (method, full path, handler expression).
+    /// The handler expression is the whitespace-normalized text after the route's path, up to its `|>` metadata or the
+    /// next route token, so it reads the same whether the registration spans one line or several.
+    let parseStartupRouteRegistrations () =
+        let text = stripComments (File.ReadAllText(startupPath))
+        let matches = tokenRegex.Matches(text) |> Seq.toArray
         /// Tracks current Prefix changes so this scenario can assert the resulting side effect explicitly.
         let mutable currentPrefix = String.Empty
         /// Tracks current Method changes so this scenario can assert the resulting side effect explicitly.
         let mutable currentMethod = String.Empty
-        let routes = ResizeArray<string * string>()
+        let routes = ResizeArray<string * string * string>()
 
-        for matchItem in matches do
+        for matchIndex in 0 .. matches.Length - 1 do
+            let matchItem = matches[matchIndex]
+
             if matchItem.Groups["method"].Success then
                 currentMethod <- matchItem.Groups["method"].Value
             elif matchItem.Groups["kind"].Success then
@@ -43,10 +102,33 @@ type EndpointAuthorizationManifestTests() =
                         else
                             $"{currentPrefix}{path}"
 
-                    routes.Add(currentMethod, fullPath)
+                    let handlerStart = matchItem.Index + matchItem.Length
 
-        routes
-        |> Seq.toList
+                    let handlerEnd =
+                        if matchIndex + 1 < matches.Length then
+                            matches[matchIndex + 1].Index
+                        else
+                            text.Length
+
+                    let handlerText = text.Substring(handlerStart, handlerEnd - handlerStart)
+                    let metadataStart = handlerText.IndexOf("|>", StringComparison.Ordinal)
+
+                    let handler =
+                        (if metadataStart >= 0 then
+                             handlerText.Substring(0, metadataStart)
+                         else
+                             handlerText)
+                            .Trim([| ' '; '\t'; '\r'; '\n'; '['; ']' |])
+                        |> fun expression -> Regex.Replace(expression, "\\s+", " ")
+
+                    routes.Add(currentMethod, fullPath, handler)
+
+        routes |> Seq.toList
+
+    /// Parses startup routes.
+    let parseStartupRoutes () =
+        parseStartupRouteRegistrations ()
+        |> List.map (fun (method_, path, _) -> method_, path)
         |> List.append [ ("GET", "/metrics")
                          ("GET", "/notifications") ]
 
@@ -412,41 +494,20 @@ type EndpointAuthorizationManifestTests() =
     member _.DiffPopulateRequiresRepositoryRead() =
         assertRouteSecurity "POST" "/diff/populate" (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
 
-        // Read only active code: drop block comments and whole-line comments, then track the subRoute prefix the way
-        // parseStartupRoutes does, so a guarded line left in a comment can't stand in for the live registration.
-        let activeLines =
-            Regex
-                .Replace(File.ReadAllText(startupPath), @"\(\*.*?\*\)", String.Empty, RegexOptions.Singleline)
-                .Split('\n')
-            |> Array.map (fun line -> line.Trim())
-            |> Array.filter (fun line -> not (line.StartsWith("//")))
-
-        // subRoute and its path can sit on separate lines, so scan tokens across the joined active text.
-        let tokenRegex = Regex("subRoute\\s+\"(?<prefix>[^\"]+)\"|(?<registration>route \"/populate\"[^\\n]*)")
-        let mutable currentPrefix = String.Empty
-        let populateRegistrations = ResizeArray<string>()
-
-        for matchItem in tokenRegex.Matches(String.Join("\n", activeLines)) do
-            if matchItem.Groups["prefix"].Success then
-                currentPrefix <- matchItem.Groups["prefix"].Value
-            elif currentPrefix = "/diff" then
-                populateRegistrations.Add(matchItem.Groups["registration"].Value)
+        // Every live POST /diff/populate registration, from comment-free code, across all /diff groups and line breaks.
+        let populateHandlers =
+            parseStartupRouteRegistrations ()
+            |> List.filter (fun (method_, path, _) -> method_ = "POST" && path = "/diff/populate")
+            |> List.map (fun (_, _, handler) -> handler)
 
         Assert.That(
-            populateRegistrations,
+            populateHandlers,
             Is.EqualTo(
                 [
-                    "route \"/populate\" (composeHandlers requireRepositoryRead Diff.Populate)"
+                    "(composeHandlers requireRepositoryRead Diff.Populate)"
                 ]
             ),
-            "Startup.Server.fs must register /diff/populate once, guarded with requireRepositoryRead."
-        )
-
-        Assert.That(
-            activeLines
-            |> Array.exists (fun line -> line.Contains("route \"/populate\" Diff.Populate")),
-            Is.False,
-            "Startup.Server.fs must not keep an unguarded /populate registration."
+            "Startup.Server.fs must register POST /diff/populate once, guarded with requireRepositoryRead."
         )
 
     /// Verifies that scope creation routes require parent write or admin operations.
