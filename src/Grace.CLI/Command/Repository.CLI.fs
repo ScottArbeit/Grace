@@ -203,7 +203,7 @@ module Repository =
             new Option<bool>(
                 OptionName.Force,
                 Required = false,
-                Description = "Deletes repository even if there are links to other repositories.",
+                Description = "Confirms deleting a repository that still has branches. Its branches are hidden while it's deleted, and undelete restores them.",
                 Arity = ArgumentArity.ExactlyOne
             )
 

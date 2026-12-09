@@ -786,3 +786,189 @@ type PhysicalDeletionAspireTests() =
                 kind
                 "created 200; deleted 200; one scheduled reminder found; one stored Created-event document with events before; reminder delivered Ok; no stored Created-event document after deactivation request"
         }
+
+    /// Counts the events in each stored record of a branch or Reference, found by the ID its Created event holds.
+    member private _.StoredEventCountsAsync (state: TestHostState) (stateName: string) (createdIdField: string) (id: Guid) =
+        QueryDefinition($"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.GrainType = @grainType AND c.State[0].Event.created.{createdIdField} = @id")
+            .WithParameter("@grainType", stateName)
+            .WithParameter("@id", $"{id}")
+        |> fun query -> (queryAsync state query: Task<int list>)
+
+    /// Posts to a route naming the deleted repository and requires 400 with RepositoryIsDeleted.
+    member private _.AssertRepositoryIsDeletedAsync (path: string) (parameters: Parameters.Common.CommonParameters) =
+        task {
+            let correlationId = generateCorrelationId ()
+            parameters.CorrelationId <- correlationId
+            let! status, body = postAsync path parameters correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, $"{path} while the repository is deleted. Body: {body}")
+
+            Assert.That(
+                (deserialize<Grace.Types.Common.GraceError> body)
+                    .Error,
+                Is.EqualTo(Validation.Errors.RepositoryError.getErrorMessage Validation.Errors.RepositoryError.RepositoryIsDeleted),
+                $"{path} while the repository is deleted. Body: {body}"
+            )
+        }
+
+    /// Builds the parameters of `/branch/getReference` for one Reference on a branch.
+    member private _.GetReferenceParameters (repositoryId: string) (branchId: Guid) (referenceId: Guid) =
+        let parameters = Parameters.Branch.GetReferenceParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- repositoryId
+        parameters.BranchId <- $"{branchId}"
+        parameters.ReferenceId <- $"{referenceId}"
+        parameters
+
+    /// Builds the parameters of `/branch/delete` for a branch, with Force.
+    member private _.DeleteBranchParameters (repositoryId: string) (branchId: Guid) =
+        let parameters = Parameters.Branch.DeleteBranchParameters()
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- repositoryId
+        parameters.BranchId <- $"{branchId}"
+        parameters.Force <- true
+        parameters.DeleteReason <- "#1220 repository recovery test"
+        parameters
+
+    /// Reads the repository through `/repository/get` and returns its DeletedAt property.
+    member private _.RepositoryDeletedAtAsync(repositoryId: string) =
+        task {
+            let correlationId = generateCorrelationId ()
+            let! status, body = postAsync "/repository/get" (withCorrelationId (repository.GetParameters repositoryId) correlationId) correlationId
+            Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"/repository/get. Body: {body}")
+            use document = JsonDocument.Parse body
+
+            return
+                match document
+                          .RootElement
+                          .GetProperty("ReturnValue")
+                          .TryGetProperty("DeletedAt")
+                    with
+                | true, deletedAt when deletedAt.ValueKind <> JsonValueKind.Null -> Some(deletedAt.GetRawText())
+                | _ -> None
+        }
+
+    /// #1220: deleting a repository hides its branches and References and writes nothing to them; undeleting it brings
+    /// back what was live, and a branch deleted before the repository stays deleted.
+    [<Test; Explicit("Hosted regression for Issue #1220")>]
+    member this.``undeleting a repository restores its live branch and save and leaves a deleted branch deleted``() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let! repositoryId = repository.Create()
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+
+            let main =
+                branches
+                |> Array.find (fun branch -> branch.BranchName = Grace.Shared.Constants.InitialBranchName)
+
+            let! live = BranchServerTestHelpers.createBranchAsync repositoryId main $"live-{Guid.NewGuid():N}"
+            let! gone = BranchServerTestHelpers.createBranchAsync repositoryId main $"gone-{Guid.NewGuid():N}"
+            let! _ = BranchServerTestHelpers.saveBranchAsync repositoryId live
+            let! saved = BranchServerTestHelpers.getBranchAsync repositoryId $"{live.BranchId}"
+            let saveId = saved.LatestSave.ReferenceId
+            Assert.That(saveId, Is.Not.EqualTo Guid.Empty, "The live branch holds a Save.")
+
+            let! _ = postOkAsync "/branch/delete" (withCorrelationId (this.DeleteBranchParameters repositoryId gone.BranchId))
+            let! goneEvents = this.StoredEventCountsAsync state StateName.Branch "branchId" gone.BranchId
+            let! liveEvents = this.StoredEventCountsAsync state StateName.Branch "branchId" live.BranchId
+            let! saveEvents = this.StoredEventCountsAsync state StateName.Reference "ReferenceId" saveId
+            Assert.That(liveEvents, Has.Length.EqualTo 1, "One stored record for the live branch.")
+            Assert.That(saveEvents, Has.Length.EqualTo 1, "One stored record for the Save.")
+            // A non-empty baseline for the deleted branch, so its later comparison can't pass on two empty reads.
+            Assert.That(goneEvents, Has.Length.EqualTo 1, "One stored record for the deleted branch.")
+            Assert.That(goneEvents.Head, Is.GreaterThan 0, "The deleted branch's record holds its events.")
+
+            let! deleteCorrelationId = deleteAsync repository repositoryId
+            let! _ = findReminderAsync state repository deleteCorrelationId
+
+            // Hidden and frozen while the repository is deleted.
+            do! this.AssertRepositoryIsDeletedAsync "/branch/get" (BranchServerTestHelpers.getBranchParameters repositoryId $"{live.BranchId}")
+            do! this.AssertRepositoryIsDeletedAsync "/branch/getReference" (this.GetReferenceParameters repositoryId live.BranchId saveId)
+
+            let saveParameters = Parameters.Branch.CreateReferenceParameters()
+            saveParameters.OwnerId <- ownerId
+            saveParameters.OrganizationId <- organizationId
+            saveParameters.RepositoryId <- repositoryId
+            saveParameters.BranchId <- $"{live.BranchId}"
+            saveParameters.ReferenceId <- Guid.NewGuid()
+            saveParameters.DirectoryVersionId <- saved.LatestSave.DirectoryId
+            saveParameters.Sha256Hash <- saved.LatestSave.Sha256Hash
+            saveParameters.Message <- "#1220 save while the repository is deleted"
+            do! this.AssertRepositoryIsDeletedAsync "/branch/save" saveParameters
+            do! this.AssertRepositoryIsDeletedAsync "/branch/delete" (this.DeleteBranchParameters repositoryId live.BranchId)
+
+            // get stays open on the deleted repository itself.
+            let! deletedAt = this.RepositoryDeletedAtAsync repositoryId
+            Assert.That(deletedAt.IsSome, Is.True, "/repository/get answers for the deleted repository and shows it deleted.")
+
+            // The delete wrote nothing to the live branch or its Save.
+            let! liveAfterDelete = this.StoredEventCountsAsync state StateName.Branch "branchId" live.BranchId
+            let! saveAfterDelete = this.StoredEventCountsAsync state StateName.Reference "ReferenceId" saveId
+            Assert.That(liveAfterDelete, Is.EqualTo liveEvents, "The repository's delete wrote no event to the live branch.")
+            Assert.That(saveAfterDelete, Is.EqualTo saveEvents, "The repository's delete wrote no event to the Save.")
+
+            do! undeleteAsync repository repositoryId
+
+            let! restored = BranchServerTestHelpers.getBranchAsync repositoryId $"{live.BranchId}"
+            Assert.That(restored.DeletedAt.IsNone, Is.True, "The live branch reads as live after undelete.")
+            Assert.That(restored.LatestSave.ReferenceId, Is.EqualTo saveId, "The live branch keeps its latest Save.")
+
+            let referenceCorrelationId = generateCorrelationId ()
+            let referenceParameters = this.GetReferenceParameters repositoryId live.BranchId saveId
+            referenceParameters.CorrelationId <- referenceCorrelationId
+            let! referenceStatus, referenceBody = postAsync "/branch/getReference" referenceParameters referenceCorrelationId
+            Assert.That(referenceStatus, Is.EqualTo HttpStatusCode.OK, $"/branch/getReference after undelete. Body: {referenceBody}")
+            // Reads the answer as the ReferenceDto the route declares, so a missing property can't pass silently.
+            let reference =
+                (deserialize<Grace.Types.Common.GraceReturnValue<Grace.Types.Reference.ReferenceDto>> referenceBody)
+                    .ReturnValue
+
+            Assert.That(reference.ReferenceId, Is.EqualTo saveId, $"/branch/getReference answers with the Save. Body: {referenceBody}")
+            Assert.That(reference.DeletedAt.IsNone, Is.True, $"The Save reads as live. Body: {referenceBody}")
+            Assert.That(reference.DirectoryId, Is.EqualTo saved.LatestSave.DirectoryId, $"The Save keeps its DirectoryId. Body: {referenceBody}")
+
+            // The branch deleted earlier got no new event and isn't listed.
+            let! goneAfter = this.StoredEventCountsAsync state StateName.Branch "branchId" gone.BranchId
+            Assert.That(goneAfter, Is.EqualTo goneEvents, "The branch deleted before the repository got no new event.")
+            let! listed = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+
+            Assert.That(
+                listed
+                |> Array.exists (fun branch -> branch.BranchId = live.BranchId),
+                Is.True,
+                "getBranches lists the live branch."
+            )
+
+            Assert.That(
+                listed
+                |> Array.exists (fun branch -> branch.BranchId = gone.BranchId),
+                Is.False,
+                "getBranches doesn't list the branch deleted before the repository."
+            )
+        }
+
+    /// #1220: without Force, a repository with a live branch isn't deleted.
+    [<Test; Explicit("Hosted regression for Issue #1220")>]
+    member this.``deleting a repository with a live branch without force is refused``() =
+        task {
+            let! _ = AspireTestHost.startAsync testUserId
+            let! repositoryId = repository.Create()
+            let parameters = repository.DeleteParameters repositoryId :?> Parameters.Repository.DeleteRepositoryParameters
+            parameters.Force <- false
+            let correlationId = generateCorrelationId ()
+            parameters.CorrelationId <- correlationId
+            let! status, body = postAsync "/repository/delete" parameters correlationId
+
+            Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, $"/repository/delete without Force. Body: {body}")
+
+            Assert.That(
+                (deserialize<Grace.Types.Common.GraceError> body)
+                    .Error,
+                Is.EqualTo(Validation.Errors.RepositoryError.getErrorMessage Validation.Errors.RepositoryError.RepositoryContainsBranches),
+                $"/repository/delete without Force. Body: {body}"
+            )
+
+            let! deletedAt = this.RepositoryDeletedAtAsync repositoryId
+            Assert.That(deletedAt.IsNone, Is.True, "The refused delete leaves the repository live.")
+        }
