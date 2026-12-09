@@ -187,7 +187,8 @@ type ReferenceActorHashValidationTests() =
                 blake3Hash,
                 ReferenceType.Commit,
                 referenceText,
-                links
+                links,
+                None
             )
 
         let mismatchedCommand =
@@ -202,7 +203,8 @@ type ReferenceActorHashValidationTests() =
                 Blake3Hash "different-blake3",
                 ReferenceType.Commit,
                 referenceText,
-                links
+                links,
+                None
             )
 
         Assert.That(createCommandMatchesReference referenceDto matchingCommand, Is.True)
@@ -226,7 +228,8 @@ type ReferenceActorHashValidationTests() =
                         Blake3Hash String.Empty,
                         ReferenceType.Commit,
                         ReferenceText "invalid commit",
-                        Seq.empty
+                        Seq.empty,
+                        System.Text.Json.Serialization.Skippable.Skip
                     )
                 Metadata =
                     {
@@ -365,7 +368,8 @@ type ReferenceActorHashValidationTests() =
                             blake3Hash,
                             referenceType,
                             referenceText,
-                            []
+                            [],
+                            System.Text.Json.Serialization.Skippable.Skip
                         )
                     Metadata = metadata
                 }
@@ -382,6 +386,88 @@ type ReferenceActorHashValidationTests() =
             | GraceEvent.ReferenceEvent bodyEvent ->
                 Assert.That(bodyEvent.Event, Is.EqualTo(referenceEvent.Event), $"Expected {referenceType} to round-trip in the GraceEvent body.")
             | _ -> Assert.Fail("Expected a ReferenceEvent GraceEvent body.")
+
+    /// #1114: a Created event that carries a Library anchor reaches GraceEvent subscribers with that anchor intact. The
+    /// body comes from the real Reference Created message encoder and is decoded as the GraceEvent subscription does,
+    /// with Grace's JSON options. The anchor's values are checked in the message body itself, then after decoding.
+    [<Test>]
+    member _.AnchoredReferenceCreatedMessageKeepsItsLibraryAnchor() =
+        let anchor: Grace.Types.Library.LibraryAnchor =
+            { CommittedCursor = 9007199254740993L; CatalogVersion = Guid.Parse("7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d") }
+
+        let metadata = EventMetadata.New correlationId "reference-publisher-test"
+
+        let referenceEvent =
+            {
+                Event =
+                    ReferenceEventType.Created(
+                        referenceId,
+                        ownerId,
+                        organizationId,
+                        repositoryId,
+                        branchId,
+                        directoryVersionId,
+                        sha256Hash,
+                        blake3Hash,
+                        ReferenceType.Save,
+                        referenceText,
+                        [],
+                        System.Text.Json.Serialization.Include anchor
+                    )
+                Metadata = metadata
+            }
+
+        let message: ServiceBusMessage = createReferenceCreatedServiceBusMessage referenceEvent
+        use json = JsonDocument.Parse(message.Body.ToMemory())
+
+        let encodedAnchor =
+            json.RootElement.EnumerateObject()
+            |> Seq.map (fun caseProperty -> caseProperty.Value)
+            |> Seq.choose (fun referenceEventJson ->
+                match referenceEventJson.TryGetProperty "Event" with
+                | true, eventJson -> Some eventJson
+                | _ -> None)
+            |> Seq.collect (fun eventJson -> eventJson.EnumerateObject())
+            |> Seq.choose (fun caseProperty ->
+                match caseProperty.Value.TryGetProperty "LibraryAnchor" with
+                | true, anchorJson ->
+                    Some(
+                        anchorJson
+                            .GetProperty("CommittedCursor")
+                            .GetInt64(),
+                        anchorJson.GetProperty("CatalogVersion").GetGuid()
+                    )
+                | _ -> None)
+            |> Seq.toArray
+
+        let decoded = JsonSerializer.Deserialize<GraceEvent>(message.Body.ToArray(), Grace.Shared.Constants.JsonSerializerOptions)
+
+        let decodedAnchor =
+            match decoded with
+            | GraceEvent.ReferenceEvent bodyEvent ->
+                match bodyEvent.Event with
+                | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+                | other -> box other
+            | other -> box other
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(
+                    encodedAnchor,
+                    Is.EqualTo(
+                        [|
+                            anchor.CommittedCursor, anchor.CatalogVersion
+                        |]
+                    ),
+                    "The message body carries the Created event's LibraryAnchor with its exact values."
+                )
+
+                Assert.That(
+                    decodedAnchor,
+                    Is.EqualTo(box (System.Text.Json.Serialization.Include anchor)),
+                    "The decoded GraceEvent.ReferenceEvent keeps its LibraryAnchor."
+                ))
+        )
 
     /// Verifies automatic expiry identity depends only on Repository and Reference identity with pinned UUID bits.
     [<Test>]

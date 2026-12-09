@@ -288,6 +288,9 @@ module Interfaces =
         /// Returns the OrganizationId for the given OrganizationName.
         abstract member GetOrganizationId: correlationId: CorrelationId -> Task<OrganizationId option>
 
+        /// Forgets the OrganizationId for the given OrganizationName.
+        abstract member ClearOrganizationId: correlationId: CorrelationId -> Task
+
     /// Defines the operations for the Owner actor.
     [<Interface>]
     type IOwnerActor =
@@ -762,6 +765,10 @@ module Interfaces =
         /// Reads the current authoritative Library catalog.
         abstract member GetCatalog: correlationId: CorrelationId -> Task<LibraryCatalogDto>
 
+        /// Reads the current authoritative Library catalog with the committed cursor from the same control read, so a
+        /// Reference can record the Library state it was created against without a second Library read.
+        abstract member GetAnchoredCatalog: correlationId: CorrelationId -> Task<LibraryAnchoredCatalogDto>
+
         /// Decides and persists one idempotent catalog add or remove after the caller supplies version-control emptiness evidence.
         abstract member ChangeCatalog:
             addLibrary: bool ->
@@ -868,6 +875,21 @@ module Interfaces =
         abstract member CompleteTrackedReference:
             operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
+        /// Removes one reference and keeps the change pending until `CompleteRelationshipChange`, so a retry replays it.
+        /// Answers `AtCapacity`, changing nothing, when the counter already holds its maximum unconfirmed removals.
+        abstract member RemoveTrackedReference:
+            operationId: RepositoryContentCounterOperationId ->
+            repositoryId: RepositoryId ->
+            storagePoolId: StoragePoolId ->
+            manifestAddress: ManifestAddress ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<RepositoryContentCounterRemoval>>
+
+        /// Drops a removal's pending entry once its caller has removed the manifest edge. Unknown or already confirmed
+        /// ids succeed and change nothing.
+        abstract member CompleteRelationshipChange:
+            operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
         /// Atomically replaces a proven positive logical count without emitting physical contribution intents.
         abstract member ReconcilePositiveCount:
             command: RepositoryContentCounterRepairCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
@@ -943,6 +965,9 @@ module Interfaces =
 
         /// Returns the RepositoryId for the given RepositoryName.
         abstract member GetRepositoryId: correlationId: CorrelationId -> Task<RepositoryId option>
+
+        /// Forgets the RepositoryId for the given RepositoryName.
+        abstract member ClearRepositoryId: correlationId: CorrelationId -> Task
 
     /// Defines the operations for the PersonalAccessToken actor.
     [<Interface>]

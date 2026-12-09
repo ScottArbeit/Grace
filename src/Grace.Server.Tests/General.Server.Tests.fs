@@ -42,6 +42,17 @@ module Common =
         | Some guid -> guid
         | None -> failwith $"Property '{name}' was not a GUID value."
 
+    /// Writes one #1197 receipt line the way AspireTestHost's progress lines are written: to NUnit's progress stream and
+    /// to standard error, which dotnet test's console output shows for a passing test, so a Validate Full log prints it.
+    /// Callers pass only fixed-format messages built from literals, labels, and counts; never process output, paths,
+    /// URLs, identifiers, or timestamps.
+    let writeProgressReceipt (message: string) =
+        let receipt = $"Grace.Server.Tests progress: #1197 receipt {message}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
 /// Groups shared helpers for services.
 module Services =
     [<Literal>]

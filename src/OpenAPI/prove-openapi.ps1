@@ -1529,7 +1529,7 @@ function Test-OpenApiBranchHashLookupBundleShapes {
     # camelCase, so the branch-owned schemas must not require those fields and must list the wire enum values.
     $nestedRequirements = @(
         [pscustomobject]@{ Schema = 'BranchContentsDirectoryVersion'; Ref = 'DirectoryVersion:\s*\$ref:\s*''#/BranchContentsDirectoryVersionDetail'''; NotRequired = @(); MustRequire = @() },
-        [pscustomobject]@{ Schema = 'BranchContentsDirectoryVersionDetail'; Ref = 'Files:\s*type:\s*array\s*items:\s*\$ref:\s*''#/BranchContentsFileVersion'''; NotRequired = @('Size', 'HashesValidated'); MustRequire = @('DirectoryVersionId', 'OwnerId', 'OrganizationId', 'RepositoryId', 'Sha256Hash', 'Blake3Hash') },
+        [pscustomobject]@{ Schema = 'BranchContentsDirectoryVersionDetail'; Ref = 'Files:\s*type:\s*array\s*items:\s*\$ref:\s*''#/BranchContentsFileVersion'''; NotRequired = @('HashesValidated'); MustRequire = @('DirectoryVersionId', 'OwnerId', 'OrganizationId', 'RepositoryId', 'Sha256Hash', 'Blake3Hash', 'Size') },
         [pscustomobject]@{ Schema = 'BranchContentsFileVersion'; Ref = 'ContentReference:\s*\$ref:\s*''#/BranchContentsFileContentReference'''; NotRequired = @('IsBinary', 'Size'); MustRequire = @('Sha256Hash', 'Blake3Hash') }
     )
 
@@ -1558,6 +1558,17 @@ function Test-OpenApiBranchHashLookupBundleShapes {
                 Add-Failure "$($expected.Schema) must require $alwaysWritten; Grace always writes it for a real directory version or file."
             }
         }
+    }
+
+    # DirectoryVersion.Size is always written, including 0, because a parent's hash preimage depends on it (#1215). The
+    # directory detail must not describe it as defaulted or omitted at zero; -1 still means "not computed".
+    $directorySizeBlock = Get-OpenApiSchemaPropertyBlock $branchComponentsText 'BranchContentsDirectoryVersionDetail' 'Size'
+    $directorySizeText = if ($null -eq $directorySizeBlock) { '' } else { $directorySizeBlock.Lines -join "`n" }
+    if ($directorySizeText -notmatch '(?m)^\s+type:\s*integer\s*$' -or
+        $directorySizeText -notmatch '(?m)^\s+minimum:\s*-1\s*$' -or
+        $directorySizeText -match '(?m)^\s+default:' -or
+        $directorySizeText -match '(?i)absent') {
+        Add-Failure 'BranchContentsDirectoryVersionDetail.Size must be an integer with minimum -1, no default, and no omitted-at-zero wording; Grace always writes it.'
     }
 
     # Every required entry in the branch-owned listContents and lookup schemas must name a property the schema declares,

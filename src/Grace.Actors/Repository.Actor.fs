@@ -51,6 +51,9 @@ module Repository =
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         Guid(guidBytes)
 
+    /// The ReferenceId of the Promotion that Repository creation records on the new repository's first branch.
+    let initialPromotionReferenceId (repositoryId: RepositoryId) : ReferenceId = buildInitialWorkflowId "promotion-reference" repositoryId
+
     /// Compares a Repository Create command with the immutable facts in its durable Created event.
     let internal createCommandMatchesCreationEvent repositoryEventType command =
         match repositoryEventType, command with
@@ -123,6 +126,27 @@ module Repository =
         /// instead of a cached answer from before this repository was deleted, undeleted or erased (#1162).
         member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedRepositoryIdEntry(this.GetPrimaryKey())
 
+        /// Erases this repository's stored record, after dropping this process's cached names for it and clearing the
+        /// RepositoryName actors that hold its ID, so neither can hand the erased ID back. Its created name (which the
+        /// storage lookup matches) and its current name are both released, under their name gates, so no by-name lookup
+        /// can publish the ID between the clears and the erase. If a clear fails, the record stays for a retry.
+        member private this.ReleaseNamesThenErase correlationId =
+            let ownerId = repositoryDto.OwnerId
+            let organizationId = repositoryDto.OrganizationId
+            let names = namesReleasedByPhysicalDeletion (createdRepositoryName state.State) repositoryDto.RepositoryName
+
+            releaseNamesThenErase
+                nameLookupGate
+                names
+                (repositoryNameKey ownerId organizationId)
+                (fun repositoryName ->
+                    task {
+                        memoryCache.RemoveRepositoryNameEntry ownerId organizationId repositoryName
+                        let repositoryNameActor = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId
+                        do! repositoryNameActor.ClearRepositoryId correlationId
+                    })
+                (fun () -> state.ClearStateAsync())
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -158,6 +182,14 @@ module Repository =
                         if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
                             this.ForgetCachedDeletedState()
 
+                        // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
+                        forgetStaleRepositoryNames
+                            memoryCache
+                            repositoryDto.OwnerId
+                            repositoryDto.OrganizationId
+                            repositoryDto.RepositoryName
+                            repositoryEvent.Event
+
                         // Update the repositoryDto with the new event.
                         repositoryDto <-
                             repositoryDto
@@ -191,7 +223,7 @@ module Repository =
 
                                 // Create the default branch.
                                 let branchId = buildInitialWorkflowId "branch" repositoryId
-                                let initialPromotionReferenceId = buildInitialWorkflowId "promotion-reference" repositoryId
+                                let initialPromotionReferenceId = initialPromotionReferenceId repositoryId
                                 let branchActor = Branch.CreateActorProxy branchId repositoryDto.RepositoryId this.correlationId
 
                                 // Only allow promotions and tags on the initial branch.
@@ -276,7 +308,8 @@ module Repository =
                                                 emptyDirectoryId,
                                                 emptySha256Hash,
                                                 emptyBlake3Hash,
-                                                (getLocalizedString StringResourceName.InitialPromotionMessage)
+                                                (getLocalizedString StringResourceName.InitialPromotionMessage),
+                                                None
                                             ))
                                             repositoryEvent.Metadata
 
@@ -460,7 +493,7 @@ module Repository =
 
                             return Ok()
                         else
-                            do! state.ClearStateAsync()
+                            do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId
                             this.ForgetCachedDeletedState()
 
                             log.LogInformation(
@@ -720,7 +753,7 @@ module Repository =
                                             return LogicalDeleted(force, deleteReason)
                                     | DeletePhysical ->
                                         // Delete the state from storage, and deactivate the actor.
-                                        do! state.ClearStateAsync()
+                                        do! this.ReleaseNamesThenErase metadata.CorrelationId
                                         this.ForgetCachedDeletedState()
                                         this.DeactivateActorOnIdle()
                                         return PhysicalDeleted

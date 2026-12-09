@@ -10,6 +10,8 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.IO.Compression
+open System.Text.Json
+open System.Text.Json.Nodes
 
 /// Contains tests covering legacy file version behavior.
 [<MessagePackObject>]
@@ -289,6 +291,121 @@ type CommonTypesTests() =
         Assert.That(directoryVersion.Blake3Hash, Is.EqualTo(Blake3Hash String.Empty))
         Assert.That(directoryVersion.Directories.Count, Is.EqualTo(0))
         Assert.That(directoryVersion.Files.Count, Is.EqualTo(0))
+
+    /// Verifies that a directory whose own files total 0 bytes keeps Size = 0 across the shared JSON options, while a
+    /// positive size and the -1 "not computed" value also survive. Size feeds the parent's directory hash preimage.
+    [<TestCase(0L)>]
+    [<TestCase(42L)>]
+    [<TestCase(-1L)>]
+    member _.DirectoryVersionSizeSurvivesSharedJsonRoundTrip(size: int64) =
+        let directoryVersion = DirectoryVersion()
+        directoryVersion.RelativePath <- RelativePath "assets"
+        directoryVersion.Size <- size
+
+        let json = serialize directoryVersion
+        let roundTripped = deserialize<DirectoryVersion> json
+
+        Assert.That(json, Does.Contain("\"Size\""))
+        Assert.That(roundTripped.Size, Is.EqualTo(size))
+
+    /// Verifies that the local-index shape keeps Size = 0, a positive size, and -1 across the shared JSON options.
+    [<TestCase(0L)>]
+    [<TestCase(42L)>]
+    [<TestCase(-1L)>]
+    member _.LocalDirectoryVersionSizeSurvivesSharedJsonRoundTrip(size: int64) =
+        let directoryVersion = LocalDirectoryVersion()
+        directoryVersion.RelativePath <- RelativePath "assets"
+        directoryVersion.Size <- size
+
+        let json = serialize directoryVersion
+        let roundTripped = deserialize<LocalDirectoryVersion> json
+
+        Assert.That(json, Does.Contain("\"Size\""))
+        Assert.That(roundTripped.Size, Is.EqualTo(size))
+
+    /// Verifies that the always-written Size leaves the global default-ignore policy alone for sibling fields.
+    [<Test>]
+    member _.DirectoryVersionSiblingDefaultsStillFollowTheSharedIgnorePolicy() =
+        let directoryVersion = DirectoryVersion()
+        directoryVersion.Size <- 0L
+        directoryVersion.HashesValidated <- false
+
+        let json = serialize directoryVersion
+
+        Assert.That(json, Does.Contain("\"Size\": 0"))
+        Assert.That(json, Does.Not.Contain("\"HashesValidated\""))
+
+    /// Pins the compatibility limit for JSON written before Size was always present: the old writer left out only
+    /// Size = 0, but a payload without Size still reads as the -1 "not computed" value.
+    [<Test>]
+    member _.DirectoryVersionJsonWrittenWithoutSizeStillReadsAsNotComputed() =
+        let preFixJson =
+            """
+{
+  "Class": "DirectoryVersion",
+  "RelativePath": "assets",
+  "Directories": [],
+  "Files": []
+}
+"""
+
+        let directoryVersion = deserialize<DirectoryVersion> preFixJson
+
+        Assert.That(directoryVersion.Size, Is.EqualTo(Constants.InitialDirectorySize))
+
+    /// Verifies that MessagePack, which writes every keyed member, keeps Size = 0 for both directory shapes.
+    [<Test>]
+    member _.DirectoryVersionZeroSizeSurvivesMessagePackRoundTrip() =
+        let directoryVersion = DirectoryVersion()
+        directoryVersion.Size <- 0L
+        let localDirectoryVersion = LocalDirectoryVersion()
+        localDirectoryVersion.Size <- 0L
+
+        let directoryBytes = MessagePackSerializer.Serialize(directoryVersion, Constants.messagePackSerializerOptions)
+        let localBytes = MessagePackSerializer.Serialize(localDirectoryVersion, Constants.messagePackSerializerOptions)
+
+        Assert.That(
+            MessagePackSerializer
+                .Deserialize<DirectoryVersion>(
+                    directoryBytes,
+                    Constants.messagePackSerializerOptions
+                )
+                .Size,
+            Is.EqualTo(0L)
+        )
+
+        Assert.That(
+            MessagePackSerializer
+                .Deserialize<LocalDirectoryVersion>(
+                    localBytes,
+                    Constants.messagePackSerializerOptions
+                )
+                .Size,
+            Is.EqualTo(0L)
+        )
+
+    /// Verifies that DirectoryVersionDto.RecursiveSize keeps 0 and the -1 "not computed" value across the shared JSON
+    /// options. The shared serializer writes an F# record's fields even when they hold 0, so RecursiveSize is always
+    /// present, and a payload without it fails to deserialize instead of reading back a guessed value.
+    [<TestCase(0L)>]
+    [<TestCase(-1L)>]
+    member _.DirectoryVersionDtoRecursiveSizeSurvivesSharedJsonRoundTrip(recursiveSize: int64) =
+        let directoryVersionDto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with RecursiveSize = recursiveSize }
+
+        let json = serialize directoryVersionDto
+        let roundTripped = deserialize<Grace.Types.DirectoryVersion.DirectoryVersionDto> json
+
+        Assert.That(roundTripped.RecursiveSize, Is.EqualTo(recursiveSize))
+
+        let node = JsonNode.Parse(json).AsObject()
+
+        Assert.That(node[ "RecursiveSize" ].GetValue<int64>(), Is.EqualTo(recursiveSize), json)
+        node.Remove("RecursiveSize") |> ignore
+
+        Assert.Throws<JsonException> (fun () ->
+            deserialize<Grace.Types.DirectoryVersion.DirectoryVersionDto> (node.ToJsonString())
+            |> ignore)
+        |> ignore
 
     /// Verifies that file version manifest content reference round trips through json and message pack.
     [<Test>]
