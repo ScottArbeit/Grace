@@ -402,6 +402,10 @@ module PhysicalDeletionActorChild =
     [<Literal>]
     let DeliveredBeforeDeadline = "delivered-before-deadline"
 
+    /// The scenario where a committed deletion's reminder is delivered once its recorded deadline has passed (#1220).
+    [<Literal>]
+    let DeliveredAfterDeadline = "delivered-after-deadline"
+
     /// The scenario where a reminder is delivered for a LogicalDeleted stored before reminders were recorded (#1220).
     [<Literal>]
     let LegacyDeletionErases = "legacy-deletion-erases"
@@ -699,6 +703,50 @@ module PhysicalDeletionActorChild =
             return
                 $"deleted={deleted} armed={armedReminder.IsSome} answeredOk={answeredOk} erased={state.ClearCount > 0} "
                 + $"eventsUnchanged={state.DurableEvents.Count = eventsBefore} remindersUnchanged={reminders.Stored.Count = remindersBefore}"
+        }
+
+    /// A repository with no recovery period, deleted with Force, then its committed reminder delivered once its recorded
+    /// deadline has passed. Returns what the delivery answered and what it changed.
+    let private deliveredAfterDeadlineAsync () =
+        task {
+            let reminders = installTestReminders ()
+
+            let state =
+                PhysicalDeletionTestState<Repository.RepositoryEvent>(
+                    [
+                        repositoryCreated (Guid.NewGuid())
+                        { Event = Repository.RepositoryEventType.LogicalDeleteDaysSet 0.0f; Metadata = metadata "no-recovery-period" }
+                    ],
+                    false
+                )
+
+            let! actor = activateRepositoryAsync state
+            let! deleted = handleDeleteAsync actor true "delete"
+            let remindersBefore = reminders.Stored.Count
+
+            let armedReminder =
+                match recordedReminder state.DurableEvents with
+                | Some (committed, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(committed, reminders.Stored[reminderId], deadline)
+                | _ -> None
+
+            // The reminder is due at the deadline the committed deletion recorded, its own time with no recovery period.
+            let deadlineAtDelete, due =
+                match armedReminder with
+                | Some (committed, armed, deadline) ->
+                    (deadline = committed.Metadata.Timestamp
+                     && armed.ReminderTime = deadline),
+                    deadline
+                    <= Grace.Shared.Utilities.getCurrentInstant ()
+                | None -> false, false
+
+            let! answeredOk =
+                match armedReminder with
+                | Some (_, armed, _) -> deliverStoredAsync actor armed
+                | None -> Task.FromResult false
+
+            return
+                $"deleted={deleted} armed={armedReminder.IsSome} deadlineAtDelete={deadlineAtDelete} due={due} answeredOk={answeredOk} "
+                + $"erased={state.ClearCount = 1} storageEmpty={state.DurableEvents.Count = 0} remindersUnchanged={reminders.Stored.Count = remindersBefore}"
         }
 
     /// A LogicalDeleted stored before reminders were recorded on it, then a reminder with its correlation ID. Returns
@@ -1005,6 +1053,7 @@ module PhysicalDeletionActorChild =
             let outcome =
                 match kindName, scenario with
                 | "repository", DeliveredBeforeDeadline -> deliveredBeforeDeadlineAsync ()
+                | "repository", DeliveredAfterDeadline -> deliveredAfterDeadlineAsync ()
                 | "repository", LegacyDeletionErases -> legacyDeletionAsync ()
                 | "repository", ForceDeleteSkipsLiveBranchRead -> deleteWithScriptedLiveBranchQueryAsync true [ Ok [] ]
                 | "repository", LiveBranchOnSecondPage -> deleteWithScriptedLiveBranchQueryAsync false [ Ok []; Ok [ 1 ] ]
@@ -1149,6 +1198,28 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["erased"], Is.False, "Before the deadline, nothing is erased.")
             Assert.That(Boolean.Parse outcome["eventsUnchanged"], Is.True, "Before the deadline, the delivery writes no event.")
             Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "Before the deadline, the delivery writes no reminder."))
+
+    /// #1220: a committed deletion's reminder, delivered once its recorded deadline has passed, answers Ok, so the
+    /// reminder service deletes it, and erases the repository's record. The delivery writes no reminder.
+    [<Test>]
+    member _.``a repository's committed reminder delivered after its recorded deadline erases it``() =
+        let outcome = runChild "repository" PhysicalDeletionActorChild.DeliveredAfterDeadline
+
+        Assert.Multiple (fun () ->
+            Assert.That(Boolean.Parse outcome["deleted"], Is.True, "The delete with Force succeeds.")
+            Assert.That(Boolean.Parse outcome["armed"], Is.True, "The committed LogicalDeleted names a stored reminder.")
+
+            Assert.That(
+                Boolean.Parse outcome["deadlineAtDelete"],
+                Is.True,
+                "With no recovery period, the recorded deadline and the reminder's time are the deletion's time."
+            )
+
+            Assert.That(Boolean.Parse outcome["due"], Is.True, "The recorded deadline has passed before the delivery.")
+            Assert.That(Boolean.Parse outcome["answeredOk"], Is.True, "After the deadline, the delivery answers Ok, so the service deletes the reminder.")
+            Assert.That(Boolean.Parse outcome["erased"], Is.True, "After the deadline, the repository's record is erased.")
+            Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository.")
+            Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "The delivery writes no reminder."))
 
     /// #1220: a LogicalDeleted stored before deletions recorded their reminder is still erased by a reminder with its
     /// correlation ID, as the #1162 check alone decided then, so a pending deletion from an earlier version isn't lost.
