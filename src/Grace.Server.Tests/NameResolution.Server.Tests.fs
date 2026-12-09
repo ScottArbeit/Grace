@@ -104,10 +104,14 @@ type NameResolutionAspireTests() =
 
             // The CLI runs as a child process, as in Repository.FreshRepositoryGraceConnectLeavesEmptyWorkingCopy, so it
             // can't change this test process's console or configuration. The token reaches only the child's environment.
-            let workingCopy = Path.Combine(Path.GetTempPath(), $"grace-1176-connect-{Guid.NewGuid():N}")
+            let testRoot = Path.Combine(Path.GetTempPath(), $"grace-1176-connect-{Guid.NewGuid():N}")
+            let workingCopy = Path.Combine(testRoot, "work")
+            let home = Path.Combine(testRoot, "home")
             let mutable cliProcess: Process = null
 
             try
+                Directory.CreateDirectory(home) |> ignore
+
                 // Seed the child's configuration in its own working copy, as withExplicitSdkConfigurationForServerAsync
                 // does, so the CLI finds it there instead of searching parent directories for another one.
                 let configurationDirectory = Path.Combine(workingCopy, Constants.GraceConfigDirectory)
@@ -136,6 +140,13 @@ type NameResolutionAspireTests() =
                     Constants.EnvironmentVariables.GraceServerUri
                 ] <- graceServerBaseAddress
 
+                // The CLI keeps its user configuration and command history under the user profile's .grace directory
+                // (UserConfiguration.getUserGraceDirectory). On Linux and macOS, .NET resolves the profile from HOME, so
+                // this gives the child a profile of its own inside the test's directory. USERPROFILE is set too, as in
+                // Doctor.CLI.Tests' withIsolatedHome.
+                startInfo.Environment[ "HOME" ] <- home
+                startInfo.Environment[ "USERPROFILE" ] <- home
+
                 for argument in
                     [
                         cliAssembly
@@ -150,8 +161,13 @@ type NameResolutionAspireTests() =
                     ] do
                     startInfo.ArgumentList.Add(argument)
 
-                cliProcess <- new Process(StartInfo = startInfo)
-                Assert.That(cliProcess.Start(), Is.True, "grace connect did not start.")
+                let child = new Process(StartInfo = startInfo)
+
+                if child.Start() then
+                    cliProcess <- child
+                else
+                    child.Dispose()
+                    Assert.Fail("grace connect did not start.")
 
                 // One deadline covers the exit and both stream reads.
                 use deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2.0))
@@ -186,23 +202,31 @@ type NameResolutionAspireTests() =
                     "grace connect reported another RepositoryId."
                 )
             finally
-                // Stop the child, if it's still running, and wait a bounded time for it before deleting its directory.
-                if not (isNull cliProcess) then
-                    try
+                // Stop the child if it's still running, and delete the test's directory only once the child has exited.
+                let childExited =
+                    if isNull cliProcess then
+                        true
+                    else
                         if not cliProcess.HasExited then
-                            cliProcess.Kill(entireProcessTree = true)
+                            try
+                                cliProcess.Kill(entireProcessTree = true)
+                            with
+                            | :? InvalidOperationException -> () // It exited between the check and the kill.
 
                             cliProcess.WaitForExit(TimeSpan.FromSeconds(30.0))
                             |> ignore
+
+                        cliProcess.HasExited
+
+                if childExited then
+                    if not (isNull cliProcess) then cliProcess.Dispose()
+
+                    try
+                        Directory.Delete(testRoot, true)
                     with
                     | _ -> ()
-
-                    cliProcess.Dispose()
-
-                try
-                    Directory.Delete(workingCopy, true)
-                with
-                | _ -> ()
+                else
+                    Assert.Fail("grace connect did not exit after it was stopped, so its temporary directory was left in place.")
         }
 
     [<Test>]
