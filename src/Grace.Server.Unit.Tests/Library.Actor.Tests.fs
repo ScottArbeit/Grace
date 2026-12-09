@@ -561,6 +561,49 @@ type LibraryActorTests() =
             )
             .Value
 
+    /// Submits a content-bearing CreateFile again under an operation whose permanent receipt is already stored, and
+    /// returns the answer with the store, so a test can check what the retry read and wrote. The store has no upload
+    /// session and the actor has no grain factory, and this process has no Orleans client, so a retry that read its
+    /// upload would fail.
+    let replayContentChange (receipt: LibraryReceiptDocument) (seed: LibraryMemoryTestStorage -> unit) =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+
+            let actor, storage, provider =
+                memoryActor (controlWith catalog 1L 1 1) (fun storage ->
+                    storage.Store(
+                        "Grace.Library.Receipt.v2",
+                        LibraryRecords.key [ repositoryId.ToString("D")
+                                             "operation"
+                                             operationId.ToString("D") ],
+                        receipt
+                    )
+
+                    seed storage)
+
+            use _provider = provider
+
+            let command =
+                LibraryChangeCommand.CreateFile(
+                    operationId,
+                    receipt.RequestHash,
+                    { Kind = "root"; LibraryPath = Some "Library"; ItemId = None },
+                    "report.txt",
+                    Guid.Parse("918d5491-fc38-4010-886c-17541171670f")
+                )
+
+            let! answer = actor.Submit command "user:test" authorization "corr-content-replay"
+            return answer, storage, catalog
+        }
+
+    /// The Library record types a replay must not read: the current item, its name slot, and stored content.
+    let currentRecordTypes =
+        [
+            "Grace.Library.Item.v2"
+            "Grace.Library.Slot.v2"
+            "Grace.Library.Content.v2"
+        ]
+
     /// Verifies current denial prevents both permanent catalog and item receipt disclosure inside the actor turn.
     [<Test>]
     member _.CurrentPermissionDenialPrecedesStoredResultReplay() =
@@ -712,6 +755,107 @@ type LibraryActorTests() =
 
             Assert.That(submitAuthorizationCalls (), Is.EqualTo(1))
             Assert.That(submitStorage.ReadCount, Is.GreaterThan(0))
+        }
+
+    /// #1276 "Library uses the same deadline": "A retry of an already-recorded Library operation returns its original
+    /// receipt without reopening or rechecking the upload." Main returns a stored preparedContentExpired rejection of a
+    /// content change as it was recorded. Submit reads control once to repair any saved decision (repairPending,
+    /// RepositoryLibrary.Actor.fs:586-591) and the receipt once (:1175), and reads and writes nothing else: no upload,
+    /// no current item, slot or content.
+    [<Test>]
+    member _.ARetriedContentChangeReturnsItsRecordedRejectionWithoutReadingTheUpload() =
+        task {
+            let receiptFor (catalog: LibraryCatalogDto) =
+                {
+                    OperationId = operationId
+                    RequestHash = "create-file-request"
+                    Outcome = OutcomeKind.Rejected
+                    Change = None
+                    ReasonCode = Some RejectionReason.PreparedContentExpired
+                    CurrentLibraryCatalog = Some catalog
+                }
+
+            let initialCatalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+            let rejected = receiptFor initialCatalog
+
+            let stored =
+                { SchemaVersion = 1; OperationId = operationId; RequestHash = rejected.RequestHash; Outcome = LibraryOperationOutcome.RejectedChange rejected }
+
+            let! answer, storage, _ = replayContentChange stored ignore
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answer, Is.EqualTo(Ok rejected: Result<LibraryOperationReceiptDto, string>), "The recorded rejection")
+                    Assert.That(storage.WriteCount, Is.Zero, "No writes")
+                    Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
+                    Assert.That(storage.ReadCount "Grace.Library.Receipt.v2", Is.EqualTo 1, "One receipt read")
+
+                    for recordType in currentRecordTypes do
+                        Assert.That(storage.ReadCount recordType, Is.Zero, $"No {recordType} read"))
+            )
+        }
+
+    /// #1276 "Library uses the same deadline": "A retry of an already-recorded Library operation returns its original
+    /// receipt without reopening or rechecking the upload." Main answers a retry of an accepted content change from
+    /// its receipt and the journal record it names (resolveOutcome, RepositoryLibrary.Actor.fs:189-209): one control
+    /// read, one receipt read, one journal read, and no upload, current item, slot or content read, and no write.
+    [<Test>]
+    member _.ARetriedContentChangeReturnsItsAcceptedReceiptWithoutReadingTheUpload() =
+        task {
+            let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
+
+            let change =
+                {
+                    OperationId = operationId
+                    ChangeKind = ChangeKind.CreateFile
+                    AcceptedAt = timestamp
+                    AcceptedBy = "user:test"
+                    LibraryCatalogVersion = catalog.Version
+                    Item =
+                        { liveItem itemId ItemKind.File { Kind = "root"; LibraryPath = Some "Library"; ItemId = None } "report.txt" (Guid.NewGuid()) with
+                            Content =
+                                Some
+                                    {
+                                        ContentVersionId = contentVersionId
+                                        Blake3Hash = "blake3:report"
+                                        Sha256Hash = String.replicate 64 "a"
+                                        Size = 24L
+                                        CreatedAt = timestamp
+                                    }
+                        }
+                    Conflict = None
+                }
+
+            let requestHash = "create-file-request"
+
+            let stored = { SchemaVersion = 1; OperationId = operationId; RequestHash = requestHash; Outcome = LibraryOperationOutcome.AcceptedChange 1L }
+
+            let journal = { acceptedRecord 1L with RequestHash = requestHash; Change = change }
+
+            let! answer, storage, _ =
+                replayContentChange stored (fun storage -> storage.Store(LibraryRecords.changeType, LibraryRecords.changeKey repositoryId 1L, journal))
+
+            let expected =
+                {
+                    OperationId = operationId
+                    RequestHash = requestHash
+                    Outcome = OutcomeKind.Accepted
+                    Change = Some change
+                    ReasonCode = None
+                    CurrentLibraryCatalog = None
+                }
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(answer, Is.EqualTo(Ok expected: Result<LibraryOperationReceiptDto, string>), "The original accepted receipt")
+                    Assert.That(storage.WriteCount, Is.Zero, "No writes")
+                    Assert.That(storage.ReadCount "Grace.Library.Control.v2", Is.EqualTo 1, "One control read (repairPending)")
+                    Assert.That(storage.ReadCount "Grace.Library.Receipt.v2", Is.EqualTo 1, "One receipt read")
+                    Assert.That(storage.ReadCount LibraryRecords.changeType, Is.EqualTo 1, "One journal read")
+
+                    for recordType in currentRecordTypes do
+                        Assert.That(storage.ReadCount recordType, Is.Zero, $"No {recordType} read"))
+            )
         }
 
     /// Conflict names stay portable for Unicode input, huge extensions, and numbered retries.
