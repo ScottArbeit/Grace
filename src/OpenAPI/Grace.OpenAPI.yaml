@@ -9818,7 +9818,7 @@ components:
                 Properties:
                   Path: /owner/get
     '403':
-      description: Forbidden
+      description: Forbidden. The caller doesn't have the permission this operation needs. For an organization, repository, or branch, a 403 means the caller can see it; a missing or hidden one gets 404 instead.
       content:
         text/plain:
           schema:
@@ -9865,7 +9865,7 @@ components:
                   ReturnValue:
                     $ref: '#/components/schemas/ApprovalPolicy'
     EntityNotFound:
-      description: The organization, repository, or branch in the request doesn't exist, or the caller can't see it. Both cases get this same answer, so it doesn't reveal whether the entity exists. A caller who can see the entity but lacks the requested permission gets 403 instead.
+      description: The organization, repository, or branch in the request doesn't exist, or the caller can't see it. Both cases get this same 404 with the same body. Owner names are public, so an owner that doesn't exist is reported precisely. A caller who can see the entity but doesn't have the permission an operation needs gets 403 instead.
       content:
         application/json:
           schema:
