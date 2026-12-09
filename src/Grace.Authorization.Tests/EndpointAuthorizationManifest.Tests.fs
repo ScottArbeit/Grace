@@ -407,6 +407,19 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.PathWrite, ResourceKind.Path))
 
+    /// Verifies that /diff/populate requires RepositoryRead in the manifest and in the Startup route it describes (#1243).
+    [<Test>]
+    member _.DiffPopulateRequiresRepositoryRead() =
+        assertRouteSecurity "POST" "/diff/populate" (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
+
+        let startupText = File.ReadAllText(startupPath)
+
+        Assert.That(
+            startupText,
+            Does.Contain("route \"/populate\" (composeHandlers requireRepositoryRead Diff.Populate)"),
+            "Startup.Server.fs must guard /diff/populate with requireRepositoryRead."
+        )
+
     /// Verifies that scope creation routes require parent write or admin operations.
     [<Test>]
     member _.ScopeCreationRoutesRequireParentWriteOrAdminOperations() =

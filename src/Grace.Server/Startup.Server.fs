@@ -1427,7 +1427,7 @@ module Application =
                                route "/getDiffByBlake3Hash" Diff.GetDiffByBlake3Hash
                                |> addMetadata typeof<Diff.GetDiffByBlake3HashParameters>
 
-                               route "/populate" Diff.Populate
+                               route "/populate" (composeHandlers requireRepositoryRead Diff.Populate)
                                |> addMetadata typeof<Diff.PopulateParameters> ]
                     ]
                 subRoute

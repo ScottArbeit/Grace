@@ -197,7 +197,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/diff/getDiff" Authenticated
             endpoint "POST" "/diff/getDiffBySha256Hash" Authenticated
             endpoint "POST" "/diff/getDiffByBlake3Hash" Authenticated
-            endpoint "POST" "/diff/populate" Authenticated
+            endpoint "POST" "/diff/populate" (Authorized(RepositoryRead, Repository))
             endpoint
                 "POST"
                 "/directory/create"
