@@ -263,28 +263,60 @@ type PhysicalDeletionAspireTests() =
                 with
                 | ex -> failure.Value <- Some ex
 
-                // The finally: release on the same client, before withClientAsync stops and disposes it.
+                // The finally: release on the same client, before withClientAsync stops and disposes it. The lock has no
+                // expiry, so release tries up to 3 times, 1 s apart, within 30 s in all. `releaseFailure` holds a fixed
+                // name for the last failure: an exception's type name, or "Error" for a confirmed holder's Error answer.
                 let releaseFailure = ref None
 
                 if acquireSent.Value then
-                    try
-                        let! released = reminderLock.ReleaseLock(holder)
+                    let releaseDeadline = DateTime.UtcNow.AddSeconds(30.0)
+                    let timeLeft () = max TimeSpan.Zero (releaseDeadline - DateTime.UtcNow)
+                    let attempts = ref 0
+                    let finished = ref false
+                    let faulted = ref false
 
-                        match released with
-                        | Error error when acquired.Value -> releaseFailure.Value <- Some(InvalidOperationException(error) :> exn)
-                        | _ -> ()
-                    with
-                    | ex -> releaseFailure.Value <- Some ex
+                    while not finished.Value
+                          && attempts.Value < 3
+                          && timeLeft () > TimeSpan.Zero do
+                        attempts.Value <- attempts.Value + 1
+
+                        try
+                            let! released =
+                                reminderLock
+                                    .ReleaseLock(holder)
+                                    .WaitAsync(timeLeft ())
+
+                            finished.Value <- true
+
+                            match released with
+                            | Ok () -> releaseFailure.Value <- None
+                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:57-69). That's harmless
+                            // unless this holder's acquire confirmed and no earlier attempt may have released it.
+                            | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
+                            | Error _ -> releaseFailure.Value <- None
+                        with
+                        | ex ->
+                            faulted.Value <- true
+                            releaseFailure.Value <- Some(ex.GetType().Name)
+
+                        if not finished.Value && attempts.Value < 3 then
+                            do! Task.Delay(min (TimeSpan.FromSeconds(1.0)) (timeLeft ()))
+
+                let releaseMessage = "The reminder service's lock was not released; later tests may see delayed Reminder processing."
 
                 match failure.Value, releaseFailure.Value with
-                | Some ex, _ ->
+                | Some ex, releaseError ->
+                    if releaseError.IsSome then
+                        TestContext.Progress.WriteLine(releaseMessage)
+                        TestContext.Progress.Flush()
+
                     System
                         .Runtime
                         .ExceptionServices
                         .ExceptionDispatchInfo
                         .Capture(ex)
                         .Throw()
-                | None, Some releaseError -> raise (AssertionException("The reminder service's lock was not released.", releaseError))
+                | None, Some failureName -> Assert.Fail($"{releaseMessage} ({failureName})")
                 | None, None -> ()
             })
 
