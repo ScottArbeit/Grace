@@ -74,6 +74,21 @@ type PhysicalDeletionAspireTests() =
             .DeactivateOnIdle()
             .AsTask()
 
+    /// Sets the repository's logical-delete days to 0: a committed deletion's reminder erases only after the deletion's
+    /// recorded recovery deadline, and these tests deliver that reminder right away (#1220).
+    let setNoRecoveryPeriodAsync (repositoryId: string) =
+        task {
+            let parameters =
+                dict [ "OwnerId", box ownerId
+                       "OrganizationId", box organizationId
+                       "RepositoryId", box repositoryId
+                       "LogicalDeleteDays", box 0.0f
+                       "CorrelationId", box (generateCorrelationId ()) ]
+
+            use! response = Client.PostAsync("/repository/setLogicalDeleteDays", createJsonContent parameters)
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, "Setting the repository's logical-delete days to 0 failed.")
+        }
+
     let owner =
         {
             Kind = "owner"
@@ -184,6 +199,7 @@ type PhysicalDeletionAspireTests() =
                                 parameters.CorrelationId <- correlationId
                                 parameters)
 
+                        do! setNoRecoveryPeriodAsync id
                         return id
                     }
             DeleteParameters =
@@ -414,6 +430,7 @@ type PhysicalDeletionAspireTests() =
     /// and requires its stored record to be gone. Requests in between pass ValidateIds on the server's cache.
     let eraseRepositoryAsync (state: TestHostState) (repositoryId: string) =
         task {
+            do! setNoRecoveryPeriodAsync repositoryId
             let! deleteCorrelationId = deleteAsync repository repositoryId
             let! reminderId = findReminderAsync state repository deleteCorrelationId
             do! deliverReminderAsync state reminderId
