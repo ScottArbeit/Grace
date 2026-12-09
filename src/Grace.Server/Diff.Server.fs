@@ -73,6 +73,25 @@ module Diff =
     //            return! context |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
     //    }
 
+    /// Answers a diff request that failed validation: 400 with the error message and the two DirectoryVersionIds.
+    let private diffBadRequest<'T when 'T :> DiffParameters> (context: HttpContext) (parameters: 'T) (message: string) =
+        let graceError = GraceError.Create message (getCorrelationId context)
+
+        graceError.Properties.Add("Path", context.Request.Path.Value)
+        graceError.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+        graceError.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+        context |> result400BadRequest graceError
+
+    /// Reports whether a Diff actor's Compute result came from state recorded for a different Repository. A diff that
+    /// another Repository's request populated must not be answered to this one (#1243).
+    let isComputedForAnotherRepository (repositoryId: RepositoryId) (computeResult: GraceResult<string>) =
+        match computeResult with
+        | Ok returnValue ->
+            match returnValue.Properties.TryGetValue(nameof RepositoryId) with
+            | true, recordedRepositoryId -> $"{recordedRepositoryId}" <> $"{repositoryId}"
+            | _ -> false
+        | Error _ -> false
+
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> DiffParameters>
         (context: HttpContext)
@@ -115,13 +134,7 @@ module Diff =
                     return! context |> result200Ok returnValue
                 else
                     let! error = validationResults |> getFirstError
-
-                    let graceError = GraceError.Create (getErrorOptionMessage error) (getCorrelationId context)
-
-                    graceError.Properties.Add("Path", context.Request.Path.Value)
-                    graceError.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
-                    graceError.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
-                    return! context |> result400BadRequest graceError
+                    return! diffBadRequest context parameters (getErrorOptionMessage error)
             with
             | ex ->
                 return!
@@ -137,32 +150,54 @@ module Diff =
                     let graceIds = getGraceIds context
                     let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
 
+                    // Both DirectoryVersions must belong to the Repository the request was authorized for (#1243).
                     /// Implements validations for the server request pipeline.
                     let validations (parameters: PopulateParameters) =
                         [|
                             Guid.isNotEmpty parameters.DirectoryVersionId1 DiffError.InvalidDirectoryVersionId
                             Guid.isNotEmpty parameters.DirectoryVersionId2 DiffError.InvalidDirectoryVersionId
-                            DirectoryVersion.directoryIdExists
+                            DirectoryVersion.directoryIdExistsInRepository
                                 parameters.DirectoryVersionId1
                                 repositoryId
                                 parameters.CorrelationId
                                 DiffError.DirectoryDoesNotExist
-                            DirectoryVersion.directoryIdExists
+                            DirectoryVersion.directoryIdExistsInRepository
                                 parameters.DirectoryVersionId2
                                 repositoryId
                                 parameters.CorrelationId
                                 DiffError.DirectoryDoesNotExist
                         |]
 
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) _ (actorProxy: IDiffActor) =
-                        task {
-                            let! populated = actorProxy.Compute(getCorrelationId context)
-                            return populated
-                        }
-
                     let! parameters = context |> parse<PopulateParameters>
-                    return! processQuery context parameters validations query
+                    let validationResults = validations parameters
+                    let! validationsPassed = validationResults |> allPass
+
+                    if validationsPassed then
+                        let correlationId = getCorrelationId context
+
+                        let actorProxy =
+                            Diff.CreateActorProxy
+                                parameters.DirectoryVersionId1
+                                parameters.DirectoryVersionId2
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                graceIds.RepositoryId
+                                correlationId
+
+                        let! populated = actorProxy.Compute correlationId
+
+                        // Cached Diff state is keyed by the two DirectoryVersionIds alone, so answer it only when it was
+                        // recorded for this Repository; otherwise answer as a missing DirectoryVersion.
+                        if isComputedForAnotherRepository repositoryId populated then
+                            return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+                        else
+                            let returnValue = GraceReturnValue.Create populated correlationId
+                            returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+                            returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+                            return! context |> result200Ok returnValue
+                    else
+                        let! error = validationResults |> getFirstError
+                        return! diffBadRequest context parameters (getErrorOptionMessage error)
                 with
                 | ex ->
                     return!

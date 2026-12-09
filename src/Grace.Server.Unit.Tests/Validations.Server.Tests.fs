@@ -575,3 +575,43 @@ type SaveDirectoryVersionsValidationMessage() =
                 (DirectoryVersionError.getErrorMessage DirectoryVersionError.InvalidDirectoryVersionId)
                 response
         }
+
+
+/// #1243: `POST /diff/populate` answers only for DirectoryVersions, and cached Diff state, that belong to the Repository
+/// the request was authorized for. These cover the matching-Repository side of each check.
+[<Parallelizable(ParallelScope.All)>]
+type DiffPopulateRepositoryBinding() =
+
+    /// Builds a DirectoryVersion actor read recorded under the given Repository.
+    let directoryVersionDtoIn (repositoryId: Grace.Types.Common.RepositoryId) (directoryVersionId: Grace.Types.Common.DirectoryVersionId) =
+        let directoryVersion = Grace.Types.Common.DirectoryVersion()
+        directoryVersion.DirectoryVersionId <- directoryVersionId
+        directoryVersion.RepositoryId <- repositoryId
+        { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directoryVersion }
+
+    /// Builds a Compute result like the Diff actor's, recording the given Repository.
+    let computeResultFor (repositoryId: Grace.Types.Common.RepositoryId) : Grace.Types.Common.GraceResult<string> =
+        let returnValue = Grace.Types.Common.GraceReturnValue.Create "DiffActor.Compute: already populated." (generateCorrelationId ())
+        returnValue.Properties.Add("RepositoryId", $"{repositoryId}")
+        Ok returnValue
+
+    /// Verifies that a DirectoryVersion recorded under the authorized Repository is accepted.
+    [<Test>]
+    member _.``directory version in the authorized repository is accepted``() =
+        let repositoryId = Guid.NewGuid()
+        let directoryVersionId = Guid.NewGuid()
+
+        let accepted =
+            Grace.Server.Validations.DirectoryVersion.isDirectoryVersionInRepository
+                repositoryId
+                directoryVersionId
+                (directoryVersionDtoIn repositoryId directoryVersionId)
+
+        Assert.That(accepted, Is.True)
+
+    /// Verifies that Diff state recorded for the authorized Repository is answered, not treated as another Repository's.
+    [<Test>]
+    member _.``diff state recorded for the authorized repository is answered``() =
+        let repositoryId = Guid.NewGuid()
+
+        Assert.That(Grace.Server.Diff.isComputedForAnotherRepository repositoryId (computeResultFor repositoryId), Is.False)
