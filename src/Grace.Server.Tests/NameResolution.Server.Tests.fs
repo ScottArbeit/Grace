@@ -95,6 +95,11 @@ type NameResolutionAspireTests() =
     [<Test>]
     member _.``grace connect by name connects to the named owner's repository after another owner's names resolved``() =
         task {
+            // Windows resolves the user profile through its known-folder API rather than HOME or USERPROFILE, so the
+            // child CLI's user configuration and history can't be kept inside the test's directory there.
+            if OperatingSystem.IsWindows() then
+                Assert.Ignore("The child CLI's user profile can't be isolated on Windows.")
+
             let! first = createNamedScopeAsync ()
             let! second = createNamedScopeAsync ()
 
