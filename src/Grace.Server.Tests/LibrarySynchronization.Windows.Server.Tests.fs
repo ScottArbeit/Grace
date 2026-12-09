@@ -4760,6 +4760,18 @@ module LibrarySynchronizationWindowsServerTests =
                         copy + "/a.txt", "a.txt from B"
                     |]
                     [| copy |]
+
+            // The exact bytes each copy wrote: File.WriteAllText without an encoding writes UTF-8 with no BOM. Comparing
+            // whole byte arrays fails a BOM or another encoding that decodes to the same text.
+            let written (text: string) = Text.UTF8Encoding(false).GetBytes(text)
+
+            for library in
+                [
+                    Path.Combine(copyA, "Library")
+                    Path.Combine(copyB, "Library")
+                ] do
+                Assert.That(File.ReadAllBytes(Path.Combine(library, "Photos")), Is.EqualTo(written "file from A"), library)
+                Assert.That(File.ReadAllBytes(Path.Combine(library, copy, "a.txt")), Is.EqualTo(written "a.txt from B"), library)
         }
 
     /// #1127, and the case PR #1123 couldn't verify: A edits plan.txt, and B and C each keep a late save as sync replaces
