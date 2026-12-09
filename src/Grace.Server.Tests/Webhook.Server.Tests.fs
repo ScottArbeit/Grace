@@ -472,17 +472,17 @@ type WebhookApiIntegrationTests() =
                     (storedRule.WebhookRuleId.ToString())
 
             let! showResponse = limitedClient.PostAsync("/webhook/rule/show", createJsonContent spoofedShow)
-            Assert.That(showResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(showResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let spoofedUpdate = WebhookTestHelpers.updateRuleParameters repositoryId allowedBranchId (storedRule.WebhookRuleId.ToString())
 
             let! updateResponse = limitedClient.PostAsync("/webhook/rule/update", createJsonContent spoofedUpdate)
-            Assert.That(updateResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(updateResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let spoofedDeliveryShow = WebhookTestHelpers.showDeliveryParameters repositoryId allowedBranchId (storedDelivery.WebhookDeliveryId.ToString())
 
             let! deliveryShowResponse = limitedClient.PostAsync("/webhook/delivery/show", createJsonContent spoofedDeliveryShow)
-            Assert.That(deliveryShowResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(deliveryShowResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
         }
 
     /// Verifies the approval notification delivery is not webhook delivery surface scenario.

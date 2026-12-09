@@ -25,7 +25,7 @@
     },
     {
       "path": "Cache.Paths.OpenAPI.yaml",
-      "sha256": "af0c83faa3405d2304ec775a9381923782037ced61fb94c961107b50224fd2aa"
+      "sha256": "778ae12a0414f5982afd6cc13013e08c6af9da6c8b49dd0ee92d9e4aa2ed6b1f"
     },
     {
       "path": "Diff.Components.OpenAPI.yaml",
@@ -140,26 +140,26 @@
     {
       "path": "Grace.OpenAPI.yaml",
       "kind": "canonical-bundle",
-      "sourceDigest": "ee7fe7774f81422cac0f54c745bfe5e2ddb3c61aeb622a40500eb4471862ac9d",
+      "sourceDigest": "61ee45bdb05a5d7aa8a98017845015dc6e3b6433c5e564f394aa14174ca9b31f",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
-      "sha256": "4fe925cec004479da1765bdcb28031192350180104af94b87559ade032124032"
+      "sha256": "12d10e6075d732d6c26bfb69bbc1b31bdd6acfa513b3005889ea793dbc347b84"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.yaml",
       "kind": "generator-projection",
-      "sourceDigest": "ee7fe7774f81422cac0f54c745bfe5e2ddb3c61aeb622a40500eb4471862ac9d",
+      "sourceDigest": "61ee45bdb05a5d7aa8a98017845015dc6e3b6433c5e564f394aa14174ca9b31f",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
       "lossReport": "Grace.OpenAPI.3.1.2.loss-report.json",
-      "sha256": "ee5a1872fd5f023f7d9ebf1152e2f9c5ff95223b8f4e1954c31e66b9347bd8f7"
+      "sha256": "fda9a32b7a11ec545d1d88aea9e229bf35a48c1e136a97ba92f7ee774eca8eab"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.loss-report.json",
       "kind": "projection-loss-report",
-      "sourceDigest": "ee7fe7774f81422cac0f54c745bfe5e2ddb3c61aeb622a40500eb4471862ac9d",
+      "sourceDigest": "61ee45bdb05a5d7aa8a98017845015dc6e3b6433c5e564f394aa14174ca9b31f",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",

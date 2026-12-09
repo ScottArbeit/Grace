@@ -148,7 +148,7 @@ type RepositoryScopeAspireTests() =
             TestContext.Progress.WriteLine($"{situation}: wrong organization -> {int wrongStatus} {wrongBody}")
             TestContext.Progress.WriteLine($"{situation}: missing repository -> {int missingStatus} {missingBody}")
 
-            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{situation}: a missing repository's answer. Body: {missingBody}")
+            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.BadRequest, $"{situation}: a missing repository's answer. Body: {missingBody}")
             Assert.That(wrongStatus, Is.EqualTo missingStatus, $"{situation}: status. Wrong-organization body: {wrongBody}")
             Assert.That(normalize present wrongBody, Is.EqualTo(normalize missing missingBody), $"{situation}: body.")
         }

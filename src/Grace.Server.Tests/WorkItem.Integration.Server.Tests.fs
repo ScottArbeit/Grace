@@ -2223,13 +2223,13 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(unauthenticatedCreate.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! noRoleCreate = WorkItemIntegrationHelpers.createWorkItemResponseAsync noRoleClient repositoryId "no role create"
-            Assert.That(noRoleCreate.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(noRoleCreate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! readerCreate = WorkItemIntegrationHelpers.createWorkItemResponseAsync readerClient repositoryId "reader create"
             Assert.That(readerCreate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! crossRepoCreate = WorkItemIntegrationHelpers.createWorkItemResponseAsync crossRepoClient repositoryId "cross repo create"
-            Assert.That(crossRepoCreate.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoCreate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! workItemId, writerCreate = WorkItemIntegrationHelpers.createWorkItemWithIdResponseAsync writerClient repositoryId "writer create"
             Assert.That(writerCreate.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -2241,10 +2241,10 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(adminCreate.StatusCode, Is.EqualTo(HttpStatusCode.OK))
 
             let! noRoleGet = WorkItemIntegrationHelpers.getWorkItemResponseAsync noRoleClient repositoryId workItemId
-            Assert.That(noRoleGet.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(noRoleGet.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! crossRepoGet = WorkItemIntegrationHelpers.getWorkItemResponseAsync crossRepoClient repositoryId workItemId
-            Assert.That(crossRepoGet.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoGet.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! readerGet = WorkItemIntegrationHelpers.getWorkItemResponseAsync readerClient repositoryId workItemNumber
             Assert.That(readerGet.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -2259,7 +2259,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(readerUpdate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! crossRepoUpdate = WorkItemIntegrationHelpers.updateWorkItemResponseAsync crossRepoClient repositoryId workItemId
-            Assert.That(crossRepoUpdate.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoUpdate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! writerUpdate = WorkItemIntegrationHelpers.updateWorkItemResponseAsync writerClient repositoryId workItemId
             Assert.That(writerUpdate.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -2272,7 +2272,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(readerLink.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! crossRepoLink = WorkItemIntegrationHelpers.linkArtifactResponseAsync crossRepoClient repositoryId workItemId linkedArtifactId
-            Assert.That(crossRepoLink.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoLink.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! writerLink = WorkItemIntegrationHelpers.linkArtifactResponseAsync writerClient repositoryId workItemId linkedArtifactId
             Assert.That(writerLink.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -2281,10 +2281,10 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(linksForReader.StatusCode, Is.EqualTo(HttpStatusCode.OK))
 
             let! linksForNoRole = WorkItemIntegrationHelpers.getLinksResponseAsync noRoleClient repositoryId workItemId
-            Assert.That(linksForNoRole.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(linksForNoRole.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! linksForCrossRepo = WorkItemIntegrationHelpers.getLinksResponseAsync crossRepoClient repositoryId workItemId
-            Assert.That(linksForCrossRepo.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(linksForCrossRepo.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let summaryContent = "permission matrix summary"
 
@@ -2304,7 +2304,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                     None
                     (generateCorrelationId ())
 
-            Assert.That(crossRepoAddSummary.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoAddSummary.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! addedSummary =
                 WorkItemIntegrationHelpers.addSummaryAsync writerClient repositoryId workItemId summaryContent None None (generateCorrelationId ())
@@ -2315,22 +2315,22 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             Assert.That(readerAttachments.StatusCode, Is.EqualTo(HttpStatusCode.OK))
 
             let! noRoleAttachments = WorkItemIntegrationHelpers.listWorkItemAttachmentsResponseAsync noRoleClient repositoryId workItemId
-            Assert.That(noRoleAttachments.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(noRoleAttachments.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! crossRepoAttachments = WorkItemIntegrationHelpers.listWorkItemAttachmentsResponseAsync crossRepoClient repositoryId workItemId
-            Assert.That(crossRepoAttachments.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoAttachments.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! readerShow = WorkItemIntegrationHelpers.showWorkItemAttachmentResponseAsync readerClient repositoryId workItemNumber "summary" true
             Assert.That(readerShow.StatusCode, Is.EqualTo(HttpStatusCode.OK))
 
             let! noRoleShow = WorkItemIntegrationHelpers.showWorkItemAttachmentResponseAsync noRoleClient repositoryId workItemId "summary" true
-            Assert.That(noRoleShow.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(noRoleShow.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! readerDownload = WorkItemIntegrationHelpers.downloadWorkItemAttachmentResponseAsync readerClient repositoryId workItemId summaryArtifactId
             Assert.That(readerDownload.StatusCode, Is.EqualTo(HttpStatusCode.OK))
 
             let! noRoleDownload = WorkItemIntegrationHelpers.downloadWorkItemAttachmentResponseAsync noRoleClient repositoryId workItemId summaryArtifactId
-            Assert.That(noRoleDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(noRoleDownload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! readerRemoveReference = WorkItemIntegrationHelpers.removeReferenceLinkAsync readerClient repositoryId workItemId (Guid.NewGuid())
             Assert.That(readerRemoveReference.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
@@ -2385,7 +2385,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                     (int64 payload.Length)
                     (Some artifactId)
 
-            Assert.That(noRoleCreate.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(noRoleCreate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! readerCreate =
                 WorkItemIntegrationHelpers.createArtifactResponseAsync
@@ -2407,7 +2407,7 @@ type WorkItemLinksAuthorizationIntegrationTests() =
                     (int64 payload.Length)
                     (Some artifactId)
 
-            Assert.That(crossRepoCreate.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoCreate.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! createResult =
                 WorkItemIntegrationHelpers.createArtifactResultAsync writerClient repositoryId "ValidationOutput" "text/plain" payload (Some artifactId)
@@ -2419,10 +2419,10 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             do! WorkItemIntegrationHelpers.uploadBytesWithSasAsync createResult.UploadUri payload
 
             let! noRoleDownload = WorkItemIntegrationHelpers.getArtifactDownloadUriResponseAsync noRoleClient repositoryId artifactId
-            Assert.That(noRoleDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(noRoleDownload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! crossRepoDownload = WorkItemIntegrationHelpers.getArtifactDownloadUriResponseAsync crossRepoClient repositoryId artifactId
-            Assert.That(crossRepoDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
+            Assert.That(crossRepoDownload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             let! mismatchedScopeDownload = WorkItemIntegrationHelpers.getArtifactDownloadUriResponseAsync crossRepoClient otherRepositoryId artifactId
             Assert.That(mismatchedScopeDownload.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))

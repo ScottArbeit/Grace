@@ -51,13 +51,13 @@ module BranchServerTestHelpers =
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
         }
 
-    /// Asserts the not-found answer a missing or hidden Organization, Repository or Branch gets (#1117).
-    let private assertEntityNotFound (response: HttpResponseMessage) =
+    /// Asserts bad request grace error for integration responses.
+    let private assertBadRequestGraceError (expectedError: string) (response: HttpResponseMessage) =
         task {
             let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), body)
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
             let error = deserialize<GraceError> body
-            Assert.That(error.Error, Is.EqualTo(Grace.Server.Security.EntityNotFound.Message))
+            Assert.That(error.Error, Is.EqualTo(expectedError))
             Assert.That(error.CorrelationId, Is.Not.Empty)
         }
 
@@ -1022,7 +1022,8 @@ module BranchServerTestHelpers =
         task {
             let parameters = getBranchParameters $"{Guid.NewGuid()}" repositoryDefaultBranchIds[0]
             let! response = Client.PostAsync("/branch/get", createJsonContent parameters)
-            do! assertEntityNotFound response
+            let expected = RepositoryError.getErrorMessage RepositoryError.RepositoryIdDoesNotExist
+            do! assertBadRequestGraceError expected response
         }
 
     /// Asserts missing branch for integration responses.
@@ -1030,7 +1031,8 @@ module BranchServerTestHelpers =
         task {
             let parameters = getBranchParameters repositoryId $"{Guid.NewGuid()}"
             let! response = Client.PostAsync("/branch/get", createJsonContent parameters)
-            do! assertEntityNotFound response
+            let expected = BranchError.getErrorMessage BranchError.BranchIdDoesNotExist
+            do! assertBadRequestGraceError expected response
         }
 
 /// Covers branch server scenarios.
