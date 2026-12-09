@@ -5,8 +5,11 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open NUnit.Framework
 open System
+open System.Diagnostics
+open System.IO
 open System.Net
 open System.Text.Json
+open System.Threading
 
 /// One owner holding an organization named `sandbox` that holds a repository named `hello`.
 type internal NamedScope = { OwnerId: string; OwnerName: string; OrganizationId: string; RepositoryId: string }
@@ -96,32 +99,71 @@ type NameResolutionAspireTests() =
 
             do! assertRepositoryByNamesAsync first
 
-            // The helper creates the working directory inside its try and deletes it in its finally, so a failure in
-            // any step below leaves nothing behind.
-            do!
-                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
-                    task {
-                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
-                        let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
-                        let previousGraceToken = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken)
-                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
+            let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
 
-                        try
-                            let exitCode, output =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "--output"
-                                                                                             "Json"
-                                                                                             "connect"
-                                                                                             $"{second.OwnerName}/{organizationName}/{repositoryName}"
-                                                                                             "--retrieve-default-branch"
-                                                                                             "false" |]
+            // The CLI runs as a child process, as in Repository.FreshRepositoryGraceConnectLeavesEmptyWorkingCopy, so it
+            // can't change this test process's console or configuration. The token reaches only the child's environment.
+            let workingCopy = Path.Combine(Path.GetTempPath(), $"grace-1176-connect-{Guid.NewGuid():N}")
 
-                            Assert.That(exitCode, Is.Zero, output)
-                            Assert.That(returnValueProperty output "OwnerId", Is.EqualTo(second.OwnerId).IgnoreCase, output)
-                            Assert.That(returnValueProperty output "OrganizationId", Is.EqualTo(second.OrganizationId).IgnoreCase, output)
-                            Assert.That(returnValueProperty output "RepositoryId", Is.EqualTo(second.RepositoryId).IgnoreCase, output)
-                        finally
-                            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
-                    })
+            try
+                Directory.CreateDirectory(workingCopy) |> ignore
+
+                let cliAssembly =
+                    Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+
+                let startInfo = ProcessStartInfo("dotnet")
+                startInfo.WorkingDirectory <- workingCopy
+                startInfo.RedirectStandardOutput <- true
+                startInfo.RedirectStandardError <- true
+                startInfo.UseShellExecute <- false
+
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceToken
+                ] <- token
+
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceServerUri
+                ] <- graceServerBaseAddress
+
+                for argument in
+                    [
+                        cliAssembly
+                        "--output"
+                        "Json"
+                        "connect"
+                        $"{second.OwnerName}/{organizationName}/{repositoryName}"
+                        "--retrieve-default-branch"
+                        "false"
+                        "--server-address"
+                        graceServerBaseAddress
+                    ] do
+                    startInfo.ArgumentList.Add(argument)
+
+                use cliProcess = new Process(StartInfo = startInfo)
+                Assert.That(cliProcess.Start(), Is.True)
+                let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
+                let standardError = cliProcess.StandardError.ReadToEndAsync()
+                use timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2.0))
+
+                try
+                    do! cliProcess.WaitForExitAsync(timeout.Token)
+                with
+                | :? OperationCanceledException ->
+                    cliProcess.Kill(entireProcessTree = true)
+                    Assert.Fail("grace connect did not exit within two minutes.")
+
+                let! output = standardOutput
+                let! _ = standardError
+
+                Assert.That(cliProcess.ExitCode, Is.Zero, output)
+                Assert.That(returnValueProperty output "OwnerId", Is.EqualTo(second.OwnerId).IgnoreCase, output)
+                Assert.That(returnValueProperty output "OrganizationId", Is.EqualTo(second.OrganizationId).IgnoreCase, output)
+                Assert.That(returnValueProperty output "RepositoryId", Is.EqualTo(second.RepositoryId).IgnoreCase, output)
+            finally
+                try
+                    Directory.Delete(workingCopy, true)
+                with
+                | _ -> ()
         }
 
     [<Test>]
