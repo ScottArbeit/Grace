@@ -5,9 +5,9 @@ $ErrorActionPreference = 'Stop'
 
 # Checks that the isolated launcher's ownership decisions fail closed, calling the module's own functions with process
 # tables, listener ids, launcher state, and address files written here. Nothing here lists, queries, or stops a real
-# process or port: Stop gets fake process-table, stop, container, and wait steps. Each case reports GREEN when the
-# current code refuses (or throws, which ends the launch) and RED when it accepts; a RED case is a finding about the
-# current contract, left failing on purpose.
+# process or port: Stop gets fake process-table, stop, container, and wait steps. Each fail-closed case reports GREEN
+# when the code refuses (or throws, which ends the launch) and RED when it accepts. Ownership comes only from the
+# launcher's record and the ancestry below it: neither the run's marker nor the address file proves anything.
 
 Import-Module (Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1') -Force
 $script:results = [Collections.Generic.List[object]]::new()
@@ -15,6 +15,14 @@ $script:results = [Collections.Generic.List[object]]::new()
 function Assert-FailsClosed([string] $Case, [scriptblock] $Accepted) {
   $outcome = try { if (& $Accepted) { 'accepted' } else { 'refused' } } catch { "threw: $($_.Exception.Message.Split([Environment]::NewLine)[0])" }
   $green = $outcome -ne 'accepted'
+  $script:results.Add([pscustomobject]@{ Case = $Case; Green = $green; Outcome = $outcome })
+  Write-Output "$(if ($green) { 'GREEN' } else { 'RED' }): $Case ($outcome)"
+}
+
+# The normal path the fail-closed cases must not break: GREEN when it holds.
+function Assert-Holds([string] $Case, [scriptblock] $Holds) {
+  $outcome = try { if (& $Holds) { 'holds' } else { 'does not hold' } } catch { "threw: $($_.Exception.Message.Split([Environment]::NewLine)[0])" }
+  $green = $outcome -eq 'holds'
   $script:results.Add([pscustomobject]@{ Case = $Case; Green = $green; Outcome = $outcome })
   Write-Output "$(if ($green) { 'GREEN' } else { 'RED' }): $Case ($outcome)"
 }
@@ -53,6 +61,18 @@ $server = New-Process 104 103 3 'Grace.Server.exe' 'Grace.Server.exe'
 $baselineOwned = Test-Owned @($appHost, $dcp, $server) @(104)
 Write-Output "baseline: an intact recorded chain is $(if ($baselineOwned) { 'owned' } else { 'NOT owned' })"
 if (-not $baselineOwned) { throw 'The baseline intact chain should be owned; the cases below would prove nothing.' }
+
+# ----- 0. The normal path: a recorded tree whose processes carry no marker is owned, and Stop selects exactly it -----
+
+Assert-Holds '0a: an unmarked recorded tree''s single listener is owned' { Test-Owned @($appHost, $dcp, $server) @(104) }
+Assert-Holds '0b: Stop stops the unmarked recorded tree and nothing beside it' {
+  $stopped = [Collections.Generic.List[int]]::new()
+  $table = @($appHost, $dcp, $server, (New-Process 400 1 0 'LM Studio.exe' 'LM Studio.exe'))
+  $null = Stop-IsolatedDebugLocal -RunId $runId -State $state -GetProcessTable { $table }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  ((@($stopped) | Sort-Object -Unique) -join ',') -eq '102,103,104'
+}
 
 # ----- 1. A reused process id: the creation time doesn't match the recorded root or the ancestor -----
 

@@ -9,8 +9,8 @@
   every emulator host port. The hosted harness's orphan cleanup never takes a `wt-` run's containers or folders.
 
   Stop and cleanup find what a stack owns by its run id: the processes it recorded at launch (process id plus creation
-  time, so a reused process id doesn't count), the processes whose command line carries the run's marker, their
-  descendants, and the containers whose names the AppHost derives from the run id. Nothing is found by port.
+  time, so a reused process id doesn't count), their descendants, and the containers whose names the AppHost derives
+  from the run id. Nothing is found by port, and the run's marker on a command line grants nothing.
 
   The PAT a launch creates stays in memory: no file, state, or log the launcher writes holds it.
 #>
@@ -478,13 +478,18 @@ function Test-IsolatedEndpointOwned {
     return [pscustomobject]@{ Owned = $false; Reason = "the address file predates this launch" }
   }
 
-  $listeners = @($ListenerProcessIds)
+  $listeners = @(@($ListenerProcessIds) | Where-Object { $null -ne $_ } | Sort-Object -Unique)
   if ($listeners.Count -eq 0) { return [pscustomobject]@{ Owned = $false; Reason = "nothing listens on $Address yet" } }
 
   $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable | ForEach-Object { [int] $_.ProcessId })
   $foreign = @($listeners | Where-Object { $owned -notcontains $_ })
   if ($foreign.Count -gt 0) {
     return [pscustomobject]@{ Owned = $false; Reason = "process(es) $($foreign -join ', ') outside this stack listen on $Address" }
+  }
+
+  # One Grace.Server listens on the address; more than one process of the stack there is ambiguous, so not ready.
+  if ($listeners.Count -gt 1) {
+    return [pscustomobject]@{ Owned = $false; Reason = "$($listeners.Count) processes of this stack listen on $Address, not one" }
   }
 
   return [pscustomobject]@{ Owned = $true; Reason = "this stack's Grace.Server listens on $Address" }
@@ -756,9 +761,9 @@ function Test-SharedBuildServerCommandLine {
 
 <#
   Adds to $Known (process id -> process) every process in $ProcessTable the run owns: each one the launcher recorded
-  that still has the same id and creation time, each one whose command line carries the run's marker, and every
-  descendant of a known process that started no earlier than it. A known parent that has exited still counts, so a
-  child it started after an earlier look is found. A shared build server never counts, and neither do its descendants.
+  that still has the same id and creation time, and every descendant of a known process that started no earlier than
+  it. A known parent that has exited still counts, so a child it started after an earlier look is found. A shared
+  build server never counts, and neither do its descendants. The run's marker grants nothing: any process can carry it.
 #>
 function Add-IsolatedOwnedProcesses {
   param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable, [Parameter(Mandatory)] $Known)
@@ -773,12 +778,6 @@ function Add-IsolatedOwnedProcesses {
       if ($byId.TryGetValue([int] $record.ProcessId, [ref] $process) -and (Test-SameCreation (Get-CreationTicks $process.CreationDate) ([long] $record.CreatedTicks))) {
         if (-not $Known.ContainsKey([int] $process.ProcessId)) { $Known[[int] $process.ProcessId] = $process }
       }
-    }
-  }
-
-  foreach ($process in $ProcessTable) {
-    if ((Test-IsolatedRunMarker -CommandLine $process.CommandLine -RunId $RunId) -and -not $Known.ContainsKey([int] $process.ProcessId)) {
-      $Known[[int] $process.ProcessId] = $process
     }
   }
 

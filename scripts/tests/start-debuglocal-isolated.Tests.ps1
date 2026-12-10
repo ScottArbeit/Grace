@@ -319,16 +319,19 @@ $stateA = [pscustomobject]@{
   ServiceBusTopic     = $planA.ServiceBusTopic
   ServiceBusNamespace = $fakeNamespace
   Processes           = @(
+    [pscustomobject]@{ ProcessId = 100; CreatedTicks = $t0.Ticks; Name = 'dotnet.exe' }
     [pscustomobject]@{ ProcessId = 105; CreatedTicks = $t0.AddMinutes(5).Ticks; Name = 'Grace.Server.exe' }
     [pscustomobject]@{ ProcessId = 500; CreatedTicks = $t0.AddMinutes(8).Ticks; Name = 'Grace.Server.exe' }
   )
 }
 
 $ownedIds = @(Select-IsolatedOwnedProcesses -RunId $idA -State $stateA -ProcessTable (New-ProcessTable) | ForEach-Object ProcessId | Sort-Object)
-Assert-That 'a stack owns its launcher, AppHost, Aspire''s processes and Grace.Server, and its recorded processes, never a build server' (($ownedIds -join ',') -eq '100,102,103,104,105,106') "owned: $($ownedIds -join ',')"
+Assert-That 'a stack owns its recorded launcher, the AppHost, Aspire''s processes and Grace.Server below it, and its recorded processes, never a build server' (($ownedIds -join ',') -eq '100,102,103,104,105,106') "owned: $($ownedIds -join ',')"
 $copiedState = [pscustomobject]@{ RunId = $idB; Processes = @([pscustomobject]@{ ProcessId = 202; CreatedTicks = $t0.AddMinutes(2).Ticks }) }
 $ownedWithCopiedState = @(Select-IsolatedOwnedProcesses -RunId $idA -State $copiedState -ProcessTable (New-ProcessTable) | ForEach-Object ProcessId | Sort-Object)
-Assert-That 'another run''s launcher state grants nothing' (($ownedWithCopiedState -join ',') -eq '100,102,103,104,106') "owned: $($ownedWithCopiedState -join ',')"
+Assert-That 'another run''s launcher state grants nothing, and neither does the run''s marker' ($ownedWithCopiedState.Count -eq 0) "owned: $($ownedWithCopiedState -join ',')"
+$ownedWithoutState = @(Select-IsolatedOwnedProcesses -RunId $idA -State $null -ProcessTable (New-ProcessTable))
+Assert-That 'without a launcher record, processes carrying the run''s marker are not owned' ($ownedWithoutState.Count -eq 0) "owned: $(@($ownedWithoutState | ForEach-Object ProcessId) -join ',')"
 Assert-That 'MSBuild nodes and compiler servers are shared build servers; Aspire''s dotnet run is not' ((Test-SharedBuildServerCommandLine '"dotnet.exe" "C:\sdk\MSBuild.dll" -nologo -nodemode:1 -nodeReuse:true') -and (Test-SharedBuildServerCommandLine 'VBCSCompiler.exe -pipename:x') -and -not (Test-SharedBuildServerCommandLine 'dotnet run --project Grace.Server.fsproj --no-build'))
 
 # ----- Stop -----
