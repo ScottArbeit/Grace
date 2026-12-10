@@ -490,6 +490,99 @@ function Test-IsolatedEndpointOwned {
   return [pscustomobject]@{ Owned = $true; Reason = "this stack's Grace.Server listens on $Address" }
 }
 
+<# Names a process image by a fixed category, so a diagnostic never carries the raw name. #>
+function Get-IsolatedImageCategory {
+  param([string] $Name)
+  switch ($Name) {
+    'Grace.Server.exe' { return 'GraceServer' }
+    'dotnet.exe' { return 'Dotnet' }
+    'dcp.exe' { return 'Dcp' }
+    'dcpctrl.exe' { return 'DcpCtrl' }
+    'Grace.Aspire.AppHost.exe' { return 'AppHost' }
+    default { return 'Other' }
+  }
+}
+
+<# Returns a process's creation time in ticks, or $null when the process table doesn't give one. #>
+function Get-OptionalCreationTicks {
+  param($Process)
+  if ($null -eq $Process -or $null -eq $Process.CreationDate) { return $null }
+  try { return Get-CreationTicks $Process.CreationDate } catch { return $null }
+}
+
+<#
+  Describes, for a refused endpoint, each listener this stack doesn't own: its image category, whether it started
+  before or after the launch, the categories of up to $MaxDepth ancestors, and why the walk up its parents stopped. It
+  reads only the process table and listener ids the ownership check already took, and its output holds only fixed
+  category and reason names and counts: no process name, path, command line, process id, or port. It diagnoses where a
+  listener's ancestry is lost; it doesn't prove whether Aspire's orchestrator would stay inside a Windows job object.
+  Returns $null when every listener is owned.
+#>
+function Get-IsolatedListenerDiagnostic {
+  param(
+    [Parameter(Mandatory)][string] $RunId,
+    $State,
+    [Parameter(Mandatory)] $ProcessTable,
+    [int[]] $ListenerProcessIds,
+    [Parameter(Mandatory)][datetime] $LaunchedAtUtc,
+    [int] $MaxListeners = 4,
+    [int] $MaxDepth = 8
+  )
+
+  $owned = [Collections.Generic.HashSet[int]]::new()
+  foreach ($process in (Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable)) { [void] $owned.Add([int] $process.ProcessId) }
+  $unowned = @(@($ListenerProcessIds) | Where-Object { $null -ne $_ } | Sort-Object -Unique | Where-Object { -not $owned.Contains([int] $_) })
+  if ($unowned.Count -eq 0) { return $null }
+
+  $byId = [Collections.Generic.Dictionary[int, object]]::new()
+  foreach ($process in $ProcessTable) { $byId[[int] $process.ProcessId] = $process }
+  $launchedTicks = $LaunchedAtUtc.ToUniversalTime().Ticks
+
+  $entries = [Collections.Generic.List[string]]::new()
+  foreach ($listenerId in @($unowned | Select-Object -First $MaxListeners)) {
+    $listener = $null
+    if (-not $byId.TryGetValue([int] $listenerId, [ref] $listener)) {
+      $entries.Add("#$($entries.Count + 1) image=Absent created=Unknown ancestry=(none) stop=ParentMissing")
+      continue
+    }
+
+    $listenerTicks = Get-OptionalCreationTicks $listener
+    $created = if ($null -eq $listenerTicks) { 'Unknown' } elseif ($listenerTicks -ge $launchedTicks - $script:CreationTolerance) { 'AfterLaunch' } else { 'BeforeLaunch' }
+
+    $ancestry = [Collections.Generic.List[string]]::new()
+    $current = $listener
+    $stop = $null
+    while ($null -eq $stop) {
+      if (Test-SharedBuildServerCommandLine -CommandLine $current.CommandLine) { $stop = 'BuildServer'; break }
+      $currentId = [int] $current.ProcessId
+      $parentId = [int] $current.ParentProcessId
+      if ($parentId -le 0 -or $parentId -eq $currentId) { $stop = 'ReachedRoot'; break }
+      $parent = $null
+      if (-not $byId.TryGetValue($parentId, [ref] $parent)) { $stop = 'ParentMissing'; break }
+
+      # A parent id that names a process started after the child names another process than the child's parent.
+      $childTicks = Get-OptionalCreationTicks $current
+      $parentTicks = Get-OptionalCreationTicks $parent
+      if ($null -ne $childTicks -and $null -ne $parentTicks -and $childTicks -lt $parentTicks - $script:CreationTolerance) {
+        $stop = if ($owned.Contains($parentId)) { 'ParentNewerThanChild' } else { 'ParentIdReused' }
+        break
+      }
+
+      $ancestry.Add((Get-IsolatedImageCategory -Name $parent.Name))
+      if ($owned.Contains($parentId)) { $stop = 'ReachedOwned'; break }
+      if ($ancestry.Count -ge $MaxDepth) { $stop = 'DepthLimit'; break }
+      $current = $parent
+    }
+
+    $path = if ($ancestry.Count -eq 0) { '(none)' } else { $ancestry -join '>' }
+    $entries.Add("#$($entries.Count + 1) image=$(Get-IsolatedImageCategory -Name $listener.Name) created=$created ancestry=$path stop=$stop")
+  }
+
+  $more = $unowned.Count - $entries.Count
+  $suffix = if ($more -gt 0) { "; +$more more" } else { '' }
+  return "$($unowned.Count) listener(s) outside this stack: $($entries -join '; ')$suffix"
+}
+
 # ----- Service Bus -----
 
 <#

@@ -795,24 +795,33 @@ if ($Isolated) {
     }
 
     # Returns this stack's Grace.Server address once Grace.Server wrote it after $LaunchedAtUtc, answers health checks,
-    # and is the only process listening on it; otherwise $null, with the reason in $script:IsolatedEndpointReason.
+    # and is the only process listening on it; otherwise $null, with the reason in $script:IsolatedEndpointReason. A
+    # refused endpoint also keeps that look's process table and listener ids in $script:IsolatedEndpointEvidence, so a
+    # launch that times out can describe where its listeners' ancestry was lost without looking again.
     $readOwnedEndpoint = {
       param($State, [datetime] $LaunchedAtUtc)
+      $script:IsolatedEndpointEvidence = $null
       $address = Read-IsolatedServerAddress -AddressFile $isolatedPaths.AddressFile
       if ($null -eq $address) {
         $script:IsolatedEndpointReason = "Grace.Server hasn't recorded an address yet"
         return $null
       }
 
+      $addressWrittenAtUtc = (Get-Item -LiteralPath $isolatedPaths.AddressFile).LastWriteTimeUtc
+      $processTable = Get-ProcessTable
+      $listenerProcessIds = Get-TcpListenerProcessIds -Port ([Uri] $address).Port
       $ownership = Test-IsolatedEndpointOwned `
         -RunId $isolatedRunId `
         -State $State `
         -Address $address `
-        -AddressWrittenAtUtc (Get-Item -LiteralPath $isolatedPaths.AddressFile).LastWriteTimeUtc `
+        -AddressWrittenAtUtc $addressWrittenAtUtc `
         -LaunchedAtUtc $LaunchedAtUtc `
-        -ProcessTable (Get-ProcessTable) `
-        -ListenerProcessIds (Get-TcpListenerProcessIds -Port ([Uri] $address).Port)
+        -ProcessTable $processTable `
+        -ListenerProcessIds $listenerProcessIds
       $script:IsolatedEndpointReason = $ownership.Reason
+      if (-not $ownership.Owned) {
+        $script:IsolatedEndpointEvidence = [pscustomobject]@{ State = $State; ProcessTable = $processTable; ListenerProcessIds = $listenerProcessIds; LaunchedAtUtc = $LaunchedAtUtc }
+      }
       if (-not $ownership.Owned -or -not (Test-GraceHealth -HealthUrl "$address/healthz")) { return $null }
       return $address
     }
@@ -911,11 +920,25 @@ if ($Isolated) {
       Write-Step "Waiting for this stack's Grace.Server to record a new address, listen on it alone, and become healthy."
       $deadline = (Get-Date).AddSeconds($StartupTimeoutSeconds)
       $script:IsolatedEndpointReason = "Grace.Server hasn't recorded an address yet"
+      $script:IsolatedEndpointEvidence = $null
       $attempt = 0
       while ($null -eq $isolatedServerUri) {
         if ($appHostProcess.HasExited) { throw "AppHost exited early with code $($appHostProcess.ExitCode). See $isolatedStdoutLog." }
         if ((Get-Date) -gt $deadline) {
-          throw "This stack's Grace.Server wasn't ready within $StartupTimeoutSeconds second(s): $($script:IsolatedEndpointReason). See $isolatedStdoutLog."
+          # Once per failed launch, from the last refused look: where each unowned listener's ancestry was lost. It
+          # diagnoses only that; it doesn't prove whether Aspire's orchestrator would stay inside a Windows job object.
+          $listenerDiagnostic = $null
+          if ($null -ne $script:IsolatedEndpointEvidence) {
+            try {
+              $evidence = $script:IsolatedEndpointEvidence
+              $listenerDiagnostic = Get-IsolatedListenerDiagnostic -RunId $isolatedRunId -State $evidence.State -ProcessTable $evidence.ProcessTable `
+                -ListenerProcessIds $evidence.ListenerProcessIds -LaunchedAtUtc $evidence.LaunchedAtUtc
+            } catch {
+              $listenerDiagnostic = 'listener diagnostic unavailable'
+            }
+          }
+          $diagnosticText = if ([string]::IsNullOrEmpty($listenerDiagnostic)) { '' } else { " Listener ancestry: $listenerDiagnostic." }
+          throw "This stack's Grace.Server wasn't ready within $StartupTimeoutSeconds second(s): $($script:IsolatedEndpointReason).$diagnosticText See $isolatedStdoutLog."
         }
 
         $isolatedServerUri = & $readOwnedEndpoint $newState $launchedAtUtc
