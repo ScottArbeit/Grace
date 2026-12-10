@@ -1828,6 +1828,17 @@ module HelpDoesNotReadConfigTests =
         index[childDirectoryVersion.DirectoryVersionId] <- childDirectoryVersion
         { GraceStatus.Default with Index = index }
 
+    /// Returns the single root hash line without ANSI styling, so assertions pin its exact text and hash length.
+    let private rootHashLine (output: string) =
+        Text
+            .RegularExpressions
+            .Regex
+            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+            .Split('\n')
+        |> Array.map (fun line -> line.Trim())
+        |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
+        |> Array.exactlyOne
+
     /// Captures repository init human summary output for the supplied init arguments.
     let private captureInitSummary (extraArgs: string array) =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse(Array.append [| "repository"; "init" |] extraArgs)
@@ -1892,8 +1903,8 @@ module HelpDoesNotReadConfigTests =
     let ``repository init human output shows BLAKE3 root hash by default`` () =
         let standardOut = captureInitSummary Array.empty
 
-        standardOut
-        |> should contain $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)}"
+        rootHashLine standardOut
+        |> should equal $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)}"
 
         standardOut |> should not' (contain "SHA-256")
 
@@ -1910,7 +1921,8 @@ module HelpDoesNotReadConfigTests =
     [<Test>]
     let ``repository init shows SHA-256 root hash only with show-sha256`` () =
         captureInitSummary [| "--show-sha256" |]
-        |> should contain $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)} (SHA-256 {initRootSha256Hash.Substring(0, 8)})"
+        |> rootHashLine
+        |> should equal $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)} (SHA-256 {initRootSha256Hash.Substring(0, 8)})"
 
         // Full hashes can wrap; drop ANSI styling and whitespace so the assertion does not depend on console width.
         let fullOutput =
