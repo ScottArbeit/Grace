@@ -329,6 +329,63 @@ Assert-Holds '8m: a reused id whose time was unreadable stays unresolved after a
   @(Select-IsolatedOwnedProcesses -RunId $runId -State $afterSecond -ProcessTable @($readable, $foreign)).Count -eq 0
 }
 
+# Writes a launcher state to disk and reads it back, as a restarted launcher would.
+function Invoke-StateRoundTrip($State) {
+  $path = Join-Path $scratch "round-trip-$([guid]::NewGuid().ToString('N')).json"
+  Write-IsolatedLauncherState -Path $path -State $State
+  Read-IsolatedLauncherState -Path $path
+}
+
+$noRecords = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = $null; Processes = @(); UnresolvedProcesses = @() }
+Assert-Holds '8n: a marked process kept with a readable time, then replaced at its id with no readable time, stays unresolved once the replacement''s time reads without a command line' {
+  $first = Invoke-FakeStop $noRecords @((New-Process 300 1 3 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"), $foreign)
+  $afterFirst = Invoke-StateRoundTrip (Update-FakeLauncherState $noRecords $first.Result)
+  $second = Invoke-FakeStop $afterFirst @((New-Process 300 1 $null 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"), $foreign)
+  $afterSecond = Invoke-StateRoundTrip (Update-FakeLauncherState $afterFirst $second.Result)
+  $third = Invoke-FakeStop $afterSecond @((New-Process 300 1 9 'Grace.Aspire.AppHost.exe' ''), $foreign)
+  $afterThird = Invoke-StateRoundTrip (Update-FakeLauncherState $afterSecond $third.Result)
+  $blocker = Get-IsolatedStartBlocker -RunId $runId -State $afterThird -ListContainers { , @() }
+  @($first.Stopped + $second.Stopped + $third.Stopped).Count -eq 0 -and -not $third.Result.Complete -and
+  (@($afterThird.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '300' -and $null -eq @($afterThird.UnresolvedProcesses)[0].CreatedTicks -and
+  $null -ne $blocker -and $blocker.Contains('unresolved process(es) 300 (Grace.Aspire.AppHost.exe)', [StringComparison]::Ordinal)
+}
+
+# ----- 8o. One Stop over a kept unresolved entry: kept time x observed time x command line x a state round trip -----
+
+$keptTicks = $t0.AddMinutes(3).Ticks
+foreach ($kept in 'known', 'unknown') {
+  foreach ($observed in 'readable-equal', 'readable-different', 'unreadable') {
+    foreach ($commandLine in 'available', 'unavailable') {
+      foreach ($restart in $false, $true) {
+        $minute = switch ($observed) { 'readable-equal' { 3 } 'readable-different' { 9 } default { $null } }
+        # Only a verifiably different process clears the entry; a marked one is then a new unresolved process.
+        $differs = $kept -eq 'known' -and $observed -eq 'readable-different'
+        $expectRetained = -not ($differs -and $commandLine -eq 'unavailable')
+        $expectTicks = if ($kept -eq 'known' -and $observed -eq 'readable-equal') { $keptTicks } elseif ($differs) { $t0.AddMinutes(9).Ticks } else { $null }
+        $label = "8o: kept $kept, observed $observed, command line $commandLine, $(if ($restart) { 'after a restart' } else { 'no restart' }): $(if ($expectRetained) { "retained, time $(if ($null -eq $expectTicks) { 'unknown' } else { 'known' })" } else { 'cleared' })"
+        $row = @{ Kept = $kept; Minute = $minute; CommandLine = $commandLine; Restart = $restart; ExpectRetained = $expectRetained; ExpectTicks = $expectTicks }
+        Assert-Holds $label {
+          $entry = [pscustomobject]@{ ProcessId = 300; Name = 'Grace.Aspire.AppHost.exe'; CreatedTicks = $(if ($row.Kept -eq 'known') { $keptTicks } else { $null }) }
+          $before = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = $null; Processes = @(); UnresolvedProcesses = @($entry) }
+          if ($row.Restart) { $before = Invoke-StateRoundTrip $before }
+          $line = if ($row.CommandLine -eq 'available') { "Grace.Aspire.AppHost.exe $marker" } else { '' }
+          $run = Invoke-FakeStop $before @((New-Process 300 1 $row.Minute 'Grace.Aspire.AppHost.exe' $line), $foreign)
+          $after = Update-FakeLauncherState $before $run.Result
+          if ($row.Restart) { $after = Invoke-StateRoundTrip $after }
+          $keptAfter = @($after.UnresolvedProcesses | Where-Object { $null -ne $_ })
+          $blocker = Get-IsolatedStartBlocker -RunId $runId -State $after -ListContainers { , @() }
+          $shape = if ($row.ExpectRetained) {
+            $keptAfter.Count -eq 1 -and [int] $keptAfter[0].ProcessId -eq 300 -and $(if ($null -eq $row.ExpectTicks) { $null -eq $keptAfter[0].CreatedTicks } else { [long] $keptAfter[0].CreatedTicks -eq $row.ExpectTicks }) -and $null -ne $blocker
+          } else {
+            $keptAfter.Count -eq 0 -and $null -eq $blocker
+          }
+          $run.Stopped.Count -eq 0 -and $run.Result.Complete -eq (-not $row.ExpectRetained) -and $shape
+        }.GetNewClosure()
+      }
+    }
+  }
+}
+
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
 $red = @($script:results | Where-Object { -not $_.Green })

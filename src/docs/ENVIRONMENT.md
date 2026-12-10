@@ -244,7 +244,7 @@ but that the launch didn't record, such as an AppHost whose launcher exited befo
 a recorded id whose creation time can't be read. Stop reports that process as unresolved, keeps it in the launcher
 state apart from what it owns, and exits with an error. Running Stop again reports it again and still leaves it alone,
 so retrying helps only with what Stop owns. Check the reported process before you end it by hand; a start refuses to
-run until a stop finds its id gone or held by a process with another creation time.
+run until a stop finds its id gone, or held by a process it can verify is another one.
 
 ## DebugLocal Diagnostics Artifacts
 

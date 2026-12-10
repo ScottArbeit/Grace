@@ -879,6 +879,21 @@ function Select-IsolatedPendingUnresolved {
     })
 }
 
+<#
+  Returns the creation time an unresolved entry keeps for the process observed at its id, or $null for unknown. It never
+  borrows a time: with no earlier entry, it is the time read from the observed process itself; with one, it is that
+  time only when this observation reads it and it equals the entry's, so the same process is positively verified.
+  Anything else is unknown, and an unknown time never clears an entry.
+#>
+function Get-IsolatedUnresolvedTicks {
+  param($Observed, $Retained = $null)
+
+  $observedTicks = Get-OptionalCreationTicks $Observed
+  if ($null -eq $Retained) { return $observedTicks }
+  if ($null -ne $observedTicks -and $null -ne $Retained.CreatedTicks -and (Test-SameCreation $observedTicks ([long] $Retained.CreatedTicks))) { return $observedTicks }
+  return $null
+}
+
 <# Says why a new launch must wait for unresolved processes of the run, which no stop ends, or $null when there are none. #>
 function Get-IsolatedUnresolvedBlocker {
   param([Parameter(Mandatory)][string] $RunId, $UnresolvedProcesses)
@@ -1043,29 +1058,26 @@ function Stop-IsolatedDebugLocal {
   $unresolved = @($unverifiable) + @($unrecorded)
 
   # What this stop leaves unresolved, so a later stop and the next launch still recognize it: the launcher state keeps
-  # these apart from the processes it owns, and they grant nothing. The creation time is only one read from the
-  # unresolved process itself, never one of an earlier process that held its id; unknown stays $null, so the entry
-  # clears only once the id is gone.
+  # these apart from the processes it owns, and they grant nothing. An earlier stop's entries stay until the last look
+  # shows they're gone. Every entry's creation time comes from Get-IsolatedUnresolvedTicks.
+  $carried = if ($null -ne $State -and $State.RunId -eq $RunId -and $null -ne $State.PSObject.Properties['UnresolvedProcesses']) { @($State.UnresolvedProcesses) } else { @() }
+  $pendingById = @{}
+  foreach ($entry in @(Select-IsolatedPendingUnresolved -Records $carried -ProcessTable $lastLook.Table)) { $pendingById[[int] $entry.ProcessId] = $entry }
+
   $records = [Collections.Generic.List[object]]::new()
   foreach ($process in $unresolved) {
-    $records.Add([pscustomobject]@{ ProcessId = [int] $process.ProcessId; Name = [string] $process.Name; CreatedTicks = Get-OptionalCreationTicks $process })
+    $id = [int] $process.ProcessId
+    $records.Add([pscustomobject]@{ ProcessId = $id; Name = [string] $process.Name; CreatedTicks = Get-IsolatedUnresolvedTicks -Observed $process -Retained $pendingById[$id] })
   }
-
-  # An earlier stop's unresolved processes stay unresolved until the last look shows they're gone.
-  $carried = if ($null -ne $State -and $State.RunId -eq $RunId -and $null -ne $State.PSObject.Properties['UnresolvedProcesses']) { @($State.UnresolvedProcesses) } else { @() }
   $reportedIds = @($records | ForEach-Object { $_.ProcessId })
-  foreach ($entry in @(Select-IsolatedPendingUnresolved -Records $carried -ProcessTable $lastLook.Table)) {
-    $id = [int] $entry.ProcessId
-    if ($reportedIds -contains $id) {
-      $current = $records | Where-Object { $_.ProcessId -eq $id } | Select-Object -First 1
-      if ($null -eq $current.CreatedTicks -and $null -ne $entry.CreatedTicks) { $current.CreatedTicks = [long] $entry.CreatedTicks }
-      continue
-    }
+  foreach ($id in @($pendingById.Keys | Sort-Object)) {
+    if ($reportedIds -contains $id) { continue }
+    $entry = $pendingById[$id]
     $live = @($lastLook.Table) | Where-Object { $null -ne $_ -and [int] $_.ProcessId -eq $id } | Select-Object -First 1
     $status = if ($null -eq (Get-OptionalCreationTicks $live)) { "with unknown status (its creation time couldn't be read)" } else { 'running' }
     $actions.Add("left process $id ($($entry.Name)) $($status): an earlier stop left it unresolved, and it may still be this run's, so no stop ends it. Check it before you end it yourself.")
     $complete = $false
-    $records.Add([pscustomobject]@{ ProcessId = $id; Name = [string] $entry.Name; CreatedTicks = $(if ($null -ne $entry.CreatedTicks) { [long] $entry.CreatedTicks } else { $null }) })
+    $records.Add([pscustomobject]@{ ProcessId = $id; Name = [string] $entry.Name; CreatedTicks = Get-IsolatedUnresolvedTicks -Observed $live -Retained $entry })
   }
 
   # The run's containers are gone only when a listing taken after the last removal shows none of them. A container that
