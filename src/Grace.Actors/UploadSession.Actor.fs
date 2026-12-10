@@ -69,14 +69,15 @@ module UploadSession =
 
     /// The id of an upload session's one cleanup Reminder (#1276), derived and never stored: the same session always
     /// names the same Reminder, across activations and retries, so moving its deadline rewrites that Reminder in place.
-    /// A client chooses the UploadSessionId, so the id is scoped by repository as the session's own grain key is. The
-    /// version 5 bits keep it apart from every version 4 `ReminderId.NewGuid()`. It reads no clock and does no I/O.
+    /// A client chooses the UploadSessionId, so the id is scoped by repository as the session's own grain key is. It is
+    /// a custom SHA-256 name-based mapping, so it carries the RFC 9562 version 8 bits, which also keep it apart from every
+    /// version 4 `ReminderId.NewGuid()`. It reads no clock and does no I/O.
     let internal cleanupReminderId (repositoryId: RepositoryId) (uploadSessionId: UploadSessionId) : ReminderId =
         let preimage = $"grace.upload-session.cleanup-reminder.v1\n{repositoryId:D}\n{uploadSessionId:N}"
         let value = (Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes preimage))[0..15]
-        value[6] <- (value[6] &&& 0x0Fuy) ||| 0x50uy
+        value[6] <- (value[6] &&& 0x0Fuy) ||| 0x80uy
         value[8] <- (value[8] &&& 0x3Fuy) ||| 0x80uy
-        // Read in RFC 4122 byte order, so the version and variant bits land where `Guid.Version` reads them.
+        // Read in RFC 9562 byte order, so the version and variant bits land where `Guid.Version` reads them.
         Guid(ReadOnlySpan<byte>(value), true)
 
     /// Coordinates event operation id logic for the UploadSession actor.

@@ -936,7 +936,8 @@ type UploadSessionActorTests() =
 
     /// #1276, Reminder decision A: a session's cleanup Reminder id is derived from its repository and UploadSessionId and
     /// never stored. The same session always derives the same id; another session, or the same UploadSessionId in
-    /// another repository, derives another. It is a version 5 id, so it never equals a version 4 `ReminderId.NewGuid()`.
+    /// another repository, derives another. It is an RFC 9562 version 8 id, so it never equals a version 4
+    /// `ReminderId.NewGuid()`.
     [<Test>]
     member _.TheCleanupReminderIdIsDerivedFromTheSession() =
         let otherSessionId = Guid.Parse("0b5f7e3a-9c1d-4e2f-8a6b-5c4d3e2f1276")
@@ -956,8 +957,19 @@ type UploadSessionActorTests() =
                 )
 
                 Assert.That(reminderId, Is.Not.EqualTo sessionId, "The id is not the UploadSessionId itself.")
-                Assert.That(reminderId.Version, Is.EqualTo 5, "A version 5 id, never a version 4 NewGuid.")
+                Assert.That(reminderId.Version, Is.EqualTo 8, "A version 8 id, never a version 4 NewGuid.")
+                Assert.That(reminderId.Variant >>> 2, Is.EqualTo 0b10, "The RFC 9562 variant.")
                 Assert.That(ReminderId.NewGuid().Version, Is.EqualTo 4, "NewGuid mints version 4 ids."))
+        )
+
+    /// #1276: the cleanup Reminder id is pinned to its exact value, derived independently of the helper, so a changed
+    /// namespace, input layout, byte order, version or variant fails here. Inputs: RepositoryId
+    /// 75ce5e36-25f6-4da0-afdd-ad4ad56540d5 and UploadSessionId ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0.
+    [<Test>]
+    member _.TheCleanupReminderIdHasItsKnownValue() =
+        Assert.That(
+            UploadSessionActor.cleanupReminderId (Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5") (Guid.Parse "ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0"),
+            Is.EqualTo(Guid.Parse "05dbfee6-835a-8b68-a419-0d3ca2704e7f")
         )
 
     /// Verifies that finalized Session Rejects Lifecycle Mutation.
