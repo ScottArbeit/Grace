@@ -802,7 +802,8 @@ if ($Isolated) {
     # and is the only process listening on it; otherwise $null, with the reason in $script:IsolatedEndpointReason. A
     # refused endpoint also keeps that look's process table and listener ids in $script:IsolatedEndpointEvidence, so a
     # launch that times out can describe where its listeners' ancestry was lost without looking again. With $Job, the
-    # launch's own job decides which listener is this stack's, read after the listeners; without it, the record does.
+    # launch's own job decides whether the one listener is this stack's, asked through one handle to that listener held
+    # across a second listener read; without it, the record does.
     $readOwnedEndpoint = {
       param($State, [datetime] $LaunchedAtUtc, $Job = $null)
       $script:IsolatedEndpointEvidence = $null
@@ -814,9 +815,15 @@ if ($Isolated) {
 
       $addressWrittenAtUtc = (Get-Item -LiteralPath $isolatedPaths.AddressFile).LastWriteTimeUtc
       $processTable = Get-ProcessTable
-      $listenerProcessIds = Get-TcpListenerProcessIds -Port ([Uri] $address).Port
+      $port = ([Uri] $address).Port
+      $listenerProcessIds = Get-TcpListenerProcessIds -Port $port
       $membership = @{}
-      if ($null -ne $Job) { $membership.JobMembers = Get-IsolatedJobMembers -Job $Job }
+      if ($null -ne $Job) {
+        $membership.Pinned = $null
+        if (@($listenerProcessIds).Count -eq 1) {
+          $membership.Pinned = Get-IsolatedPinnedListener -Job $Job -ProcessId @($listenerProcessIds)[0] -ReadListeners { Get-TcpListenerProcessIds -Port $port }.GetNewClosure()
+        }
+      }
       $ownership = Test-IsolatedEndpointOwned `
         -RunId $isolatedRunId `
         -State $State `

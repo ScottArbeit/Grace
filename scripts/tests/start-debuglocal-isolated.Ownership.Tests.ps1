@@ -608,44 +608,68 @@ Assert-Holds '10s: Live.ps1''s Get-RunningProcesses has exactly the gate''s shap
   $definitions.Count -eq 1 -and (Test-GateReadOrder $definitions[0]) -and $preflight -and $teardown -and $calls.Count -eq 2
 }
 
-# ----- 11. The launch's job: fake membership lists fed to the decisions, and the job's wiring by its source -----
+# ----- 11. The launch's job: fake pins and handles fed to the decisions, and the job's wiring by its source -----
 
 # The live failure's shape: Grace.Server's DCP parent has exited, so ancestry from the recorded AppHost is lost.
 $orphanedServer = New-Process 104 103 3 'Grace.Server.exe' 'Grace.Server.exe'
 $liveShape = @($appHost, $orphanedServer)
-function Test-JobOwned($Table, [int[]] $Listeners, [AllowNull()][int[]] $Members, $State = $state, [datetime] $WrittenAt = $t0.AddMinutes(5)) {
+# What one held handle showed about the one listener: its id, the creation time read from the handle, whether the
+# launch's job holds it, the listeners read again while the handle was open, and whether it still ran after that read.
+function New-Pin([int] $Id = 104, $Created = $t0.AddMinutes(3).Ticks, $InJob = $true, $After = @(104), $Running = $true) {
+  [pscustomobject]@{ ProcessId = $Id; CreatedTicks = $Created; InJob = $InJob; ListenersAfter = $(if ($null -eq $After) { $null } else { [int[]] @($After) }); RunningAfter = $Running }
+}
+function Test-PinOwned($Table, [int[]] $Listeners, $Pin, $State = $state, [datetime] $WrittenAt = $t0.AddMinutes(5)) {
   (Test-IsolatedEndpointOwned -RunId $runId -State $State -Address $address -AddressWrittenAtUtc $WrittenAt -LaunchedAtUtc $launchedAt `
-      -ProcessTable $Table -ListenerProcessIds $Listeners -JobMembers $Members).Owned
+      -ProcessTable $Table -ListenerProcessIds $Listeners -Pinned $Pin).Owned
 }
 
-Assert-Holds '11a: a listener the launch''s job holds is owned although its DCP parent has exited' { Test-JobOwned $liveShape @(104) @(102, 104) }
+# Match: trusted.
+Assert-Holds '11a: one held handle shows the listener in the job, with the table''s creation time, alone and running after a second read: owned although its DCP parent has exited' { Test-PinOwned $liveShape @(104) (New-Pin) }
 Assert-Holds '11a: without the job, the same orphaned listener is still refused, as before' { -not (Test-Owned $liveShape @(104)) }
-Assert-FailsClosed '11b: the job couldn''t be read, so membership is unknown, even for an intact chain' { Test-JobOwned @($appHost, $dcp, $server) @(104) $null }
-Assert-Holds '11b: unknown membership says why' {
-  $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
-    -ProcessTable @($appHost, $dcp, $server) -ListenerProcessIds @(104) -JobMembers $null
-  -not $verdict.Owned -and $verdict.Reason -match "job couldn't be read"
-}
-Assert-FailsClosed '11c: with the job read, an intact ancestry chain grants nothing to a listener outside the job' { Test-JobOwned @($appHost, $dcp, $server) @(104) @(102, 103) }
-Assert-FailsClosed '11c: an empty job owns nothing' { Test-JobOwned @($appHost, $dcp, $server) @(104) @() }
-Assert-FailsClosed '11d: a process outside the job listens beside a member' { Test-JobOwned @($appHost, $orphanedServer, (New-Process 400 1 0 'LM Studio.exe')) @(104, 400) @(102, 104) }
-Assert-FailsClosed '11e: two members listen on the address' { Test-JobOwned @($appHost, $orphanedServer, (New-Process 105 103 3 'Grace.Server.exe')) @(104, 105) @(102, 104, 105) }
-Assert-FailsClosed '11f: a member listens, but a recorded process''s creation time can''t be read' {
-  $timeless = New-Process 102 1 $null 'Grace.Aspire.AppHost.exe'
-  Test-JobOwned @($timeless, $orphanedServer) @(104) @(102, 104)
-}
-Assert-FailsClosed '11g: a member listens, but the address file predates the launch' { Test-JobOwned $liveShape @(104) @(102, 104) -WrittenAt $t0 }
-Assert-FailsClosed '11g: no listener was found, whatever the job holds' { Test-JobOwned $liveShape @() @(102, 104) }
 
-# Two stacks: each launch reads only its own job, so neither owns the other's listener.
+# Unknown: refused.
+Assert-FailsClosed '11b: the listener couldn''t be pinned, even with an intact chain' { Test-PinOwned @($appHost, $dcp, $server) @(104) $null }
+Assert-Holds '11b: an unknown pin says why' {
+  $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable $liveShape -ListenerProcessIds @(104) -Pinned $null
+  -not $verdict.Owned -and $verdict.Reason -match 'unknown'
+}
+Assert-FailsClosed '11b: the handle''s creation time couldn''t be read' { Test-PinOwned $liveShape @(104) (New-Pin -Created $null) }
+Assert-FailsClosed '11b: the handle couldn''t say whether the job holds it' { Test-PinOwned $liveShape @(104) (New-Pin -InJob $null) }
+Assert-FailsClosed '11b: the second listener read gave nothing' { Test-PinOwned $liveShape @(104) (New-Pin -After $null) }
+Assert-FailsClosed '11b: the handle couldn''t say whether it still runs' { Test-PinOwned $liveShape @(104) (New-Pin -Running $null) }
+Assert-FailsClosed '11b: the table has no creation time at the listener''s id' { Test-PinOwned @($appHost, (New-Process 104 103 $null 'Grace.Server.exe')) @(104) (New-Pin) }
+Assert-FailsClosed '11b: the table has no process at the listener''s id' { Test-PinOwned @($appHost) @(104) (New-Pin) }
+
+# Mismatch: refused.
+Assert-FailsClosed '11c: the handle''s creation time differs from the table''s at that id' { Test-PinOwned $liveShape @(104) (New-Pin -Created $t0.AddMinutes(9).Ticks) }
+Assert-Holds '11c: a mismatch says so' {
+  $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable $liveShape -ListenerProcessIds @(104) -Pinned (New-Pin -Created $t0.AddMinutes(9).Ticks)
+  -not $verdict.Owned -and $verdict.Reason -match "isn't the one the process table names"
+}
+Assert-FailsClosed '11c: the pinned process isn''t the listener' { Test-PinOwned @($appHost, $orphanedServer, (New-Process 400 1 0 'LM Studio.exe')) @(400) (New-Pin) }
+Assert-FailsClosed '11d: the handle shows the listener outside the job, even with an intact chain' { Test-PinOwned @($appHost, $dcp, $server) @(104) (New-Pin -InJob $false) }
+Assert-FailsClosed '11e: two processes listen in the first read' { Test-PinOwned @($appHost, $orphanedServer, (New-Process 400 1 0 'LM Studio.exe')) @(104, 400) (New-Pin) }
+Assert-FailsClosed '11e: another process listens too in the second read' { Test-PinOwned $liveShape @(104) (New-Pin -After @(104, 400)) }
+Assert-FailsClosed '11e: only another process listens in the second read' { Test-PinOwned $liveShape @(104) (New-Pin -After @(400)) }
+Assert-FailsClosed '11e: the pinned process exited by the end of the check' { Test-PinOwned $liveShape @(104) (New-Pin -Running $false) }
+Assert-FailsClosed '11f: the listener is pinned, but a recorded process''s creation time can''t be read' {
+  $timeless = New-Process 102 1 $null 'Grace.Aspire.AppHost.exe'
+  Test-PinOwned @($timeless, $orphanedServer) @(104) (New-Pin)
+}
+Assert-FailsClosed '11g: the listener is pinned, but the address file predates the launch' { Test-PinOwned $liveShape @(104) (New-Pin) -WrittenAt $t0 }
+Assert-FailsClosed '11g: no listener was found, whatever a pin says' { Test-PinOwned $liveShape @() (New-Pin) }
+
+# Two stacks: each launch asks only its own job, so neither owns the other's listener.
 $otherRunId = 'wt-0000000000bb'
 $otherState = [pscustomobject]@{ RunId = $otherRunId; ServiceBusTopic = $null; Processes = @([pscustomobject]@{ ProcessId = 202; CreatedTicks = $t0.AddMinutes(1).Ticks; Name = 'Grace.Aspire.AppHost.exe' }) }
 $twoStacks = @($appHost, $orphanedServer, (New-Process 202 1 1 'Grace.Aspire.AppHost.exe'), (New-Process 204 203 3 'Grace.Server.exe'))
-Assert-FailsClosed '11h: stack A''s launch refuses stack B''s Grace.Server, which only B''s job holds' { Test-JobOwned $twoStacks @(204) @(102, 104) }
-Assert-Holds '11h: each stack''s launch owns its own listener by its own job' {
-  (Test-JobOwned $twoStacks @(104) @(102, 104)) -and
+Assert-FailsClosed '11h: stack A''s launch refuses stack B''s Grace.Server, which A''s job doesn''t hold' { Test-PinOwned $twoStacks @(204) (New-Pin -Id 204 -InJob $false -After @(204)) }
+Assert-Holds '11h: each stack''s launch owns its own listener through its own job' {
+  (Test-PinOwned $twoStacks @(104) (New-Pin)) -and
   (Test-IsolatedEndpointOwned -RunId $otherRunId -State $otherState -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
-    -ProcessTable $twoStacks -ListenerProcessIds @(204) -JobMembers @(202, 204)).Owned
+    -ProcessTable $twoStacks -ListenerProcessIds @(204) -Pinned (New-Pin -Id 204 -After @(204))).Owned
 }
 
 # Job membership grants readiness only: the record and Stop's reach stay what the run owns by its record and ancestry.
@@ -666,7 +690,42 @@ Assert-FailsClosed '11j: a later look, with no job, doesn''t own the orphaned Gr
   Test-IsolatedEndpointOwned -RunId $runId -State $recordedState -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
     -ProcessTable $liveShape -ListenerProcessIds @(104) | ForEach-Object Owned
 }
-Assert-Holds '11k: no job handle means no members: $null, never an empty list' { $null -eq (Get-IsolatedJobMembers -Job $null) }
+# The pin's steps, with fake handles and results: one open, every read on that handle, the second listener read while
+# it's open, the running check after that read, and one close of that same handle.
+function Invoke-FakePin([hashtable] $Fake) {
+  $log = [Collections.Generic.List[string]]::new()
+  $handle = [pscustomobject]@{ Name = 'fake-handle' }
+  $fakeJob = [pscustomobject]@{ Name = 'fake-job' }
+  $result = Get-IsolatedPinnedListener -Job $fakeJob -ProcessId 104 `
+    -Open { param($Id) $log.Add("open $Id"); if ($Fake.OpenFails) { $null } else { $handle } }.GetNewClosure() `
+    -ReadCreation { param($H) $log.Add("creation $($H.Name)"); if ($Fake.Throw -eq 'creation') { throw 'unreadable' }; $Fake.Created }.GetNewClosure() `
+    -TestInJob { param($H, $J) $log.Add("injob $($H.Name) $($J.Name)"); $Fake.InJob }.GetNewClosure() `
+    -ReadListeners { $log.Add('listeners'); $Fake.After }.GetNewClosure() `
+    -TestRunning { param($H) $log.Add("running $($H.Name)"); $Fake.Running }.GetNewClosure() `
+    -Close { param($H) $log.Add("close $($H.Name)") }.GetNewClosure()
+  [pscustomobject]@{ Result = $result; Log = $log.ToArray() -join ';' }
+}
+$pinMatch = @{ Created = $t0.AddMinutes(3).Ticks; InJob = $true; After = @(104); Running = $true }
+Assert-Holds '11k: the pin opens once, reads creation and membership on that handle, reads the listeners again, checks it still runs, and closes that handle' {
+  $run = Invoke-FakePin $pinMatch
+  $run.Log -ceq 'open 104;creation fake-handle;injob fake-handle fake-job;listeners;running fake-handle;close fake-handle'
+}
+Assert-Holds '11k: a matching pin is trusted by readiness' { Test-PinOwned $liveShape @(104) (Invoke-FakePin $pinMatch).Result }
+Assert-FailsClosed '11k: a pin whose handle shows another creation time is refused by readiness' {
+  Test-PinOwned $liveShape @(104) (Invoke-FakePin @{ Created = $t0.AddMinutes(9).Ticks; InJob = $true; After = @(104); Running = $true }).Result
+}
+Assert-Holds '11k: a process that can''t be opened gives no pin and no other step' {
+  $run = Invoke-FakePin @{ OpenFails = $true }
+  $null -eq $run.Result -and $run.Log -ceq 'open 104'
+}
+Assert-Holds '11k: a step that throws gives no pin, and the handle is still closed' {
+  $run = Invoke-FakePin @{ Throw = 'creation' }
+  $null -eq $run.Result -and $run.Log -ceq 'open 104;creation fake-handle;close fake-handle'
+}
+Assert-FailsClosed '11k: a pin from a step that threw is refused by readiness' { Test-PinOwned $liveShape @(104) (Invoke-FakePin @{ Throw = 'creation' }).Result }
+Assert-FailsClosed '11k: a pin whose second listener read is empty is refused by readiness' {
+  Test-PinOwned $liveShape @(104) (Invoke-FakePin @{ Created = $t0.AddMinutes(3).Ticks; InJob = $true; After = $null; Running = $true }).Result
+}
 
 # The job's wiring, read from source and never run: no job is created here.
 $modulePath = Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1'
@@ -678,14 +737,17 @@ function Get-FunctionText([string] $Name) {
   @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }.GetNewClosure(), $true))[0].Extent.Text
 }
 
-Assert-Holds '11l: the job''s Win32 calls live in one place: three imports, an unnamed job, no limits, no breakaway, no reopening' {
+Assert-Holds '11l: the Win32 calls live in one place: an unnamed job with no limits, no breakaway, no reopening, and a process handle that can only query and wait' {
   $text = $jobSource[0].Right.Extent.Text
   $moduleText = [IO.File]::ReadAllText($modulePath)
   $startText = [IO.File]::ReadAllText($startPath)
+  $imports = @([regex]::Matches($text, 'static extern \S+ (\w+)\(') | ForEach-Object { $_.Groups[1].Value }) -join ','
   $jobSource.Count -eq 1 -and
-  ([regex]::Matches($text, 'DllImport')).Count -eq 3 -and ([regex]::Matches($moduleText, 'DllImport')).Count -eq 3 -and $startText -notmatch 'DllImport|Add-Type' -and
+  ([regex]::Matches($text, 'DllImport')).Count -eq 6 -and ([regex]::Matches($moduleText, 'DllImport')).Count -eq 6 -and $startText -notmatch 'DllImport|Add-Type' -and
+  $imports -ceq 'CreateJobObjectW,AssignProcessToJobObject,OpenProcess,IsProcessInJob,GetProcessTimes,WaitForSingleObject' -and
   $text -match 'CreateJobObjectW\(IntPtr\.Zero, null\)' -and
-  $text -notmatch 'SetInformationJobObject|BREAKAWAY|KILL_ON_JOB_CLOSE|OpenJobObject|TerminateJobObject|LimitFlags'
+  $text -match 'OpenProcess\(ProcessQueryLimitedInformation \| Synchronize, false, processId\)' -and
+  $text -notmatch 'SetInformationJobObject|QueryInformationJobObject|BREAKAWAY|KILL_ON_JOB_CLOSE|OpenJobObject|TerminateJobObject|TerminateProcess|LimitFlags'
 }
 Assert-Holds '11m: Start-IsolatedAppHost starts the AppHost suspended, assigns it to the job, then resumes it, and ends it only if it never resumed' {
   $text = Get-FunctionText 'Start-IsolatedAppHost'
@@ -709,25 +771,31 @@ Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads i
   @($readiness | Where-Object { $_.Extent.Text -ceq '& $readOwnedEndpoint $newState $launchedAtUtc $runJob' }).Count -eq 1 -and
   @($readiness | Where-Object { $_.Extent.Text -match '\$currentState .* \$runJob$' }).Count -eq 1 -and
   @($readiness | Where-Object { $_.Extent.Text -match '^& \$readOwnedEndpoint \$isolatedState ' -and $_.Extent.Text -notmatch 'runJob' }).Count -eq 1 -and
-  @($commands | Where-Object { $_.GetCommandName() -eq 'Get-IsolatedJobMembers' }).Count -eq 1 -and
+  @($commands | Where-Object { $_.GetCommandName() -eq 'Get-IsolatedPinnedListener' }).Count -eq 1 -and
+  @($commands | Where-Object { $_.GetCommandName() -eq 'Get-IsolatedJobMembers' }).Count -eq 0 -and
   $startText -notmatch 'Select-IsolatedRecordedProcesses|JobMembers \$recordMembers' -and
   $startText -match '\$newState\.Processes = @\(Select-IsolatedOwnedProcesses -RunId \$isolatedRunId -State \$newState -ProcessTable \(Get-ProcessTable\) \|' -and
   $startText -match 'if \(\$null -ne \$runJob\) \{ \$runJob\.Dispose\(\) \}'
 }
 Assert-Holds '11p: the job grants nothing outside readiness: only Test-IsolatedEndpointOwned reads membership, and the only Kill in the job path is on the handle this start created' {
   $moduleText = [IO.File]::ReadAllText($modulePath)
-  $readers = @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Body.Extent.Text -match '\$JobMembers' }, $true) | ForEach-Object Name)
+  $readers = @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Body.Extent.Text -match '\$Pinned\b' }, $true) | ForEach-Object Name)
   $startHostText = Get-FunctionText 'Start-IsolatedAppHost'
-  ($readers -join ',') -eq 'Test-IsolatedEndpointOwned' -and $moduleText -notmatch 'Select-IsolatedRecordedProcesses' -and
+  $pinText = Get-FunctionText 'Get-IsolatedPinnedListener'
+  ($readers -join ',') -eq 'Test-IsolatedEndpointOwned' -and $moduleText -notmatch 'Select-IsolatedRecordedProcesses|function Get-IsolatedJobMembers' -and
+  $pinText -notmatch 'Kill|Stop-|Terminate' -and
   $startHostText -match '\$suspended = \[Microsoft\.Win32\.SafeHandles\.SafeProcessHandle\]::Start\(\$start\)' -and
   ([regex]::Matches($startHostText, '\.Kill\(\)')).Count -eq 1 -and $startHostText.Contains('if (-not $resumed) { try { $suspended.Kill() }')
 }
-Assert-Holds '11o: readiness reads the job after the listeners, and passes membership only when it has a job' {
+Assert-Holds '11o: with a job, readiness pins the one listener after the first listener read, reads the listeners again inside the pin, and passes the pin, $null unless there is exactly one' {
   $block = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$readOwnedEndpoint' }, $true))[0].Right.Extent.Text
-  $listeners = $block.IndexOf('Get-TcpListenerProcessIds')
-  $members = $block.IndexOf('if ($null -ne $Job) { $membership.JobMembers = Get-IsolatedJobMembers -Job $Job }')
+  $listeners = $block.IndexOf('$listenerProcessIds = Get-TcpListenerProcessIds -Port $port')
+  $unknown = $block.IndexOf('$membership.Pinned = $null')
+  $one = $block.IndexOf('if (@($listenerProcessIds).Count -eq 1) {')
+  $pin = $block.IndexOf('$membership.Pinned = Get-IsolatedPinnedListener -Job $Job -ProcessId @($listenerProcessIds)[0] -ReadListeners { Get-TcpListenerProcessIds -Port $port }')
   $verdict = $block.IndexOf('Test-IsolatedEndpointOwned')
-  $listeners -ge 0 -and $listeners -lt $members -and $members -lt $verdict -and $block -match '-ListenerProcessIds \$listenerProcessIds @membership'
+  $listeners -ge 0 -and $listeners -lt $unknown -and $unknown -lt $one -and $one -lt $pin -and $pin -lt $verdict -and
+  $block -match 'if \(\$null -ne \$Job\) \{' -and $block -match '-ListenerProcessIds \$listenerProcessIds @membership'
 }
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }

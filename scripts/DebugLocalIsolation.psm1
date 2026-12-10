@@ -357,7 +357,8 @@ function Get-IsolatedDotnetRootSettings {
   member. The job allows no breakaway, sets no other limit, and has no name, so no other process can open it: only the
   launcher's own handle reads it, and only while that launch runs. Closing the handle ends nothing. Membership decides
   only readiness: nothing is recorded, owned, or stopped because the job holds it, and a later invocation reads no job.
-  These are the only Win32 calls.
+  Readiness asks it about one process at a time, through a query-only handle to that process the launcher holds for
+  the whole check, never about a process id alone. These are the only Win32 calls.
 #>
 $script:RunJobSource = @'
 using System;
@@ -369,9 +370,10 @@ namespace Grace.DebugLocal
 {
     public static class RunJob
     {
-        const int JobObjectBasicProcessIdList = 3;
-        const int ErrorMoreData = 234;
-        const int MaxProcessIds = 65536;
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        const uint Synchronize = 0x00100000;
+        const uint WaitObject0 = 0;
+        const uint WaitTimeout = 0x102;
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern IntPtr CreateJobObjectW(IntPtr jobAttributes, string name);
@@ -381,8 +383,18 @@ namespace Grace.DebugLocal
         static extern bool AssignProcessToJobObject(SafeWaitHandle job, SafeProcessHandle process);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, int processId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool QueryInformationJobObject(SafeWaitHandle job, int infoClass, IntPtr info, int length, IntPtr returnLength);
+        static extern bool IsProcessInJob(SafeProcessHandle process, SafeWaitHandle job, [MarshalAs(UnmanagedType.Bool)] out bool result);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetProcessTimes(SafeProcessHandle process, out long creation, out long exit, out long kernel, out long user);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
 
         // A new job with no name and no limits.
         public static SafeWaitHandle Create()
@@ -397,36 +409,35 @@ namespace Grace.DebugLocal
             if (!AssignProcessToJobObject(job, process)) throw new Win32Exception(Marshal.GetLastWin32Error());
         }
 
-        // The ids of every process in the job and its child jobs, or null when the whole list can't be read.
-        public static int[] ProcessIds(SafeWaitHandle job)
+        // A handle that can only query and wait on one process, or null when it can't be opened. It can't end anything.
+        public static SafeProcessHandle OpenQuery(int processId)
         {
-            int capacity = 256;
-            for (int attempt = 0; attempt < 4; attempt++)
-            {
-                int length = 8 + capacity * IntPtr.Size;
-                IntPtr buffer = Marshal.AllocHGlobal(length);
-                try
-                {
-                    Marshal.WriteInt64(buffer, 0, 0);
-                    bool read = QueryInformationJobObject(job, JobObjectBasicProcessIdList, buffer, length, IntPtr.Zero);
-                    int error = read ? 0 : Marshal.GetLastWin32Error();
-                    int assigned = Marshal.ReadInt32(buffer, 0);
-                    int listed = Marshal.ReadInt32(buffer, 4);
-                    if (read && listed == assigned)
-                    {
-                        int[] ids = new int[listed];
-                        for (int i = 0; i < listed; i++) ids[i] = checked((int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64());
-                        return ids;
-                    }
-                    if (!read && error != ErrorMoreData) return null;
-                    if (assigned < 0 || assigned > MaxProcessIds) return null;
-                    capacity = Math.Max(capacity * 2, assigned + 16);
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
-            }
+            IntPtr handle = OpenProcess(ProcessQueryLimitedInformation | Synchronize, false, processId);
+            return handle == IntPtr.Zero ? null : new SafeProcessHandle(handle, true);
+        }
+
+        // The process's creation time in UTC ticks, read from the handle, or null when it can't be read.
+        public static long? CreationTicks(SafeProcessHandle process)
+        {
+            long creation, exit, kernel, user;
+            if (!GetProcessTimes(process, out creation, out exit, out kernel, out user)) return null;
+            return DateTime.FromFileTimeUtc(creation).Ticks;
+        }
+
+        // Whether the job, or a job nested in it, holds the process, or null when that can't be read.
+        public static bool? InJob(SafeProcessHandle process, SafeWaitHandle job)
+        {
+            bool result;
+            if (!IsProcessInJob(process, job, out result)) return null;
+            return result;
+        }
+
+        // Whether the process is still running, or null when that can't be read.
+        public static bool? Running(SafeProcessHandle process)
+        {
+            uint wait = WaitForSingleObject(process, 0);
+            if (wait == WaitTimeout) return true;
+            if (wait == WaitObject0) return false;
             return null;
         }
     }
@@ -444,21 +455,47 @@ function New-IsolatedRunJob {
 }
 
 <#
-  Returns the ids of the processes in a launch's job, read through the launcher's handle, or $null when they can't be
-  read: no handle, or a list that couldn't be read whole. $null means membership is unknown, and readiness refuses.
+  Pins the one process listening on the address and reads what readiness needs from that one held handle, in this
+  order: it opens the process once; reads its creation time and whether the launch's job holds it from that handle;
+  reads the listeners again through $ReadListeners while the handle is open; and asks the same handle whether the
+  process still runs. A process that runs both before and after the second listener read held its id throughout, and no
+  other process can hold a running process's id, so a listener with that id in the second read is this process.
+  Returns ProcessId, CreatedTicks, InJob, ListenersAfter, and RunningAfter, any of which may be $null for unread; or
+  $null when the process can't be opened or a step throws. It ends nothing and keeps nothing. The other script blocks
+  replace the Win32 calls in tests.
 #>
-function Get-IsolatedJobMembers {
-  param($Job)
+function Get-IsolatedPinnedListener {
+  param(
+    [Parameter(Mandatory)] $Job,
+    [Parameter(Mandatory)][int] $ProcessId,
+    [Parameter(Mandatory)][scriptblock] $ReadListeners,
+    [scriptblock] $Open = { param($Id) Initialize-IsolatedRunJobApi; [Grace.DebugLocal.RunJob]::OpenQuery($Id) },
+    [scriptblock] $ReadCreation = { param($Handle) [Grace.DebugLocal.RunJob]::CreationTicks($Handle) },
+    [scriptblock] $TestInJob = { param($Handle, $RunJob) [Grace.DebugLocal.RunJob]::InJob($Handle, $RunJob) },
+    [scriptblock] $TestRunning = { param($Handle) [Grace.DebugLocal.RunJob]::Running($Handle) },
+    [scriptblock] $Close = { param($Handle) $Handle.Dispose() }
+  )
 
-  if ($null -eq $Job) { return $null }
+  $handle = $null
   try {
-    Initialize-IsolatedRunJobApi
-    $ids = [Grace.DebugLocal.RunJob]::ProcessIds($Job)
+    $handle = & $Open $ProcessId
+    if ($null -eq $handle) { return $null }
+    $created = & $ReadCreation $handle
+    $inJob = & $TestInJob $handle $Job
+    $listenersAfter = & $ReadListeners
+    $runningAfter = & $TestRunning $handle
+    return [pscustomobject]@{
+      ProcessId      = $ProcessId
+      CreatedTicks   = $created
+      InJob          = $inJob
+      ListenersAfter = if ($null -eq $listenersAfter) { $null } else { [int[]] @($listenersAfter) }
+      RunningAfter   = $runningAfter
+    }
   } catch {
     return $null
+  } finally {
+    if ($null -ne $handle) { & $Close $handle }
   }
-  if ($null -eq $ids) { return $null }
-  return , [int[]] $ids
 }
 
 <#
@@ -598,9 +635,11 @@ function Get-TcpListenerProcessIds {
 <#
   Reports whether the address a run's address file names belongs to this launch's stack: Grace.Server wrote the file
   after the launch started, and every process listening on its port is one the run owns. Until then the launcher
-  sends nothing, PAT creation least of all, to that address. With -JobMembers, the launch that holds the job asks: a
-  listener is owned only when the job holds it, whatever its ancestry, and $null there means membership is unknown, so
-  nothing is owned. Without -JobMembers, a later look owns what the launcher recorded and the ancestry below it.
+  sends nothing, PAT creation least of all, to that address. With -Pinned (Get-IsolatedPinnedListener's result), the
+  launch that holds the job asks, whatever the listener's ancestry: the one listener is owned only when one held handle
+  showed it in the job, with the creation time the process table gives at its id, still listening alone and still
+  running after a second listener read. $null or any unread fact is unknown, and nothing is owned. Without -Pinned, a
+  later look owns what the launcher recorded and the ancestry below it.
 #>
 function Test-IsolatedEndpointOwned {
   param(
@@ -611,7 +650,7 @@ function Test-IsolatedEndpointOwned {
     [Parameter(Mandatory)][datetime] $LaunchedAtUtc,
     [Parameter(Mandatory)] $ProcessTable,
     [int[]] $ListenerProcessIds,
-    [AllowNull()][int[]] $JobMembers
+    [AllowNull()] $Pinned
   )
 
   if ($AddressWrittenAtUtc.ToUniversalTime() -lt $LaunchedAtUtc.ToUniversalTime()) {
@@ -627,14 +666,30 @@ function Test-IsolatedEndpointOwned {
     return [pscustomobject]@{ Owned = $false; Reason = "process(es) $($unverifiable -join ', ') hold ids this run recorded, but their creation times couldn't be read" }
   }
 
-  if ($PSBoundParameters.ContainsKey('JobMembers')) {
-    if ($null -eq $JobMembers) {
-      return [pscustomobject]@{ Owned = $false; Reason = "this launch's job couldn't be read, so nothing shows which listener on $Address is this stack's" }
+  if ($PSBoundParameters.ContainsKey('Pinned')) {
+    if ($listeners.Count -gt 1) {
+      return [pscustomobject]@{ Owned = $false; Reason = "$($listeners.Count) processes listen on $Address, not one" }
     }
-    $owned = @($JobMembers)
-  } else {
-    $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable | ForEach-Object { [int] $_.ProcessId })
+    $unknown = [pscustomobject]@{ Owned = $false; Reason = "the process listening on $Address couldn't be verified on one handle, so whether it's this stack's is unknown" }
+    if ($null -eq $Pinned -or [int] $Pinned.ProcessId -ne $listeners[0]) { return $unknown }
+    if ($null -eq $Pinned.CreatedTicks -or $null -eq $Pinned.InJob -or $null -eq $Pinned.ListenersAfter -or $null -eq $Pinned.RunningAfter) { return $unknown }
+    $row = @($ProcessTable) | Where-Object { $null -ne $_ -and [int] $_.ProcessId -eq [int] $Pinned.ProcessId } | Select-Object -First 1
+    $rowTicks = Get-OptionalCreationTicks $row
+    if ($null -eq $rowTicks) { return $unknown }
+    if (-not (Test-SameCreation $rowTicks ([long] $Pinned.CreatedTicks))) {
+      return [pscustomobject]@{ Owned = $false; Reason = "the process listening on $Address isn't the one the process table names at its id" }
+    }
+    if (-not $Pinned.InJob) {
+      return [pscustomobject]@{ Owned = $false; Reason = "process $($Pinned.ProcessId), outside this launch's job, listens on $Address" }
+    }
+    $after = @(@($Pinned.ListenersAfter) | Sort-Object -Unique)
+    if ($after.Count -ne 1 -or $after[0] -ne [int] $Pinned.ProcessId -or -not $Pinned.RunningAfter) {
+      return [pscustomobject]@{ Owned = $false; Reason = "the process listening on $Address changed while it was checked" }
+    }
+    return [pscustomobject]@{ Owned = $true; Reason = "this stack's Grace.Server listens on $Address" }
   }
+
+  $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable | ForEach-Object { [int] $_.ProcessId })
   $foreign = @($listeners | Where-Object { $owned -notcontains $_ })
   if ($foreign.Count -gt 0) {
     return [pscustomobject]@{ Owned = $false; Reason = "process(es) $($foreign -join ', ') outside this stack listen on $Address" }
