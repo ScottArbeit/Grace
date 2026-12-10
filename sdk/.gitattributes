@@ -1,0 +1,8 @@
+# sdk/scripts/generate-sdk-clients.ps1 writes these files with LF; check them out with LF so regeneration is clean.
+generated/generator-report.json text eol=lf
+typescript/grace/src/internal/generated/grace-raw-client-metadata.ts text eol=lf
+typescript/grace/src/internal/generated/openapi/** text eol=lf
+python/grace-sdk/src/grace_sdk/_generated/grace_raw_client_metadata.py text eol=lf
+python/grace-sdk/src/grace_sdk/_generated/__init__.py text eol=lf
+rust/grace-sdk/src/generated.rs text eol=lf
+dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs text eol=lf

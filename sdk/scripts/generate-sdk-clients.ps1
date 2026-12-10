@@ -216,7 +216,8 @@ function Invoke-TypeScriptClientGeneration {
 
     $output | Where-Object { $_ -match '\b(WARN|ERROR)\b' } | ForEach-Object { Write-Host "  $_" }
 
-    $files = [ordered]@{}
+    # Ordinal keys keep case-only differences distinct on every platform.
+    $files = [System.Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
     foreach ($entry in $TypeScriptGeneratedSourceEntries) {
         $entryPath = Join-Path $rawOutput $entry
         if (-not (Test-Path -LiteralPath $entryPath)) {
@@ -242,20 +243,15 @@ function Invoke-TypeScriptClientGeneration {
         }
     }
 
-    $sorted = [ordered]@{}
-    foreach ($key in @($files.Keys | Sort-Object { $_ } -CaseSensitive)) {
-        $sorted[$key] = $files[$key]
-    }
-
-    return $sorted
+    return , $files
 }
 
 function Get-TrackedGeneratedClientFiles {
     param([string] $ClientDirectory)
 
-    $files = @{}
+    $files = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     if (-not (Test-Path -LiteralPath $ClientDirectory -PathType Container)) {
-        return $files
+        return , $files
     }
 
     foreach ($file in Get-ChildItem -LiteralPath $ClientDirectory -Recurse -File -Force) {
@@ -263,7 +259,132 @@ function Get-TrackedGeneratedClientFiles {
         $files[$relative] = $file.FullName
     }
 
-    return $files
+    return , $files
+}
+
+function Assert-StagedClient {
+    param(
+        [string] $Directory,
+        $ExpectedFiles
+    )
+
+    $staged = Get-TrackedGeneratedClientFiles $Directory
+    if ($staged.Count -ne $ExpectedFiles.Count) {
+        throw "Staged client at $Directory has $($staged.Count) files, expected $($ExpectedFiles.Count)."
+    }
+
+    foreach ($relative in $ExpectedFiles.Keys) {
+        if (-not $staged.ContainsKey($relative)) {
+            throw "Staged client at $Directory is missing $relative."
+        }
+
+        if ([IO.File]::ReadAllText($staged[$relative]) -cne $ExpectedFiles[$relative]) {
+            throw "Staged client file $relative does not match the generated content."
+        }
+
+        if ($relative -match '\.(md|markdown)$') {
+            throw "Staged client contains Markdown: $relative"
+        }
+    }
+}
+
+# Stages the client and every metadata file next to its target, verifies them, then swaps them in by rename. Until
+# every swap succeeds the previous client and metadata stay on disk, and any failure restores them.
+function Publish-GeneratedOutputs {
+    param(
+        [object[]] $GeneratedFiles,
+        [string] $ClientDirectory,
+        $ClientFiles
+    )
+
+    $token = [guid]::NewGuid().ToString('N')
+    $incomingClient = "$ClientDirectory.incoming-$token"
+    $previousClient = "$ClientDirectory.previous-$token"
+    $clientMovedAside = $false
+    $clientSwapped = $false
+    $stagedFiles = New-Object System.Collections.Generic.List[object]
+    $swappedFiles = New-Object System.Collections.Generic.List[object]
+
+    try {
+        foreach ($relative in $ClientFiles.Keys) {
+            Write-Utf8NoBomLfFile (Join-Path $incomingClient $relative) $ClientFiles[$relative]
+        }
+
+        Assert-StagedClient $incomingClient $ClientFiles
+
+        foreach ($file in $GeneratedFiles) {
+            $staged = [pscustomobject]@{
+                target = $file.path
+                incoming = "$($file.path).incoming-$token"
+                previous = "$($file.path).previous-$token"
+                hadPrevious = Test-Path -LiteralPath $file.path -PathType Leaf
+            }
+            $stagedFiles.Add($staged)
+            Write-Utf8NoBomLfFile $staged.incoming $file.text
+            if ([IO.File]::ReadAllText($staged.incoming) -cne ($file.text -replace "`r`n", "`n")) {
+                throw "Staged file $($staged.incoming) does not match the generated content."
+            }
+        }
+
+        if (Test-Path -LiteralPath $ClientDirectory) {
+            Move-Item -LiteralPath $ClientDirectory -Destination $previousClient
+            $clientMovedAside = $true
+        }
+
+        Move-Item -LiteralPath $incomingClient -Destination $ClientDirectory
+        $clientSwapped = $true
+
+        foreach ($staged in $stagedFiles) {
+            if ($staged.hadPrevious) {
+                Move-Item -LiteralPath $staged.target -Destination $staged.previous
+            }
+
+            $swappedFiles.Add($staged)
+            Move-Item -LiteralPath $staged.incoming -Destination $staged.target
+        }
+    }
+    catch {
+        for ($index = $swappedFiles.Count - 1; $index -ge 0; $index--) {
+            $staged = $swappedFiles[$index]
+            if (Test-Path -LiteralPath $staged.previous) {
+                Move-Item -LiteralPath $staged.previous -Destination $staged.target -Force
+            }
+            elseif (-not $staged.hadPrevious -and (Test-Path -LiteralPath $staged.target)) {
+                Remove-Item -LiteralPath $staged.target -Force
+            }
+        }
+
+        if ($clientSwapped) {
+            Remove-Item -LiteralPath $ClientDirectory -Recurse -Force
+        }
+
+        if ($clientMovedAside) {
+            Move-Item -LiteralPath $previousClient -Destination $ClientDirectory
+        }
+
+        throw
+    }
+    finally {
+        if (Test-Path -LiteralPath $incomingClient) {
+            Remove-Item -LiteralPath $incomingClient -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        foreach ($staged in $stagedFiles) {
+            if (Test-Path -LiteralPath $staged.incoming) {
+                Remove-Item -LiteralPath $staged.incoming -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    if (Test-Path -LiteralPath $previousClient) {
+        Remove-Item -LiteralPath $previousClient -Recurse -Force
+    }
+
+    foreach ($staged in $stagedFiles) {
+        if (Test-Path -LiteralPath $staged.previous) {
+            Remove-Item -LiteralPath $staged.previous -Force
+        }
+    }
 }
 
 function Get-SdkMarkdownFiles {
@@ -475,26 +596,20 @@ finally {
 }
 
 if ($Mode -eq 'Generate') {
-    foreach ($file in $generatedFiles) {
-        Write-Utf8NoBomLfFile $file.path $file.text
-        Write-Host "Generated $([IO.Path]::GetRelativePath($repoRoot, $file.path))."
-    }
-
-    if (Test-Path -LiteralPath $typeScriptClientDirectory) {
-        Remove-Item -LiteralPath $typeScriptClientDirectory -Recurse -Force
-    }
-
-    foreach ($relative in $typeScriptClientFiles.Keys) {
-        Write-Utf8NoBomLfFile (Join-Path $typeScriptClientDirectory $relative) $typeScriptClientFiles[$relative]
-    }
-
-    Write-Host "Generated $TypeScriptGeneratedClientRelativePath ($($typeScriptClientFiles.Count) files)."
-
+    # Refuse before writing anything, so a Markdown hit leaves the last good client and metadata in place.
     $markdownFiles = @(Get-SdkMarkdownFiles $repoRoot)
     if ($markdownFiles.Count -gt 0) {
         $markdownFiles | ForEach-Object { Write-Host "[FAIL] Markdown is not allowed under sdk/: $_." }
         throw 'Markdown files exist under sdk/. Remove them; generated SDK trees must not contain Markdown.'
     }
+
+    Publish-GeneratedOutputs $generatedFiles $typeScriptClientDirectory $typeScriptClientFiles
+
+    foreach ($file in $generatedFiles) {
+        Write-Host "Generated $([IO.Path]::GetRelativePath($repoRoot, $file.path))."
+    }
+
+    Write-Host "Generated $TypeScriptGeneratedClientRelativePath ($($typeScriptClientFiles.Count) files)."
 }
 else {
     $mismatches = New-Object System.Collections.Generic.List[string]
@@ -513,8 +628,8 @@ else {
         }
     }
 
-    foreach ($relative in @($trackedClientFiles.Keys | Sort-Object)) {
-        if (-not $typeScriptClientFiles.Contains($relative)) {
+    foreach ($relative in @($trackedClientFiles.Keys | Sort-Object -CaseSensitive)) {
+        if (-not $typeScriptClientFiles.ContainsKey($relative)) {
             $mismatches.Add("Unexpected $TypeScriptGeneratedClientRelativePath/$relative.")
         }
     }
