@@ -39,7 +39,7 @@ module ReminderService =
         override this.ToString() = serialize this
 
     /// Delivers one due reminder, then deletes it only when its handler answers Ok; an Error leaves it stored for the
-    /// next pass. An UploadSession reminder is read from its Reminder grain and handed straight to its UploadSession
+    /// next pass. An UploadSession reminder is deleted only if it is still the one delivered. An UploadSession reminder is read from its Reminder grain and handed straight to its UploadSession
     /// grain, so no Reminder grain call is outstanding while the session handles it and the session may write that
     /// Reminder without waiting on itself (#1276). Every other reminder goes through the Reminder grain's Remind.
     let internal deliverDueReminder (reminderId: ReminderId) (correlationId: CorrelationId) =
@@ -59,6 +59,11 @@ module ReminderService =
                     reminderActorProxy.Remind correlationId
 
             match result with
+            | Ok () when reminderDto.ActorName = ActorName.UploadSession ->
+                // The Reminder grain was free while the session ran, so it may have been replaced under the same id; delete
+                // only what was delivered.
+                let! _ = reminderActorProxy.DeleteIfUnchanged reminderDto correlationId
+                ()
             | Ok () -> do! reminderActorProxy.Delete correlationId
             | Error _ -> ()
 

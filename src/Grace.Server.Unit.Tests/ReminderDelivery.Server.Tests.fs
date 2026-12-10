@@ -30,8 +30,10 @@ type ReminderDeliveryFixture() =
     let sessionGrainId = GrainId.Create(GrainType.Create("uploadsession"), GrainIdKeyExtensions.CreateGuidKey(sessionKey))
     let calls = ResizeArray<string>()
     let mutable reminderCallsRunning = 0
+    let mutable whileSessionHandles: unit -> Task = fun () -> Task.CompletedTask
     let reminderDocuments = Dictionary<ReminderId, StoredGrainDocument<ReminderWrapper>>()
     let reminderGrains = Dictionary<ReminderId, Grace.Actors.Reminder.ReminderActor>()
+    let reminderReads = Dictionary<ReminderId, int>()
 
     let sessionEvents =
         StoredGrainDocument<List<UploadSessionEvent>>(
@@ -69,6 +71,8 @@ type ReminderDeliveryFixture() =
                     (fun () -> ReminderWrapper())
                 )
 
+            // Counts the reloads a Reminder grain makes after activation.
+            document.BeforeRead <- fun () -> reminderReads[reminderId] <- reminderReads.GetValueOrDefault(reminderId) + 1
             reminderDocuments[reminderId] <- document
             document
 
@@ -130,7 +134,17 @@ type ReminderDeliveryFixture() =
                 box context
             else
                 calls.Add($"UploadSession.{methodInfo.Name} (Reminder calls running: {Volatile.Read(&reminderCallsRunning)})")
-                invoke methodInfo sessionGrain arguments)
+
+                if methodInfo.Name = "ReceiveReminderAsync" then
+                    // Runs after the delivery enters the session and before the session answers.
+                    box (
+                        task {
+                            do! whileSessionHandles ()
+                            return! (invoke methodInfo sessionGrain arguments :?> Task<Result<unit, GraceError>>)
+                        }
+                    )
+                else
+                    invoke methodInfo sessionGrain arguments)
 
     do
         factory.Value <-
@@ -162,6 +176,10 @@ type ReminderDeliveryFixture() =
 
     member _.ClearCalls() = calls.Clear()
 
+    /// Work that runs while the session handles a delivery, after it is entered and before it answers.
+    member _.WhileSessionHandles
+        with set (work: unit -> Task) = whileSessionHandles <- work
+
     /// The session the stored events hold.
     member _.StoredSession =
         match sessionEvents.Document with
@@ -174,6 +192,9 @@ type ReminderDeliveryFixture() =
 
     /// The stored Reminder documents by id.
     member _.ReminderDocuments = reminderDocuments
+
+    /// How many storage reloads each Reminder grain made after activation.
+    member _.ReminderReads(reminderId: ReminderId) = reminderReads.GetValueOrDefault(reminderId)
 
     /// Activates the real UploadSession grain and starts a session with no block intents, so its cleanup makes no
     /// blob request.
@@ -252,6 +273,8 @@ type ReminderDeliveryTests() =
                 let! reminderId = fixture.Abandon()
                 let reminderDocument = fixture.ReminderDocuments[reminderId]
                 let reminderWritesBefore = reminderDocument.Writes
+                let reminderClearsBefore = reminderDocument.ClearAttempts
+                let reminderReadsBefore = fixture.ReminderReads reminderId
                 let sessionWritesBefore = fixture.SessionWrites
                 fixture.ClearCalls()
 
@@ -265,11 +288,26 @@ type ReminderDeliveryTests() =
                             fixture.Calls,
                             Is.EqualTo [| "Reminder.Get"
                                           "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)"
-                                          "Reminder.Delete" |],
-                            "Read the Reminder, hand it to the session with no Reminder call running, then delete it"
+                                          "Reminder.DeleteIfUnchanged" |],
+                            "Read the Reminder, hand it to the session with no Reminder call running, then delete it if unchanged"
                         )
 
                         Assert.That(reminderDocument.Writes - reminderWritesBefore, Is.Zero, "The delivery writes no Reminder")
+
+                        Assert.That(
+                            reminderDocument.ClearAttempts
+                            - reminderClearsBefore,
+                            Is.EqualTo 1,
+                            "The delivery clears the Reminder once"
+                        )
+
+                        Assert.That(
+                            fixture.ReminderReads reminderId
+                            - reminderReadsBefore,
+                            Is.Zero,
+                            "The delivery reloads no Reminder"
+                        )
+
                         Assert.That(reminderDocument.Document, Is.EqualTo(None: obj option), "The Reminder is deleted")
                         Assert.That(fixture.SessionWrites - sessionWritesBefore, Is.EqualTo 2, "The session's usual cleanup writes")
 
@@ -368,5 +406,64 @@ type ReminderDeliveryTests() =
                         )
 
                         Assert.That(fixture.ReminderDocuments[reminderId].Document, Is.EqualTo(None: obj option), "The Reminder is deleted"))
+                )
+            })
+
+    /// An operator reschedules the Reminder while the session is still handling its delivery: the reschedule deletes it
+    /// and creates a replacement under the same id, due later, as `grace admin reminder reschedule` does. When the
+    /// session then answers Ok, the delivery deletes nothing it didn't deliver, so the replacement stays stored.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReminderRescheduledWhileItsSessionHandlesItsDeliveryStaysStored() =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.Start()
+                let! reminderId = fixture.Abandon()
+                let reminderDocument = fixture.ReminderDocuments[reminderId]
+
+                let rescheduledTo =
+                    SystemClock
+                        .Instance
+                        .GetCurrentInstant()
+                        .Plus(Duration.FromHours 1.0)
+
+                fixture.WhileSessionHandles <-
+                    fun () ->
+                        task {
+                            match! Grace.Actors.Services.getReminderById reminderId "reschedule" with
+                            | Some existing ->
+                                let! _ = Grace.Actors.Services.deleteReminder reminderId "reschedule"
+                                do! Grace.Actors.Services.createReminder { existing with ReminderTime = rescheduledTo; CorrelationId = "reschedule" }
+                            | None -> failwith "The Reminder to reschedule was not found."
+                        }
+                        :> Task
+
+                let reminderWritesBefore = reminderDocument.Writes
+                let reminderClearsBefore = reminderDocument.ClearAttempts
+                fixture.ClearCalls()
+                let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(sprintf "%A" result, Is.EqualTo(sprintf "%A" (Ok(): Result<unit, GraceError>)), "The session answers Ok")
+
+                        Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The delivered cleanup ran")
+
+                        Assert.That(
+                            (reminderDocument.Writes - reminderWritesBefore,
+                             reminderDocument.ClearAttempts
+                             - reminderClearsBefore),
+                            Is.EqualTo((1, 1)),
+                            "Only the reschedule's own delete and write; the delivery clears nothing"
+                        )
+
+                        Assert.That(reminderDocument.Document.IsSome, Is.True, "The rescheduled Reminder stays stored")
+
+                        Assert.That(
+                            reminderDocument.Document
+                            |> Option.map (fun stored -> (unbox<ReminderDto> stored).ReminderTime),
+                            Is.EqualTo(Some rescheduledTo),
+                            "It keeps its rescheduled time"
+                        ))
                 )
             })
