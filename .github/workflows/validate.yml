@@ -93,6 +93,9 @@ jobs:
         run: |
           npm ci
           npm test
+      - name: Test the Rust SDK package and its generated client wire check
+        working-directory: sdk-check/sdk/rust/grace-sdk
+        run: cargo test --locked
 
   full:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
