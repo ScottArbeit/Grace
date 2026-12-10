@@ -236,10 +236,12 @@ every process listening on it belongs to the stack. One start or stop of a workt
 stops with a message. A restart binds the port Grace.Server recorded last time, unless another process now holds it,
 and reuses the run's Azurite data.
 
-`-Isolated -Stop` stops only the processes the launch recorded or that carry the run's marker, and their descendants,
-then removes only the run's own containers and deletes its topic from the namespace it was created in. It keeps the
-run's data. It reports only what it verified. When something is left, it keeps that in the launcher state, exits with
-an error, and the next stop retries it; a start refuses to run until that stop finishes.
+`-Isolated -Stop` stops only the processes the launch recorded and their descendants, then removes only the run's own
+containers and deletes its topic from the namespace it was created in. It keeps the run's data. It reports only what it
+verified. When something is left, it keeps that in the launcher state, exits with an error, and the next stop retries
+it; a start refuses to run until that stop finishes. Stop never ends a process that carries the run's marker but that
+the launch didn't record, such as an AppHost whose launcher exited before recording it. Stop reports that process as
+an unresolved launch and exits with an error, and a start refuses to run until someone ends that process by hand.
 
 ## DebugLocal Diagnostics Artifacts
 

@@ -812,6 +812,29 @@ function Select-IsolatedOwnedProcesses {
   return @($known.Values)
 }
 
+<#
+  Returns a run's unresolved processes in a process table: each one whose command line carries the run's marker but
+  that isn't among $OwnedProcessIds, such as an AppHost whose launcher died before recording it. They are never owned,
+  so nothing stops them; they only keep a stop from claiming the stack is gone and keep a new launch from starting.
+#>
+function Select-IsolatedUnresolvedProcesses {
+  param([Parameter(Mandatory)][string] $RunId, [Parameter(Mandatory)] $ProcessTable, [int[]] $OwnedProcessIds = @())
+
+  return @($ProcessTable | Where-Object {
+      (Test-IsolatedRunMarker -CommandLine $_.CommandLine -RunId $RunId) -and @($OwnedProcessIds) -notcontains [int] $_.ProcessId
+    })
+}
+
+<# Says why a new launch must wait for unresolved processes of the run, which no stop ends, or $null when there are none. #>
+function Get-IsolatedUnresolvedBlocker {
+  param([Parameter(Mandatory)][string] $RunId, $UnresolvedProcesses)
+
+  $unresolved = @($UnresolvedProcesses | Where-Object { $null -ne $_ })
+  if ($unresolved.Count -eq 0) { return $null }
+  $described = ($unresolved | ForEach-Object { "$([int] $_.ProcessId) ($($_.Name))" }) -join ', '
+  return "An unresolved launch of this worktree's isolated stack $RunId is running: process(es) $described carry its marker, but no launcher state records them, so no stop ends them. End them yourself, then start again."
+}
+
 <# Returns the known processes that are still running: same id, same creation time. #>
 function Get-RunningKnownProcesses {
   param([Parameter(Mandatory)] $Known, [Parameter(Mandatory)] $ProcessTable)
@@ -889,9 +912,11 @@ function Stop-IsolatedDebugLocal {
   $killed = [Collections.Generic.HashSet[int]]::new()
   $errors = @{}
 
+  $lastLook = @{ Table = @() }
   $refresh = {
     $table = & $GetProcessTable
     $table = @($table)
+    $lastLook.Table = $table
     Add-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $table -Known $known
     return , @(Get-RunningKnownProcesses -Known $known -ProcessTable $table)
   }
@@ -939,6 +964,14 @@ function Stop-IsolatedDebugLocal {
     } else {
       $actions.Add("process $id ($($process.Name)) exited")
     }
+  }
+
+  # A process with the run's marker that the run never recorded isn't the stop's to end, and while it runs the stack
+  # isn't gone: the stop reports it and doesn't claim to be complete.
+  $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $lastLook.Table -OwnedProcessIds @($known.Keys))
+  foreach ($process in $unresolved) {
+    $actions.Add("left process $([int] $process.ProcessId) ($($process.Name)) running: it carries this run's marker, but no launcher state records it, so no stop ends it. End it yourself.")
+    $complete = $false
   }
 
   # The run's containers are gone only when a listing taken after the last removal shows none of them. A container that
@@ -989,6 +1022,8 @@ function Stop-IsolatedDebugLocal {
     TopicCleared       = $topicCleared
     ContainersVerified = $containersVerified
     RemainingProcesses = @($stillRunning | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
+    # Reported only: they stay out of RemainingProcesses, which the launcher state keeps and a later stop would own.
+    UnresolvedProcesses = @($unresolved | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
   }
 }
 

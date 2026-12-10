@@ -145,6 +145,41 @@ Assert-FailsClosed '7c: a process in the tree has an unreadable creation time' {
 }
 Assert-FailsClosed '7d: no listener was found' { Test-Owned @($appHost, $dcp, $server) @() }
 
+# ----- 8. An unresolved launch: a process carries the run marker, but no launcher state records it -----
+
+# The launcher died after starting the AppHost and before recording it: the state names no process.
+$unrecordedState = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = $null; Processes = @() }
+$unrecordedAppHost = New-Process 102 1 1 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
+$unrecordedTable = @($unrecordedAppHost, (New-Process 103 102 2 'dcp.exe' 'dcp.exe start-apiserver'), $foreign)
+
+Assert-FailsClosed '8a: an unrecorded marked process is owned' {
+  @(Select-IsolatedOwnedProcesses -RunId $runId -State $unrecordedState -ProcessTable $unrecordedTable).Count -gt 0
+}
+Assert-Holds '8b: an unrecorded marked process is classified as an unresolved launch, and nothing else is' {
+  $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $unrecordedTable)
+  (@($unresolved | ForEach-Object ProcessId) -join ',') -eq '102'
+}
+Assert-Holds '8c: a recorded marked process is owned, not unresolved' {
+  $markedAppHost = New-Process 102 1 1 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
+  $table = @($markedAppHost, $dcp, $server)
+  $owned = @(Select-IsolatedOwnedProcesses -RunId $runId -State $state -ProcessTable $table | ForEach-Object { [int] $_.ProcessId })
+  @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $table -OwnedProcessIds $owned).Count -eq 0
+}
+Assert-FailsClosed '8d: preflight lets a launch start beside an unrecorded marked process' {
+  $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $unrecordedTable)
+  $null -eq (Get-IsolatedUnresolvedBlocker -RunId $runId -UnresolvedProcesses $unresolved)
+}
+Assert-Holds '8e: Stop reports an unrecorded marked process, leaves it running, and doesn''t claim a clean teardown' {
+  $stopped = [Collections.Generic.List[int]]::new()
+  $table = $unrecordedTable
+  $result = Stop-IsolatedDebugLocal -RunId $runId -State $unrecordedState -GetProcessTable { $table }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  $reported = @($result.Actions | Where-Object { $_ -like 'left process 102 (Grace.Aspire.AppHost.exe) running*' }).Count -eq 1
+  $stopped.Count -eq 0 -and -not $result.Complete -and $reported -and
+  (@($result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '102' -and @($result.RemainingProcesses).Count -eq 0
+}
+
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
 $red = @($script:results | Where-Object { -not $_.Green })

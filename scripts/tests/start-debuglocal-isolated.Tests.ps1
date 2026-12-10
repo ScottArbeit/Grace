@@ -332,6 +332,13 @@ $ownedWithCopiedState = @(Select-IsolatedOwnedProcesses -RunId $idA -State $copi
 Assert-That 'another run''s launcher state grants nothing, and neither does the run''s marker' ($ownedWithCopiedState.Count -eq 0) "owned: $($ownedWithCopiedState -join ',')"
 $ownedWithoutState = @(Select-IsolatedOwnedProcesses -RunId $idA -State $null -ProcessTable (New-ProcessTable))
 Assert-That 'without a launcher record, processes carrying the run''s marker are not owned' ($ownedWithoutState.Count -eq 0) "owned: $(@($ownedWithoutState | ForEach-Object ProcessId) -join ',')"
+$unresolvedWithoutState = @(Select-IsolatedUnresolvedProcesses -RunId $idA -ProcessTable (New-ProcessTable) | ForEach-Object ProcessId | Sort-Object)
+Assert-That 'without a launcher record, the processes carrying the run''s marker are an unresolved launch, and no other run''s are' (($unresolvedWithoutState -join ',') -eq '100,102') "unresolved: $($unresolvedWithoutState -join ',')"
+$unresolvedWithState = @(Select-IsolatedUnresolvedProcesses -RunId $idA -ProcessTable (New-ProcessTable) -OwnedProcessIds @($ownedIds))
+Assert-That 'marked processes the launcher state owns aren''t unresolved' ($unresolvedWithState.Count -eq 0) "unresolved: $(@($unresolvedWithState | ForEach-Object ProcessId) -join ',')"
+$unresolvedBlocker = Get-IsolatedUnresolvedBlocker -RunId $idA -UnresolvedProcesses @((New-ProcessTable) | Where-Object { $_.ProcessId -eq 102 })
+Assert-That 'an unresolved launch blocks a new one and names its process' ($null -ne $unresolvedBlocker -and $unresolvedBlocker.Contains('102 (Grace.Aspire.AppHost.exe)', [StringComparison]::Ordinal)) "blocker: $unresolvedBlocker"
+Assert-That 'no unresolved launch blocks nothing' ($null -eq (Get-IsolatedUnresolvedBlocker -RunId $idA -UnresolvedProcesses @()))
 Assert-That 'MSBuild nodes and compiler servers are shared build servers; Aspire''s dotnet run is not' ((Test-SharedBuildServerCommandLine '"dotnet.exe" "C:\sdk\MSBuild.dll" -nologo -nodemode:1 -nodeReuse:true') -and (Test-SharedBuildServerCommandLine 'VBCSCompiler.exe -pipename:x') -and -not (Test-SharedBuildServerCommandLine 'dotnet run --project Grace.Server.fsproj --no-build'))
 
 # ----- Stop -----

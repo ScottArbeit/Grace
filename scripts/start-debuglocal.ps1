@@ -828,7 +828,12 @@ if ($Isolated) {
 
     $isolatedState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
     $isolatedServerUri = $null
-    $ownedNow = @(Select-IsolatedOwnedProcesses -RunId $isolatedRunId -State $isolatedState -ProcessTable (Get-ProcessTable))
+    $preflightTable = @(Get-ProcessTable)
+    $ownedNow = @(Select-IsolatedOwnedProcesses -RunId $isolatedRunId -State $isolatedState -ProcessTable $preflightTable)
+    $unresolvedNow = @(Select-IsolatedUnresolvedProcesses -RunId $isolatedRunId -ProcessTable $preflightTable `
+        -OwnedProcessIds @($ownedNow | ForEach-Object { [int] $_.ProcessId }))
+    $unresolvedBlocker = Get-IsolatedUnresolvedBlocker -RunId $isolatedRunId -UnresolvedProcesses $unresolvedNow
+    if ($null -ne $unresolvedBlocker) { throw $unresolvedBlocker }
 
     if ($ownedNow.Count -gt 0) {
       if ($null -ne $isolatedState) {

@@ -226,8 +226,12 @@ function Assert-NoSecretInFiles([string] $When) {
   }
 }
 
+# A stack's running processes: the ones its launcher state owns, and any unresolved ones that carry its marker unrecorded.
 function Get-RunningProcesses($Stack) {
-  return @(Select-IsolatedOwnedProcesses -RunId $Stack.RunId -State (Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState) -ProcessTable (Get-ProcessTable))
+  $table = @(Get-ProcessTable)
+  $owned = @(Select-IsolatedOwnedProcesses -RunId $Stack.RunId -State (Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState) -ProcessTable $table)
+  $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $Stack.RunId -ProcessTable $table -OwnedProcessIds @($owned | ForEach-Object { [int] $_.ProcessId }))
+  return @($owned + $unresolved)
 }
 
 $a = Get-Stack $WorktreeA
