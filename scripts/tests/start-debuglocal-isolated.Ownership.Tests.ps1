@@ -800,28 +800,30 @@ function New-ReadError([string] $Category, [string] $Id = 'Fake') {
 function New-ListenerRow([int] $Id) { [pscustomobject]@{ OwningProcess = $Id } }
 function Read-FakeListeners($Rows, $Errors, [switch] $Throws) {
   $query = { param($Port) if ($Throws) { throw 'provider failed' }; [pscustomobject]@{ Rows = @($Rows); Errors = @($Errors) } }.GetNewClosure()
-  Get-TcpListenerProcessIds -Port 50080 -Query $query
+  Read-IsolatedTcpListeners -Port 50080 -Query $query
 }
 $partial = @{ Rows = @(New-ListenerRow 104); Errors = @(New-ReadError 'ReadError') }
+$noMatch = New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound_LocalPort,Get-NetTCPConnection'
+function Test-UnknownRead($Read) { $Read.State -ceq 'Unknown' -and $null -eq $Read.ProcessIds }
 
-Assert-Holds '12a: rows and an enumeration error make the read unknown, not one listener' { $null -eq (Read-FakeListeners $partial.Rows $partial.Errors) }
-Assert-Holds '12a: rows beside a "none found" error make the read unknown too' { $null -eq (Read-FakeListeners @(New-ListenerRow 104) @(New-ReadError 'ObjectNotFound')) }
-Assert-Holds '12a: a read that throws is unknown' { $null -eq (Read-FakeListeners @() @() -Throws) }
-Assert-Holds '12a: "none found" alone is an empty list, not unknown' {
-  $ids = Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound_LocalPort,Get-NetTCPConnection')
-  $null -ne $ids -and @($ids).Count -eq 0
+Assert-Holds '12a: rows and an enumeration error make the read Unknown, not one listener' { Test-UnknownRead (Read-FakeListeners $partial.Rows $partial.Errors) }
+Assert-Holds '12a: rows beside the no-match error make the read Unknown too' { Test-UnknownRead (Read-FakeListeners @(New-ListenerRow 104) @($noMatch)) }
+Assert-Holds '12a: a read that throws is Unknown' { Test-UnknownRead (Read-FakeListeners @() @() -Throws) }
+Assert-Holds '12a: Get-NetTCPConnection''s own no-match error alone is Free, with an empty list' {
+  $read = Read-FakeListeners @() @($noMatch)
+  $read.State -ceq 'Free' -and $null -ne $read.ProcessIds -and @($read.ProcessIds).Count -eq 0
 }
-Assert-Holds '12a: rows with no error give their ids, once each' { ((Read-FakeListeners @((New-ListenerRow 104), (New-ListenerRow 104)) @()) -join ',') -eq '104' }
+Assert-Holds '12a: rows with no error are Occupied, each id once' { $read = Read-FakeListeners @((New-ListenerRow 104), (New-ListenerRow 104)) @(); $read.State -ceq 'Occupied' -and ($read.ProcessIds -join ',') -eq '104' }
 Assert-FailsClosed '12b: readiness refuses when the first listener read wasn''t whole, though its rows show the member alone' {
-  Test-PinOwned $liveShape (Read-FakeListeners $partial.Rows $partial.Errors) (New-Pin)
+  Test-PinOwned $liveShape (Read-FakeListeners $partial.Rows $partial.Errors).ProcessIds (New-Pin)
 }
 Assert-Holds '12b: a first read that wasn''t whole says why' {
   $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
-    -ProcessTable $liveShape -ListenerProcessIds (Read-FakeListeners $partial.Rows $partial.Errors) -Pinned (New-Pin)
+    -ProcessTable $liveShape -ListenerProcessIds (Read-FakeListeners $partial.Rows $partial.Errors).ProcessIds -Pinned (New-Pin)
   -not $verdict.Owned -and $verdict.Reason -match "couldn't be read whole"
 }
 Assert-FailsClosed '12c: readiness refuses when the second listener read, inside the pin, wasn''t whole' {
-  $pin = Get-IsolatedPinnedListener -Job ([pscustomobject]@{}) -ProcessId 104 -ReadListeners { Read-FakeListeners $partial.Rows $partial.Errors }.GetNewClosure() `
+  $pin = Get-IsolatedPinnedListener -Job ([pscustomobject]@{}) -ProcessId 104 -ReadListeners { (Read-FakeListeners $partial.Rows $partial.Errors).ProcessIds }.GetNewClosure() `
     -Open { param($Id) [pscustomobject]@{ Name = 'fake-handle' } } -ReadCreation { param($H) $t0.AddMinutes(3).Ticks }.GetNewClosure() `
     -TestInJob { param($H, $J) $true } -TestRunning { param($H) $true } -Close { param($H) }
   Test-PinOwned $liveShape @(104) $pin
@@ -848,7 +850,8 @@ function New-FakeSuspended([switch] $KillThrows, [System.Collections.Generic.Lis
   $handle | Add-Member -MemberType ScriptMethod -Name Kill -Value { $Log.Add('kill'); if ($KillThrows) { throw 'access denied' } }.GetNewClosure()
   $handle
 }
-function Invoke-FakeResume([switch] $AssignThrows, [switch] $WatchThrows, [switch] $KillThrows) {
+# $Exit is what the bounded wait on the same handle shows: 'exited', 'running', or 'throws'.
+function Invoke-FakeResume([switch] $AssignThrows, [switch] $WatchThrows, [switch] $KillThrows, [string] $Exit = 'exited') {
   $log = [Collections.Generic.List[string]]::new()
   $suspended = New-FakeSuspended -KillThrows:$KillThrows -Log $log
   $message = $null
@@ -856,39 +859,134 @@ function Invoke-FakeResume([switch] $AssignThrows, [switch] $WatchThrows, [switc
   try {
     $result = Resume-IsolatedSuspendedAppHost -Suspended $suspended -Job ([pscustomobject]@{}) `
       -Assign { param($J, $H) $log.Add("assign $($H.ProcessId)"); if ($AssignThrows) { throw 'job refused' } }.GetNewClosure() `
-      -Watch { param($H) $log.Add("watch $($H.ProcessId)"); if ($WatchThrows) { throw 'no process' }; [pscustomobject]@{ Id = $H.ProcessId } }.GetNewClosure()
+      -Watch { param($H) $log.Add("watch $($H.ProcessId)"); if ($WatchThrows) { throw 'no process' }; [pscustomobject]@{ Id = $H.ProcessId } }.GetNewClosure() `
+      -WaitForExit { param($H) $log.Add("wait $($H.ProcessId)"); if ($Exit -eq 'throws') { throw 'wait failed' }; $Exit -eq 'exited' }.GetNewClosure()
   } catch {
     $message = $_.Exception.Message
   }
   [pscustomobject]@{ Result = $result; Message = $message; Log = $log.ToArray() -join ';' }
 }
-Assert-Holds '12e: assignment and the cleanup both throw: the start refuses, keeps both errors, and says the AppHost may remain suspended' {
+Assert-Holds '12e: assignment fails and Kill throws: the start refuses, keeps both errors, says the AppHost may remain suspended, and doesn''t wait' {
   $run = Invoke-FakeResume -AssignThrows -KillThrows
   $null -eq $run.Result -and $run.Log -ceq 'assign 4242;kill' -and
   $run.Message -match "couldn't join this launch's job" -and $run.Message -match 'job refused' -and
-  $run.Message -match 'may remain suspended \(PID 4242\): .*access denied' -and $run.Message -notmatch 'it was ended'
+  $run.Message -match 'may remain suspended \(PID 4242\): .*access denied' -and $run.Message -notmatch 'it ended|termination was requested'
 }
-Assert-Holds '12e: assignment throws and the cleanup succeeds: the start refuses and says the AppHost was ended' {
-  $run = Invoke-FakeResume -AssignThrows
-  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;kill' -and $run.Message -match 'job refused' -and $run.Message -match 'Cleanup: it was ended\.' -and $run.Message -notmatch 'may remain'
+Assert-Holds '13e: assignment fails, Kill returns, and the same handle shows the exit: the start refuses and says it ended' {
+  $run = Invoke-FakeResume -AssignThrows -Exit exited
+  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;kill;wait 4242' -and $run.Message -match 'job refused' -and
+  $run.Message -match 'Cleanup: it ended \(PID 4242\)\.' -and $run.Message -notmatch 'may remain|termination was requested'
+}
+Assert-Holds '13e: assignment fails, Kill returns, but the exit isn''t confirmed in time: the start refuses and says only that termination was requested' {
+  $run = Invoke-FakeResume -AssignThrows -Exit running
+  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;kill;wait 4242' -and
+  $run.Message -match "Cleanup: termination was requested \(PID 4242\), but its exit wasn't confirmed\." -and $run.Message -notmatch 'it ended'
+}
+Assert-Holds '13e: a wait that throws confirms nothing: termination was requested' {
+  $run = Invoke-FakeResume -AssignThrows -Exit throws
+  $run.Message -match 'termination was requested \(PID 4242\)' -and $run.Message -notmatch 'it ended'
 }
 Assert-Holds '12e: watching fails after the assignment: the start refuses, never resumes, and asks only this handle to end it' {
   $run = Invoke-FakeResume -WatchThrows
-  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;watch 4242;kill' -and $run.Message -match 'no process' -and $run.Message -match 'it was ended'
+  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;watch 4242;kill;wait 4242' -and $run.Message -match 'no process' -and $run.Message -match 'it ended \(PID 4242\)'
 }
-Assert-Holds '12e: a start that joins the job resumes the AppHost and ends nothing' {
+Assert-Holds '12e: a start that joins the job resumes the AppHost, ends nothing, and waits on nothing' {
   $run = Invoke-FakeResume
   $null -eq $run.Message -and $run.Result.Id -eq 4242 -and $run.Log -ceq 'assign 4242;watch 4242;resume'
 }
-Assert-Holds '11o: with a job, readiness pins the one listener after the first listener read, reads the listeners again inside the pin, and passes the pin, $null unless there is exactly one' {
+Assert-Holds '13e: the default wait is bounded and on the same handle, and Resume-IsolatedSuspendedAppHost''s only Kill is on that handle' {
+  $text = Get-FunctionText 'Resume-IsolatedSuspendedAppHost'
+  $text.Contains('[scriptblock] $WaitForExit = { param($Handle) $status = $null; $Handle.TryWaitForExit([TimeSpan]::FromSeconds(5), [ref] $status) }') -and
+  $text.Contains('(& $WaitForExit $Suspended)') -and ([regex]::Matches($text, '\.Kill\(\)')).Count -eq 1 -and $text.Contains('$Suspended.Kill()')
+}
+Assert-Holds '11o: with a job, readiness reads the listeners once, pins only an Occupied read''s one listener, reads them again inside the pin, and passes the pin, $null otherwise' {
   $block = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$readOwnedEndpoint' }, $true))[0].Right.Extent.Text
-  $listeners = $block.IndexOf('$listenerProcessIds = Get-TcpListenerProcessIds -Port $port')
+  $listeners = $block.IndexOf('$listenerRead = Read-IsolatedTcpListeners -Port $port')
+  $ids = $block.IndexOf('$listenerProcessIds = $listenerRead.ProcessIds')
   $unknown = $block.IndexOf('$membership.Pinned = $null')
-  $one = $block.IndexOf('if (@($listenerProcessIds).Count -eq 1) {')
-  $pin = $block.IndexOf('$membership.Pinned = Get-IsolatedPinnedListener -Job $Job -ProcessId @($listenerProcessIds)[0] -ReadListeners { Get-TcpListenerProcessIds -Port $port }')
+  $one = $block.IndexOf('$candidate = Get-IsolatedPinCandidate -Read $listenerRead')
+  $pin = $block.IndexOf('$membership.Pinned = Get-IsolatedPinnedListener -Job $Job -ProcessId $candidate -ReadListeners { (Read-IsolatedTcpListeners -Port $port).ProcessIds }')
   $verdict = $block.IndexOf('Test-IsolatedEndpointOwned')
-  $listeners -ge 0 -and $listeners -lt $unknown -and $unknown -lt $one -and $one -lt $pin -and $pin -lt $verdict -and
-  $block -match 'if \(\$null -ne \$Job\) \{' -and $block -match '-ListenerProcessIds \$listenerProcessIds @membership'
+  $listeners -ge 0 -and $listeners -lt $ids -and $ids -lt $unknown -and $unknown -lt $one -and $one -lt $pin -and $pin -lt $verdict -and
+  $block -match 'if \(\$null -ne \$candidate\) \{' -and $block -match '-ListenerProcessIds \$listenerProcessIds @membership'
+}
+
+# ----- 13. Round 5: every caller decides on the read's state; only the expected no-match error is Free -----
+
+$freeQuery = { param($Port) [pscustomobject]@{ Rows = @(); Errors = @($noMatch) } }.GetNewClosure()
+$occupiedQuery = { param($Port) [pscustomobject]@{ Rows = @((New-ListenerRow 104)); Errors = @() } }.GetNewClosure()
+$errorQuery = { param($Port) [pscustomobject]@{ Rows = @(); Errors = @((New-ReadError 'ReadError')) } }.GetNewClosure()
+
+# The recorded-port caller: the plan the launcher acts on, from the same read it takes.
+Assert-Holds '13a: a free recorded port keeps the address file, as before' {
+  $plan = Get-IsolatedRecordedPortPlan -Port 50080 -Read (Read-IsolatedTcpListeners -Port 50080 -Query $freeQuery)
+  $plan.KeepAddress -and $plan.Message -match 'bind port 50080 again'
+}
+Assert-Holds '13a: an occupied recorded port drops the address file, as before' {
+  $plan = Get-IsolatedRecordedPortPlan -Port 50080 -Read (Read-IsolatedTcpListeners -Port 50080 -Query $occupiedQuery)
+  -not $plan.KeepAddress -and $plan.Message -match 'Another process now listens on port 50080'
+}
+Assert-FailsClosed '13a: a recorded port whose read failed is never treated as free' {
+  (Get-IsolatedRecordedPortPlan -Port 50080 -Read (Read-IsolatedTcpListeners -Port 50080 -Query $errorQuery)).KeepAddress
+}
+Assert-Holds '13a: a recorded port whose read failed says so' { (Get-IsolatedRecordedPortPlan -Port 50080 -Read (Read-IsolatedTcpListeners -Port 50080 -Query $errorQuery)).Message -match "couldn't be read" }
+
+# The readiness caller: the ids it passes on, and the one listener it pins.
+Assert-Holds '13b: a free port reaches readiness as nothing listening, and nothing is pinned' {
+  $read = Read-IsolatedTcpListeners -Port 50080 -Query $freeQuery
+  $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable $liveShape -ListenerProcessIds $read.ProcessIds -Pinned $null
+  $null -eq (Get-IsolatedPinCandidate -Read $read) -and -not $verdict.Owned -and $verdict.Reason -match 'nothing listens'
+}
+Assert-Holds '13b: an occupied port pins its one listener, which readiness then trusts with a matching pin' {
+  $read = Read-IsolatedTcpListeners -Port 50080 -Query $occupiedQuery
+  (Get-IsolatedPinCandidate -Read $read) -eq 104 -and (Test-PinOwned $liveShape $read.ProcessIds (New-Pin))
+}
+Assert-Holds '13b: an error read pins nothing and readiness calls it unknown' {
+  $read = Read-IsolatedTcpListeners -Port 50080 -Query $errorQuery
+  $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable $liveShape -ListenerProcessIds $read.ProcessIds -Pinned $null
+  $null -eq (Get-IsolatedPinCandidate -Read $read) -and -not $verdict.Owned -and $verdict.Reason -match 'unknown'
+}
+Assert-Holds '13b: two listeners pin nothing' { $null -eq (Get-IsolatedPinCandidate -Read ([pscustomobject]@{ State = 'Occupied'; ProcessIds = [int[]] @(104, 400) })) }
+Assert-FailsClosed '13b: a free read inside the pin is never a listener' {
+  $pin = Get-IsolatedPinnedListener -Job ([pscustomobject]@{}) -ProcessId 104 -ReadListeners { (Read-IsolatedTcpListeners -Port 50080 -Query $freeQuery).ProcessIds }.GetNewClosure() `
+    -Open { param($Id) [pscustomobject]@{ Name = 'fake-handle' } } -ReadCreation { param($H) $t0.AddMinutes(3).Ticks }.GetNewClosure() `
+    -TestInJob { param($H, $J) $true } -TestRunning { param($H) $true } -Close { param($H) }
+  Test-PinOwned $liveShape @(104) $pin
+}
+
+# Only Get-NetTCPConnection's own no-match error is Free.
+Assert-Holds '13c: the no-match error for either filter is Free' {
+  (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound_LocalPort,Get-NetTCPConnection')).State -ceq 'Free' -and
+  (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound_State,Get-NetTCPConnection')).State -ceq 'Free'
+}
+Assert-Holds '13c: a different ObjectNotFound error, such as a missing command, is Unknown' {
+  (Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CommandNotFoundException'))) -and
+  (Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound_LocalPort,Get-NetUDPEndpoint'))) -and
+  (Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'Fake')))
+}
+Assert-Holds '13c: the no-match id in another category is Unknown' { Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ReadError' 'CmdletizationQuery_NotFound_LocalPort,Get-NetTCPConnection')) }
+Assert-Holds '13c: the no-match error beside another error is Unknown' { Test-UnknownRead (Read-FakeListeners @() @($noMatch, (New-ReadError 'ObjectNotFound' 'Fake'))) }
+
+# Every call site of the listener read, by source.
+Assert-Holds '13d: the old helper is gone, and the launcher reads listeners at exactly three sites, each deciding on the read''s state' {
+  $startText = [IO.File]::ReadAllText($startPath)
+  $moduleText = [IO.File]::ReadAllText($modulePath)
+  $calls = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Read-IsolatedTcpListeners' }, $true))
+  # What each call's result goes into: an assignment, a property read, or the recorded-port plan.
+  $texts = @($calls | ForEach-Object {
+      $holder = $_.Parent.Parent
+      if ($holder -is [System.Management.Automation.Language.ParenExpressionAst]) { $holder = $holder.Parent }
+      $holder.Extent.Text
+    })
+  $startText -notmatch 'Get-TcpListenerProcessIds' -and $moduleText -notmatch 'Get-TcpListenerProcessIds' -and $calls.Count -eq 3 -and
+  @($texts | Where-Object { $_ -ceq '$listenerRead = Read-IsolatedTcpListeners -Port $port' }).Count -eq 1 -and
+  @($texts | Where-Object { $_ -ceq '(Read-IsolatedTcpListeners -Port $port).ProcessIds' }).Count -eq 1 -and
+  @($texts | Where-Object { $_ -ceq 'Get-IsolatedRecordedPortPlan -Port $recordedPort -Read (Read-IsolatedTcpListeners -Port $recordedPort)' }).Count -eq 1 -and
+  $startText.Contains('$portPlan = Get-IsolatedRecordedPortPlan -Port $recordedPort -Read (Read-IsolatedTcpListeners -Port $recordedPort)') -and
+  $startText -match '(?s)if \(\$portPlan\.KeepAddress\) \{\s+Write-Detail \$portPlan\.Message\s+\} else \{\s+Remove-Item -LiteralPath \$isolatedPaths\.AddressFile -Force' -and
+  $startText -notmatch '@\(\s*Read-IsolatedTcpListeners'
 }
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }

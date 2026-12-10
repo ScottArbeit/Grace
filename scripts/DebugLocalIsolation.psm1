@@ -500,9 +500,11 @@ function Get-IsolatedPinnedListener {
 
 <#
   Finishes a suspended AppHost start: assigns the AppHost to $Job, takes a Process that holds its own handle to it, and
-  only then resumes it. If a step fails, it asks $Suspended, the handle this start created, to end the AppHost, and
-  throws with both outcomes: why the start failed, and either "it was ended" or "it may remain suspended (PID n)" with
-  the error. It acts on nothing but $Suspended. $Assign and $Watch replace the Win32 and Process calls in tests.
+  only then resumes it. If a step fails, it asks $Suspended, the handle this start created, to end the AppHost, waits a
+  bounded time on that same handle for it to exit, and throws with both outcomes: why the start failed, and "it ended",
+  "termination was requested but its exit wasn't confirmed", or "it may remain suspended" with the error, each with its
+  process id. It acts on nothing but $Suspended. $Assign, $Watch, and $WaitForExit replace the Win32 and Process calls
+  in tests; $WaitForExit returns $true only when the handle shows the process exited.
 #>
 function Resume-IsolatedSuspendedAppHost {
   param(
@@ -510,7 +512,8 @@ function Resume-IsolatedSuspendedAppHost {
     [Parameter(Mandatory)] $Job,
     [scriptblock] $Assign = { param($RunJob, $Handle) [Grace.DebugLocal.RunJob]::Assign($RunJob, $Handle) },
     # The Process holds its own handle from before the resume, so its id names this AppHost while the launcher watches it.
-    [scriptblock] $Watch = { param($Handle) $process = [Diagnostics.Process]::GetProcessById($Handle.ProcessId); $null = $process.SafeHandle; $process }
+    [scriptblock] $Watch = { param($Handle) $process = [Diagnostics.Process]::GetProcessById($Handle.ProcessId); $null = $process.SafeHandle; $process },
+    [scriptblock] $WaitForExit = { param($Handle) $status = $null; $Handle.TryWaitForExit([TimeSpan]::FromSeconds(5), [ref] $status) }
   )
 
   $step = "couldn't join this launch's job"
@@ -524,11 +527,17 @@ function Resume-IsolatedSuspendedAppHost {
     $failure = $_.Exception.Message
   }
 
+  $id = $Suspended.ProcessId
+  $cleanup = $null
   try {
     $Suspended.Kill()
-    $cleanup = 'it was ended'
   } catch {
-    $cleanup = "it may remain suspended (PID $($Suspended.ProcessId)): $($_.Exception.Message)"
+    $cleanup = "it may remain suspended (PID $id): $($_.Exception.Message)"
+  }
+  if ($null -eq $cleanup) {
+    $exited = $false
+    try { $exited = (& $WaitForExit $Suspended) -eq $true } catch { $exited = $false }
+    $cleanup = if ($exited) { "it ended (PID $id)" } else { "termination was requested (PID $id), but its exit wasn't confirmed" }
   }
   throw "The AppHost $step, so this launch didn't start it: $failure. Cleanup: $cleanup."
 }
@@ -650,11 +659,25 @@ function Read-IsolatedServerAddress {
 }
 
 <#
-  Returns the ids of the processes listening on a TCP port, an empty list when the read says nothing listens there, or
-  $null when the read isn't whole: any error besides "none found", even beside rows, or a read that throws. Readiness
-  treats $null as unknown. $Query replaces Get-NetTCPConnection in tests; it returns the rows and the errors it kept.
+  Reports whether an error is the one Get-NetTCPConnection writes when no listener matches its filters: an ObjectNotFound
+  error from its CDXML query, whose id names the filter that matched nothing. Any other error, ObjectNotFound or not,
+  isn't.
 #>
-function Get-TcpListenerProcessIds {
+function Test-IsolatedNoListenerError {
+  param($ErrorRecord)
+  return $ErrorRecord -is [Management.Automation.ErrorRecord] -and
+    $ErrorRecord.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::ObjectNotFound -and
+    [regex]::IsMatch([string] $ErrorRecord.FullyQualifiedErrorId, '^CmdletizationQuery_NotFound_(LocalPort|State),Get-NetTCPConnection$')
+}
+
+<#
+  Reads who listens on a TCP port, as one object a pipeline never unrolls: State is Occupied (ProcessIds holds each
+  listener's id once), Free (no row, and at most Get-NetTCPConnection's own no-match error; ProcessIds is empty), or
+  Unknown (rows beside any error, any other error, or a read that throws; ProcessIds is $null). Every caller decides on
+  State, and Unknown is never Free. $Query replaces Get-NetTCPConnection in tests; it returns the rows and the errors it
+  kept.
+#>
+function Read-IsolatedTcpListeners {
   param(
     [Parameter(Mandatory)][int] $Port,
     [scriptblock] $Query = {
@@ -665,19 +688,42 @@ function Get-TcpListenerProcessIds {
     }
   )
 
+  $unknown = [pscustomobject]@{ State = 'Unknown'; ProcessIds = $null }
   try {
     $read = & $Query $Port
   } catch {
-    return $null
+    return $unknown
   }
-  if ($null -eq $read) { return $null }
+  if ($null -eq $read) { return $unknown }
   $rows = @(@($read.Rows) | Where-Object { $null -ne $_ })
   $errors = @(@($read.Errors) | Where-Object { $null -ne $_ })
-  # Get-NetTCPConnection reports a port nothing listens on as an ObjectNotFound error; with rows, or any other error, the
-  # read isn't whole.
-  $noneFound = $rows.Count -eq 0 -and @($errors | Where-Object { -not ($_ -is [Management.Automation.ErrorRecord] -and $_.CategoryInfo.Category -eq 'ObjectNotFound') }).Count -eq 0
-  if ($errors.Count -gt 0 -and -not $noneFound) { return $null }
-  return , [int[]] @($rows | ForEach-Object { [int] $_.OwningProcess } | Sort-Object -Unique)
+  if ($rows.Count -gt 0) {
+    if ($errors.Count -gt 0) { return $unknown }
+    return [pscustomobject]@{ State = 'Occupied'; ProcessIds = [int[]] @($rows | ForEach-Object { [int] $_.OwningProcess } | Sort-Object -Unique) }
+  }
+  if (@($errors | Where-Object { -not (Test-IsolatedNoListenerError $_) }).Count -gt 0) { return $unknown }
+  return [pscustomobject]@{ State = 'Free'; ProcessIds = [int[]] @() }
+}
+
+<# Returns the one listener readiness pins from a read: its id when the read is Occupied by exactly one process, else $null. #>
+function Get-IsolatedPinCandidate {
+  param($Read)
+  if ($null -eq $Read -or $Read.State -ne 'Occupied' -or @($Read.ProcessIds).Count -ne 1) { return $null }
+  return [int] @($Read.ProcessIds)[0]
+}
+
+<#
+  Decides, from a read of the port a run's address file records, whether Grace.Server may bind it again: only when the
+  port is Free. Occupied or Unknown means the address file goes and Grace.Server binds a new port.
+#>
+function Get-IsolatedRecordedPortPlan {
+  param([Parameter(Mandatory)][int] $Port, $Read)
+  $state = if ($null -eq $Read) { 'Unknown' } else { [string] $Read.State }
+  switch ($state) {
+    'Free' { return [pscustomobject]@{ KeepAddress = $true; Message = "Grace.Server will bind port $Port again, as it did last time." } }
+    'Occupied' { return [pscustomobject]@{ KeepAddress = $false; Message = "Another process now listens on port $Port, so Grace.Server will bind a new port." } }
+    default { return [pscustomobject]@{ KeepAddress = $false; Message = "Whether port $Port is free couldn't be read, so Grace.Server will bind a new port." } }
+  }
 }
 
 <#
@@ -705,7 +751,7 @@ function Test-IsolatedEndpointOwned {
     return [pscustomobject]@{ Owned = $false; Reason = "the address file predates this launch" }
   }
 
-  # $null is a listener read that wasn't whole (Get-TcpListenerProcessIds), so who listens is unknown.
+  # $null is an Unknown listener read (Read-IsolatedTcpListeners), so who listens is unknown.
   if ($null -eq $ListenerProcessIds) { return [pscustomobject]@{ Owned = $false; Reason = "the listeners on $Address couldn't be read whole, so who listens there is unknown" } }
   $listeners = @(@($ListenerProcessIds) | Where-Object { $null -ne $_ } | Sort-Object -Unique)
   if ($listeners.Count -eq 0) { return [pscustomobject]@{ Owned = $false; Reason = "nothing listens on $Address yet" } }

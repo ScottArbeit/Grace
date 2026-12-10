@@ -816,12 +816,15 @@ if ($Isolated) {
       $addressWrittenAtUtc = (Get-Item -LiteralPath $isolatedPaths.AddressFile).LastWriteTimeUtc
       $processTable = Get-ProcessTable
       $port = ([Uri] $address).Port
-      $listenerProcessIds = Get-TcpListenerProcessIds -Port $port
+      # ProcessIds is $null for an Unknown read, which readiness refuses, and empty when the port is Free.
+      $listenerRead = Read-IsolatedTcpListeners -Port $port
+      $listenerProcessIds = $listenerRead.ProcessIds
       $membership = @{}
       if ($null -ne $Job) {
         $membership.Pinned = $null
-        if (@($listenerProcessIds).Count -eq 1) {
-          $membership.Pinned = Get-IsolatedPinnedListener -Job $Job -ProcessId @($listenerProcessIds)[0] -ReadListeners { Get-TcpListenerProcessIds -Port $port }.GetNewClosure()
+        $candidate = Get-IsolatedPinCandidate -Read $listenerRead
+        if ($null -ne $candidate) {
+          $membership.Pinned = Get-IsolatedPinnedListener -Job $Job -ProcessId $candidate -ReadListeners { (Read-IsolatedTcpListeners -Port $port).ProcessIds }.GetNewClosure()
         }
       }
       $ownership = Test-IsolatedEndpointOwned `
@@ -869,11 +872,12 @@ if ($Isolated) {
       $recordedAddress = Read-IsolatedServerAddress -AddressFile $isolatedPaths.AddressFile
       if ($null -ne $recordedAddress) {
         $recordedPort = ([Uri] $recordedAddress).Port
-        if (@(Get-TcpListenerProcessIds -Port $recordedPort).Count -gt 0) {
-          Remove-Item -LiteralPath $isolatedPaths.AddressFile -Force
-          Write-Detail "Another process now listens on port $recordedPort, so Grace.Server will bind a new port." "Yellow"
+        $portPlan = Get-IsolatedRecordedPortPlan -Port $recordedPort -Read (Read-IsolatedTcpListeners -Port $recordedPort)
+        if ($portPlan.KeepAddress) {
+          Write-Detail $portPlan.Message
         } else {
-          Write-Detail "Grace.Server will bind port $recordedPort again, as it did last time."
+          Remove-Item -LiteralPath $isolatedPaths.AddressFile -Force
+          Write-Detail $portPlan.Message "Yellow"
         }
       }
 
