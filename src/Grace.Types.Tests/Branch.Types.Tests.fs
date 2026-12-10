@@ -372,3 +372,65 @@ type BranchDtoHashTests() =
                     let expectedId = if eventName = "Rebased" then basedOn else referenceId
                     Assert.That(carried, Is.EqualTo(Some(eventName, expectedId)), $"{eventName} after a serializer round trip"))
         )
+
+    /// #1198: each Reference-creating Branch event, applied to the in-memory projection, sets exactly the slots it sets
+    /// today. Assign and Promote move BasedOn, LatestReference and LatestPromotion; Commit, Checkpoint and Save move
+    /// LatestReference and their own slot; Tag and CreateExternal move no slot. Those seven mark the Branch for recompute.
+    /// Rebase moves only BasedOn, to the based-on Reference recorded on the event, and leaves the recompute flag alone.
+    [<Test>]
+    member _.ReferenceCreatingEventsUpdateTheProjectionAndMarkRecomputeAsToday() =
+        let reference (n: int) referenceType = { referenceDto referenceType with ReferenceId = Guid.Parse($"11980000-aaaa-4444-8888-0000000000{n:D2}") }
+
+        let current =
+            { BranchDto.Default with
+                BranchId = branchId
+                BasedOn = reference 1 ReferenceType.Rebase
+                LatestReference = reference 2 ReferenceType.Save
+                LatestPromotion = reference 3 ReferenceType.Promotion
+                LatestCommit = reference 4 ReferenceType.Commit
+                LatestCheckpoint = reference 5 ReferenceType.Checkpoint
+                LatestSave = reference 2 ReferenceType.Save
+                ShouldRecomputeLatestReferences = false
+            }
+
+        let applied = { current with UpdatedAt = Some timestamp }
+        let assigned = reference 11 ReferenceType.Promotion
+        let promoted = reference 12 ReferenceType.Promotion
+        let committed = reference 13 ReferenceType.Commit
+        let checkpointed = reference 14 ReferenceType.Checkpoint
+        let saved = reference 15 ReferenceType.Save
+        let tagged = reference 16 ReferenceType.Tag
+        let external = reference 17 ReferenceType.External
+        let rebasedOnto = reference 18 ReferenceType.Promotion
+
+        let cases: (string * BranchEvent * BranchDto) list =
+            [
+                "Assigned",
+                branchEvent (BranchEventType.Assigned(assigned, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with BasedOn = assigned; LatestReference = assigned; LatestPromotion = assigned; ShouldRecomputeLatestReferences = true }
+                "Promoted",
+                branchEvent (BranchEventType.Promoted(promoted, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with BasedOn = promoted; LatestReference = promoted; LatestPromotion = promoted; ShouldRecomputeLatestReferences = true }
+                "Committed",
+                branchEvent (BranchEventType.Committed(committed, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with LatestReference = committed; LatestCommit = committed; ShouldRecomputeLatestReferences = true }
+                "Checkpointed",
+                branchEvent (BranchEventType.Checkpointed(checkpointed, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with LatestReference = checkpointed; LatestCheckpoint = checkpointed; ShouldRecomputeLatestReferences = true }
+                "Saved",
+                branchEvent (BranchEventType.Saved(saved, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with LatestReference = saved; LatestSave = saved; ShouldRecomputeLatestReferences = true }
+                "Tagged",
+                branchEvent (BranchEventType.Tagged(tagged, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with ShouldRecomputeLatestReferences = true }
+                "ExternalCreated",
+                branchEvent (BranchEventType.ExternalCreated(external, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with ShouldRecomputeLatestReferences = true }
+                "Rebased", branchEventWithBasedOn (BranchEventType.Rebased rebasedOnto.ReferenceId) rebasedOnto, { applied with BasedOn = rebasedOnto }
+            ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                for name, event, expected in cases do
+                    Assert.That(BranchDto.UpdateDto event current, Is.EqualTo(expected), name))
+        )
