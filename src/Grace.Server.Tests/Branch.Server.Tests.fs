@@ -2211,6 +2211,9 @@ type BranchServer() =
             let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch eligibleRoot.DirectoryVersionId eligibleRoot.Sha256Hash
             let! saveBody = saveResponse.Content.ReadAsStringAsync()
             Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            // The Save is the branch's newest Reference, so every boundary below carries its creation cursor.
+            let saveCursor = Grace.Server.Branch.referenceEventCursor savedBranch.LatestSave.CreatedAt
 
             do!
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
@@ -2241,7 +2244,7 @@ type BranchServer() =
                         Assert.That(exactBoundary.DirectoryId, Is.EqualTo(eligibleRoot.DirectoryVersionId))
                         Assert.That(exactBoundary.Sha256Hash, Is.EqualTo(eligibleRoot.Sha256Hash))
                         Assert.That(exactBoundary.Blake3Hash, Is.EqualTo(eligibleRoot.Blake3Hash))
-                        Assert.That(exactBoundary.EventCursor, Is.EqualTo("branch-event-v1:1"))
+                        Assert.That(exactBoundary.EventCursor, Is.EqualTo(saveCursor))
 
                         parameters.DirectoryVersionId <- branch.BasedOn.DirectoryId
                         parameters.Sha256Hash <- branch.BasedOn.Sha256Hash
@@ -2257,7 +2260,7 @@ type BranchServer() =
                                 Assert.Fail($"Expected parent-base conservative boundary success, got {error.Error}.")
                                 Unchecked.defaultof<Reference.ReferenceMaterializationBoundaryDto>
 
-                        Assert.That(parentBaseBoundary.EventCursor, Is.EqualTo("branch-event-v1:1"))
+                        Assert.That(parentBaseBoundary.EventCursor, Is.EqualTo(saveCursor))
 
                         let replayParameters = Parameters.Branch.ReplayReferenceEventsParameters()
                         replayParameters.OwnerId <- ownerId
@@ -2274,7 +2277,7 @@ type BranchServer() =
                         match parentBaseReplayResult with
                         | Ok returnValue ->
                             Assert.That(returnValue.ReturnValue.Events, Is.Empty)
-                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo("branch-event-v1:1"))
+                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo(saveCursor))
                         | Error error -> Assert.Fail($"Expected parent-base replay closure success, got {error.Error}.")
 
                         parameters.DirectoryVersionId <- Guid.NewGuid()
@@ -2294,7 +2297,7 @@ type BranchServer() =
                         Assert.That(unmatchedBoundary.DirectoryId, Is.EqualTo(parameters.DirectoryVersionId))
                         Assert.That(unmatchedBoundary.Sha256Hash, Is.EqualTo(parameters.Sha256Hash))
                         Assert.That(unmatchedBoundary.Blake3Hash, Is.EqualTo(parameters.Blake3Hash))
-                        Assert.That(unmatchedBoundary.EventCursor, Is.EqualTo("branch-event-v1:1"))
+                        Assert.That(unmatchedBoundary.EventCursor, Is.EqualTo(saveCursor))
 
                         let futureRoot = BranchServerTestHelpers.createSlashRootDirectoryVersion repositoryId
                         do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ futureRoot ]
@@ -2320,8 +2323,8 @@ type BranchServer() =
                                 Is.EqualTo(futureRoot.DirectoryVersionId)
                             )
 
-                            Assert.That(returnValue.ReturnValue.Events[0].EventCursor, Is.EqualTo("branch-event-v1:2"))
-                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo("branch-event-v1:2"))
+                            Assert.That(returnValue.ReturnValue.Events[0].EventCursor, Is.Not.EqualTo(saveCursor))
+                            Assert.That(returnValue.ReturnValue.ScannedThroughCursor, Is.EqualTo(returnValue.ReturnValue.Events[0].EventCursor))
                         | Error error -> Assert.Fail($"Expected unmatched-boundary future replay success, got {error.Error}.")
 
                         parameters.DirectoryVersionId <- DirectoryVersionId.Empty
@@ -2687,6 +2690,9 @@ type BranchServer() =
             let! secondExactSave = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch exactRoot.DirectoryVersionId exactRoot.Sha256Hash
             let! secondExactSaveBody = secondExactSave.Content.ReadAsStringAsync()
             Assert.That(secondExactSave.StatusCode, Is.EqualTo(HttpStatusCode.OK), secondExactSaveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            // Repair takes the newest Reference to the exact root: the second Save, carried by its creation cursor.
+            let secondSaveCursor = Grace.Server.Branch.referenceEventCursor savedBranch.LatestSave.CreatedAt
 
             do!
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
@@ -2948,7 +2954,7 @@ type BranchServer() =
 
                         Assert.That(repairedBoundary.IsSome, Is.True)
                         Assert.That(repairedBoundary.Value.DirectoryId, Is.EqualTo(exactRoot.DirectoryVersionId))
-                        Assert.That(repairedBoundary.Value.EventCursor, Is.EqualTo("branch-event-v1:2"))
+                        Assert.That(repairedBoundary.Value.EventCursor, Is.EqualTo(secondSaveCursor))
 
                         let! referencesAfterRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
 
@@ -3163,6 +3169,171 @@ type BranchServer() =
                     })
         }
 
+    /// A Save, a Commit and a Checkpoint each write only their Reference, and Watch replay still returns all three in
+    /// creation order from the cursor a client held before them.
+    [<Test; NonParallelizable>]
+    member _.SaveCommitAndCheckpointWriteOnlyTheirReferencesAndReplayInCreationOrder() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let parentBranchId = repositoryDefaultBranchIds[0]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"ReferenceOnly{Guid.NewGuid():N}"
+
+            /// Reads the Branch's own durable event list through the public route.
+            let getBranchEventsAsync () =
+                task {
+                    let! response =
+                        Client.PostAsync("/branch/getEvents", createJsonContent (BranchServerTestHelpers.getBranchParameters repositoryId $"{branch.BranchId}"))
+
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+                    return
+                        (deserialize<GraceReturnValue<string array>> body)
+                            .ReturnValue
+                }
+
+            /// Creates one Reference of the given kind through its public route and returns its ReferenceId.
+            let createReferenceAsync (route: string) (message: string) =
+                task {
+                    let parameters = Parameters.Branch.CreateReferenceParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.BranchId <- $"{branch.BranchId}"
+                    parameters.ReferenceId <- Guid.NewGuid()
+                    parameters.DirectoryVersionId <- branch.BasedOn.DirectoryId
+                    parameters.Sha256Hash <- branch.BasedOn.Sha256Hash
+                    parameters.Blake3Hash <- branch.BasedOn.Blake3Hash
+                    parameters.Message <- message
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    let! response = Client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                    return parameters.ReferenceId
+                }
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
+
+                        // The cursor a freshly connected client holds: the branch's default materialization boundary.
+                        let boundaryParameters = Parameters.Branch.GetReferenceMaterializationBoundaryParameters()
+                        boundaryParameters.OwnerId <- ownerId
+                        boundaryParameters.OrganizationId <- organizationId
+                        boundaryParameters.RepositoryId <- repositoryId
+                        boundaryParameters.BranchId <- $"{branch.BranchId}"
+                        boundaryParameters.CorrelationId <- generateCorrelationId ()
+                        let! boundaryResult = Grace.SDK.Branch.GetReferenceMaterializationBoundary boundaryParameters
+
+                        let heldCursor =
+                            match boundaryResult with
+                            | Ok returnValue -> returnValue.ReturnValue.EventCursor
+                            | Error error ->
+                                Assert.Fail($"Expected the new branch's default boundary, got {error.Error}.")
+                                String.Empty
+
+                        let! eventsBefore = getBranchEventsAsync ()
+
+                        let! saveReferenceId = createReferenceAsync "/branch/save" "Reference-only save"
+                        let! commitReferenceId = createReferenceAsync "/branch/commit" "Reference-only commit"
+                        let! checkpointReferenceId = createReferenceAsync "/branch/checkpoint" "Reference-only checkpoint"
+
+                        let! eventsAfter = getBranchEventsAsync ()
+
+                        Assert.That(eventsAfter, Is.EqualTo(eventsBefore), "A Save, a Commit and a Checkpoint must not append to the Branch's own event list.")
+
+                        let replayParameters = Parameters.Branch.ReplayReferenceEventsParameters()
+                        replayParameters.OwnerId <- ownerId
+                        replayParameters.OrganizationId <- organizationId
+                        replayParameters.RepositoryId <- repositoryId
+                        replayParameters.BranchId <- $"{branch.BranchId}"
+                        replayParameters.CursorRepositoryId <- repositoryId
+                        replayParameters.CursorBranchId <- $"{branch.BranchId}"
+                        replayParameters.EventCursor <- heldCursor
+                        replayParameters.CorrelationId <- generateCorrelationId ()
+                        let! replayResult = Grace.SDK.Branch.ReplayReferenceEvents replayParameters
+
+                        match replayResult with
+                        | Ok returnValue ->
+                            let replay = returnValue.ReturnValue
+
+                            Assert.That(
+                                replay.Events
+                                |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
+                                Is.EqualTo(
+                                    [|
+                                        saveReferenceId
+                                        commitReferenceId
+                                        checkpointReferenceId
+                                    |]
+                                )
+                            )
+
+                            Assert.That(replay.ScannedThroughCursor, Is.EqualTo(replay.Events[2].EventCursor))
+                        | Error error -> Assert.Fail($"Expected replay from the held cursor, got {error.Error}.")
+
+                        // A cursor from the old Branch-event-list format is rejected, not translated.
+                        replayParameters.EventCursor <- "branch-event-v1:0"
+                        replayParameters.CorrelationId <- generateCorrelationId ()
+                        let! oldCursorResponse = Client.PostAsync("/branch/replayReferenceEvents", createJsonContent replayParameters)
+                        let! oldCursorBody = oldCursorResponse.Content.ReadAsStringAsync()
+                        Assert.That(oldCursorResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), oldCursorBody)
+
+                        Assert.That(
+                            (deserialize<GraceError> oldCursorBody).Error,
+                            Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
+                        )
+                    })
+        }
+
+    /// A new repository's main branch has a default materialization boundary straight away: its initial Promotion.
+    [<Test; NonParallelizable>]
+    member _.NewRepositoryMainDefaultBoundaryIsTheInitialPromotion() =
+        task {
+            let repositoryId = $"{Guid.NewGuid()}"
+            let createParameters = Parameters.Repository.CreateRepositoryParameters()
+            createParameters.OwnerId <- ownerId
+            createParameters.OrganizationId <- organizationId
+            createParameters.RepositoryId <- repositoryId
+            createParameters.RepositoryName <- $"FreshConnect{Guid.NewGuid():N}"
+            createParameters.CorrelationId <- generateCorrelationId ()
+            let! createResponse = Client.PostAsync("/repository/create", createJsonContent createParameters)
+            let! createBody = createResponse.Content.ReadAsStringAsync()
+            Assert.That(createResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), createBody)
+            let createReturnValue = deserialize<GraceReturnValue<string>> createBody
+            let mainBranchId = Grace.Server.Tests.Common.requireGuidProperty (nameof BranchId) createReturnValue.Properties[nameof BranchId]
+            let! mainBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId $"{mainBranchId}"
+            Assert.That(mainBranch.LatestPromotion.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty), "Repository creation promotes an empty root.")
+
+            do!
+                BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
+                    task {
+                        do! BranchServerTestHelpers.configureSdkForServerAsync ()
+
+                        // No selector: the same request `grace connect` makes for the default boundary.
+                        let parameters = Parameters.Branch.GetReferenceMaterializationBoundaryParameters()
+                        parameters.OwnerId <- ownerId
+                        parameters.OrganizationId <- organizationId
+                        parameters.RepositoryId <- repositoryId
+                        parameters.BranchId <- $"{mainBranchId}"
+                        parameters.CorrelationId <- generateCorrelationId ()
+                        let! result = Grace.SDK.Branch.GetReferenceMaterializationBoundary parameters
+
+                        match result with
+                        | Ok returnValue ->
+                            let boundary = returnValue.ReturnValue
+                            Assert.That(boundary.RepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
+                            Assert.That(boundary.BranchId, Is.EqualTo(mainBranchId))
+                            Assert.That(boundary.DirectoryId, Is.EqualTo(mainBranch.LatestPromotion.DirectoryId))
+                            Assert.That(boundary.Sha256Hash, Is.EqualTo(mainBranch.LatestPromotion.Sha256Hash))
+                            Assert.That(boundary.Blake3Hash, Is.EqualTo(mainBranch.LatestPromotion.Blake3Hash))
+                            Assert.That(boundary.EventCursor, Is.Not.Empty)
+                        | Error error -> Assert.Fail($"Expected the initial Promotion as the default boundary, got {error.Error}.")
+                    })
+        }
+
     /// Verifies authenticated SDK replay preserves branch scope, event order, cursor closure, and generic cursor failures through the hosted route.
     [<Test; NonParallelizable>]
     member _.ReplayReferenceEventsRouteAndSdkPreserveOrderedBranchScopedCursorContract() =
@@ -3177,6 +3348,22 @@ type BranchServer() =
                     task {
                         do! BranchServerTestHelpers.configureSdkForServerAsync ()
 
+                        // The cursor a freshly connected client holds: the branch's default materialization boundary.
+                        let boundaryParameters = Parameters.Branch.GetReferenceMaterializationBoundaryParameters()
+                        boundaryParameters.OwnerId <- ownerId
+                        boundaryParameters.OrganizationId <- organizationId
+                        boundaryParameters.RepositoryId <- repositoryId
+                        boundaryParameters.BranchId <- $"{branch.BranchId}"
+                        boundaryParameters.CorrelationId <- generateCorrelationId ()
+                        let! boundaryResult = Grace.SDK.Branch.GetReferenceMaterializationBoundary boundaryParameters
+
+                        let connectedCursor =
+                            match boundaryResult with
+                            | Ok returnValue -> returnValue.ReturnValue.EventCursor
+                            | Error error ->
+                                Assert.Fail($"Expected the new branch's default boundary, got {error.Error}.")
+                                String.Empty
+
                         let replayParameters = Parameters.Branch.ReplayReferenceEventsParameters()
                         replayParameters.OwnerId <- ownerId
                         replayParameters.OrganizationId <- organizationId
@@ -3184,7 +3371,7 @@ type BranchServer() =
                         replayParameters.BranchId <- $"{branch.BranchId}"
                         replayParameters.CursorRepositoryId <- repositoryId
                         replayParameters.CursorBranchId <- $"{branch.BranchId}"
-                        replayParameters.EventCursor <- "branch-event-v1:0"
+                        replayParameters.EventCursor <- connectedCursor
                         replayParameters.CorrelationId <- generateCorrelationId ()
 
                         let! baselineResult = Grace.SDK.Branch.ReplayReferenceEvents replayParameters
@@ -3199,7 +3386,7 @@ type BranchServer() =
                         Assert.That(baseline.RepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
                         Assert.That(baseline.BranchId, Is.EqualTo(branch.BranchId))
                         Assert.That(baseline.Events, Is.Empty)
-                        Assert.That(baseline.ScannedThroughCursor, Does.StartWith("branch-event-v1:"))
+                        Assert.That(baseline.ScannedThroughCursor, Is.EqualTo(connectedCursor))
 
                         let saveReferenceId = Guid.NewGuid()
                         let saveParameters = Parameters.Branch.CreateReferenceParameters()
