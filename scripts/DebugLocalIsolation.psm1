@@ -1042,18 +1042,13 @@ function Stop-IsolatedDebugLocal {
   }
   $unresolved = @($unverifiable) + @($unrecorded)
 
-  # What this stop leaves unresolved, with the last creation time known for it, so a later stop and the next launch still
-  # recognize it: the launcher state keeps these apart from the processes it owns, and they grant nothing.
+  # What this stop leaves unresolved, so a later stop and the next launch still recognize it: the launcher state keeps
+  # these apart from the processes it owns, and they grant nothing. The creation time is only one read from the
+  # unresolved process itself, never one of an earlier process that held its id; unknown stays $null, so the entry
+  # clears only once the id is gone.
   $records = [Collections.Generic.List[object]]::new()
   foreach ($process in $unresolved) {
-    $id = [int] $process.ProcessId
-    $ticks = Get-OptionalCreationTicks $process
-    if ($null -eq $ticks -and $known.ContainsKey($id)) { $ticks = Get-OptionalCreationTicks $known[$id] }
-    if ($null -eq $ticks -and $null -ne $State -and $State.RunId -eq $RunId) {
-      $record = @($State.Processes) | Where-Object { $null -ne $_ -and [int] $_.ProcessId -eq $id } | Select-Object -First 1
-      if ($null -ne $record -and $null -ne $record.CreatedTicks) { $ticks = [long] $record.CreatedTicks }
-    }
-    $records.Add([pscustomobject]@{ ProcessId = $id; Name = [string] $process.Name; CreatedTicks = $ticks })
+    $records.Add([pscustomobject]@{ ProcessId = [int] $process.ProcessId; Name = [string] $process.Name; CreatedTicks = Get-OptionalCreationTicks $process })
   }
 
   # An earlier stop's unresolved processes stay unresolved until the last look shows they're gone.

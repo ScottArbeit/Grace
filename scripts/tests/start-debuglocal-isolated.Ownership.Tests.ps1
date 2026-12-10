@@ -303,6 +303,31 @@ Assert-Holds '8l: a kept unresolved entry clears only once its id is gone or ver
   -not $outcome.same.Complete -and $outcome.same.Kept -eq 1 -and -not $outcome.unknown.Complete -and $outcome.unknown.Kept -eq 1 -and
   @($outcome.Values | Where-Object { $_.Stopped -gt 0 }).Count -eq 0
 }
+Assert-Holds '8m: a reused id whose time was unreadable stays unresolved after a state round trip, once its time reads but its command line doesn''t' {
+  # The first stop ends the recorded AppHost; later looks find a marked replacement with its id and no creation time.
+  $replacement = New-Process 102 1 $null 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
+  $stopped = [Collections.Generic.List[int]]::new()
+  $first = Stop-IsolatedDebugLocal -RunId $runId -State $state `
+    -GetProcessTable { if ($stopped.Count -eq 0) { @($appHost, $foreign) } else { @($replacement, $foreign) } }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  # The launcher writes its state to disk and the retry reads it back.
+  $statePath = Join-Path $scratch '8m-launcher-state.json'
+  Write-IsolatedLauncherState -Path $statePath -State (Update-FakeLauncherState $state $first)
+  $readBack = Read-IsolatedLauncherState -Path $statePath
+  # On the retry the replacement's creation time reads, but its command line doesn't.
+  $readable = New-Process 102 1 9 'Grace.Aspire.AppHost.exe' ''
+  $second = Invoke-FakeStop $readBack @($readable, $foreign)
+  Write-IsolatedLauncherState -Path $statePath -State (Update-FakeLauncherState $readBack $second.Result)
+  $afterSecond = Read-IsolatedLauncherState -Path $statePath
+  $blocker = Get-IsolatedStartBlocker -RunId $runId -State $afterSecond -ListContainers { , @() }
+  $kept = @($afterSecond.UnresolvedProcesses)
+  (@($stopped) -join ',') -eq '102' -and -not $first.Complete -and $null -eq @($first.UnresolvedProcesses)[0].CreatedTicks -and
+  -not $second.Result.Complete -and $second.Stopped.Count -eq 0 -and (@($second.Result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '102' -and
+  $kept.Count -eq 1 -and $kept[0].ProcessId -eq 102 -and $null -eq $kept[0].CreatedTicks -and
+  $null -ne $blocker -and $blocker.Contains('unresolved process(es) 102 (Grace.Aspire.AppHost.exe)', [StringComparison]::Ordinal) -and
+  @(Select-IsolatedOwnedProcesses -RunId $runId -State $afterSecond -ProcessTable @($readable, $foreign)).Count -eq 0
+}
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
