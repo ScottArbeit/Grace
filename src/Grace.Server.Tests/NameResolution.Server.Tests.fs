@@ -295,28 +295,33 @@ type OwnedTestDirectoryTests() =
 
         let testRoot = Path.Combine(Path.GetTempPath(), $"grace-1176-cleanup-{Guid.NewGuid():N}")
         let locked = Path.Combine(testRoot, "locked")
-        Directory.CreateDirectory(locked) |> ignore
-        let heldFile = Path.Combine(locked, "held.txt")
-        File.WriteAllText(heldFile, "synthetic")
 
-        // Windows can't delete a file that's held open; Linux and macOS can't delete inside a read-only directory.
-        let held =
-            if OperatingSystem.IsWindows() then
-                new FileStream(heldFile, FileMode.Open, FileAccess.Read, FileShare.None) :> IDisposable
-            else
-                File.SetUnixFileMode(locked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
-
-                { new IDisposable with
-                    member _.Dispose() =
-                        File.SetUnixFileMode(
-                            locked,
-                            UnixFileMode.UserRead
-                            ||| UnixFileMode.UserWrite
-                            ||| UnixFileMode.UserExecute
-                        )
-                }
+        // Releases the held file or restores the directory's permission. Both releases are safe to repeat.
+        let mutable held: IDisposable = null
 
         try
+            Directory.CreateDirectory(locked) |> ignore
+            let heldFile = Path.Combine(locked, "held.txt")
+            File.WriteAllText(heldFile, "synthetic")
+
+            // Windows can't delete a file that's held open; Linux and macOS can't delete inside a read-only directory.
+            // The restore is in place before the permission changes, so a partial setup is still undone.
+            if OperatingSystem.IsWindows() then
+                held <- new FileStream(heldFile, FileMode.Open, FileAccess.Read, FileShare.None)
+            else
+                held <-
+                    { new IDisposable with
+                        member _.Dispose() =
+                            File.SetUnixFileMode(
+                                locked,
+                                UnixFileMode.UserRead
+                                ||| UnixFileMode.UserWrite
+                                ||| UnixFileMode.UserExecute
+                            )
+                    }
+
+                File.SetUnixFileMode(locked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
             let problem =
                 try
                     OwnedTestDirectory.tryDelete locked
@@ -328,6 +333,7 @@ type OwnedTestDirectoryTests() =
             Assert.That(problem.Value, Does.Not.Contain(testRoot))
             Assert.That(OwnedTestDirectory.tryDelete testRoot, Is.EqualTo(None), "A deletion that succeeded was reported.")
         finally
+            if not (isNull held) then held.Dispose()
             if Directory.Exists(testRoot) then Directory.Delete(testRoot, true)
 
     [<Test>]
