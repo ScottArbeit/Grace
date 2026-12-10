@@ -385,7 +385,7 @@ type BranchDtoHashTests() =
             { BranchDto.Default with
                 BranchId = branchId
                 BasedOn = reference 1 ReferenceType.Rebase
-                LatestReference = reference 2 ReferenceType.Save
+                LatestReference = reference 6 ReferenceType.Tag
                 LatestPromotion = reference 3 ReferenceType.Promotion
                 LatestCommit = reference 4 ReferenceType.Commit
                 LatestCheckpoint = reference 5 ReferenceType.Checkpoint
@@ -393,6 +393,8 @@ type BranchDtoHashTests() =
                 ShouldRecomputeLatestReferences = false
             }
 
+        // A Commit and then a Rebase before the next Get: the Rebase finds a recompute already pending.
+        let pending = { current with ShouldRecomputeLatestReferences = true }
         let applied = { current with UpdatedAt = Some timestamp }
         let assigned = reference 11 ReferenceType.Promotion
         let promoted = reference 12 ReferenceType.Promotion
@@ -429,8 +431,16 @@ type BranchDtoHashTests() =
                 "Rebased", branchEventWithBasedOn (BranchEventType.Rebased rebasedOnto.ReferenceId) rebasedOnto, { applied with BasedOn = rebasedOnto }
             ]
 
+        let rebasedEvent = branchEventWithBasedOn (BranchEventType.Rebased rebasedOnto.ReferenceId) rebasedOnto
+
         Assert.Multiple(
             Action (fun () ->
                 for name, event, expected in cases do
-                    Assert.That(BranchDto.UpdateDto event current, Is.EqualTo(expected), name))
+                    Assert.That(BranchDto.UpdateDto event current, Is.EqualTo(expected), name)
+
+                Assert.That(
+                    BranchDto.UpdateDto rebasedEvent pending,
+                    Is.EqualTo({ pending with BasedOn = rebasedOnto; UpdatedAt = Some timestamp }),
+                    "Rebased with a recompute pending"
+                ))
         )
