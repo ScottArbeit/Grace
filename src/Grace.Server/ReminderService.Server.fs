@@ -41,9 +41,9 @@ module ReminderService =
     /// Delivers one due reminder, then deletes it only when its handler answers Ok; an Error leaves it stored for the
     /// next pass. An UploadSession reminder is read from its Reminder grain and handed straight to its UploadSession
     /// grain, so no Reminder grain call is outstanding while the session handles it and the session may write that
-    /// Reminder without waiting on itself (#1276). It is then deleted only if it is still the one delivered; a failed
-    /// delete propagates to the caller, which logs it, and the reminder stays stored. Every other reminder goes through
-    /// the Reminder grain's Remind.
+    /// Reminder without waiting on itself (#1276). It is then deleted only if it is still the one delivered; a delete
+    /// that storage does not confirm propagates to the caller, which logs it, and the reminder may still be stored or
+    /// may already be cleared. Every other reminder goes through the Reminder grain's Remind.
     let internal deliverDueReminder (reminderId: ReminderId) (correlationId: CorrelationId) =
         task {
             let reminderActorProxy = Reminder.CreateActorProxy reminderId correlationId

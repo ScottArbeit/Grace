@@ -292,7 +292,8 @@ module Reminder =
 
             /// Deletes this reminder only while its stored state is still exactly `delivered`; the comparison and the
             /// delete run in this one turn, so a replacement saved under the same id after delivery began is kept. A
-            /// failed delete is logged and propagates, so it never reports a deletion; the reminder stays stored.
+            /// delete that storage does not confirm is logged and propagates, so it never reports a deletion; the
+            /// reminder may still be stored, or storage may have cleared it without a reply.
             member this.DeleteIfUnchanged (delivered: ReminderDto) (correlationId: CorrelationId) : Task<bool> =
                 task {
                     this.correlationId <- correlationId
@@ -325,7 +326,7 @@ module Reminder =
                         | Some clearFailure ->
                             log.LogError(
                                 clearFailure.SourceException,
-                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not delete reminder {ReminderId} after its delivery. It stays stored for the next pass. Actor {ActorName}||{ActorId}.",
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not confirm the delete of reminder {ReminderId} after its delivery. It may still be stored, or storage may have cleared it without a reply. Actor {ActorName}||{ActorId}.",
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 correlationId,
