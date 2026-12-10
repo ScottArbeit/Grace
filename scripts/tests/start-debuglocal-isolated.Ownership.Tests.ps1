@@ -165,9 +165,10 @@ Assert-Holds '8c: a recorded marked process is owned, not unresolved' {
   $owned = @(Select-IsolatedOwnedProcesses -RunId $runId -State $state -ProcessTable $table | ForEach-Object { [int] $_.ProcessId })
   @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $table -OwnedProcessIds $owned).Count -eq 0
 }
-Assert-FailsClosed '8d: preflight lets a launch start beside an unrecorded marked process' {
+Assert-Holds '8d: preflight refuses a launch beside an unrecorded marked process, naming it' {
   $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $unrecordedTable)
-  $null -eq (Get-IsolatedUnresolvedBlocker -RunId $runId -UnresolvedProcesses $unresolved)
+  $blocker = Get-IsolatedUnresolvedBlocker -RunId $runId -UnresolvedProcesses $unresolved
+  $null -ne $blocker -and $blocker.StartsWith("An unresolved launch of this worktree's isolated stack $runId is running: process(es) 102 (Grace.Aspire.AppHost.exe) carry its marker", [StringComparison]::Ordinal)
 }
 Assert-Holds '8e: Stop reports an unrecorded marked process, leaves it running, and doesn''t claim a clean teardown' {
   $stopped = [Collections.Generic.List[int]]::new()
@@ -178,6 +179,35 @@ Assert-Holds '8e: Stop reports an unrecorded marked process, leaves it running, 
   $reported = @($result.Actions | Where-Object { $_ -like 'left process 102 (Grace.Aspire.AppHost.exe) running*' }).Count -eq 1
   $stopped.Count -eq 0 -and -not $result.Complete -and $reported -and
   (@($result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '102' -and @($result.RemainingProcesses).Count -eq 0
+}
+
+# Runs Stop over a fixed fake process table and returns its result with the ids it tried to stop.
+function Invoke-FakeStop($StopState, $Table) {
+  $stopped = [Collections.Generic.List[int]]::new()
+  $result = Stop-IsolatedDebugLocal -RunId $runId -State $StopState -GetProcessTable { $Table }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  [pscustomobject]@{ Result = $result; Stopped = @($stopped) }
+}
+
+Assert-Holds '8f: once Stop ends the recorded AppHost, a newer marked process reusing its id is reported, not stopped, and Stop isn''t complete' {
+  # Stop's first look finds the recorded AppHost; every later look finds a newer process holding its id.
+  $reused = New-Process 102 1 9 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
+  $looks = [Collections.Generic.List[int]]::new()
+  $stoppedCreations = [Collections.Generic.List[object]]::new()
+  $result = Stop-IsolatedDebugLocal -RunId $runId -State $state `
+    -GetProcessTable { $looks.Add(1); if ($looks.Count -eq 1) { @($appHost, $foreign) } else { @($reused, $foreign) } }.GetNewClosure() `
+    -StopProcess { param($Process) $stoppedCreations.Add($Process.CreationDate); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  $onlyOriginalStopped = @($stoppedCreations | Where-Object { $_ -ne $appHost.CreationDate }).Count -eq 0
+  $onlyOriginalStopped -and -not $result.Complete -and (@($result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '102' -and
+  @($result.Actions | Where-Object { $_ -like 'left process 102 (Grace.Aspire.AppHost.exe) running*' }).Count -eq 1
+}
+Assert-Holds '8g: an unrecorded marked process with an unreadable creation time is still reported by id and name' {
+  $timeless = New-Process 102 1 $null 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
+  $run = Invoke-FakeStop $unrecordedState @($timeless, $foreign)
+  $record = @($run.Result.UnresolvedProcesses)
+  $run.Stopped.Count -eq 0 -and -not $run.Result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 102 -and $record[0].Name -eq 'Grace.Aspire.AppHost.exe'
 }
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }

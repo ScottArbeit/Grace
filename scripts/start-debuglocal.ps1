@@ -752,7 +752,7 @@ if ($Isolated) {
     }
 
     if (-not $stopComplete) {
-      throw "Stopping isolated DebugLocal stack $isolatedRunId didn't finish; the steps above say what's left. Run the same stop again to retry it."
+      throw "Stopping isolated DebugLocal stack $isolatedRunId didn't finish; the steps above say what's left. Running the same stop again retries only what it owns, which the launcher state keeps. A process it reports as carrying the run's marker unrecorded is kept out of that state, and another stop leaves it alone: check that process before you end it yourself."
     }
 
     return

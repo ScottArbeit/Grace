@@ -832,7 +832,7 @@ function Get-IsolatedUnresolvedBlocker {
   $unresolved = @($UnresolvedProcesses | Where-Object { $null -ne $_ })
   if ($unresolved.Count -eq 0) { return $null }
   $described = ($unresolved | ForEach-Object { "$([int] $_.ProcessId) ($($_.Name))" }) -join ', '
-  return "An unresolved launch of this worktree's isolated stack $RunId is running: process(es) $described carry its marker, but no launcher state records them, so no stop ends them. End them yourself, then start again."
+  return "An unresolved launch of this worktree's isolated stack $RunId is running: process(es) $described carry its marker, but no launcher state records them, so no stop ends them. Check them before you end them yourself, then start again."
 }
 
 <# Returns the known processes that are still running: same id, same creation time. #>
@@ -967,10 +967,11 @@ function Stop-IsolatedDebugLocal {
   }
 
   # A process with the run's marker that the run never recorded isn't the stop's to end, and while it runs the stack
-  # isn't gone: the stop reports it and doesn't claim to be complete.
-  $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $lastLook.Table -OwnedProcessIds @($known.Keys))
+  # isn't gone: the stop reports it and doesn't claim to be complete. Only the owned processes the last look still finds,
+  # by id and creation time, are excluded, so a marked process that reuses the id of an exited owned one is reported.
+  $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $lastLook.Table -OwnedProcessIds $stillRunningIds)
   foreach ($process in $unresolved) {
-    $actions.Add("left process $([int] $process.ProcessId) ($($process.Name)) running: it carries this run's marker, but no launcher state records it, so no stop ends it. End it yourself.")
+    $actions.Add("left process $([int] $process.ProcessId) ($($process.Name)) running: it carries this run's marker, but no launcher state records it, so no stop ends it. Check it before you end it yourself.")
     $complete = $false
   }
 
@@ -1022,8 +1023,9 @@ function Stop-IsolatedDebugLocal {
     TopicCleared       = $topicCleared
     ContainersVerified = $containersVerified
     RemainingProcesses = @($stillRunning | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
-    # Reported only: they stay out of RemainingProcesses, which the launcher state keeps and a later stop would own.
-    UnresolvedProcesses = @($unresolved | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
+    # Reported only, by id and name, since an unresolved process's creation time may be unreadable: they stay out of
+    # RemainingProcesses, which the launcher state keeps and a later stop would own.
+    UnresolvedProcesses = @($unresolved | ForEach-Object { [pscustomobject]@{ ProcessId = [int] $_.ProcessId; Name = [string] $_.Name } })
   }
 }
 

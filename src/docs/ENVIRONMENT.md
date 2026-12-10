@@ -238,10 +238,12 @@ and reuses the run's Azurite data.
 
 `-Isolated -Stop` stops only the processes the launch recorded and their descendants, then removes only the run's own
 containers and deletes its topic from the namespace it was created in. It keeps the run's data. It reports only what it
-verified. When something is left, it keeps that in the launcher state, exits with an error, and the next stop retries
-it; a start refuses to run until that stop finishes. Stop never ends a process that carries the run's marker but that
-the launch didn't record, such as an AppHost whose launcher exited before recording it. Stop reports that process as
-an unresolved launch and exits with an error, and a start refuses to run until someone ends that process by hand.
+verified. When something it owns is left, it keeps that in the launcher state, exits with an error, and the next stop
+retries it; a start refuses to run until that stop finishes. Stop never ends a process that carries the run's marker
+but that the launch didn't record, such as an AppHost whose launcher exited before recording it. Stop reports that
+process as an unresolved launch, keeps it out of the launcher state, and exits with an error. Running Stop again leaves
+it alone, so retrying helps only with what Stop owns. Check the reported process before you end it by hand; a start
+refuses to run until it's gone.
 
 ## DebugLocal Diagnostics Artifacts
 
