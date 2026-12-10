@@ -1,4 +1,7 @@
 mod generated;
+// The generated OpenAPI client stays private to the crate; the facade does not call it yet.
+#[allow(dead_code)]
+mod openapi;
 
 pub struct GraceClient;
 

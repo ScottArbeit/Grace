@@ -66,6 +66,33 @@
         "runtime.ts",
         "index.ts"
       ]
+    },
+    {
+      "path": "sdk/rust/grace-sdk/src/openapi",
+      "kind": "rust-generated-client",
+      "generator": "openapi-generator-cli",
+      "generatorVersion": "7.22.0",
+      "generatorJarSha256": "3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4a7d4f72ffaf329",
+      "generatorOptions": [
+        "-g",
+        "rust",
+        "--global-property",
+        "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
+        "--additional-properties",
+        "packageName=grace_sdk_openapi,library=reqwest,supportAsync=true",
+        "--type-mappings",
+        "null=()",
+        "--language-specific-primitives",
+        "()"
+      ],
+      "sourceEntries": [
+        "src/apis",
+        "src/models",
+        "src/lib.rs"
+      ],
+      "projectionTransforms": [
+        "TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto"
+      ]
     }
   ]
 }
