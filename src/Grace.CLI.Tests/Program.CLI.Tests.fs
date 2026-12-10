@@ -1893,7 +1893,7 @@ module HelpDoesNotReadConfigTests =
         let standardOut = captureInitSummary Array.empty
 
         standardOut
-        |> should contain $"Root BLAKE3 hash: {initRootBlake3Hash.Substring(0, 8)}"
+        |> should contain $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)}"
 
         standardOut |> should not' (contain "SHA-256")
 
@@ -1910,7 +1910,7 @@ module HelpDoesNotReadConfigTests =
     [<Test>]
     let ``repository init shows SHA-256 root hash only with show-sha256`` () =
         captureInitSummary [| "--show-sha256" |]
-        |> should contain $"Root BLAKE3 hash: {initRootBlake3Hash.Substring(0, 8)} (SHA-256 {initRootSha256Hash.Substring(0, 8)})"
+        |> should contain $"Root BLAKE3 version hash: {initRootBlake3Hash.Substring(0, 8)} (SHA-256 {initRootSha256Hash.Substring(0, 8)})"
 
         // Full hashes can wrap; drop ANSI styling and whitespace so the assertion does not depend on console width.
         let fullOutput =
@@ -1922,7 +1922,7 @@ module HelpDoesNotReadConfigTests =
             )
 
         fullOutput
-        |> should contain $"RootBLAKE3hash:{initRootBlake3Hash}(SHA-256{initRootSha256Hash})"
+        |> should contain $"RootBLAKE3versionhash:{initRootBlake3Hash}(SHA-256{initRootSha256Hash})"
 
     /// Verifies that review report show json validation error emits clean grace envelope.
     [<Test>]

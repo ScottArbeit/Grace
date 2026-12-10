@@ -186,7 +186,7 @@ module Maintenance =
         match rootBlake3Hash, rootSha256Hash with
         | Some _, _ -> AnsiConsole.MarkupLine($"[{Colors.Highlighted}]{summary}[/]")
         | None, Some _ -> AnsiConsole.MarkupLine($"[{Colors.Error}]{summary}[/]")
-        | None, None -> AnsiConsole.MarkupLine($"[{Colors.Error}]Root BLAKE3 hash: unavailable (root directory entry missing).[/]")
+        | None, None -> AnsiConsole.MarkupLine($"[{Colors.Error}]Root BLAKE3 version hash: unavailable (root directory entry missing).[/]")
 
     /// Converts command data into the required shape.
     let private toStatsDto (graceStatus: GraceStatus) : LocalOutputDto.MaintenanceStatsDto =

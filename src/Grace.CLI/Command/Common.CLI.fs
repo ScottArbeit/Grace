@@ -397,7 +397,7 @@ module Common =
         let formatRootVersionHashSummary (hashDisplayMode: VersionHashDisplayMode) (blake3Hash: Blake3Hash option) (sha256Hash: Sha256Hash option) =
             let blake3Hash = blake3Hash |> Option.defaultValue String.Empty
             let sha256Hash = sha256Hash |> Option.defaultValue String.Empty
-            $"Root BLAKE3 hash: {formatVersionHashPair hashDisplayMode blake3Hash sha256Hash}"
+            $"Root BLAKE3 version hash: {formatVersionHashPair hashDisplayMode blake3Hash sha256Hash}"
 
         /// Evaluates is hex against parsed options and command state.
         let private isHex value =

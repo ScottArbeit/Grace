@@ -552,7 +552,7 @@ module MaintenanceCliTests =
                 let standardOut = runHumanMaintenance command
 
                 standardOut
-                |> should contain $"Root BLAKE3 hash: {rootBlake3Hash.Substring(0, 8)}"
+                |> should contain $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
 
                 standardOut |> should not' (contain "SHA-256")
 
@@ -577,7 +577,7 @@ module MaintenanceCliTests =
 
             runHumanMaintenance [| "stats"
                                    "--show-sha256" |]
-            |> should contain $"Root BLAKE3 hash: {rootBlake3Hash.Substring(0, 8)} (SHA-256 {rootSha256Hash.Substring(0, 8)})"
+            |> should contain $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)} (SHA-256 {rootSha256Hash.Substring(0, 8)})"
 
             runHumanMaintenance [| "list-contents"
                                    "--list-directories"
@@ -585,7 +585,7 @@ module MaintenanceCliTests =
                                    "--show-sha256"
                                    "--full-hashes" |]
             |> withoutWhitespace
-            |> should contain $"RootBLAKE3hash:{rootBlake3Hash}(SHA-256{rootSha256Hash})"
+            |> should contain $"RootBLAKE3versionhash:{rootBlake3Hash}(SHA-256{rootSha256Hash})"
 
             let fullBlake3Only =
                 runHumanMaintenance [| "stats"
@@ -593,7 +593,7 @@ module MaintenanceCliTests =
 
             fullBlake3Only
             |> withoutWhitespace
-            |> should contain $"RootBLAKE3hash:{rootBlake3Hash}"
+            |> should contain $"RootBLAKE3versionhash:{rootBlake3Hash}"
 
             fullBlake3Only |> should not' (contain "SHA-256"))
 
@@ -625,7 +625,7 @@ module MaintenanceCliTests =
             let standardOut = runHumanMaintenance [| "stats" |]
 
             standardOut
-            |> should contain "Root BLAKE3 hash: bbbbbbbb"
+            |> should contain "Root BLAKE3 version hash: bbbbbbbb"
 
             standardOut |> should not' (contain "aaaaaaaa"))
 
@@ -638,14 +638,14 @@ module MaintenanceCliTests =
             let standardOut = runHumanMaintenance [| "stats" |]
 
             standardOut
-            |> should contain "Root BLAKE3 hash: unavailable"
+            |> should contain "Root BLAKE3 version hash: unavailable"
 
             standardOut |> should not' (contain "aaaaaaaa")
             standardOut |> should not' (contain "SHA-256")
 
             runHumanMaintenance [| "stats"
                                    "--show-sha256" |]
-            |> should contain "Root BLAKE3 hash: unavailable (SHA-256 aaaaaaaa)")
+            |> should contain "Root BLAKE3 version hash: unavailable (SHA-256 aaaaaaaa)")
 
     /// Verifies that a status without any root hash says the root entry is missing.
     [<Test>]
@@ -654,7 +654,7 @@ module MaintenanceCliTests =
             let standardOut = runHumanMaintenance [| "stats" |]
 
             standardOut
-            |> should contain "Root BLAKE3 hash: unavailable (root directory entry missing)."
+            |> should contain "Root BLAKE3 version hash: unavailable (root directory entry missing)."
 
             standardOut |> should not' (contain "SHA-256"))
 
