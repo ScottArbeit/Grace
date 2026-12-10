@@ -296,7 +296,8 @@ type OwnedTestDirectoryTests() =
         let testRoot = Path.Combine(Path.GetTempPath(), $"grace-1176-cleanup-{Guid.NewGuid():N}")
         let locked = Path.Combine(testRoot, "locked")
 
-        // Releases the held file or restores the directory's permission. Both releases are safe to repeat.
+        // Releases the held file or restores the directory's permission. It's released once, then cleared, so the outer
+        // cleanup releases it only when the test stopped before that.
         let mutable held: IDisposable = null
 
         try
@@ -327,6 +328,7 @@ type OwnedTestDirectoryTests() =
                     OwnedTestDirectory.tryDelete locked
                 finally
                     held.Dispose()
+                    held <- null
 
             Assert.That(problem.IsSome, Is.True, "A failed deletion was not reported.")
             Assert.That(problem.Value, Does.Contain("Exception"))
