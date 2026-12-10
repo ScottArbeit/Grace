@@ -1,6 +1,11 @@
 namespace Grace.Server.Tests.Measurement
 
+open Microsoft.Azure.Cosmos
+open NUnit.Framework
 open System
+open System.IO
+open System.Net
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 open System.Text.Json
@@ -97,3 +102,101 @@ module DedupeIndexMeasurement =
     /// `pollUntilWithinAsync`.
     let pollUntilAsync (timeout: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
         pollUntilWithinAsync TimeProvider.System (TimeProvider.System.GetTimestamp()) timeout isDone
+
+    /// Deletes the one scratch item a measurement created, by its exact id, and nothing else. Not found counts as
+    /// deleted. Returns a message when the delete fails, and never throws. Its charge is not counted.
+    let deleteScratchAsync (container: Container) (partitionKey: string) (scratchId: string) =
+        task {
+            try
+                use! deleted = container.DeleteItemStreamAsync(scratchId, PartitionKey partitionKey)
+
+                if deleted.IsSuccessStatusCode
+                   || deleted.StatusCode = HttpStatusCode.NotFound then
+                    return None
+                else
+                    return Some $"Scratch delete of {scratchId} in partition {partitionKey} returned {deleted.StatusCode}."
+            with
+            | ex -> return Some $"Scratch delete of {scratchId} in partition {partitionKey} threw: {ex.Message}"
+        }
+
+    /// Runs one scratch measurement, then tries to delete its scratch item whether it succeeded or threw, as a create
+    /// that committed but lost its reply would. The measurement's own exception always wins; a cleanup failure after a
+    /// successful measurement fails the test, naming the scratch id and partition key.
+    let withScratchCleanupAsync (container: Container) (partitionKey: string) (scratchId: string) (measure: unit -> Task<'T>) : Task<'T> =
+        task {
+            let mutable result = None
+            let mutable failure: ExceptionDispatchInfo = null
+
+            try
+                let! measured = measure ()
+                result <- Some measured
+            with
+            | ex -> failure <- ExceptionDispatchInfo.Capture ex
+
+            let! cleanup = deleteScratchAsync container partitionKey scratchId
+
+            if not (isNull failure) then
+                cleanup
+                |> Option.iter (fun message -> TestContext.Out.WriteLine $"After a failed measurement: {message}")
+
+                failure.Throw()
+                return Unchecked.defaultof<'T>
+            else
+                match cleanup, result with
+                | Some message, _ ->
+                    Assert.Fail message
+                    return Unchecked.defaultof<'T>
+                | None, Some measured -> return measured
+                | None, None -> return failwith "A scratch measurement returned no result."
+        }
+
+    /// Creates `payload`, whose `id` must be `scratchId`, and returns the create's request charge. The scratch item is
+    /// then deleted, uncharged.
+    let createScratchChargeAsync (container: Container) (partitionKey: string) (scratchId: string) (payload: byte array) =
+        withScratchCleanupAsync container partitionKey scratchId (fun () ->
+            task {
+                use content = new MemoryStream(payload)
+                use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
+                Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch create of {scratchId} in {partitionKey} returned {created.StatusCode}.")
+                return created.Headers.RequestCharge
+            })
+
+    /// Creates `before` as setup, uncharged, then replaces it with `after`, matching the ETag that create returned, and
+    /// returns only the replace's request charge. Both payloads' `id` must be `scratchId`. The scratch item is then
+    /// deleted, uncharged.
+    let replaceScratchChargeAsync (container: Container) (partitionKey: string) (scratchId: string) (before: byte array) (after: byte array) =
+        withScratchCleanupAsync container partitionKey scratchId (fun () ->
+            task {
+                use beforeContent = new MemoryStream(before)
+                use! created = container.CreateItemStreamAsync(beforeContent, PartitionKey partitionKey)
+                Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch setup create of {scratchId} in {partitionKey} returned {created.StatusCode}.")
+                use afterContent = new MemoryStream(after)
+
+                use! replaced =
+                    container.ReplaceItemStreamAsync(afterContent, scratchId, PartitionKey partitionKey, ItemRequestOptions(IfMatchEtag = created.Headers.ETag))
+
+                Assert.That(replaced.IsSuccessStatusCode, Is.True, $"Scratch replace of {scratchId} in {partitionKey} returned {replaced.StatusCode}.")
+                return replaced.Headers.RequestCharge
+            })
+
+    /// Creates `payload` as setup, uncharged, then point-reads it and returns only the read's request charge. The
+    /// payload's `id` must be `scratchId`. The scratch item is then deleted, uncharged.
+    let pointReadScratchChargeAsync (container: Container) (partitionKey: string) (scratchId: string) (payload: byte array) =
+        withScratchCleanupAsync container partitionKey scratchId (fun () ->
+            task {
+                use content = new MemoryStream(payload)
+                use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
+                Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch setup create of {scratchId} in {partitionKey} returned {created.StatusCode}.")
+                use! read = container.ReadItemStreamAsync(scratchId, PartitionKey partitionKey)
+                Assert.That(read.IsSuccessStatusCode, Is.True, $"Point read of {scratchId} in {partitionKey} returned {read.StatusCode}.")
+                return read.Headers.RequestCharge
+            })
+
+    /// Point-reads an id that does not exist, as a grain activation reads a record not yet written, and returns that
+    /// read's request charge. Nothing is written, so nothing is deleted.
+    let missingPointReadChargeAsync (container: Container) (partitionKey: string) (missingId: string) =
+        task {
+            use! read = container.ReadItemStreamAsync(missingId, PartitionKey partitionKey)
+            Assert.That(read.StatusCode, Is.EqualTo HttpStatusCode.NotFound, $"Point read of missing {missingId} in {partitionKey} returned {read.StatusCode}.")
+            return read.Headers.RequestCharge
+        }

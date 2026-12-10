@@ -3498,82 +3498,23 @@ type StorageManifestUploadSessionRoutes() =
                 let payload = Encoding.UTF8.GetBytes(copy.ToJsonString())
                 copy, payload, int64 payload.Length
 
-            /// Deletes the one scratch item a measurement created, by its exact id, and nothing else. Not found counts as
-            /// deleted. Returns a message when the delete fails, and never throws. Its charge is not counted.
-            let deleteScratchAsync (scratchId: string) (partitionKey: string) =
-                task {
-                    try
-                        use! deleted = container.DeleteItemStreamAsync(scratchId, PartitionKey partitionKey)
-
-                        if deleted.IsSuccessStatusCode
-                           || deleted.StatusCode = HttpStatusCode.NotFound then
-                            return None
-                        else
-                            return Some $"Scratch delete of {scratchId} in partition {partitionKey} returned {deleted.StatusCode}."
-                    with
-                    | ex -> return Some $"Scratch delete of {scratchId} in partition {partitionKey} threw: {ex.Message}"
-                }
-
-            /// Runs one scratch measurement, then tries to delete its scratch item whether it succeeded or threw, as a
-            /// create that committed but lost its reply would. The measurement's own exception always wins; a cleanup
-            /// failure after a successful measurement fails the test, naming the scratch id and partition key.
-            let withScratchCleanupAsync (scratchId: string) (partitionKey: string) (measure: unit -> Threading.Tasks.Task<float * int64 * Nodes.JsonNode>) =
-                task {
-                    let mutable result = None
-                    let mutable failure: Runtime.ExceptionServices.ExceptionDispatchInfo = null
-
-                    try
-                        let! measured = measure ()
-                        result <- Some measured
-                    with
-                    | ex -> failure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex
-
-                    let! cleanup = deleteScratchAsync scratchId partitionKey
-
-                    match failure, cleanup, result with
-                    | null, None, Some measured -> return measured
-                    | null, Some message, _ ->
-                        Assert.Fail message
-                        return Unchecked.defaultof<_>
-                    | null, None, None -> return failwith "A scratch measurement returned no result."
-                    | failure, cleanup, _ ->
-                        cleanup
-                        |> Option.iter (fun message -> TestContext.Out.WriteLine $"After a failed measurement: {message}")
-
-                        failure.Throw()
-                        return Unchecked.defaultof<_>
-                }
-
             /// One insert, charged as a create of a scratch copy of the stored item in `shape`: the create's request
             /// charge, the bytes of the payload it sent, and the copy. The read that finds the item and the scratch delete
-            /// are not charged.
+            /// are not charged; the shared helper deletes the exact scratch id even when the create throws.
             let createChargeAsync (shape: string -> Nodes.JsonObject -> unit) (partitionKey: string) =
                 task {
                     let! id, item = storedItemAsync partitionKey
                     let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
                     let copy, payload, payloadBytes = scratchCopy shape partitionKey item scratchId
-
-                    return!
-                        withScratchCleanupAsync scratchId partitionKey (fun () ->
-                            task {
-                                use content = new MemoryStream(payload)
-                                use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
-
-                                Assert.That(
-                                    created.IsSuccessStatusCode,
-                                    Is.True,
-                                    $"Scratch create of {scratchId} in {partitionKey} returned {created.StatusCode}."
-                                )
-
-                                return created.Headers.RequestCharge, payloadBytes, (copy :> Nodes.JsonNode)
-                            })
+                    let! charge = Measurement.DedupeIndexMeasurement.createScratchChargeAsync container partitionKey scratchId payload
+                    return charge, payloadBytes, (copy :> Nodes.JsonNode)
                 }
 
             /// One replacement, charged as a replace of a scratch item: a create of the stored item in the `before` shape,
             /// as setup, then a replace with the stored item in the `after` shape, matching the ETag that create returned.
             /// Returns the replace's request charge, the bytes of the `after` payload it sent, and that copy; adds the
             /// `before` payload's bytes to `beforeBytes`. The read that finds the item, the setup create, and the scratch
-            /// delete are not charged.
+            /// delete are not charged; the shared helper deletes the exact scratch id even when either request throws.
             let replaceChargeAsync
                 (beforeBytes: ResizeArray<int64>)
                 (before: string -> Nodes.JsonObject -> unit)
@@ -3587,36 +3528,9 @@ type StorageManifestUploadSessionRoutes() =
                     let afterCopy, afterPayload, afterPayloadBytes = scratchCopy after partitionKey item scratchId
                     beforeBytes.Add beforePayloadBytes
 
-                    return!
-                        withScratchCleanupAsync scratchId partitionKey (fun () ->
-                            task {
-                                use beforeContent = new MemoryStream(beforePayload)
-                                use! created = container.CreateItemStreamAsync(beforeContent, PartitionKey partitionKey)
+                    let! charge = Measurement.DedupeIndexMeasurement.replaceScratchChargeAsync container partitionKey scratchId beforePayload afterPayload
 
-                                Assert.That(
-                                    created.IsSuccessStatusCode,
-                                    Is.True,
-                                    $"Scratch setup create of {scratchId} in {partitionKey} returned {created.StatusCode}."
-                                )
-
-                                use afterContent = new MemoryStream(afterPayload)
-
-                                use! replaced =
-                                    container.ReplaceItemStreamAsync(
-                                        afterContent,
-                                        scratchId,
-                                        PartitionKey partitionKey,
-                                        ItemRequestOptions(IfMatchEtag = created.Headers.ETag)
-                                    )
-
-                                Assert.That(
-                                    replaced.IsSuccessStatusCode,
-                                    Is.True,
-                                    $"Scratch replace of {scratchId} in {partitionKey} returned {replaced.StatusCode}."
-                                )
-
-                                return replaced.Headers.RequestCharge, afterPayloadBytes, (afterCopy :> Nodes.JsonNode)
-                            })
+                    return charge, afterPayloadBytes, (afterCopy :> Nodes.JsonNode)
                 }
 
             /// The stored item as written.
