@@ -291,7 +291,8 @@ module Reminder =
                 :> Task
 
             /// Deletes this reminder only while its stored state is still exactly `delivered`; the comparison and the
-            /// delete run in this one turn, so a replacement saved under the same id after delivery began is kept.
+            /// delete run in this one turn, so a replacement saved under the same id after delivery began is kept. A
+            /// failed delete is logged and propagates, so it never reports a deletion; the reminder stays stored.
             member this.DeleteIfUnchanged (delivered: ReminderDto) (correlationId: CorrelationId) : Task<bool> =
                 task {
                     this.correlationId <- correlationId
@@ -299,8 +300,42 @@ module Reminder =
 
                     if reminderState.RecordExists
                        && reminderState.State.Reminder = delivered then
-                        do! (this :> IReminderActor).Delete correlationId
-                        return true
+                        let! clearFailure =
+                            task {
+                                try
+                                    do! reminderState.ClearStateAsync()
+                                    return None
+                                with
+                                | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                            }
+
+                        match clearFailure with
+                        | None ->
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Deleted reminder {ReminderId} after its delivery. Actor {ActorName}||{ActorId}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                correlationId,
+                                delivered.ReminderId,
+                                delivered.ActorName,
+                                delivered.ActorId
+                            )
+
+                            return true
+                        | Some clearFailure ->
+                            log.LogError(
+                                clearFailure.SourceException,
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not delete reminder {ReminderId} after its delivery. It stays stored for the next pass. Actor {ActorName}||{ActorId}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                correlationId,
+                                delivered.ReminderId,
+                                delivered.ActorName,
+                                delivered.ActorId
+                            )
+
+                            clearFailure.Throw()
+                            return false
                     else
                         log.LogInformation(
                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Kept reminder {ReminderId}: it changed after its delivery began. Actor {ActorName}||{ActorId}.",

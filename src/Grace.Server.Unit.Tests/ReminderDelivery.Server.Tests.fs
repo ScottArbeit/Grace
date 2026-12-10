@@ -196,6 +196,16 @@ type ReminderDeliveryFixture() =
     /// How many storage reloads each Reminder grain made after activation.
     member _.ReminderReads(reminderId: ReminderId) = reminderReads.GetValueOrDefault(reminderId)
 
+    /// A recorded reference to one Reminder grain.
+    member _.Reminder(reminderId: ReminderId) = reminderReference reminderId :> IReminderActor
+
+    /// Makes every later clear of this Reminder fail, as a storage delete that `If-Match` rejects: the stored document
+    /// moves to a version the activation never read, and the document itself is unchanged.
+    member _.RejectClears(reminderId: ReminderId) =
+        let document = reminderDocuments[reminderId]
+        document.EnforceEtag <- true
+        document.Version <- document.Version + 1L
+
     /// Activates the real UploadSession grain and starts a session with no block intents, so its cleanup makes no
     /// blob request.
     member _.Start() =
@@ -465,5 +475,74 @@ type ReminderDeliveryTests() =
                             Is.EqualTo(Some rescheduledTo),
                             "It keeps its rescheduled time"
                         ))
+                )
+            })
+
+    /// The storage rejects the clear after the session cleaned up. The failure surfaces instead of a claim of deletion,
+    /// nothing else deletes the Reminder, and it stays stored, unchanged, for the next pass.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReminderWhoseClearFailsStaysStoredAndIsNotReportedDeleted() =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.Start()
+                let! reminderId = fixture.Abandon()
+                let reminderDocument = fixture.ReminderDocuments[reminderId]
+                let storedBefore = reminderDocument.Document
+                let delivered = unbox<ReminderDto> storedBefore.Value
+                fixture.RejectClears reminderId
+                let clearsBefore = reminderDocument.ClearAttempts
+                fixture.ClearCalls()
+
+                let! delivery =
+                    task {
+                        try
+                            let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
+                            return Choice1Of2 result
+                        with
+                        | ex -> return Choice2Of2 ex
+                    }
+
+                let deliveryCalls = fixture.Calls
+
+                let! directDelete =
+                    task {
+                        try
+                            let! deleted = fixture.Reminder(reminderId).DeleteIfUnchanged delivered "direct"
+                            return Choice1Of2 deleted
+                        with
+                        | ex -> return Choice2Of2 ex
+                    }
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(
+                            (match delivery with
+                             | Choice2Of2 _ -> true
+                             | Choice1Of2 _ -> false),
+                            Is.True,
+                            $"The delivery surfaces the failed clear instead of answering {delivery}"
+                        )
+
+                        Assert.That(
+                            deliveryCalls,
+                            Is.EqualTo [| "Reminder.Get"
+                                          "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)"
+                                          "Reminder.DeleteIfUnchanged" |],
+                            "Nothing else deletes the Reminder"
+                        )
+
+                        Assert.That(
+                            (match directDelete with
+                             | Choice1Of2 true -> false
+                             | _ -> true),
+                            Is.True,
+                            $"DeleteIfUnchanged never claims a deletion that failed: {directDelete}"
+                        )
+
+                        Assert.That(reminderDocument.ClearAttempts - clearsBefore, Is.EqualTo 2, "One rejected clear per attempt")
+                        Assert.That(reminderDocument.Document, Is.EqualTo storedBefore, "The Reminder stays stored, unchanged, for the next pass")
+
+                        Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The session cleanup itself ran"))
                 )
             })
