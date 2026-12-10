@@ -406,6 +406,10 @@ module PhysicalDeletionActorChild =
     [<Literal>]
     let DeliveredAfterDeadline = "delivered-after-deadline"
 
+    /// The scenario where a replaced deletion's reminder and the current one's are delivered after their deadlines (#1220).
+    [<Literal>]
+    let ReplacedDeletionAfterDeadline = "replaced-deletion-after-deadline"
+
     /// The scenario where a reminder is delivered for a LogicalDeleted stored before reminders were recorded (#1220).
     [<Literal>]
     let LegacyDeletionErases = "legacy-deletion-erases"
@@ -749,6 +753,68 @@ module PhysicalDeletionActorChild =
                 + $"erased={state.ClearCount = 1} storageEmpty={state.DurableEvents.Count = 0} remindersUnchanged={reminders.Stored.Count = remindersBefore}"
         }
 
+    /// Sends a command through the actor's own Handle with new metadata for `correlationId`, and reports whether it was Ok.
+    let private handleCommandAsync (actor: Grain) (command: Repository.RepositoryCommand) (correlationId: CorrelationId) =
+        task {
+            match! (box actor :?> IRepositoryActor).Handle command (metadata correlationId) with
+            | Ok _ -> return true
+            | Error _ -> return false
+        }
+
+    /// A repository set to no recovery period through its own command, deleted with Force, undeleted, and deleted again,
+    /// so both deletions' reminders are past their recorded deadlines. The replaced deletion's reminder is delivered first,
+    /// then the current one's. Returns what each delivery answered and what it changed.
+    let private replacedDeletionAfterDeadlineAsync () =
+        task {
+            let reminders = installTestReminders ()
+            let state = PhysicalDeletionTestState<Repository.RepositoryEvent>([ repositoryCreated (Guid.NewGuid()) ], false)
+            let! actor = activateRepositoryAsync state
+            let! daysSet = handleCommandAsync actor (Repository.RepositoryCommand.SetLogicalDeleteDays 0.0f) "no-recovery-period"
+
+            /// The stored reminder the last committed LogicalDeleted recorded, with its deadline.
+            let committedReminder () =
+                match recordedReminder state.DurableEvents with
+                | Some (_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(reminders.Stored[reminderId], deadline)
+                | _ -> None
+
+            let! firstDeleted = handleDeleteAsync actor true "first"
+            let firstReminder = committedReminder ()
+            let! undeleted = handleCommandAsync actor Repository.RepositoryCommand.Undelete "undelete"
+            let! secondDeleted = handleDeleteAsync actor true "second"
+            let secondReminder = committedReminder ()
+
+            let distinct =
+                match firstReminder, secondReminder with
+                | Some (first, _), Some (second, _) -> first.ReminderId <> second.ReminderId
+                | _ -> false
+
+            let now = Grace.Shared.Utilities.getCurrentInstant ()
+
+            let bothDue =
+                [ firstReminder; secondReminder ]
+                |> List.forall (function
+                    | Some (_, deadline) -> deadline <= now
+                    | None -> false)
+
+            let eventsBefore = state.DurableEvents.Count
+
+            let deliver reminder =
+                match reminder with
+                | Some (stored, _) -> deliverStoredAsync actor stored
+                | None -> Task.FromResult false
+
+            let! firstAnsweredOk = deliver firstReminder
+            let firstErasedNothing = state.ClearCount = 0
+            let firstEventsUnchanged = state.DurableEvents.Count = eventsBefore
+            let! secondAnsweredOk = deliver secondReminder
+
+            return
+                $"daysSet={daysSet} firstDeleted={firstDeleted} undeleted={undeleted} secondDeleted={secondDeleted} "
+                + $"armed={firstReminder.IsSome && secondReminder.IsSome} distinct={distinct} bothDue={bothDue} "
+                + $"firstAnsweredOk={firstAnsweredOk} firstErasedNothing={firstErasedNothing} firstEventsUnchanged={firstEventsUnchanged} "
+                + $"secondAnsweredOk={secondAnsweredOk} erasedOnce={state.ClearCount = 1} storageEmpty={state.DurableEvents.Count = 0}"
+        }
+
     /// A LogicalDeleted stored before reminders were recorded on it, then a reminder with its correlation ID. Returns
     /// whether the delivery answered Ok and erased the repository.
     let private legacyDeletionAsync () =
@@ -1054,6 +1120,7 @@ module PhysicalDeletionActorChild =
                 match kindName, scenario with
                 | "repository", DeliveredBeforeDeadline -> deliveredBeforeDeadlineAsync ()
                 | "repository", DeliveredAfterDeadline -> deliveredAfterDeadlineAsync ()
+                | "repository", ReplacedDeletionAfterDeadline -> replacedDeletionAfterDeadlineAsync ()
                 | "repository", LegacyDeletionErases -> legacyDeletionAsync ()
                 | "repository", ForceDeleteSkipsLiveBranchRead -> deleteWithScriptedLiveBranchQueryAsync true [ Ok [] ]
                 | "repository", LiveBranchOnSecondPage -> deleteWithScriptedLiveBranchQueryAsync false [ Ok []; Ok [ 1 ] ]
@@ -1220,6 +1287,27 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["erased"], Is.True, "After the deadline, the repository's record is erased.")
             Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository.")
             Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "The delivery adds no reminder entry."))
+
+    /// #1220: with no recovery period, a deletion replaced by a later one has a reminder past its recorded deadline, and
+    /// it still erases nothing; the later deletion's own reminder then erases the repository once.
+    [<Test>]
+    member _.``a replaced repository deletion's reminder past its deadline erases nothing, and the current one's erases it``() =
+        let outcome = runChild "repository" PhysicalDeletionActorChild.ReplacedDeletionAfterDeadline
+
+        Assert.Multiple (fun () ->
+            Assert.That(Boolean.Parse outcome["daysSet"], Is.True, "The repository accepts no recovery period.")
+            Assert.That(Boolean.Parse outcome["firstDeleted"], Is.True, "The first delete with Force succeeds.")
+            Assert.That(Boolean.Parse outcome["undeleted"], Is.True, "The undelete succeeds.")
+            Assert.That(Boolean.Parse outcome["secondDeleted"], Is.True, "The second delete with Force succeeds.")
+            Assert.That(Boolean.Parse outcome["armed"], Is.True, "Each committed LogicalDeleted names a stored reminder.")
+            Assert.That(Boolean.Parse outcome["distinct"], Is.True, "The two deletions recorded different reminders.")
+            Assert.That(Boolean.Parse outcome["bothDue"], Is.True, "Both recorded deadlines have passed before the deliveries.")
+            Assert.That(Boolean.Parse outcome["firstAnsweredOk"], Is.True, "The replaced deletion's reminder answers Ok, so the service deletes it.")
+            Assert.That(Boolean.Parse outcome["firstErasedNothing"], Is.True, "The replaced deletion's reminder erases nothing.")
+            Assert.That(Boolean.Parse outcome["firstEventsUnchanged"], Is.True, "The replaced deletion's reminder writes no event.")
+            Assert.That(Boolean.Parse outcome["secondAnsweredOk"], Is.True, "The current deletion's reminder answers Ok.")
+            Assert.That(Boolean.Parse outcome["erasedOnce"], Is.True, "The current deletion's reminder erases the repository's record once.")
+            Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository."))
 
     /// #1220: a LogicalDeleted stored before deletions recorded their reminder is still erased by a reminder with its
     /// correlation ID, as the #1162 check alone decided then, so a pending deletion from an earlier version isn't lost.
