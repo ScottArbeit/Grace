@@ -499,6 +499,41 @@ function Get-IsolatedPinnedListener {
 }
 
 <#
+  Finishes a suspended AppHost start: assigns the AppHost to $Job, takes a Process that holds its own handle to it, and
+  only then resumes it. If a step fails, it asks $Suspended, the handle this start created, to end the AppHost, and
+  throws with both outcomes: why the start failed, and either "it was ended" or "it may remain suspended (PID n)" with
+  the error. It acts on nothing but $Suspended. $Assign and $Watch replace the Win32 and Process calls in tests.
+#>
+function Resume-IsolatedSuspendedAppHost {
+  param(
+    [Parameter(Mandatory)] $Suspended,
+    [Parameter(Mandatory)] $Job,
+    [scriptblock] $Assign = { param($RunJob, $Handle) [Grace.DebugLocal.RunJob]::Assign($RunJob, $Handle) },
+    # The Process holds its own handle from before the resume, so its id names this AppHost while the launcher watches it.
+    [scriptblock] $Watch = { param($Handle) $process = [Diagnostics.Process]::GetProcessById($Handle.ProcessId); $null = $process.SafeHandle; $process }
+  )
+
+  $step = "couldn't join this launch's job"
+  try {
+    & $Assign $Job $Suspended
+    $step = "couldn't be watched and resumed"
+    $process = & $Watch $Suspended
+    $Suspended.Resume()
+    return $process
+  } catch {
+    $failure = $_.Exception.Message
+  }
+
+  try {
+    $Suspended.Kill()
+    $cleanup = 'it was ended'
+  } catch {
+    $cleanup = "it may remain suspended (PID $($Suspended.ProcessId)): $($_.Exception.Message)"
+  }
+  throw "The AppHost $step, so this launch didn't start it: $failure. Cleanup: $cleanup."
+}
+
+<#
   Starts the built AppHost executable itself. The test namespace's connection string goes only into this process's
   environment, under the name Grace.Server reads; the AppHost takes it out of its own environment and gives it to
   Grace.Server alone. $Environment is the plan's; a $null entry removes that name. The AppHost finds the runtime of the
@@ -507,7 +542,8 @@ function Get-IsolatedPinnedListener {
   its standard input, reads end of input for as long as it runs, and nothing can write to it. Its output and errors go
   to $StdoutLog and $StderrLog. It inherits no other handle of the launcher and has its own console, without a window,
   so it runs on after the launcher exits. With $Job, it starts suspended, joins that job, and only then runs; if it
-  can't join, it's ended before it runs and the start throws. $DotnetPath replaces the dotnet on PATH in tests.
+  can't, Resume-IsolatedSuspendedAppHost asks to end it and the start throws, saying whether it ended. $DotnetPath
+  replaces the dotnet on PATH in tests.
 #>
 function Start-IsolatedAppHost {
   param(
@@ -556,22 +592,9 @@ function Start-IsolatedAppHost {
     Initialize-IsolatedRunJobApi
     $start.StartSuspended = $true
     $suspended = [Microsoft.Win32.SafeHandles.SafeProcessHandle]::Start($start)
-    $resumed = $false
     try {
-      try {
-        [Grace.DebugLocal.RunJob]::Assign($Job, $suspended)
-      } catch {
-        throw "The AppHost couldn't join this launch's job, so it was ended before it ran: $($_.Exception.Message)"
-      }
-      # The Process holds its own handle from before the resume, so its id names this AppHost while the launcher watches it.
-      $process = [Diagnostics.Process]::GetProcessById($suspended.ProcessId)
-      $null = $process.SafeHandle
-      $suspended.Resume()
-      $resumed = $true
-      return $process
+      return Resume-IsolatedSuspendedAppHost -Suspended $suspended -Job $Job
     } finally {
-      # An AppHost that never resumed has run none of its code; it ends here rather than wait suspended.
-      if (-not $resumed) { try { $suspended.Kill() } catch { } }
       $suspended.Dispose()
     }
   } finally {
@@ -626,10 +649,35 @@ function Read-IsolatedServerAddress {
   return $null
 }
 
-<# Returns the ids of the processes listening on a TCP port. #>
+<#
+  Returns the ids of the processes listening on a TCP port, an empty list when the read says nothing listens there, or
+  $null when the read isn't whole: any error besides "none found", even beside rows, or a read that throws. Readiness
+  treats $null as unknown. $Query replaces Get-NetTCPConnection in tests; it returns the rows and the errors it kept.
+#>
 function Get-TcpListenerProcessIds {
-  param([Parameter(Mandatory)][int] $Port)
-  return @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [int] $_.OwningProcess } | Sort-Object -Unique)
+  param(
+    [Parameter(Mandatory)][int] $Port,
+    [scriptblock] $Query = {
+      param($Port)
+      $readErrors = $null
+      $rows = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue -ErrorVariable readErrors)
+      [pscustomobject]@{ Rows = $rows; Errors = @($readErrors) }
+    }
+  )
+
+  try {
+    $read = & $Query $Port
+  } catch {
+    return $null
+  }
+  if ($null -eq $read) { return $null }
+  $rows = @(@($read.Rows) | Where-Object { $null -ne $_ })
+  $errors = @(@($read.Errors) | Where-Object { $null -ne $_ })
+  # Get-NetTCPConnection reports a port nothing listens on as an ObjectNotFound error; with rows, or any other error, the
+  # read isn't whole.
+  $noneFound = $rows.Count -eq 0 -and @($errors | Where-Object { -not ($_ -is [Management.Automation.ErrorRecord] -and $_.CategoryInfo.Category -eq 'ObjectNotFound') }).Count -eq 0
+  if ($errors.Count -gt 0 -and -not $noneFound) { return $null }
+  return , [int[]] @($rows | ForEach-Object { [int] $_.OwningProcess } | Sort-Object -Unique)
 }
 
 <#
@@ -657,6 +705,8 @@ function Test-IsolatedEndpointOwned {
     return [pscustomobject]@{ Owned = $false; Reason = "the address file predates this launch" }
   }
 
+  # $null is a listener read that wasn't whole (Get-TcpListenerProcessIds), so who listens is unknown.
+  if ($null -eq $ListenerProcessIds) { return [pscustomobject]@{ Owned = $false; Reason = "the listeners on $Address couldn't be read whole, so who listens there is unknown" } }
   $listeners = @(@($ListenerProcessIds) | Where-Object { $null -ne $_ } | Sort-Object -Unique)
   if ($listeners.Count -eq 0) { return [pscustomobject]@{ Owned = $false; Reason = "nothing listens on $Address yet" } }
 
@@ -675,8 +725,12 @@ function Test-IsolatedEndpointOwned {
     if ($null -eq $Pinned.CreatedTicks -or $null -eq $Pinned.InJob -or $null -eq $Pinned.ListenersAfter -or $null -eq $Pinned.RunningAfter) { return $unknown }
     $row = @($ProcessTable) | Where-Object { $null -ne $_ -and [int] $_.ProcessId -eq [int] $Pinned.ProcessId } | Select-Object -First 1
     $rowTicks = Get-OptionalCreationTicks $row
-    if ($null -eq $rowTicks) { return $unknown }
-    if (-not (Test-SameCreation $rowTicks ([long] $Pinned.CreatedTicks))) {
+    # Compared exactly at the precision both share, not within $script:CreationTolerance: the table's CreationDate is a
+    # CIM DATETIME in whole microseconds, and the handle's GetProcessTimes FILETIME is in 100 ns ticks, cut to the
+    # microsecond. A table time that isn't a whole microsecond can't be compared exactly.
+    if ($null -eq $rowTicks -or $rowTicks % 10 -ne 0) { return $unknown }
+    $pinnedMicroseconds = [long] $Pinned.CreatedTicks - ([long] $Pinned.CreatedTicks % 10)
+    if ($rowTicks -ne $pinnedMicroseconds) {
       return [pscustomobject]@{ Owned = $false; Reason = "the process listening on $Address isn't the one the process table names at its id" }
     }
     if (-not $Pinned.InJob) {

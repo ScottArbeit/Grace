@@ -749,15 +749,18 @@ Assert-Holds '11l: the Win32 calls live in one place: an unnamed job with no lim
   $text -match 'OpenProcess\(ProcessQueryLimitedInformation \| Synchronize, false, processId\)' -and
   $text -notmatch 'SetInformationJobObject|QueryInformationJobObject|BREAKAWAY|KILL_ON_JOB_CLOSE|OpenJobObject|TerminateJobObject|TerminateProcess|LimitFlags'
 }
-Assert-Holds '11m: Start-IsolatedAppHost starts the AppHost suspended, assigns it to the job, then resumes it, and ends it only if it never resumed' {
+Assert-Holds '11m: Start-IsolatedAppHost starts the AppHost suspended and hands only that handle to Resume-IsolatedSuspendedAppHost, which assigns, then resumes, and ends it only on failure' {
   $text = Get-FunctionText 'Start-IsolatedAppHost'
+  $resumeText = Get-FunctionText 'Resume-IsolatedSuspendedAppHost'
   $suspend = $text.IndexOf('$start.StartSuspended = $true')
-  $create = $text.IndexOf('[Microsoft.Win32.SafeHandles.SafeProcessHandle]::Start($start)')
-  $assign = $text.IndexOf('[Grace.DebugLocal.RunJob]::Assign($Job, $suspended)')
-  $resume = $text.IndexOf('$suspended.Resume()')
-  $resumed = $text.IndexOf('$resumed = $true')
-  $suspend -ge 0 -and $suspend -lt $create -and $create -lt $assign -and $assign -lt $resume -and $resume -lt $resumed -and
-  ([regex]::Matches($text, '\.Kill\(\)')).Count -eq 1 -and $text -match 'if \(-not \$resumed\) \{ try \{ \$suspended\.Kill\(\) \}'
+  $create = $text.IndexOf('$suspended = [Microsoft.Win32.SafeHandles.SafeProcessHandle]::Start($start)')
+  $finish = $text.IndexOf('return Resume-IsolatedSuspendedAppHost -Suspended $suspended -Job $Job')
+  $assign = $resumeText.IndexOf('& $Assign $Job $Suspended')
+  $resume = $resumeText.IndexOf('$Suspended.Resume()')
+  $catch = $resumeText.IndexOf('$failure = $_.Exception.Message')
+  $kill = $resumeText.IndexOf('$Suspended.Kill()')
+  $suspend -ge 0 -and $suspend -lt $create -and $create -lt $finish -and $text -notmatch '\.Kill\(' -and
+  $assign -ge 0 -and $assign -lt $resume -and $resume -lt $catch -and $catch -lt $kill -and ([regex]::Matches($resumeText, '\.Kill\(\)')).Count -eq 1
 }
 Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads it only for readiness and the PAT check, records nothing by it, and disposes it' {
   $commands = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
@@ -785,7 +788,97 @@ Assert-Holds '11p: the job grants nothing outside readiness: only Test-IsolatedE
   ($readers -join ',') -eq 'Test-IsolatedEndpointOwned' -and $moduleText -notmatch 'Select-IsolatedRecordedProcesses|function Get-IsolatedJobMembers' -and
   $pinText -notmatch 'Kill|Stop-|Terminate' -and
   $startHostText -match '\$suspended = \[Microsoft\.Win32\.SafeHandles\.SafeProcessHandle\]::Start\(\$start\)' -and
-  ([regex]::Matches($startHostText, '\.Kill\(\)')).Count -eq 1 -and $startHostText.Contains('if (-not $resumed) { try { $suspended.Kill() }')
+  $startHostText -notmatch '\.Kill\(' -and ([regex]::Matches((Get-FunctionText 'Resume-IsolatedSuspendedAppHost'), '\.Kill\(\)')).Count -eq 1 -and
+  (Get-FunctionText 'Resume-IsolatedSuspendedAppHost').Contains('$Suspended.Kill()')
+}
+
+# ----- 12. Round 4: a listener read that isn't whole, the creation time at the shared precision, and an honest cleanup -----
+
+function New-ReadError([string] $Category, [string] $Id = 'Fake') {
+  [Management.Automation.ErrorRecord]::new([Exception]::new("fake $Category"), $Id, [Management.Automation.ErrorCategory] $Category, $null)
+}
+function New-ListenerRow([int] $Id) { [pscustomobject]@{ OwningProcess = $Id } }
+function Read-FakeListeners($Rows, $Errors, [switch] $Throws) {
+  $query = { param($Port) if ($Throws) { throw 'provider failed' }; [pscustomobject]@{ Rows = @($Rows); Errors = @($Errors) } }.GetNewClosure()
+  Get-TcpListenerProcessIds -Port 50080 -Query $query
+}
+$partial = @{ Rows = @(New-ListenerRow 104); Errors = @(New-ReadError 'ReadError') }
+
+Assert-Holds '12a: rows and an enumeration error make the read unknown, not one listener' { $null -eq (Read-FakeListeners $partial.Rows $partial.Errors) }
+Assert-Holds '12a: rows beside a "none found" error make the read unknown too' { $null -eq (Read-FakeListeners @(New-ListenerRow 104) @(New-ReadError 'ObjectNotFound')) }
+Assert-Holds '12a: a read that throws is unknown' { $null -eq (Read-FakeListeners @() @() -Throws) }
+Assert-Holds '12a: "none found" alone is an empty list, not unknown' {
+  $ids = Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound_LocalPort,Get-NetTCPConnection')
+  $null -ne $ids -and @($ids).Count -eq 0
+}
+Assert-Holds '12a: rows with no error give their ids, once each' { ((Read-FakeListeners @((New-ListenerRow 104), (New-ListenerRow 104)) @()) -join ',') -eq '104' }
+Assert-FailsClosed '12b: readiness refuses when the first listener read wasn''t whole, though its rows show the member alone' {
+  Test-PinOwned $liveShape (Read-FakeListeners $partial.Rows $partial.Errors) (New-Pin)
+}
+Assert-Holds '12b: a first read that wasn''t whole says why' {
+  $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable $liveShape -ListenerProcessIds (Read-FakeListeners $partial.Rows $partial.Errors) -Pinned (New-Pin)
+  -not $verdict.Owned -and $verdict.Reason -match "couldn't be read whole"
+}
+Assert-FailsClosed '12c: readiness refuses when the second listener read, inside the pin, wasn''t whole' {
+  $pin = Get-IsolatedPinnedListener -Job ([pscustomobject]@{}) -ProcessId 104 -ReadListeners { Read-FakeListeners $partial.Rows $partial.Errors }.GetNewClosure() `
+    -Open { param($Id) [pscustomobject]@{ Name = 'fake-handle' } } -ReadCreation { param($H) $t0.AddMinutes(3).Ticks }.GetNewClosure() `
+    -TestInJob { param($H, $J) $true } -TestRunning { param($H) $true } -Close { param($H) }
+  Test-PinOwned $liveShape @(104) $pin
+}
+
+# The table's time is the server's creation time at minute 3, in whole microseconds.
+$serverTicks = $t0.AddMinutes(3).Ticks
+Assert-Holds '12d: the same time, 0 ms apart, is trusted' { Test-PinOwned $liveShape @(104) (New-Pin -Created $serverTicks) }
+Assert-FailsClosed '12d: 5 ms apart is refused, though it''s inside the 10 ms tolerance other checks use' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks + 50000)) }
+Assert-FailsClosed '12d: 5 ms earlier is refused' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks - 50000)) }
+Assert-FailsClosed '12d: one microsecond apart is refused' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks + 10)) }
+Assert-Holds '12d: 700 ns past the same microsecond is the same time at the shared precision' { Test-PinOwned $liveShape @(104) (New-Pin -Created ($serverTicks + 7)) }
+Assert-FailsClosed '12d: a missing handle time is refused' { Test-PinOwned $liveShape @(104) (New-Pin -Created $null) }
+Assert-FailsClosed '12d: a missing table time is refused' { Test-PinOwned @($appHost, (New-Process 104 103 $null 'Grace.Server.exe')) @(104) (New-Pin) }
+Assert-FailsClosed '12d: a table time that isn''t a whole microsecond can''t be compared exactly' {
+  Test-PinOwned @($appHost, (New-Process 104 103 ([datetime]::new($serverTicks + 3, [DateTimeKind]::Utc)) 'Grace.Server.exe')) @(104) (New-Pin -Created ($serverTicks + 3))
+}
+Assert-Holds '12d: the 10 ms tolerance is unchanged for the other callers' { (Test-SameCreation $serverTicks ($serverTicks + 50000)) -and -not (Test-SameCreation $serverTicks ($serverTicks + 100000)) }
+
+# Fake suspended handles: only this start's handle is asked to end the AppHost, and the message says what happened.
+function New-FakeSuspended([switch] $KillThrows, [System.Collections.Generic.List[string]] $Log) {
+  $handle = [pscustomobject]@{ ProcessId = 4242 }
+  $handle | Add-Member -MemberType ScriptMethod -Name Resume -Value { $Log.Add('resume') }.GetNewClosure()
+  $handle | Add-Member -MemberType ScriptMethod -Name Kill -Value { $Log.Add('kill'); if ($KillThrows) { throw 'access denied' } }.GetNewClosure()
+  $handle
+}
+function Invoke-FakeResume([switch] $AssignThrows, [switch] $WatchThrows, [switch] $KillThrows) {
+  $log = [Collections.Generic.List[string]]::new()
+  $suspended = New-FakeSuspended -KillThrows:$KillThrows -Log $log
+  $message = $null
+  $result = $null
+  try {
+    $result = Resume-IsolatedSuspendedAppHost -Suspended $suspended -Job ([pscustomobject]@{}) `
+      -Assign { param($J, $H) $log.Add("assign $($H.ProcessId)"); if ($AssignThrows) { throw 'job refused' } }.GetNewClosure() `
+      -Watch { param($H) $log.Add("watch $($H.ProcessId)"); if ($WatchThrows) { throw 'no process' }; [pscustomobject]@{ Id = $H.ProcessId } }.GetNewClosure()
+  } catch {
+    $message = $_.Exception.Message
+  }
+  [pscustomobject]@{ Result = $result; Message = $message; Log = $log.ToArray() -join ';' }
+}
+Assert-Holds '12e: assignment and the cleanup both throw: the start refuses, keeps both errors, and says the AppHost may remain suspended' {
+  $run = Invoke-FakeResume -AssignThrows -KillThrows
+  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;kill' -and
+  $run.Message -match "couldn't join this launch's job" -and $run.Message -match 'job refused' -and
+  $run.Message -match 'may remain suspended \(PID 4242\): .*access denied' -and $run.Message -notmatch 'it was ended'
+}
+Assert-Holds '12e: assignment throws and the cleanup succeeds: the start refuses and says the AppHost was ended' {
+  $run = Invoke-FakeResume -AssignThrows
+  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;kill' -and $run.Message -match 'job refused' -and $run.Message -match 'Cleanup: it was ended\.' -and $run.Message -notmatch 'may remain'
+}
+Assert-Holds '12e: watching fails after the assignment: the start refuses, never resumes, and asks only this handle to end it' {
+  $run = Invoke-FakeResume -WatchThrows
+  $null -eq $run.Result -and $run.Log -ceq 'assign 4242;watch 4242;kill' -and $run.Message -match 'no process' -and $run.Message -match 'it was ended'
+}
+Assert-Holds '12e: a start that joins the job resumes the AppHost and ends nothing' {
+  $run = Invoke-FakeResume
+  $null -eq $run.Message -and $run.Result.Id -eq 4242 -and $run.Log -ceq 'assign 4242;watch 4242;resume'
 }
 Assert-Holds '11o: with a job, readiness pins the one listener after the first listener read, reads the listeners again inside the pin, and passes the pin, $null unless there is exactly one' {
   $block = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$readOwnedEndpoint' }, $true))[0].Right.Extent.Text
