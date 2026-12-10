@@ -288,8 +288,44 @@ function Assert-StagedClient {
     }
 }
 
-# Stages the client and every metadata file next to its target, verifies them, then swaps them in by rename. Until
-# every swap succeeds the previous client and metadata stay on disk, and any failure restores them.
+# Renames land at exactly the destination path or throw; they never move into an existing directory.
+function Move-ExactFile {
+    param([string] $Source, [string] $Destination)
+    [IO.File]::Move($Source, $Destination)
+}
+
+function Move-ExactDirectory {
+    param([string] $Source, [string] $Destination)
+    [IO.Directory]::Move($Source, $Destination)
+}
+
+function Remove-ExactFile {
+    param([string] $Path)
+    [IO.File]::Delete($Path)
+}
+
+function Remove-ExactDirectory {
+    param([string] $Path)
+    [IO.Directory]::Delete($Path, $true)
+}
+
+function Get-PathKind {
+    param([string] $Path)
+
+    if ([IO.Directory]::Exists($Path)) {
+        return 'directory'
+    }
+
+    if ([IO.File]::Exists($Path)) {
+        return 'file'
+    }
+
+    return 'absent'
+}
+
+# Stages the client and every metadata file next to its target, verifies them, then swaps them in by exact rename.
+# Every target is checked before anything is written. If a swap fails, each path is restored independently; any path
+# that cannot be restored is reported with the backup that was kept, and the run fails.
 function Publish-GeneratedOutputs {
     param(
         [object[]] $GeneratedFiles,
@@ -298,92 +334,148 @@ function Publish-GeneratedOutputs {
     )
 
     $token = [guid]::NewGuid().ToString('N')
-    $incomingClient = "$ClientDirectory.incoming-$token"
-    $previousClient = "$ClientDirectory.previous-$token"
-    $clientMovedAside = $false
-    $clientSwapped = $false
-    $stagedFiles = New-Object System.Collections.Generic.List[object]
-    $swappedFiles = New-Object System.Collections.Generic.List[object]
+    $client = [pscustomobject]@{
+        target = $ClientDirectory
+        incoming = "$ClientDirectory.incoming-$token"
+        previous = "$ClientDirectory.previous-$token"
+        rejected = "$ClientDirectory.rejected-$token"
+        hadPrevious = $false
+        movedAside = $false
+        swapped = $false
+    }
+    $files = @($GeneratedFiles | ForEach-Object {
+            [pscustomobject]@{
+                target = $_.path
+                text = $_.text -replace "`r`n", "`n"
+                incoming = "$($_.path).incoming-$token"
+                previous = "$($_.path).previous-$token"
+                hadPrevious = $false
+                movedAside = $false
+                swapped = $false
+            }
+        })
+
+    $clientKind = Get-PathKind $client.target
+    if ($clientKind -eq 'file') {
+        throw "Generated client path $($client.target) is a file; expected a directory or nothing."
+    }
+
+    $client.hadPrevious = $clientKind -eq 'directory'
+    foreach ($file in $files) {
+        $kind = Get-PathKind $file.target
+        if ($kind -eq 'directory') {
+            throw "Generated file path $($file.target) is a directory; expected a file or nothing."
+        }
+
+        $file.hadPrevious = $kind -eq 'file'
+    }
+
+    $failures = New-Object System.Collections.Generic.List[string]
+    $publishError = $null
 
     try {
         foreach ($relative in $ClientFiles.Keys) {
-            Write-Utf8NoBomLfFile (Join-Path $incomingClient $relative) $ClientFiles[$relative]
+            Write-Utf8NoBomLfFile (Join-Path $client.incoming $relative) $ClientFiles[$relative]
         }
 
-        Assert-StagedClient $incomingClient $ClientFiles
+        Assert-StagedClient $client.incoming $ClientFiles
 
-        foreach ($file in $GeneratedFiles) {
-            $staged = [pscustomobject]@{
-                target = $file.path
-                incoming = "$($file.path).incoming-$token"
-                previous = "$($file.path).previous-$token"
-                hadPrevious = Test-Path -LiteralPath $file.path -PathType Leaf
-            }
-            $stagedFiles.Add($staged)
-            Write-Utf8NoBomLfFile $staged.incoming $file.text
-            if ([IO.File]::ReadAllText($staged.incoming) -cne ($file.text -replace "`r`n", "`n")) {
-                throw "Staged file $($staged.incoming) does not match the generated content."
+        foreach ($file in $files) {
+            Write-Utf8NoBomLfFile $file.incoming $file.text
+            if ([IO.File]::ReadAllText($file.incoming) -cne $file.text) {
+                throw "Staged file $($file.incoming) does not match the generated content."
             }
         }
 
-        if (Test-Path -LiteralPath $ClientDirectory) {
-            Move-Item -LiteralPath $ClientDirectory -Destination $previousClient
-            $clientMovedAside = $true
+        if ($client.hadPrevious) {
+            Move-ExactDirectory $client.target $client.previous
+            $client.movedAside = $true
         }
 
-        Move-Item -LiteralPath $incomingClient -Destination $ClientDirectory
-        $clientSwapped = $true
+        Move-ExactDirectory $client.incoming $client.target
+        $client.swapped = $true
+        Assert-StagedClient $client.target $ClientFiles
 
-        foreach ($staged in $stagedFiles) {
-            if ($staged.hadPrevious) {
-                Move-Item -LiteralPath $staged.target -Destination $staged.previous
+        foreach ($file in $files) {
+            if ($file.hadPrevious) {
+                Move-ExactFile $file.target $file.previous
+                $file.movedAside = $true
             }
 
-            $swappedFiles.Add($staged)
-            Move-Item -LiteralPath $staged.incoming -Destination $staged.target
+            Move-ExactFile $file.incoming $file.target
+            $file.swapped = $true
+            if ((Get-PathKind $file.target) -ne 'file' -or [IO.File]::ReadAllText($file.target) -cne $file.text) {
+                throw "Published file $($file.target) is not the generated file."
+            }
         }
     }
     catch {
-        for ($index = $swappedFiles.Count - 1; $index -ge 0; $index--) {
-            $staged = $swappedFiles[$index]
-            if (Test-Path -LiteralPath $staged.previous) {
-                Move-Item -LiteralPath $staged.previous -Destination $staged.target -Force
+        $publishError = $_
+        $failures.Add("Publication failed: $($_.Exception.Message)")
+
+        for ($index = $files.Count - 1; $index -ge 0; $index--) {
+            $file = $files[$index]
+            try {
+                if ($file.swapped) {
+                    Remove-ExactFile $file.target
+                }
+
+                if ($file.movedAside) {
+                    Move-ExactFile $file.previous $file.target
+                }
             }
-            elseif (-not $staged.hadPrevious -and (Test-Path -LiteralPath $staged.target)) {
-                Remove-Item -LiteralPath $staged.target -Force
-            }
-        }
-
-        if ($clientSwapped) {
-            Remove-Item -LiteralPath $ClientDirectory -Recurse -Force
-        }
-
-        if ($clientMovedAside) {
-            Move-Item -LiteralPath $previousClient -Destination $ClientDirectory
-        }
-
-        throw
-    }
-    finally {
-        if (Test-Path -LiteralPath $incomingClient) {
-            Remove-Item -LiteralPath $incomingClient -Recurse -Force -ErrorAction SilentlyContinue
-        }
-
-        foreach ($staged in $stagedFiles) {
-            if (Test-Path -LiteralPath $staged.incoming) {
-                Remove-Item -LiteralPath $staged.incoming -Force -ErrorAction SilentlyContinue
+            catch {
+                $backup = if ($file.movedAside -and (Test-Path -LiteralPath $file.previous)) { "; previous copy kept at $($file.previous)" } else { '' }
+                $failures.Add("Not restored: $($file.target) ($($_.Exception.Message))$backup")
             }
         }
-    }
 
-    if (Test-Path -LiteralPath $previousClient) {
-        Remove-Item -LiteralPath $previousClient -Recurse -Force
-    }
+        try {
+            if ($client.swapped) {
+                Move-ExactDirectory $client.target $client.rejected
+            }
 
-    foreach ($staged in $stagedFiles) {
-        if (Test-Path -LiteralPath $staged.previous) {
-            Remove-Item -LiteralPath $staged.previous -Force
+            if ($client.movedAside) {
+                Move-ExactDirectory $client.previous $client.target
+            }
         }
+        catch {
+            $backup = if ($client.movedAside -and (Test-Path -LiteralPath $client.previous)) { "; previous copy kept at $($client.previous)" } else { '' }
+            $failures.Add("Not restored: $($client.target) ($($_.Exception.Message))$backup")
+        }
+    }
+
+    # Remove what this run created, path by path. A backup is deleted only after a successful publication.
+    $cleanup = New-Object System.Collections.Generic.List[object]
+    $cleanup.Add(@($client.incoming, 'directory'))
+    $cleanup.Add(@($client.rejected, 'directory'))
+    foreach ($file in $files) {
+        $cleanup.Add(@($file.incoming, 'file'))
+    }
+
+    if ($null -eq $publishError) {
+        $cleanup.Add(@($client.previous, 'directory'))
+        foreach ($file in $files) {
+            $cleanup.Add(@($file.previous, 'file'))
+        }
+    }
+
+    foreach ($entry in $cleanup) {
+        $path = $entry[0]
+        try {
+            switch (Get-PathKind $path) {
+                'directory' { Remove-ExactDirectory $path }
+                'file' { Remove-ExactFile $path }
+            }
+        }
+        catch {
+            $failures.Add("Not removed: $path ($($_.Exception.Message))")
+        }
+    }
+
+    if ($failures.Count -gt 0) {
+        $failures | ForEach-Object { Write-Host "[FAIL] $_" }
+        throw "Generated SDK output publication did not finish cleanly. $($failures.Count) problem(s) listed above."
     }
 }
 
