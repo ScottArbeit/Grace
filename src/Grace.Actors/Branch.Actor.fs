@@ -568,9 +568,20 @@ module Branch =
             .enhance(nameof RepositoryId, branchDto.RepositoryId)
             .enhance(nameof BranchId, branchDto.BranchId)
             .enhance(nameof BranchName, branchDto.BranchName)
-            .enhance(nameof ParentBranchId, branchDto.ParentBranchId)
-            .enhance (nameof BranchEventType, getDiscriminatedUnionFullName branchEvent.Event)
+            .enhance (nameof ParentBranchId, branchDto.ParentBranchId)
         |> ignore
+
+        // A command that creates a Reference reports that Reference, not a Branch event type.
+        match branchEvent.Event with
+        | BranchEventType.Assigned _
+        | BranchEventType.Promoted _
+        | BranchEventType.Committed _
+        | BranchEventType.Checkpointed _
+        | BranchEventType.Saved _
+        | BranchEventType.Tagged _
+        | BranchEventType.ExternalCreated _
+        | BranchEventType.Rebased _ -> ()
+        | _ -> returnValue.Properties.Add(nameof BranchEventType, getDiscriminatedUnionFullName branchEvent.Event)
 
         if branchEvent.Metadata.Properties.ContainsKey(nameof ReferenceId) then
             returnValue.Properties.Add(nameof ReferenceId, Guid.Parse(branchEvent.Metadata.Properties[nameof ReferenceId]))

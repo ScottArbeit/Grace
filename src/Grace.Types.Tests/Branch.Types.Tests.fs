@@ -308,3 +308,67 @@ type BranchDtoHashTests() =
         Assert.That(saved.LatestSave.Sha256Hash, Is.EqualTo(sha256Hash))
         Assert.That(saved.LatestSave.Blake3Hash, Is.EqualTo(blake3Hash))
         Assert.That(saved.LatestCommit.Blake3Hash, Is.EqualTo(blake3Hash))
+
+    /// #1198: each Reference-creating Branch command keeps its Branch event case, built here with the real constructors
+    /// and named by literal, and each event still round-trips as a `BranchEvent` through Grace's serializer.
+    [<Test>]
+    member _.ReferenceCreatingCommandsKeepTheirBranchEventCases() =
+        let basedOn = Guid.Parse("44444444-aaaa-4444-8888-444444444444")
+        let promotion = referenceDto ReferenceType.Promotion
+
+        let pairs: (BranchCommand * string * BranchEventType * string) list =
+            [
+                BranchCommand.Assign(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Assign",
+                BranchEventType.Assigned(promotion, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Assigned"
+                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Promote",
+                BranchEventType.Promoted(promotion, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Promoted"
+                BranchCommand.Commit(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Commit",
+                BranchEventType.Committed(referenceDto ReferenceType.Commit, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Committed"
+                BranchCommand.Checkpoint(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Checkpoint",
+                BranchEventType.Checkpointed(referenceDto ReferenceType.Checkpoint, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Checkpointed"
+                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Save",
+                BranchEventType.Saved(referenceDto ReferenceType.Save, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Saved"
+                BranchCommand.Tag(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Tag",
+                BranchEventType.Tagged(referenceDto ReferenceType.Tag, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Tagged"
+                BranchCommand.CreateExternal(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "CreateExternal",
+                BranchEventType.ExternalCreated(referenceDto ReferenceType.External, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "ExternalCreated"
+                BranchCommand.Rebase(referenceId, basedOn), "Rebase", BranchEventType.Rebased basedOn, "Rebased"
+            ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                for command, commandName, event, eventName in pairs do
+                    Assert.That(Utilities.getDiscriminatedUnionCaseName command, Is.EqualTo(commandName))
+                    Assert.That(Utilities.getDiscriminatedUnionCaseName event, Is.EqualTo(eventName))
+
+                    let roundTripped = Utilities.deserialize<BranchEvent> (Utilities.serialize ({ Event = event; Metadata = metadata }: BranchEvent))
+
+                    let carried =
+                        match roundTripped.Event with
+                        | BranchEventType.Assigned (reference, _, _, _, _) -> Some("Assigned", reference.ReferenceId)
+                        | BranchEventType.Promoted (reference, _, _, _, _) -> Some("Promoted", reference.ReferenceId)
+                        | BranchEventType.Committed (reference, _, _, _, _) -> Some("Committed", reference.ReferenceId)
+                        | BranchEventType.Checkpointed (reference, _, _, _, _) -> Some("Checkpointed", reference.ReferenceId)
+                        | BranchEventType.Saved (reference, _, _, _, _) -> Some("Saved", reference.ReferenceId)
+                        | BranchEventType.Tagged (reference, _, _, _, _) -> Some("Tagged", reference.ReferenceId)
+                        | BranchEventType.ExternalCreated (reference, _, _, _, _) -> Some("ExternalCreated", reference.ReferenceId)
+                        | BranchEventType.Rebased rebasedOn -> Some("Rebased", rebasedOn)
+                        | _ -> None
+
+                    let expectedId = if eventName = "Rebased" then basedOn else referenceId
+                    Assert.That(carried, Is.EqualTo(Some(eventName, expectedId)), $"{eventName} after a serializer round trip"))
+        )
