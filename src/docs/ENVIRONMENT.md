@@ -240,10 +240,11 @@ and reuses the run's Azurite data.
 containers and deletes its topic from the namespace it was created in. It keeps the run's data. It reports only what it
 verified. When something it owns is left, it keeps that in the launcher state, exits with an error, and the next stop
 retries it; a start refuses to run until that stop finishes. Stop never ends a process that carries the run's marker
-but that the launch didn't record, such as an AppHost whose launcher exited before recording it. Stop reports that
-process as an unresolved launch, keeps it out of the launcher state, and exits with an error. Running Stop again leaves
-it alone, so retrying helps only with what Stop owns. Check the reported process before you end it by hand; a start
-refuses to run until it's gone.
+but that the launch didn't record, such as an AppHost whose launcher exited before recording it, or a process holding
+a recorded id whose creation time can't be read. Stop reports that process as unresolved, keeps it in the launcher
+state apart from what it owns, and exits with an error. Running Stop again reports it again and still leaves it alone,
+so retrying helps only with what Stop owns. Check the reported process before you end it by hand; a start refuses to
+run until a stop finds its id gone or held by a process with another creation time.
 
 ## DebugLocal Diagnostics Artifacts
 

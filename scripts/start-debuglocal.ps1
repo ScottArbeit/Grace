@@ -729,6 +729,8 @@ if ($Isolated) {
     if ($result.Actions.Count -eq 0) { Write-Detail "Nothing of run $isolatedRunId was running." }
     if ($null -ne $currentState) {
       $currentState.Processes = @($result.RemainingProcesses)
+      # Kept apart from Processes, so a later stop reports them again and a launch waits for them; they grant nothing.
+      $currentState | Add-Member -NotePropertyName UnresolvedProcesses -NotePropertyValue @($result.UnresolvedProcesses) -Force
       if ($result.TopicCleared) {
         $currentState.ServiceBusTopic = $null
         $currentState.ServiceBusNamespace = $null
@@ -752,7 +754,7 @@ if ($Isolated) {
     }
 
     if (-not $stopComplete) {
-      throw "Stopping isolated DebugLocal stack $isolatedRunId didn't finish; the steps above say what's left. Running the same stop again retries only what it owns, which the launcher state keeps. A process it reports as carrying the run's marker unrecorded is kept out of that state, and another stop leaves it alone: check that process before you end it yourself."
+      throw "Stopping isolated DebugLocal stack $isolatedRunId didn't finish; the steps above say what's left. Running the same stop again retries only what it owns, which the launcher state keeps. A process it reports as unresolved is kept in that state apart from what it owns, and another stop reports it again but leaves it alone: check that process before you end it yourself, then stop again so the launch is unblocked."
     }
 
     return
@@ -832,6 +834,9 @@ if ($Isolated) {
     $ownedNow = @(Select-IsolatedOwnedProcesses -RunId $isolatedRunId -State $isolatedState -ProcessTable $preflightTable)
     $unresolvedNow = @(Select-IsolatedUnresolvedProcesses -RunId $isolatedRunId -ProcessTable $preflightTable `
         -OwnedProcessIds @($ownedNow | ForEach-Object { [int] $_.ProcessId }))
+    # An earlier stop's unresolved processes block too, until a stop sees them gone.
+    $unresolvedKept = if ($null -ne $isolatedState -and $null -ne $isolatedState.PSObject.Properties['UnresolvedProcesses']) { @($isolatedState.UnresolvedProcesses) } else { @() }
+    $unresolvedNow = @($unresolvedNow) + @($unresolvedKept | Where-Object { $null -ne $_ -and @($unresolvedNow | ForEach-Object { [int] $_.ProcessId }) -notcontains [int] $_.ProcessId })
     $unresolvedBlocker = Get-IsolatedUnresolvedBlocker -RunId $isolatedRunId -UnresolvedProcesses $unresolvedNow
     if ($null -ne $unresolvedBlocker) { throw $unresolvedBlocker }
 

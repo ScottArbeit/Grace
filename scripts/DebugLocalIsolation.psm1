@@ -858,6 +858,27 @@ function Select-IsolatedUnverifiableProcesses {
   return @($ProcessTable | Where-Object { $null -ne $_ -and $ids.Contains([int] $_.ProcessId) -and $null -eq (Get-OptionalCreationTicks $_) })
 }
 
+<#
+  Returns the unresolved entries an earlier stop left that are still pending in a process table. An entry clears only
+  when its id is gone from the table, or when the process holding its id has a readable creation time that differs from
+  the entry's: then it is verifiably another process. An entry without a known creation time, or a process without a
+  readable one, stays pending. A pending entry is never owned or stopped.
+#>
+function Select-IsolatedPendingUnresolved {
+  param($Records, [Parameter(Mandatory)] $ProcessTable)
+
+  $byId = @{}
+  foreach ($process in @($ProcessTable)) { if ($null -ne $process) { $byId[[int] $process.ProcessId] = $process } }
+  return @(@($Records) | Where-Object {
+      if ($null -eq $_) { return $false }
+      $live = $byId[[int] $_.ProcessId]
+      if ($null -eq $live) { return $false }
+      $liveTicks = Get-OptionalCreationTicks $live
+      if ($null -eq $liveTicks -or $null -eq $_.CreatedTicks) { return $true }
+      return Test-SameCreation $liveTicks ([long] $_.CreatedTicks)
+    })
+}
+
 <# Says why a new launch must wait for unresolved processes of the run, which no stop ends, or $null when there are none. #>
 function Get-IsolatedUnresolvedBlocker {
   param([Parameter(Mandatory)][string] $RunId, $UnresolvedProcesses)
@@ -865,7 +886,7 @@ function Get-IsolatedUnresolvedBlocker {
   $unresolved = @($UnresolvedProcesses | Where-Object { $null -ne $_ })
   if ($unresolved.Count -eq 0) { return $null }
   $described = ($unresolved | ForEach-Object { "$([int] $_.ProcessId) ($($_.Name))" }) -join ', '
-  return "An unresolved launch of this worktree's isolated stack $RunId is running: process(es) $described carry its marker, but no launcher state records them, so no stop ends them. Check them before you end them yourself, then start again."
+  return "An unresolved launch of this worktree's isolated stack $RunId is running: process(es) $described may still be this stack's, but no launcher state verifies them (they carry its marker unrecorded, or an earlier stop couldn't verify them), so no stop ends them. Check them before you end them yourself, then start again."
 }
 
 <# Returns the known processes that are still running: same id, same creation time. #>
@@ -1021,6 +1042,37 @@ function Stop-IsolatedDebugLocal {
   }
   $unresolved = @($unverifiable) + @($unrecorded)
 
+  # What this stop leaves unresolved, with the last creation time known for it, so a later stop and the next launch still
+  # recognize it: the launcher state keeps these apart from the processes it owns, and they grant nothing.
+  $records = [Collections.Generic.List[object]]::new()
+  foreach ($process in $unresolved) {
+    $id = [int] $process.ProcessId
+    $ticks = Get-OptionalCreationTicks $process
+    if ($null -eq $ticks -and $known.ContainsKey($id)) { $ticks = Get-OptionalCreationTicks $known[$id] }
+    if ($null -eq $ticks -and $null -ne $State -and $State.RunId -eq $RunId) {
+      $record = @($State.Processes) | Where-Object { $null -ne $_ -and [int] $_.ProcessId -eq $id } | Select-Object -First 1
+      if ($null -ne $record -and $null -ne $record.CreatedTicks) { $ticks = [long] $record.CreatedTicks }
+    }
+    $records.Add([pscustomobject]@{ ProcessId = $id; Name = [string] $process.Name; CreatedTicks = $ticks })
+  }
+
+  # An earlier stop's unresolved processes stay unresolved until the last look shows they're gone.
+  $carried = if ($null -ne $State -and $State.RunId -eq $RunId -and $null -ne $State.PSObject.Properties['UnresolvedProcesses']) { @($State.UnresolvedProcesses) } else { @() }
+  $reportedIds = @($records | ForEach-Object { $_.ProcessId })
+  foreach ($entry in @(Select-IsolatedPendingUnresolved -Records $carried -ProcessTable $lastLook.Table)) {
+    $id = [int] $entry.ProcessId
+    if ($reportedIds -contains $id) {
+      $current = $records | Where-Object { $_.ProcessId -eq $id } | Select-Object -First 1
+      if ($null -eq $current.CreatedTicks -and $null -ne $entry.CreatedTicks) { $current.CreatedTicks = [long] $entry.CreatedTicks }
+      continue
+    }
+    $live = @($lastLook.Table) | Where-Object { $null -ne $_ -and [int] $_.ProcessId -eq $id } | Select-Object -First 1
+    $status = if ($null -eq (Get-OptionalCreationTicks $live)) { "with unknown status (its creation time couldn't be read)" } else { 'running' }
+    $actions.Add("left process $id ($($entry.Name)) $($status): an earlier stop left it unresolved, and it may still be this run's, so no stop ends it. Check it before you end it yourself.")
+    $complete = $false
+    $records.Add([pscustomobject]@{ ProcessId = $id; Name = [string] $entry.Name; CreatedTicks = $(if ($null -ne $entry.CreatedTicks) { [long] $entry.CreatedTicks } else { $null }) })
+  }
+
   # The run's containers are gone only when a listing taken after the last removal shows none of them. A container that
   # appears in a later listing is removed in the next round, and the final listing decides what is left.
   $containersVerified = $false
@@ -1069,9 +1121,9 @@ function Stop-IsolatedDebugLocal {
     TopicCleared       = $topicCleared
     ContainersVerified = $containersVerified
     RemainingProcesses = @($stillRunning | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
-    # Reported only, by id and name, since an unresolved process's creation time may be unreadable: they stay out of
-    # RemainingProcesses, which the launcher state keeps and a later stop would own.
-    UnresolvedProcesses = @($unresolved | ForEach-Object { [pscustomobject]@{ ProcessId = [int] $_.ProcessId; Name = [string] $_.Name } })
+    # By id, name, and the last creation time known, which may be $null. They stay out of RemainingProcesses, which a
+    # later stop owns; the launcher state keeps them apart so a later stop reports them and a launch waits for them.
+    UnresolvedProcesses = $records.ToArray()
   }
 }
 
@@ -1090,6 +1142,11 @@ function Get-IsolatedStartBlocker {
     if ($null -ne $processes -and @($processes.Value).Count -gt 0) { $left.Add("$(@($processes.Value).Count) process(es)") }
     $topic = $State.PSObject.Properties['ServiceBusTopic']
     if ($null -ne $topic -and -not [string]::IsNullOrWhiteSpace([string] $topic.Value)) { $left.Add("Service Bus topic $($topic.Value)") }
+    $unresolved = $State.PSObject.Properties['UnresolvedProcesses']
+    if ($null -ne $unresolved -and @($unresolved.Value | Where-Object { $null -ne $_ }).Count -gt 0) {
+      $described = (@($unresolved.Value | Where-Object { $null -ne $_ }) | ForEach-Object { "$([int] $_.ProcessId) ($($_.Name))" }) -join ', '
+      $left.Add("unresolved process(es) $described, which no stop ends: check them before you end them yourself")
+    }
   }
   try {
     $listed = & $ListContainers

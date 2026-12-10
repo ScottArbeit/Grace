@@ -168,7 +168,7 @@ Assert-Holds '8c: a recorded marked process is owned, not unresolved' {
 Assert-Holds '8d: preflight refuses a launch beside an unrecorded marked process, naming it' {
   $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $unrecordedTable)
   $blocker = Get-IsolatedUnresolvedBlocker -RunId $runId -UnresolvedProcesses $unresolved
-  $null -ne $blocker -and $blocker.StartsWith("An unresolved launch of this worktree's isolated stack $runId is running: process(es) 102 (Grace.Aspire.AppHost.exe) carry its marker", [StringComparison]::Ordinal)
+  $null -ne $blocker -and $blocker.StartsWith("An unresolved launch of this worktree's isolated stack $runId is running: process(es) 102 (Grace.Aspire.AppHost.exe) may still be this stack's", [StringComparison]::Ordinal)
 }
 Assert-Holds '8e: Stop reports an unrecorded marked process, leaves it running, and doesn''t claim a clean teardown' {
   $stopped = [Collections.Generic.List[int]]::new()
@@ -252,6 +252,56 @@ Assert-Holds '8j: readiness refuses, without throwing, when a recorded process''
   $readiness = Test-IsolatedEndpointOwned -RunId $runId -State $twoRecords -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
     -ProcessTable @($appHost, $dcp, $server, $timelessRecorded) -ListenerProcessIds @(104)
   -not $readiness.Owned -and $readiness.Reason -like '*200*creation times couldn''t be read*'
+}
+
+# What the launcher writes after a stop (start-debuglocal.ps1's stop step): the remaining owned processes, and the
+# unresolved ones kept apart from them.
+function Update-FakeLauncherState($Before, $Result) {
+  [pscustomobject]@{ RunId = $Before.RunId; ServiceBusTopic = $null; Processes = @($Result.RemainingProcesses); UnresolvedProcesses = @($Result.UnresolvedProcesses) }
+}
+
+Assert-Holds '8k: a retried Stop still reports an unverifiable process it left, isn''t complete, and the next launch refuses' {
+  $timelessServer = New-Process 104 103 $null 'Grace.Server.exe' 'Grace.Server.exe'
+  $looks = [Collections.Generic.List[int]]::new()
+  $stopped = [Collections.Generic.List[int]]::new()
+  $first = Stop-IsolatedDebugLocal -RunId $runId -State $state `
+    -GetProcessTable {
+      $looks.Add(1)
+      $table = if ($looks.Count -eq 1) { @($appHost, $dcp, $server, $foreign) } else { @($appHost, $dcp, $timelessServer, $foreign) }
+      @($table | Where-Object { -not $stopped.Contains([int] $_.ProcessId) })
+    }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  $afterFirst = Update-FakeLauncherState $state $first
+  # The retry sees the same table the first stop ended with.
+  $second = Invoke-FakeStop $afterFirst @($timelessServer, $foreign)
+  $afterSecond = Update-FakeLauncherState $afterFirst $second.Result
+  $blocker = Get-IsolatedStartBlocker -RunId $runId -State $afterSecond -ListContainers { , @() }
+  $ownedAfter = @(Select-IsolatedOwnedProcesses -RunId $runId -State $afterSecond -ProcessTable @($timelessServer, $foreign))
+  -not $first.Complete -and -not $second.Result.Complete -and $second.Stopped.Count -eq 0 -and
+  (@($second.Result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '104' -and
+  @($second.Result.Actions | Where-Object { $_ -like 'left process 104 (Grace.Server.exe) with unknown status*' }).Count -eq 1 -and
+  $null -ne $blocker -and $blocker.Contains('unresolved process(es) 104 (Grace.Server.exe)', [StringComparison]::Ordinal) -and $ownedAfter.Count -eq 0
+}
+Assert-Holds '8l: a kept unresolved entry clears only once its id is gone or verifiably names another process' {
+  $kept = [pscustomobject]@{
+    RunId = $runId; ServiceBusTopic = $null; Processes = @()
+    UnresolvedProcesses = @([pscustomobject]@{ ProcessId = 104; Name = 'Grace.Server.exe'; CreatedTicks = $t0.AddMinutes(3).Ticks })
+  }
+  $outcome = @{}
+  $tables = @{
+    gone      = @($foreign)
+    different = @((New-Process 104 1 9 'notepad.exe' 'notepad.exe'), $foreign)
+    same      = @($server, $foreign)
+    unknown   = @((New-Process 104 103 $null 'Grace.Server.exe' 'Grace.Server.exe'), $foreign)
+  }
+  foreach ($name in $tables.Keys) {
+    $run = Invoke-FakeStop $kept $tables[$name]
+    $outcome[$name] = [pscustomobject]@{ Complete = $run.Result.Complete; Kept = @($run.Result.UnresolvedProcesses).Count; Stopped = $run.Stopped.Count }
+  }
+  $outcome.gone.Complete -and $outcome.gone.Kept -eq 0 -and $outcome.different.Complete -and $outcome.different.Kept -eq 0 -and
+  -not $outcome.same.Complete -and $outcome.same.Kept -eq 1 -and -not $outcome.unknown.Complete -and $outcome.unknown.Kept -eq 1 -and
+  @($outcome.Values | Where-Object { $_.Stopped -gt 0 }).Count -eq 0
 }
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
