@@ -83,27 +83,43 @@ module Diff =
         context |> result400BadRequest graceError
 
     /// Reports whether a Diff actor's Compute result came from state recorded for a different Repository. A diff that
-    /// another Repository's request populated must not be answered to this one (#1243). An error counts only when it
-    /// carries an assigned Repository; one whose RepositoryId is missing or empty passes through unchanged.
+    /// another Repository's request populated must not be answered to this one (#1243). An error passes through only
+    /// when it was recorded for the authorized Repository, or when every Diff field it records (OwnerId,
+    /// OrganizationId, RepositoryId, HasDifferences) is still at its DiffDto default; any other recorded metadata
+    /// belongs to a Repository this request can't verify.
     let isComputedForAnotherRepository (repositoryId: RepositoryId) (computeResult: GraceResult<string>) =
-        let recordedRepositoryId (properties: Collections.Generic.Dictionary<string, obj>) =
-            match properties.TryGetValue(nameof RepositoryId) with
+        let recordedValue (properties: Collections.Generic.Dictionary<string, obj>) (name: string) =
+            match properties.TryGetValue(name) with
             | true, recorded -> Some $"{recorded}"
             | _ -> None
 
         match computeResult with
         | Ok returnValue ->
-            match recordedRepositoryId returnValue.Properties with
+            match recordedValue returnValue.Properties (nameof RepositoryId) with
             | Some recorded -> recorded <> $"{repositoryId}"
             | None -> false
         | Error graceError ->
-            match recordedRepositoryId graceError.Properties with
-            | Some recorded when
-                not (String.IsNullOrWhiteSpace recorded)
-                && recorded <> $"{RepositoryId.Empty}"
-                ->
-                recorded <> $"{repositoryId}"
-            | _ -> false
+            let recorded = recordedValue graceError.Properties
+            let defaults = Grace.Types.Diff.DiffDto.Default
+
+            /// A field the error doesn't record, or records at its default, says nothing about any Repository.
+            let isDefault name (defaultValue: string) =
+                match recorded name with
+                | Some value -> value = defaultValue
+                | None -> true
+
+            let recordedForAuthorizedRepository = recorded (nameof RepositoryId) = Some $"{repositoryId}"
+
+            let recordsOnlyDefaults =
+                isDefault (nameof OwnerId) $"{defaults.OwnerId}"
+                && isDefault (nameof OrganizationId) $"{defaults.OrganizationId}"
+                && isDefault (nameof RepositoryId) $"{defaults.RepositoryId}"
+                && isDefault "HasDifferences" $"{defaults.HasDifferences}"
+
+            not (
+                recordedForAuthorizedRepository
+                || recordsOnlyDefaults
+            )
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> DiffParameters>
