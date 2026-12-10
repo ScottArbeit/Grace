@@ -1461,6 +1461,87 @@ Assert-Holds '15d: the gate scans its scratch folders, configurations included, 
   $invoke.Contains('$work = Join-Path $logRoot "cli-$($Stack.RunId)"') -and $scan.Contains('Get-ChildItem -LiteralPath $logRoot -Recurse -File -Force')
 }
 
+# 16. The gate's check that stack B's containers are gone reads each container, running or stopped, from a fake Docker:
+# a failed read is never gone, and only an exact name counts.
+$runB = 'wt-00000000000b'
+$namesB = [string[]] (Get-IsolatedContainerNames -RunId $runB)
+$idB = '0123456789ab'
+<# A fake Docker query: each name's exit code and lines, or a throw for a name in $Throw. #>
+function New-FakeContainerQuery([hashtable] $Lines = @{}, [hashtable] $ExitCodes = @{}, [string[]] $Throw = @()) {
+  {
+    param($Name)
+    if ($Throw -ccontains $Name) { throw 'docker: command not found' }
+    $code = if ($ExitCodes.ContainsKey($Name)) { $ExitCodes[$Name] } else { 0 }
+    [pscustomobject]@{ ExitCode = $code; Lines = @($Lines[$Name]) }
+  }.GetNewClosure()
+}
+function New-ContainerRow([string] $Name, [string] $State = 'running', [string] $Id = $idB) { "$Id`t$Name`t$State`t2026-12-10 09:00:00 -0500 EST" }
+function Read-FakeContainers([hashtable] $Lines = @{}, [hashtable] $ExitCodes = @{}, [string[]] $Throw = @()) {
+  @(Read-GateContainers -Names $namesB -Query (New-FakeContainerQuery $Lines $ExitCodes $Throw))
+}
+$cosmosB = $namesB[0]
+
+Assert-Holds '16a: no container listed under any exact name is gone' {
+  $reads = Read-FakeContainers
+  $gone = Get-GateContainersGone $reads
+  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 3 -and $gone.Gone -and $gone.Detail -eq ''
+}
+Assert-Holds '16a: only containers with other names, which the name filter can also match, are gone' {
+  $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow "$cosmosB-old"), (New-ContainerRow "x$cosmosB" 'exited')) }
+  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 3 -and (Get-GateContainersGone $reads).Gone
+}
+foreach ($state in 'running', 'exited', 'created', 'paused', 'dead') {
+  Assert-Holds "16b: a container present under its exact name, $state, isn't gone, and the detail gives its id, state, and creation time" {
+    $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow "$cosmosB-old"), (New-ContainerRow $cosmosB $state)) }
+    $gone = Get-GateContainersGone $reads
+    $reads[0].Outcome -ceq 'Present' -and @($reads[0].Rows).Count -eq 1 -and $reads[0].Rows[0].Id -ceq $idB -and $reads[0].Rows[0].State -ceq $state -and
+    -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: present, id $idB, state $state, created 2026-12-10 09:00:00 -0500 EST"
+  }.GetNewClosure()
+}
+Assert-Holds '16c: a Docker query that exits non-zero is a failed read, not gone, and the detail gives the exit code' {
+  $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = 1 }
+  $gone = Get-GateContainersGone $reads
+  $reads[0].Outcome -ceq 'QueryFailed' -and $reads[0].ExitCode -eq 1 -and -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: query failed, docker exited with code 1"
+}
+Assert-Holds '16c: a Docker that cannot be run is a failed read, not gone' {
+  $reads = Read-FakeContainers -Throw $namesB
+  @($reads | Where-Object Outcome -ceq 'QueryFailed').Count -eq 3 -and -not (Get-GateContainersGone $reads).Gone
+}
+$unparsable = [ordered]@{
+  'a row with too few columns'      = "$idB`t$cosmosB`trunning"
+  'a row with an extra column'      = "$idB`t$cosmosB`trunning`tcreated`tsecret-label=x"
+  'a row with no id'                = "`t$cosmosB`trunning`tcreated"
+  'a row with an unknown state'     = "$idB`t$cosmosB`tsomething`tcreated"
+  'a row that is free text'         = 'Cannot connect to the Docker daemon'
+}
+foreach ($case in $unparsable.GetEnumerator()) {
+  $line = $case.Value
+  Assert-Holds "16c: $($case.Key) is a failed read, not gone, and the detail doesn't repeat the row" {
+    $reads = Read-FakeContainers @{ $cosmosB = @($line) }
+    $gone = Get-GateContainersGone $reads
+    $reads[0].Outcome -ceq 'QueryFailed' -and -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: query failed, docker printed a row that does not parse"
+  }.GetNewClosure()
+}
+Assert-Holds '16c: two containers under the same exact name are a failed read' {
+  $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow $cosmosB), (New-ContainerRow $cosmosB 'exited' 'ba9876543210')) }
+  $reads[0].Outcome -ceq 'QueryFailed' -and -not (Get-GateContainersGone $reads).Gone
+}
+Assert-Holds '16c: one failed read keeps the rest from being gone, even when they are absent' {
+  $reads = Read-FakeContainers -ExitCodes @{ $namesB[2] = 125 }
+  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 2 -and -not (Get-GateContainersGone $reads).Gone
+}
+Assert-Holds '16c: no reads at all are not gone' { -not (Get-GateContainersGone @()).Gone }
+Assert-Holds '16d: the default query lists stopped containers too, by an anchored name, with only the four columns, and reads Docker''s exit code' {
+  $text = (Get-Command Read-GateContainers).ScriptBlock.Ast.Body.ParamBlock.Extent.Text
+  $text.Contains('& docker ps -a --filter "name=^/$Name$" --format ''{{.ID}}\t{{.Names}}\t{{.State}}\t{{.CreatedAt}}''') -and $text.Contains('ExitCode = $LASTEXITCODE')
+}
+Assert-Holds '16d: the gate decides stack B''s containers are gone only from Read-GateContainers and Get-GateContainersGone' {
+  $liveText = $liveAst.Extent.Text
+  $liveText.Contains('$goneB = Get-GateContainersGone (Read-GateContainers -Names (Get-IsolatedContainerNames -RunId $b.RunId))') -and
+  $liveText.Contains('Assert-That ''stack B''''s containers are gone'' $goneB.Gone $goneB.Detail') -and
+  $liveText -notmatch '\(Get-ContainerIds \$b\)\.Values'
+}
+
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
 $red =@($script:results | Where-Object { -not $_.Green })

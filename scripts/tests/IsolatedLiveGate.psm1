@@ -488,6 +488,67 @@ function Initialize-GateCliConfig {
   return $path
 }
 
+# The states `docker ps` reports for a container, running or not.
+$script:GateContainerStates = @('created', 'restarting', 'running', 'removing', 'paused', 'exited', 'dead')
+
+<#
+  Reads each named container through Docker, running or stopped, and returns one result per name. Present carries the
+  one row Docker lists under exactly that name: its id, name, state, and creation time, and nothing else. Absent means
+  Docker listed no container by that exact name. QueryFailed means Docker exited non-zero or couldn't be run, printed a
+  row that doesn't parse, or listed two containers by that exact name; it is never read as absent. $Query takes a name
+  and returns its exit code and output lines, so tests can replace Docker.
+#>
+function Read-GateContainers {
+  param(
+    [Parameter(Mandatory)][string[]] $Names,
+    [scriptblock] $Query = {
+      param($Name)
+      $lines = & docker ps -a --filter "name=^/$Name$" --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.CreatedAt}}' 2>$null
+      [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = @($lines) }
+    }
+  )
+
+  foreach ($name in $Names) {
+    $result = [pscustomobject]@{ Name = $name; Outcome = 'QueryFailed'; Rows = @(); ExitCode = $null; Reason = '' }
+    try { $answer = & $Query $name } catch { $result.Reason = 'Docker could not be run'; $result; continue }
+    $result.ExitCode = $answer.ExitCode
+    if ($answer.ExitCode -ne 0) { $result.Reason = "docker exited with code $($answer.ExitCode)"; $result; continue }
+    $rows = [Collections.Generic.List[object]]::new()
+    $parsed = $true
+    foreach ($line in @($answer.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace([string] $_) })) {
+      $fields = ([string] $line).Split("`t")
+      if ($fields.Count -ne 4 -or $fields[0] -cnotmatch '^[0-9a-f]{12,64}$' -or $fields[1] -eq '' -or $script:GateContainerStates -cnotcontains $fields[2] -or $fields[3].Trim() -eq '') {
+        $parsed = $false; break
+      }
+      # Docker's name filter is a pattern; only the container named exactly $name is this one.
+      if ($fields[1] -ceq $name) { $rows.Add([pscustomobject]@{ Id = $fields[0]; Name = $fields[1]; State = $fields[2]; CreatedAt = $fields[3].Trim() }) }
+    }
+    if (-not $parsed) { $result.Reason = 'docker printed a row that does not parse'; $result; continue }
+    if ($rows.Count -gt 1) { $result.Reason = 'docker listed more than one container by this exact name'; $result; continue }
+    $result.Rows = $rows.ToArray()
+    $result.Outcome = if ($rows.Count -eq 1) { 'Present' } else { 'Absent' }
+    $result
+  }
+}
+
+<#
+  Decides from Read-GateContainers' results whether every container is gone: only when each was read and confirmed
+  absent. A container that is present, whatever its state, or one whose read failed, keeps it from being gone; the
+  detail names each, with only its id, state, and creation time, or why its read failed.
+#>
+function Get-GateContainersGone {
+  param([object[]] $Reads)
+  $reads = @($Reads)
+  $detail = @(foreach ($read in $reads) {
+      switch ($read.Outcome) {
+        'Absent' { }
+        'Present' { $row = $read.Rows[0]; "$($read.Name): present, id $($row.Id), state $($row.State), created $($row.CreatedAt)" }
+        default { "$($read.Name): query failed, $($read.Reason)" }
+      }
+    })
+  return [pscustomobject]@{ Gone = $reads.Count -gt 0 -and $detail.Count -eq 0; Detail = $detail -join '; ' }
+}
+
 <# Forgets $Stack once the gate stopped it. #>
 function Unregister-GateStack {
   param([Parameter(Mandatory)] $Ledger, [Parameter(Mandatory)] $Stack)

@@ -310,7 +310,10 @@ try {
   Assert-That 'stack B stops' ($stopB.Ok) "$($stopB.Error)"
   if ($stopB.Ok) { Assert-NoSecretInStack $b 'once the gate stopped it' -Last }
   Assert-That 'stack B is down' (-not (Test-Healthy $accessB.Uri))
-  Assert-That 'stack B''s containers are gone' (@((Get-ContainerIds $b).Values | Where-Object { $_ -ne '' }).Count -eq 0)
+  # Gone means Docker lists none of them, running or stopped, as Stop verifies (DebugLocalIsolation.psm1:1249-1253,
+  # 1390-1408); a failed read is never gone.
+  $goneB = Get-GateContainersGone (Read-GateContainers -Names (Get-IsolatedContainerNames -RunId $b.RunId))
+  Assert-That 'stack B''s containers are gone' $goneB.Gone $goneB.Detail
   Assert-That 'stack B''s processes are gone' (@(Get-RunningProcesses $b).Count -eq 0)
   Assert-That 'stack B keeps its data folder' (Test-Path -LiteralPath $b.Paths.AzuriteData)
   Assert-That 'stack B''s stop deleted its topic' ((Get-Content -Raw (Join-Path $logRoot 'stop-b.log')) -match 'deleted Service Bus topic grace-test-')
