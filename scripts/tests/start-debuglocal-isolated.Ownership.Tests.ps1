@@ -1298,12 +1298,12 @@ function Compare-ConfigJson([string] $Json, [string] $Directory, [string] $Serve
   if ($null -eq $node -or $node.GetValueKind() -ne [Text.Json.JsonValueKind]::Object) { return , @('<not an object>') }
   $expected = Get-ExpectedConfig $Directory $ServerUri
   # Member names compare ordinally: PowerShell's own dictionaries ignore case, and would take prefetch for Prefetch.
-  $expectedNames = [string[]] @($expected.Keys)
+  $expectedNames = [Collections.Generic.HashSet[string]]::new([string[]] @($expected.Keys), [StringComparer]::Ordinal)
   $actual = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
   $actualNames = [Collections.Generic.List[string]]::new()
   foreach ($property in $node.AsObject()) { $actual[$property.Key] = $property.Value; $actualNames.Add($property.Key) }
   $wrong = [Collections.Generic.List[string]]::new()
-  foreach ($name in $actualNames) { if ($expectedNames -cnotcontains $name) { $wrong.Add("$name (unexpected)") } }
+  foreach ($name in $actualNames) { if (-not $expectedNames.Contains($name)) { $wrong.Add("$name (unexpected)") } }
   foreach ($name in $expectedNames) {
     if (-not $actual.ContainsKey($name)) { $wrong.Add("$name (missing)"); continue }
     $value = $actual[$name]
@@ -1400,6 +1400,7 @@ $wrongConfigs = [ordered]@{
   'an array, not an object'            = '[]'
   'Prefetch named prefetch'            = Edit-WrittenConfig 'Prefetch' $null -RenameTo 'prefetch'
   'ServerUri named serverUri'          = Edit-WrittenConfig 'ServerUri' $null -RenameTo 'serverUri'
+  'Prefetch beside a soft-hyphened Pre-fetch' = Edit-WrittenConfig "Pre$([char] 0xAD)fetch" '[""]'
 }
 foreach ($case in $wrongConfigs.GetEnumerator()) {
   $json = $case.Value; $work = $written.Box.Work
@@ -1531,6 +1532,14 @@ Assert-Holds '16c: a Docker query that exits non-zero with no record is still a 
 Assert-Holds '16c: a query with no exit code is a failed read' {
   $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = $null }
   $reads[0].Outcome -ceq 'QueryFailed' -and (Get-GateContainersGone $reads).Detail -ceq "${cosmosB}: query failed, docker gave no exit code"
+}
+Assert-Holds '16c: a bool exit code with no record is a failed read, not absent' {
+  $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = $false }
+  $reads[0].Outcome -ceq 'QueryFailed' -and (Get-GateContainersGone $reads).Detail -ceq "${cosmosB}: query failed, docker gave no exit code"
+}
+Assert-Holds '16c: a result with no ExitCode property is a failed read, without throwing' {
+  $reads = @(Read-GateContainers -Names $namesB -Query { param($Name) [pscustomobject]@{ Lines = @() } })
+  @($reads | Where-Object Outcome -ceq 'QueryFailed').Count -eq 3 -and (Get-GateContainersGone $reads).Detail.StartsWith("${cosmosB}: query failed, docker gave no exit code")
 }
 Assert-Holds '16c: a Docker that cannot be run is a failed read, not gone' {
   $reads = Read-FakeContainers -Throw $namesB

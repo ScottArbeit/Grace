@@ -514,8 +514,10 @@ function Read-GateContainers {
   foreach ($name in $Names) {
     $result = [pscustomobject]@{ Name = $name; Outcome = 'QueryFailed'; Rows = @(); ExitCode = $null; Reason = '' }
     try { $answer = & $Query $name } catch { $result.Reason = 'docker could not be run'; $result; continue }
-    $exitCode = $answer.ExitCode -as [int]
-    if ($null -eq $answer.ExitCode -or $null -eq $exitCode) { $result.Reason = 'docker gave no exit code'; $result; continue }
+    # The exit code must be there and be an integer: a missing one, null, a bool, or a string is a failed read, never 0.
+    $exitProperty = if ($null -eq $answer) { $null } else { $answer.PSObject.Properties['ExitCode'] }
+    if ($null -eq $exitProperty -or $exitProperty.Value -isnot [int]) { $result.Reason = 'docker gave no exit code'; $result; continue }
+    $exitCode = [int] $exitProperty.Value
     $result.ExitCode = $exitCode
     if ($exitCode -ne 0) { $result.Reason = "docker exited with code $exitCode"; $result; continue }
     $rows = [Collections.Generic.List[object]]::new()
