@@ -1243,127 +1243,130 @@ Assert-Holds '14e: the default launch keeps Invoke-AuthProbe with oidc/config be
   $authProbe.Count -eq 1 -and $authProbe[0].Extent.Text.Contains('$oidcConfigUri = "$GraceServerUri/authenticate/oidc/config"') -and
   $startText -match '(?s)if \(-not \$SkipAuthProbe\) \{\s+Invoke-AuthProbe -GraceServerUri \$GraceServerUri -BootstrapUserId \$resolvedBootstrapUserId\s+\} else \{\s+Write-Step "Auth readiness probe skipped by request \(-SkipAuthProbe\)\."'
 }
-# 15. Each gate CLI run gets a Grace configuration in its scratch folder before any owner command, from a fake writer.
+# 15. Each gate CLI run gets a Grace configuration in its scratch folder before any owner command. The gate writes it
+# itself: no CLI runs for it, since every CLI run creates the user's ~/.grace/userconfig.json as it exits.
 Import-Module (Join-Path $PSScriptRoot 'IsolatedLiveGate.psm1') -Force
-# What `grace config write` writes: a default GraceConfiguration (Configuration.Shared.fs:23-71) through Grace's
-# serializer, PascalCase, with the ignored members left out (Config.CLI.fs:198-205, Configuration.Shared.fs:96-98).
-$defaultCliConfig = @'
-{
-  "OwnerId": "00000000-0000-0000-0000-000000000000",
-  "OwnerName": "",
-  "OrganizationId": "00000000-0000-0000-0000-000000000000",
-  "OrganizationName": "",
-  "RepositoryId": "00000000-0000-0000-0000-000000000000",
-  "RepositoryName": "",
-  "BranchId": "00000000-0000-0000-0000-000000000000",
-  "BranchName": "",
-  "DefaultBranchName": "",
-  "Themes": [ { "Name": "Default" } ],
-  "LineEndings": "PlatformDependent",
-  "Prefetch": [ "" ],
-  "RootDirectory": "C:\\scratch\\cli-wt-0000000000aa",
-  "StandardizedRootDirectory": "C:/scratch/cli-wt-0000000000aa",
-  "GraceDirectory": "C:\\scratch\\cli-wt-0000000000aa",
-  "ObjectDirectory": "C:\\scratch\\cli-wt-0000000000aa",
-  "GraceStatusFile": "grace-local.db",
-  "GraceObjectCacheFile": "grace-local.db",
-  "DirectoryVersionCache": "C:\\scratch\\cli-wt-0000000000aa",
-  "ConfigurationDirectory": "C:\\scratch\\cli-wt-0000000000aa",
-  "ObjectStorageProvider": "unknown",
-  "ServerUri": "http://127.0.0.1:5000",
-  "ProgramVersion": "0.1",
-  "ConfigurationVersion": ""
-}
-'@
+$gateModulePath = Join-Path $PSScriptRoot 'IsolatedLiveGate.psm1'
+$gateAst = [System.Management.Automation.Language.Parser]::ParseFile($gateModulePath, [ref] $null, [ref] $null)
+$repoSrc = Join-Path $PSScriptRoot '../../src'
+$configurationSource = [IO.File]::ReadAllText((Join-Path $repoSrc 'Grace.Shared/Client/Configuration.Shared.fs'))
+$constantsSource = [IO.File]::ReadAllText((Join-Path $repoSrc 'Grace.Shared/Constants.Shared.fs'))
 $stackUri = 'http://127.0.0.1:55221'
-$syntheticPat = 'grace-pat-1258-config-synthetic'
 $secretNamePattern = '(?i)(token|pat\b|secret|password|key|connectionstring|credential)'
-$script:configWrites = [Collections.Generic.List[string]]::new()
-function New-FakeConfigWriter([int] $ExitCode = 0, [switch] $WriteNothing) {
-  $writes = $script:configWrites
-  $content = $defaultCliConfig
-  $skip = [bool] $WriteNothing
-  {
-    param([string] $Directory)
-    $writes.Add($Directory)
-    if (-not $skip) {
-      $null = New-Item -ItemType Directory -Path (Join-Path $Directory '.grace') -Force
-      [IO.File]::WriteAllText((Join-Path (Join-Path $Directory '.grace') 'graceconfig.json'), $content)
-    }
-    $ExitCode
-  }.GetNewClosure()
-}
 # A parsed configuration, returned whole: a JsonObject is enumerable, so a bare return would unroll it into its properties.
 function Get-ConfigNode([string] $Path) { return , ([Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($Path))) }
 # One property of a parsed configuration, read by name.
 function Get-ConfigValue($Node, [string] $Name) { $value = $null; if (-not $Node.AsObject().TryGetPropertyValue($Name, [ref] $value)) { throw "no $Name" }; $value }
+function Get-GateFunctionAst([string] $Name) { @($gateAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }.GetNewClosure(), $true))[0] }
 $configA = Join-Path $scratch 'cli-config-a'
 
-Assert-Holds '15a: a scratch folder with no configuration gets the CLI''s own, written once, with ServerUri set to the stack and every other field kept' {
-  $script:configWrites.Clear()
+Assert-Holds '15a: a scratch folder gets .grace/graceconfig.json, and nothing else, with ServerUri set to the stack' {
   $null = New-Item -ItemType Directory -Path $configA -Force
-  $path = Initialize-GateCliConfig -Directory $configA -ServerUri $stackUri -WriteConfig (New-FakeConfigWriter)
+  $path = Initialize-GateCliConfig -Directory $configA -ServerUri $stackUri
   $written = Get-ConfigNode $path
-  $default = [Text.Json.Nodes.JsonNode]::Parse($defaultCliConfig)
-  $changed = @($default | ForEach-Object Key | Where-Object { $_ -cne 'ServerUri' } | Where-Object { (Get-ConfigValue $written $_).ToJsonString() -cne (Get-ConfigValue $default $_).ToJsonString() })
-  $path -ceq (Join-Path (Join-Path $configA '.grace') 'graceconfig.json') -and $script:configWrites.Count -eq 1 -and $script:configWrites[0] -ceq $configA -and
-  (Get-ConfigValue $written 'ServerUri').GetValue[string]() -ceq $stackUri -and @($written | ForEach-Object Key).Count -eq @($default | ForEach-Object Key).Count -and $changed.Count -eq 0
+  $files = @(Get-ChildItem -LiteralPath $configA -Recurse -File -Force | ForEach-Object FullName)
+  $path -ceq (Join-Path (Join-Path $configA '.grace') 'graceconfig.json') -and $files.Count -eq 1 -and $files[0] -ceq $path -and
+  (Get-ConfigValue $written 'ServerUri').GetValue[string]() -ceq $stackUri -and
+  (Get-ConfigValue $written 'StandardizedRootDirectory').GetValue[string]() -ceq ([IO.Path]::GetFullPath($configA).Replace('\', '/'))
 }
-Assert-Holds '15a: the configuration names no secret field and holds no PAT' {
+Assert-Holds '15a: the configuration names no secret field and holds no PAT or key' {
   $path = Join-Path (Join-Path $configA '.grace') 'graceconfig.json'
   $text = [IO.File]::ReadAllText($path)
-  @((Get-ConfigNode $path) | ForEach-Object Key | Where-Object { $_ -match $secretNamePattern }).Count -eq 0 -and
-  -not $text.Contains($syntheticPat) -and $text -notmatch 'grace-pat-|SharedAccessKey'
+  @((Get-ConfigNode $path) | ForEach-Object Key | Where-Object { $_ -match $secretNamePattern }).Count -eq 0 -and $text -notmatch 'grace-pat-|SharedAccessKey'
 }
-Assert-Holds '15a: a folder that already has one is not rewritten by the CLI, and its ServerUri follows the stack' {
-  $script:configWrites.Clear()
-  $path = Initialize-GateCliConfig -Directory $configA -ServerUri 'http://127.0.0.1:55222' -WriteConfig (New-FakeConfigWriter)
-  $script:configWrites.Count -eq 0 -and (Get-ConfigValue (Get-ConfigNode $path) 'ServerUri').GetValue[string]() -ceq 'http://127.0.0.1:55222'
+Assert-Holds '15a: a later run in the same folder points it at the stack''s current endpoint' {
+  $path = Initialize-GateCliConfig -Directory $configA -ServerUri 'http://127.0.0.1:55222'
+  (Get-ConfigValue (Get-ConfigNode $path) 'ServerUri').GetValue[string]() -ceq 'http://127.0.0.1:55222'
 }
-Assert-FailsClosed '15b: a config write that exits non-zero stops the CLI run' {
-  $work = Join-Path $scratch 'cli-config-b'
-  $null = New-Item -ItemType Directory -Path $work -Force
-  $null = Initialize-GateCliConfig -Directory $work -ServerUri $stackUri -WriteConfig (New-FakeConfigWriter -ExitCode 1); $true
-}
-Assert-FailsClosed '15b: a config write that leaves no file stops the CLI run' {
-  $work = Join-Path $scratch 'cli-config-c'
-  $null = New-Item -ItemType Directory -Path $work -Force
-  $null = Initialize-GateCliConfig -Directory $work -ServerUri $stackUri -WriteConfig (New-FakeConfigWriter -WriteNothing); $true
-}
-foreach ($case in ([ordered]@{
-      'a configuration that isn''t JSON'      = 'not json'
-      'a configuration that isn''t an object' = '[ { "ServerUri": "x" } ]'
-      'a configuration with no ServerUri'     = '{ "OwnerName": "" }'
-      'a ServerUri only in another casing'    = '{ "serverUri": "http://127.0.0.1:5000" }'
-      'a ServerUri beside another-cased copy' = '{ "ServerUri": "http://127.0.0.1:5000", "serveruri": "http://127.0.0.1:5000" }'
-    }).GetEnumerator()) {
-  $json = $case.Value
-  Assert-FailsClosed "15b: $($case.Key) refuses" { Set-GateCliConfigServerUri -Json $json -ServerUri $stackUri; $true }.GetNewClosure()
+foreach ($bad in '', 'relative/path', 'ftp://127.0.0.1:55221', '127.0.0.1:55221') {
+  Assert-FailsClosed "15a: the endpoint '$bad' refuses" { $null = New-GateCliConfigJson -Directory $configA -ServerUri $bad; $true }.GetNewClosure()
 }
 
-# By source: the gate's every CLI run goes through Invoke-Grace, which writes the configuration before it starts the
-# command, and the writer gets no PAT.
-Assert-Holds '15c: Invoke-Grace writes the scratch configuration, without a PAT, before it starts the CLI command' {
+# The written members and values against the CLI's own source: GraceConfiguration's initializers, the members the loader
+# derives from the file's location, and Grace's serializer settings.
+$classStart = $configurationSource.IndexOf('type GraceConfiguration() =')
+$classEnd = $configurationSource.IndexOf('override this.ToString() = serialize this', $classStart)
+$classText = $configurationSource.Substring($classStart, $classEnd - $classStart)
+$members = [ordered]@{}
+foreach ($match in [regex]::Matches($classText, '(?m)^(\s*\[<JsonIgnore[^\n]*\]\s*\n)?\s*member val public (\w+)(?:\s*:\s*\w+)? = (.+?) with get, set')) {
+  $members[$match.Groups[2].Value] = [pscustomobject]@{ Initializer = $match.Groups[3].Value.Trim(); Ignored = $match.Groups[1].Success }
+}
+$populateStart = $configurationSource.IndexOf('let private populateConfigurationPaths')
+$populateText = $configurationSource.Substring($populateStart, $configurationSource.IndexOf('let private populateDerivedFields') - $populateStart)
+$derived = @([regex]::Matches($populateText, 'graceConfiguration\.(\w+) <-') | ForEach-Object { $_.Groups[1].Value })
+$defaults = & (Get-Module IsolatedLiveGate) { $script:GateCliConfigDefaults }
+# Each written value, as Grace's serializer writes the member's initializer.
+$expectedFromInitializer = @{
+  'String.Empty'                             = ''
+  'OwnerName String.Empty'                   = ''
+  'OrganizationName String.Empty'            = ''
+  'RepositoryName String.Empty'              = ''
+  'BranchName String.Empty'                  = ''
+  'LineEndings.PlatformDependent.ToString()' = 'PlatformDependent'
+  'ObjectStorageProvider.Unknown'            = 'unknown'
+}
+Assert-Holds '15b: the source fixture found GraceConfiguration''s members, its derived paths, and the serializer settings' {
+  $members.Count -eq 28 -and ($derived -join ',') -ceq 'RootDirectory,GraceDirectory,ObjectDirectory,GraceStatusFile,GraceObjectCacheFile,DirectoryVersionCache,ConfigurationDirectory' -and
+  $constantsSource.Contains('JsonSerializerOptions.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingDefault') -and
+  $constantsSource.Contains('.WithUnionTagNamingPolicy(JsonNamingPolicy.CamelCase)') -and $constantsSource.Contains('||| JsonUnionEncoding.UnwrapFieldlessTags') -and
+  $constantsSource.Contains('JsonSerializerOptions.PropertyNameCaseInsensitive <- true') -and $constantsSource.Contains('//JsonSerializerOptions.PropertyNamingPolicy <- JsonNamingPolicy.CamelCase') -and
+  $constantsSource -cmatch 'let CurrentConfigurationVersion = "0\.1"'
+}
+Assert-Holds '15b: every written member is a GraceConfiguration member, written as its initializer is' {
+  $wrong = @(foreach ($entry in $defaults.GetEnumerator()) {
+      $member = $members[$entry.Key]
+      $expected = if ($null -eq $member -or $member.Ignored) { '<missing>' }
+      elseif ($member.Initializer -ceq '[| String.Empty |]') { , @('') }
+      elseif ($member.Initializer -ceq 'Constants.CurrentConfigurationVersion') { '0.1' }
+      elseif ($expectedFromInitializer.ContainsKey($member.Initializer)) { $expectedFromInitializer[$member.Initializer] }
+      else { "<unmapped $($member.Initializer)>" }
+      if ((ConvertTo-Json -InputObject $entry.Value -Compress) -cne (ConvertTo-Json -InputObject $expected -Compress)) { $entry.Key }
+    })
+  $wrong.Count -eq 0
+}
+Assert-Holds '15b: every member the file leaves out is derived on load, never written, an empty Guid, or the default theme' {
+  $written = @($defaults.Keys) + 'StandardizedRootDirectory', 'ServerUri'
+  $unexplained = @($members.Keys | Where-Object {
+      $name = $_; $member = $members[$name]
+      $written -cnotcontains $name -and -not $member.Ignored -and $derived -cnotcontains $name -and
+      -not ($member.Initializer -cmatch '^\w+Id\.Empty$') -and -not ($name -ceq 'Themes' -and $member.Initializer -ceq '[| Theme.DefaultTheme |]')
+    })
+  $unexplained.Count -eq 0 -and $members['StandardizedRootDirectory'].Initializer -ceq 'normalizeFilePath Environment.CurrentDirectory' -and
+  $members['ServerUri'].Initializer -ceq '@"http://127.0.0.1:5000"' -and $derived -cnotcontains 'StandardizedRootDirectory'
+}
+
+# The guarantee that the fixture writes nothing to the user's profile: by source, the configuration's path runs no
+# process and no CLI, and names no profile folder.
+Assert-Holds '15c: writing the configuration starts no process and names no profile folder' {
+  $bodies = @('Initialize-GateCliConfig', 'New-GateCliConfigJson' | ForEach-Object { Get-GateFunctionAst $_ })
+  # A command named only by a variable, as in & $cli, has no command name, so it fails the allowlist too.
+  $commands = @($bodies | ForEach-Object { $_.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) })
+  $unlisted = @($commands | Where-Object { $_.GetCommandName() -cnotin 'New-GateCliConfigJson', 'Join-Path', 'New-Item', 'ConvertTo-Json' })
+  $text = ($bodies | ForEach-Object { $_.Body.Extent.Text }) -join "`n"
+  $bodies.Count -eq 2 -and $commands.Count -ge 4 -and $unlisted.Count -eq 0 -and
+  $text -notmatch '(?i)Start-Process|Invoke-Expression|\[Diagnostics\.Process\]|GetFolderPath|UserProfile|\$HOME\b|\$env:|\.Cli\b' -and
+  ([regex]::Matches($text, 'WriteAllText\(')).Count -eq 1 -and $text.Contains('[IO.File]::WriteAllText($path, $json)') -and
+  $text.Contains("`$graceDirectory = Join-Path `$Directory '.grace'") -and $text.Contains("`$path = Join-Path `$graceDirectory 'graceconfig.json'")
+}
+Assert-Holds '15c: Invoke-Grace writes the configuration before its one CLI run, and the gate never runs config write' {
   $invoke = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Grace' }, $true))
   if ($invoke.Count -ne 1) { return $false }
   $commands = @($invoke[0].Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
   $initialize = @($commands | Where-Object { $_.GetCommandName() -eq 'Initialize-GateCliConfig' })
   $starts = @($commands | Where-Object { $_.GetCommandName() -eq 'Start-Process' })
-  $ownerStart = @($starts | Where-Object { $_.Extent.Text -match '-ArgumentList \(Join-CommandLine -Arguments \$Arguments\)' })
-  $writerStart = @($starts | Where-Object { $_.Extent.Text -match "@\('config', 'write', '--directory', \`$Directory\)" })
-  $initialize.Count -eq 1 -and $ownerStart.Count -eq 1 -and $writerStart.Count -eq 1 -and
-  $initialize[0].Extent.Text -match '^Initialize-GateCliConfig -Directory \$work -ServerUri \$Access\.Uri -WriteConfig \{' -and
-  $initialize[0].Extent.EndOffset -lt $ownerStart[0].Extent.StartOffset -and
-  $writerStart[0].Extent.StartOffset -gt $initialize[0].Extent.StartOffset -and $writerStart[0].Extent.EndOffset -le $initialize[0].Extent.EndOffset -and
-  $initialize[0].Extent.Text -cnotmatch '\$Access\.Token' -and $writerStart[0].Extent.Text -match '-Environment @\{ GRACE_TOKEN = \$null \}' -and
-  $ownerStart[0].Extent.Text -match '-WorkingDirectory \$work'
+  $liveText = $liveAst.Extent.Text
+  $initialize.Count -eq 1 -and $starts.Count -eq 1 -and
+  $initialize[0].Extent.Text -ceq 'Initialize-GateCliConfig -Directory $work -ServerUri $Access.Uri' -and
+  $initialize[0].Extent.EndOffset -lt $starts[0].Extent.StartOffset -and
+  $starts[0].Extent.Text -match '-ArgumentList \(Join-CommandLine -Arguments \$Arguments\)' -and $starts[0].Extent.Text -match '-WorkingDirectory \$work' -and
+  $liveText -notmatch "'config',\s*'write'" -and $liveText -notmatch 'WriteConfig'
 }
 Assert-Holds '15c: every owner command and every run of a stack''s CLI goes through Invoke-Grace' {
   $ownerCalls = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ArrayLiteralAst] -and $n.Elements.Count -gt 0 -and $n.Elements[0].Extent.Text -ceq "'owner'" }, $true))
   $viaInvoke = @($ownerCalls | Where-Object { $p = $_.Parent; while ($null -ne $p -and $p -isnot [System.Management.Automation.Language.CommandAst]) { $p = $p.Parent }; $null -ne $p -and $p.GetCommandName() -eq 'Invoke-Grace' })
   $cliRuns = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '\$Stack\.Cli\b' }, $true))
   $outside = @($cliRuns | Where-Object { $p = $_.Parent; while ($null -ne $p -and -not ($p -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $p.Name -eq 'Invoke-Grace')) { $p = $p.Parent }; $null -eq $p })
-  $ownerCalls.Count -ge 9 -and $viaInvoke.Count -eq $ownerCalls.Count -and $cliRuns.Count -ge 2 -and $outside.Count -eq 0
+  $ownerCalls.Count -ge 9 -and $viaInvoke.Count -eq $ownerCalls.Count -and $cliRuns.Count -eq 1 -and $outside.Count -eq 0
 }
 Assert-Holds '15c: the gate scans its scratch folders, configurations included, for PATs' {
   $invoke = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Grace' }, $true))[0].Extent.Text

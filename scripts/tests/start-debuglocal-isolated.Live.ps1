@@ -173,14 +173,9 @@ function Invoke-Grace($Stack, $Access, [string[]] $Arguments, [string] $Label) {
   $work = Join-Path $logRoot "cli-$($Stack.RunId)"
   New-Item -ItemType Directory -Path $work -Force | Out-Null
   $log = Join-Path $logRoot "$Label.log"
-  # The CLI runs owner commands only beside a Grace configuration; the scratch folder gets one, from this worktree's own
-  # CLI, pointed at this stack, before the command runs. Writing it needs no PAT, so the writer gets none.
-  $null = Initialize-GateCliConfig -Directory $work -ServerUri $Access.Uri -WriteConfig {
-    param([string] $Directory)
-    $writer = Start-Process -FilePath $Stack.Cli -ArgumentList (Join-CommandLine -Arguments @('config', 'write', '--directory', $Directory)) -WorkingDirectory $Directory -NoNewWindow -Wait -PassThru `
-      -Environment @{ GRACE_TOKEN = $null } -RedirectStandardOutput "$log.config" -RedirectStandardError "$log.config.err"
-    $writer.ExitCode
-  }
+  # The CLI runs owner commands only beside a Grace configuration; the scratch folder gets one, pointed at this stack,
+  # before the command runs. The gate writes it without running the CLI, and it holds no PAT.
+  $null = Initialize-GateCliConfig -Directory $work -ServerUri $Access.Uri
   $process = Start-Process -FilePath $Stack.Cli -ArgumentList (Join-CommandLine -Arguments $Arguments) -WorkingDirectory $work -NoNewWindow -Wait -PassThru `
     -Environment @{ GRACE_SERVER_URI = $Access.Uri; GRACE_TOKEN = $Access.Token } -RedirectStandardOutput $log -RedirectStandardError "$log.err"
   $output = (Get-Content -Raw -LiteralPath $log) + (Get-Content -Raw -LiteralPath "$log.err")
