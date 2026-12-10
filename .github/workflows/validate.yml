@@ -93,6 +93,13 @@ jobs:
         run: |
           npm ci
           npm test
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Test the installed Python SDK wheel and its generated client wire check
+        working-directory: sdk-check
+        run: pwsh -NoProfile -File ./sdk/python/grace-sdk/scripts/test-installed-client.ps1
 
   full:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
