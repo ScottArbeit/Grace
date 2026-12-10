@@ -395,12 +395,14 @@ type DedupeIndexLocalRequestUnitsTests() =
 
     /// Whether a block-window state's only window is posted.
     let onlyWindowPosted (state: JsonObject) =
-        let window = state["Windows"].AsArray().[0]
+        let windows = state[ "Windows" ].AsArray()
+        let window = windows[0]
         window[ "Posted" ].GetValue<bool>()
 
     /// The block a posting state's first reference names.
     let firstReferencedBlock (state: JsonObject) =
-        let reference = state["References"].AsArray().[0]
+        let references = state[ "References" ].AsArray()
+        let reference = references[0]
 
         reference["ContentBlockAddress"]
             .GetValue<string>()
