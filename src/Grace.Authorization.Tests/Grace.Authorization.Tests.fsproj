@@ -20,6 +20,7 @@
     <Compile Include="PermissionEvaluator.Tests.fs" />
     <Compile Include="EndpointAuthorizationManifest.Tests.fs" />
     <Compile Include="BranchReferenceDestination.Tests.fs" />
+    <Compile Include="DirectoryVersionWriterRole.Tests.fs" />
     <Compile Include="OpenApiRouteCoverage.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
