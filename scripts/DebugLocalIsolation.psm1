@@ -1640,17 +1640,36 @@ function Invoke-IsolatedTestAuthProbe {
   }
 }
 
-# Property names that could name an identity, other than the one GraceUserId an Auth.Me answer carries.
-$script:IdentityNamePattern = '(?i)(user|principal|subject|identity|^sub$|^oid$|^name$)'
+# The one shape TestAuth's Auth.Me answers the probe's user-id-only request with. Auth.Me (Auth.Server.fs:92-112)
+# returns GraceReturnValue (Common.Types.fs:1098-1104) around AuthInfo (Auth.Server.fs:25), written with Grace's
+# serializer (Startup.Server.fs:2266-2267, Services.Server.fs:131; options at Constants.Shared.fs:45-63): PascalCase
+# record properties, an Instant as an ISO-8601 UTC string, and each (type, value) claim tuple as a two-string array.
+# TestAuth adds only the grace_user_id claim for that request (TestAuth.Server.fs:39-44), and the claims
+# transformation adds no user id beside it (ClaimMapping.Server.fs:35-44), so Claims is empty and RawClaims holds that
+# one claim.
+$script:AuthMeEnvelopeNames = @('ReturnValue', 'EventTime', 'CorrelationId', 'Properties')
+$script:AuthMeInfoNames = @('GraceUserId', 'Claims', 'RawClaims')
+$script:GraceUserIdClaim = 'grace_user_id'
+$script:InstantPattern = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$'
 
 <#
-  Whether an Auth.Me answer is exactly one envelope for exactly $UserId: a JSON object with one ReturnValue object,
-  which holds one GraceUserId string equal to $UserId, ordinally. No object anywhere in it may repeat a property name,
-  in any casing, and neither the envelope nor ReturnValue may hold another property that could name an identity.
-  Anything else, including JSON that doesn't parse, is $false.
+  Whether an Auth.Me answer is exactly that shape for exactly $UserId. No object anywhere in it may repeat a property
+  name, in any casing. The envelope holds exactly ReturnValue, EventTime (an Instant), CorrelationId (a string), and
+  Properties (empty); ReturnValue holds exactly GraceUserId (a string), Claims (empty), and RawClaims, which holds
+  exactly one claim, [grace_user_id, GraceUserId]. GraceUserId, that claim's value, and $UserId must be equal,
+  ordinally. Anything else, including JSON that doesn't parse, is $false.
 #>
 function Test-IsolatedAuthMeBody {
   param([AllowEmptyString()][AllowNull()][string] $Content, [Parameter(Mandatory)][string] $UserId)
+
+  $ordinal = [StringComparer]::Ordinal
+  $kind = [Text.Json.JsonValueKind]
+  # Whether an object's property names are exactly $Expected, ordinally.
+  $hasExactly = {
+    param([Text.Json.JsonElement] $Element, [string[]] $Expected)
+    $names = @($Element.EnumerateObject() | ForEach-Object Name)
+    $names.Count -eq $Expected.Count -and @($Expected | Where-Object { $name = $_; @($names | Where-Object { $ordinal.Equals($_, $name) }).Count -eq 1 }).Count -eq $Expected.Count
+  }
 
   if ([string]::IsNullOrWhiteSpace($Content)) { return $false }
   $document = $null
@@ -1661,33 +1680,42 @@ function Test-IsolatedAuthMeBody {
     $pending.Push($document.RootElement)
     while ($pending.Count -gt 0 -and -not $hasDuplicate) {
       $element = $pending.Pop()
-      if ($element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+      if ($element.ValueKind -eq $kind::Object) {
         $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($property in $element.EnumerateObject()) {
           if (-not $names.Add($property.Name)) { $hasDuplicate = $true }
           $pending.Push($property.Value)
         }
-      } elseif ($element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+      } elseif ($element.ValueKind -eq $kind::Array) {
         foreach ($item in $element.EnumerateArray()) { $pending.Push($item) }
       }
     }
     if ($hasDuplicate) { return $false }
 
     $root = $document.RootElement
-    if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $false }
-    $rootProperties = @($root.EnumerateObject())
-    $envelopes = @($rootProperties | Where-Object { $_.Name -ceq 'ReturnValue' })
-    if ($envelopes.Count -ne 1 -or @($rootProperties | Where-Object { $_.Name -ieq 'ReturnValue' }).Count -ne 1) { return $false }
-    if (@($rootProperties | Where-Object { $_.Name -match $script:IdentityNamePattern }).Count -ne 0) { return $false }
+    if ($root.ValueKind -ne $kind::Object -or -not (& $hasExactly $root $script:AuthMeEnvelopeNames)) { return $false }
+    $eventTime = $root.GetProperty('EventTime')
+    $correlationId = $root.GetProperty('CorrelationId')
+    $properties = $root.GetProperty('Properties')
+    if ($eventTime.ValueKind -ne $kind::String -or $eventTime.GetString() -cnotmatch $script:InstantPattern -or
+      $correlationId.ValueKind -ne $kind::String -or
+      $properties.ValueKind -ne $kind::Object -or @($properties.EnumerateObject()).Count -ne 0) { return $false }
 
-    $value = $envelopes[0].Value
-    if ($value.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $false }
-    $valueProperties = @($value.EnumerateObject())
-    $identities = @($valueProperties | Where-Object { $_.Name -ceq 'GraceUserId' })
-    $candidates = @($valueProperties | Where-Object { $_.Name -match $script:IdentityNamePattern })
-    if ($identities.Count -ne 1 -or $candidates.Count -ne 1) { return $false }
-    $identity = $identities[0].Value
-    return ($identity.ValueKind -eq [Text.Json.JsonValueKind]::String -and $identity.GetString() -ceq $UserId)
+    $info = $root.GetProperty('ReturnValue')
+    if ($info.ValueKind -ne $kind::Object -or -not (& $hasExactly $info $script:AuthMeInfoNames)) { return $false }
+    $graceUserId = $info.GetProperty('GraceUserId')
+    $claims = $info.GetProperty('Claims')
+    $rawClaims = $info.GetProperty('RawClaims')
+    if ($graceUserId.ValueKind -ne $kind::String -or $claims.ValueKind -ne $kind::Array -or $claims.GetArrayLength() -ne 0 -or
+      $rawClaims.ValueKind -ne $kind::Array -or $rawClaims.GetArrayLength() -ne 1) { return $false }
+
+    $claim = $rawClaims[0]
+    if ($claim.ValueKind -ne $kind::Array -or $claim.GetArrayLength() -ne 2 -or
+      $claim[0].ValueKind -ne $kind::String -or $claim[1].ValueKind -ne $kind::String) { return $false }
+
+    return ($ordinal.Equals($claim[0].GetString(), $script:GraceUserIdClaim) -and
+      $ordinal.Equals($graceUserId.GetString(), $UserId) -and
+      $ordinal.Equals($claim[1].GetString(), $UserId))
   } finally {
     $document.Dispose()
   }

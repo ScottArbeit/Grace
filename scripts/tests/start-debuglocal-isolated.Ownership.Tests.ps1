@@ -1023,7 +1023,43 @@ function New-FakeGet($Status, [string] $Content, [string] $Throw) {
     [pscustomobject]@{ StatusCode = $Status; Content = $Content }
   }.GetNewClosure()
 }
-function New-MeBody([string] $UserId) { @{ ReturnValue = @{ GraceUserId = $UserId; Claims = @('c'); RawClaims = @(@{ Item1 = 't'; Item2 = 'v' }) }; EventTime = 'e'; CorrelationId = 'c'; Properties = @{} } | ConvertTo-Json -Depth 5 }
+# A genuine TestAuth Auth.Me answer to the probe's user-id-only request, as Grace writes it:
+# - Auth.Me returns GraceReturnValue.Create of AuthInfo (Auth.Server.fs:92-112, Common.Types.fs:1098-1112), so the
+#   envelope is ReturnValue, EventTime, CorrelationId, and an empty Properties, and AuthInfo is GraceUserId, Claims, and
+#   RawClaims (Auth.Server.fs:25), all PascalCase: Grace sets no naming policy (Constants.Shared.fs:56).
+# - Giraffe writes it with Constants.JsonSerializerOptions (Startup.Server.fs:2266-2267, Services.Server.fs:131), which
+#   adds FSharp.SystemTextJson's converter, writing each (string * string) tuple as a two-string array, and NodaTime's,
+#   writing EventTime as an ISO-8601 UTC Instant (Constants.Shared.fs:45-63).
+# - TestAuth adds only grace_user_id for a request with no x-grace-claims or x-grace-groups header (TestAuth.Server.fs:39-61),
+#   and the claims transformation adds no user id beside it (ClaimMapping.Server.fs:35-44), so the effective claims are
+#   empty and RawClaims holds that one claim.
+function New-MeBody([string] $UserId, [string] $ClaimUserId = $UserId) {
+  $user = ConvertTo-Json -InputObject $UserId
+  $claimUser = ConvertTo-Json -InputObject $ClaimUserId
+  @"
+{
+  "ReturnValue": {
+    "GraceUserId": $user,
+    "Claims": [],
+    "RawClaims": [
+      [
+        "grace_user_id",
+        $claimUser
+      ]
+    ]
+  },
+  "EventTime": "2026-12-10T15:04:05.1234567Z",
+  "CorrelationId": "0HNBQ3C9T1V2M:00000001",
+  "Properties": {}
+}
+"@.Replace("`r`n", "`n")
+}
+# The genuine answer with one fragment replaced; throws if the fragment isn't there, so no case silently tests the good body.
+function Edit-MeBody([string] $Old, [string] $New) {
+  $Old = $Old.Replace("`r`n", "`n"); $New = $New.Replace("`r`n", "`n")
+  if (-not $goodBody.Contains($Old)) { throw "fixture fragment not found: $Old" }
+  $goodBody.Replace($Old, $New)
+}
 $probeUri = 'http://127.0.0.1:55221'
 $goodBody = New-MeBody 'test-admin'
 # The probe's arguments for an isolated stack at its owned endpoint; each case overrides what it needs.
@@ -1092,7 +1128,25 @@ $badResponses = [ordered]@{
   'an empty ReturnValue'                            = @(200, '{"ReturnValue":{}}')
   'a different identity'                            = @(200, (New-MeBody 'someone-else'))
   'a differently cased identity'                    = @(200, (New-MeBody 'Test-Admin'))
-  'a numeric identity'                              = @(200, '{"ReturnValue":{"GraceUserId":1}}')
+  'a numeric identity'                              = @(200, (Edit-MeBody '"GraceUserId": "test-admin"' '"GraceUserId": 1'))
+  'only ReturnValue.GraceUserId'                    = @(200, '{"ReturnValue":{"GraceUserId":"test-admin"}}')
+  'an envelope without RawClaims'                   = @(200, (Edit-MeBody "`"Claims`": [],`n    `"RawClaims`": [`n      [`n        `"grace_user_id`",`n        `"test-admin`"`n      ]`n    ]" '"Claims": []'))
+  'a raw user-id claim naming someone else'         = @(200, (New-MeBody 'test-admin' 'someone-else'))
+  'a GraceUserId contradicting the raw claim'       = @(200, (New-MeBody 'someone-else' 'test-admin'))
+  'no raw user-id claim'                            = @(200, (Edit-MeBody '"grace_user_id"' '"grace_claim"'))
+  'a raw user-id claim type in another casing'      = @(200, (Edit-MeBody '"grace_user_id"' '"GRACE_USER_ID"'))
+  'a second raw user-id claim'                      = @(200, (Edit-MeBody "      ]`n    ]" "      ],`n      [ `"grace_user_id`", `"someone-else`" ]`n    ]"))
+  'a raw subject claim beside the user id'          = @(200, (Edit-MeBody "      ]`n    ]" "      ],`n      [ `"sub`", `"someone-else`" ]`n    ]"))
+  'a raw claim as an Item1/Item2 object'            = @(200, ((Edit-MeBody '"RawClaims": [' '"RawClaims": [{"Item1": "grace_user_id", "Item2": "test-admin"}') -replace '(?s)\}\s*\[\s*"grace_user_id",\s*"test-admin"\s*\]', '}'))
+  'a raw claim with a third element'                = @(200, (Edit-MeBody '"test-admin"
+      ]' '"test-admin", "extra"
+      ]'))
+  'effective claims for a request that sent none'   = @(200, (Edit-MeBody '"Claims": []' '"Claims": [ "grace_claim" ]'))
+  'an identity in Properties'                       = @(200, (Edit-MeBody '"Properties": {}' '"Properties": { "GraceUserId": "someone-else" }'))
+  'an EventTime that is not an Instant'             = @(200, (Edit-MeBody '"2026-12-10T15:04:05.1234567Z"' '"yesterday"'))
+  'no CorrelationId'                                = @(200, (Edit-MeBody '"CorrelationId": "0HNBQ3C9T1V2M:00000001",' ''))
+  'an extra envelope property'                      = @(200, (Edit-MeBody '"Properties": {}' '"Properties": {}, "UserId": "someone-else"'))
+
   'a body that is not JSON'                         = @(200, '<html>ok</html>')
   'a JSON array'                                    = @(200, "[$goodBody]")
   'a lower-case envelope'                           = @(200, '{"returnValue":{"GraceUserId":"test-admin"}}')
@@ -1104,12 +1158,36 @@ $badResponses = [ordered]@{
   'a second identity property'                      = @(200, '{"ReturnValue":{"GraceUserId":"test-admin","UserId":"other"}}')
   'an identity property beside the envelope'        = @(200, '{"GraceUserId":"other","ReturnValue":{"GraceUserId":"test-admin"}}')
   'a subject beside the identity'                   = @(200, '{"ReturnValue":{"GraceUserId":"test-admin","sub":"other"}}')
-  'a repeated key deeper in the answer'             = @(200, '{"ReturnValue":{"GraceUserId":"test-admin","Claims":[{"a":1,"A":2}]}}')
+  'a repeated key deeper in the answer'             = @(200, (Edit-MeBody '"Properties": {}' '"Properties": { "a": 1, "A": 2 }'))
 }
 foreach ($case in $badResponses.GetEnumerator()) {
   $arguments = Get-ProbeArgs
   $get = New-FakeGet $case.Value[0] $case.Value[1]
   Assert-FailsClosed "14c: $($case.Key) refuses" { Invoke-IsolatedTestAuthProbe @arguments -Get $get; $true }.GetNewClosure()
+}
+# Identities compare ordinally: precomposed e-acute (U+00E9) and e with a combining acute (U+0065 U+0301) differ.
+$precomposed = "r$([char]0xE9)ne"
+$decomposed = "r$([char]0x65)$([char]0x301)ne"
+Assert-Holds '14c: a precomposed user matches the same precomposed answer (control)' {
+  $arguments = Get-ProbeArgs @{ BootstrapUserId = $precomposed }
+  Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet 200 (New-MeBody $precomposed)); $true
+}
+Assert-Holds '14c: the culture-aware comparison PowerShell''s -eq uses would call the two forms equal' { $precomposed -eq $decomposed -and -not [StringComparer]::Ordinal.Equals($precomposed, $decomposed) }
+Assert-FailsClosed '14c: a precomposed user refuses a decomposed answer' {
+  $arguments = Get-ProbeArgs @{ BootstrapUserId = $precomposed }
+  Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet 200 (New-MeBody $decomposed)); $true
+}
+Assert-FailsClosed '14c: a decomposed user refuses a precomposed answer' {
+  $arguments = Get-ProbeArgs @{ BootstrapUserId = $decomposed }
+  Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet 200 (New-MeBody $precomposed)); $true
+}
+Assert-FailsClosed '14c: a precomposed GraceUserId with a decomposed raw claim refuses' {
+  $arguments = Get-ProbeArgs @{ BootstrapUserId = $precomposed }
+  Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet 200 (New-MeBody $precomposed $decomposed)); $true
+}
+Assert-Holds '14c: the body check compares identities only through StringComparer.Ordinal' {
+  $bodyText = Get-FunctionText 'Test-IsolatedAuthMeBody'
+  $bodyText -notmatch '-c?eq \$UserId|\$UserId -c?eq|GetString\(\) -c?eq' -and ([regex]::Matches($bodyText, '\$ordinal\.Equals\(')).Count -ge 4
 }
 Assert-FailsClosed '14c: a failed request (connection refused) refuses' {
   $arguments = Get-ProbeArgs
