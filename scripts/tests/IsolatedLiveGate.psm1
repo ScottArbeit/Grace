@@ -421,6 +421,48 @@ function Hide-GateSecrets {
   return $Text
 }
 
+<#
+  Returns a Grace CLI configuration's JSON with its ServerUri set to $ServerUri and nothing else changed. It refuses a
+  configuration that isn't one JSON object with exactly one ServerUri property, in any casing.
+#>
+function Set-GateCliConfigServerUri {
+  param([Parameter(Mandatory)][AllowEmptyString()][string] $Json, [Parameter(Mandatory)][string] $ServerUri)
+
+  $node = $null
+  try { $node = [Text.Json.Nodes.JsonNode]::Parse($Json) } catch { throw "The Grace CLI configuration isn't JSON: $($_.Exception.Message)" }
+  if ($node -isnot [Text.Json.Nodes.JsonObject]) { throw "The Grace CLI configuration isn't a JSON object." }
+  $names = @($node | ForEach-Object Key)
+  if (@($names | Where-Object { $_ -ceq 'ServerUri' }).Count -ne 1 -or @($names | Where-Object { $_ -ieq 'ServerUri' }).Count -ne 1) {
+    throw "The Grace CLI configuration doesn't have exactly one ServerUri."
+  }
+  $node.set_Item('ServerUri', [Text.Json.Nodes.JsonValue]::Create([string] $ServerUri))
+  return $node.ToJsonString([Text.Json.JsonSerializerOptions]@{ WriteIndented = $true })
+}
+
+<#
+  Gives a gate CLI run's scratch folder, $Directory, the Grace configuration the CLI needs, pointed at the stack's
+  endpoint, and returns its path. The CLI runs an owner command only when .grace/graceconfig.json is in its working
+  folder or a folder above it (Program.CLI.fs:1580 and 1649-1701, Configuration.Shared.fs:101-130), and the gate's
+  scratch folders, under TEMP, have none. When the file is missing, $WriteConfig runs that worktree's CLI as
+  `grace config write --directory $Directory`, which writes the CLI's default configuration there
+  (Config.CLI.fs:157-216); it takes the directory and returns the CLI's exit code. Then ServerUri becomes $ServerUri: the
+  SDK uses it only when GRACE_SERVER_URI is unset (Common.SDK.fs:32-38), so it names the same stack either way. The
+  configuration holds no credential (Configuration.Shared.fs:23-71), and nothing here sees a PAT.
+#>
+function Initialize-GateCliConfig {
+  param([Parameter(Mandatory)][string] $Directory, [Parameter(Mandatory)][string] $ServerUri, [Parameter(Mandatory)][scriptblock] $WriteConfig)
+
+  $path = Join-Path (Join-Path $Directory '.grace') 'graceconfig.json'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+    $exitCode = & $WriteConfig $Directory
+    if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+      throw "grace config write didn't create $path (exit code $exitCode)."
+    }
+  }
+  [IO.File]::WriteAllText($path, (Set-GateCliConfigServerUri -Json ([IO.File]::ReadAllText($path)) -ServerUri $ServerUri))
+  return $path
+}
+
 <# Forgets $Stack once the gate stopped it. #>
 function Unregister-GateStack {
   param([Parameter(Mandatory)] $Ledger, [Parameter(Mandatory)] $Stack)
