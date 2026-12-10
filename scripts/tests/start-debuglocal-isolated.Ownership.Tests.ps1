@@ -762,7 +762,7 @@ Assert-Holds '11m: Start-IsolatedAppHost starts the AppHost suspended and hands 
   $suspend -ge 0 -and $suspend -lt $create -and $create -lt $finish -and $text -notmatch '\.Kill\(' -and
   $assign -ge 0 -and $assign -lt $resume -and $resume -lt $catch -and $catch -lt $kill -and ([regex]::Matches($resumeText, '\.Kill\(\)')).Count -eq 1
 }
-Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads it only for readiness and the PAT check, records nothing by it, and disposes it' {
+Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads it only for readiness, the auth probe check, and the PAT check, records nothing by it, and disposes it' {
   $commands = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
   $newJob = @($commands | Where-Object { $_.GetCommandName() -eq 'New-IsolatedRunJob' })
   $startHost = @($commands | Where-Object { $_.GetCommandName() -eq 'Start-IsolatedAppHost' })
@@ -770,7 +770,8 @@ Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads i
   $startText = [IO.File]::ReadAllText($startPath)
   $newJob.Count -eq 1 -and $startHost.Count -eq 1 -and $startHost[0].Extent.Text -match '-Job \$runJob$' -and
   $newJob[0].Extent.StartOffset -lt $startHost[0].Extent.StartOffset -and
-  $readiness.Count -eq 3 -and
+  $readiness.Count -eq 4 -and
+  @($readiness | Where-Object { $_.Extent.Text -ceq '& $readOwnedEndpoint $probeState (& $readUtc $probeState.StartedAtUtc) $runJob' }).Count -eq 1 -and
   @($readiness | Where-Object { $_.Extent.Text -ceq '& $readOwnedEndpoint $newState $launchedAtUtc $runJob' }).Count -eq 1 -and
   @($readiness | Where-Object { $_.Extent.Text -match '\$currentState .* \$runJob$' }).Count -eq 1 -and
   @($readiness | Where-Object { $_.Extent.Text -match '^& \$readOwnedEndpoint \$isolatedState ' -and $_.Extent.Text -notmatch 'runJob' }).Count -eq 1 -and
@@ -1022,76 +1023,148 @@ function New-FakeGet($Status, [string] $Content, [string] $Throw) {
     [pscustomobject]@{ StatusCode = $Status; Content = $Content }
   }.GetNewClosure()
 }
-function New-MeBody([string] $UserId) { @{ ReturnValue = @{ GraceUserId = $UserId; Claims = @(); RawClaims = @() }; CorrelationId = 'c' } | ConvertTo-Json -Depth 4 }
+function New-MeBody([string] $UserId) { @{ ReturnValue = @{ GraceUserId = $UserId; Claims = @('c'); RawClaims = @(@{ Item1 = 't'; Item2 = 'v' }) }; EventTime = 'e'; CorrelationId = 'c'; Properties = @{} } | ConvertTo-Json -Depth 5 }
 $probeUri = 'http://127.0.0.1:55221'
+$goodBody = New-MeBody 'test-admin'
+# The probe's arguments for an isolated stack at its owned endpoint; each case overrides what it needs.
+function Get-ProbeArgs([hashtable] $Override = @{}) {
+  $arguments = @{ Isolated = $true; GraceServerUri = $probeUri; OwnedServerUri = $probeUri; BootstrapUserId = 'test-admin' }
+  foreach ($key in $Override.Keys) { $arguments[$key] = $Override[$key] }
+  $arguments
+}
 
-Assert-Holds '14a: a 200 that authenticates the bootstrap user passes, with one TestAuth GET to /authenticate/me and none to oidc/config' {
+Assert-Holds '14a: a 200 Auth.Me envelope for exactly the bootstrap user passes, with one TestAuth GET to /authenticate/me' {
   $probeCalls.Clear()
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin'))
+  $arguments = Get-ProbeArgs
+  Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet 200 $goodBody)
   $probeCalls.Count -eq 1 -and $probeCalls[0].Uri -ceq "$probeUri/authenticate/me" -and $probeCalls[0].User -ceq 'test-admin' -and
   @($probeCalls[0].Names).Count -eq 1
 }
 Assert-Holds '14a: localhost and [::1] are local addresses too' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri 'http://localhost:55221' -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin'))
-  Invoke-IsolatedTestAuthProbe -GraceServerUri 'http://[::1]:55221/' -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin'))
+  foreach ($address in 'http://localhost:55221', 'http://[::1]:55221/') {
+    $arguments = Get-ProbeArgs @{ GraceServerUri = $address; OwnedServerUri = $address }
+    Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet 200 $goodBody)
+  }
   $true
 }
 
-Assert-FailsClosed '14b: a failed /authenticate/me (401) refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet $null '' 'Response status code does not indicate success: 401 (Unauthorized).'); $true
+# Each invalid input refuses, and, as its own case, sends no request.
+$invalidInputs = [ordered]@{
+  'not an isolated launch'                       = @{ Isolated = $false }
+  '-SkipAuthProbe with -Isolated'                = @{ SkipAuthProbe = $true }
+  'no owned endpoint'                            = @{ OwnedServerUri = $null }
+  'an empty owned endpoint'                      = @{ OwnedServerUri = '' }
+  'an endpoint the stack does not own'           = @{ OwnedServerUri = 'http://127.0.0.1:55222' }
+  'an owned endpoint differing only by a slash'  = @{ GraceServerUri = "$probeUri/" }
+  'an https endpoint'                            = @{ GraceServerUri = 'https://127.0.0.1:55221'; OwnedServerUri = 'https://127.0.0.1:55221' }
+  'a remote host'                                = @{ GraceServerUri = 'http://example.com:55221'; OwnedServerUri = 'http://example.com:55221' }
+  'a private address'                            = @{ GraceServerUri = 'http://10.0.0.5:55221'; OwnedServerUri = 'http://10.0.0.5:55221' }
+  'the any address'                              = @{ GraceServerUri = 'http://0.0.0.0:55221'; OwnedServerUri = 'http://0.0.0.0:55221' }
+  'a path'                                       = @{ GraceServerUri = 'http://127.0.0.1:55221/grace'; OwnedServerUri = 'http://127.0.0.1:55221/grace' }
+  'a query'                                      = @{ GraceServerUri = 'http://127.0.0.1:55221/?x=1'; OwnedServerUri = 'http://127.0.0.1:55221/?x=1' }
+  'user info'                                    = @{ GraceServerUri = 'http://user@127.0.0.1:55221'; OwnedServerUri = 'http://user@127.0.0.1:55221' }
+  'no scheme'                                    = @{ GraceServerUri = '127.0.0.1:55221'; OwnedServerUri = '127.0.0.1:55221' }
+  'an empty endpoint'                            = @{ GraceServerUri = ''; OwnedServerUri = '' }
+  'no expected identity'                         = @{ BootstrapUserId = $null }
+  'a blank expected identity'                    = @{ BootstrapUserId = ' ' }
 }
-Assert-FailsClosed '14b: an unreachable server refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet $null '' 'No connection could be made.'); $true
-}
-Assert-FailsClosed '14b: a 200 for another user refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'someone-else')); $true
-}
-Assert-FailsClosed '14b: a 200 for a differently cased user refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'Test-Admin')); $true
-}
-Assert-FailsClosed '14b: a 200 with no user id refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 '{"ReturnValue":{}}'); $true
-}
-Assert-FailsClosed '14b: a 200 with a body that isn''t JSON refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 '<html>ok</html>'); $true
-}
-Assert-FailsClosed '14b: a 2xx other than 200 refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 204 (New-MeBody 'test-admin')); $true
-}
-Assert-FailsClosed '14b: no response refuses' {
-  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get { param($Uri, $Headers) $null }; $true
-}
-Assert-FailsClosed '14b: an empty bootstrap user refuses before any request' {
-  $probeCalls.Clear()
-  try { Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId ' ' -Get (New-FakeGet 200 (New-MeBody ' ')) } finally { if ($probeCalls.Count -ne 0) { throw 'a request was sent' } }
-  $true
-}
-foreach ($address in 'https://127.0.0.1:55221', 'http://example.com:55221', 'http://10.0.0.5:55221', 'http://0.0.0.0:55221', 'http://127.0.0.1:55221/grace',
-  'http://127.0.0.1:55221/?x=1', 'http://user@127.0.0.1:55221', '127.0.0.1:55221', '', 'not a uri') {
-  Assert-FailsClosed "14c: the address '$address' refuses before any request" {
+foreach ($case in $invalidInputs.GetEnumerator()) {
+  $arguments = Get-ProbeArgs $case.Value
+  $get = New-FakeGet 200 $goodBody
+  Assert-FailsClosed "14b: $($case.Key) refuses" { Invoke-IsolatedTestAuthProbe @arguments -Get $get; $true }.GetNewClosure()
+  Assert-Holds "14b: $($case.Key) sends no request" {
     $probeCalls.Clear()
-    try { Invoke-IsolatedTestAuthProbe -GraceServerUri $address -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin')) } finally { if ($probeCalls.Count -ne 0) { throw 'a request was sent' } }
-    $true
+    try { Invoke-IsolatedTestAuthProbe @arguments -Get $get } catch { }
+    $probeCalls.Count -eq 0
   }.GetNewClosure()
 }
 
-# By source: only the isolated path changed; the default launch keeps its OIDC preflight and -SkipAuthProbe.
-Assert-Holds '14d: the isolated path uses the TestAuth probe, behind -SkipAuthProbe, before the PAT request; the default path keeps Invoke-AuthProbe' {
-  $startText = [IO.File]::ReadAllText($startPath)
-  $probeCallSites = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Invoke-AuthProbe', 'Invoke-IsolatedTestAuthProbe' }, $true) | ForEach-Object Extent | ForEach-Object Text)
-  $authProbe = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-AuthProbe' }, $true))
-  $probeCallSites.Count -eq 2 -and
-  $probeCallSites -ccontains 'Invoke-IsolatedTestAuthProbe -GraceServerUri $isolatedServerUri -BootstrapUserId $bootstrap.UserId' -and
-  $probeCallSites -ccontains 'Invoke-AuthProbe -GraceServerUri $GraceServerUri -BootstrapUserId $resolvedBootstrapUserId' -and
-  $authProbe.Count -eq 1 -and $authProbe[0].Extent.Text.Contains('$oidcConfigUri = "$GraceServerUri/authenticate/oidc/config"') -and
-  $startText -match '(?s)if \(-not \$SkipAuthProbe\) \{\s+Write-Step "Running auth readiness probe through TestAuth\." "Green"\s+Invoke-IsolatedTestAuthProbe .{0,2000}Publish-IsolatedCliAccess' -and
-  $startText -match '(?s)if \(-not \$SkipAuthProbe\) \{\s+Invoke-AuthProbe -GraceServerUri \$GraceServerUri'
+# Each bad first response refuses; the fake answers once, so nothing is followed.
+$badResponses = [ordered]@{
+  'a 302 redirect'                                  = @(302, '')
+  'a 307 redirect carrying a good body'             = @(307, $goodBody)
+  'a 401'                                           = @(401, '')
+  'a 204'                                           = @(204, $goodBody)
+  'a 500'                                           = @(500, $goodBody)
+  'no status'                                       = @($null, $goodBody)
+  'an unauthenticated error body'                   = @(200, '{"Error":"Authentication required.","CorrelationId":"c"}')
+  'a null ReturnValue'                              = @(200, '{"ReturnValue":null}')
+  'an empty ReturnValue'                            = @(200, '{"ReturnValue":{}}')
+  'a different identity'                            = @(200, (New-MeBody 'someone-else'))
+  'a differently cased identity'                    = @(200, (New-MeBody 'Test-Admin'))
+  'a numeric identity'                              = @(200, '{"ReturnValue":{"GraceUserId":1}}')
+  'a body that is not JSON'                         = @(200, '<html>ok</html>')
+  'a JSON array'                                    = @(200, "[$goodBody]")
+  'a lower-case envelope'                           = @(200, '{"returnValue":{"GraceUserId":"test-admin"}}')
+  'a lower-case identity'                           = @(200, '{"ReturnValue":{"graceUserId":"test-admin"}}')
+  'a repeated envelope'                             = @(200, '{"ReturnValue":{"GraceUserId":"test-admin"},"ReturnValue":{"GraceUserId":"test-admin"}}')
+  'an envelope repeated under another casing'       = @(200, '{"ReturnValue":{"GraceUserId":"test-admin"},"returnvalue":{"GraceUserId":"other"}}')
+  'a repeated identity'                             = @(200, '{"ReturnValue":{"GraceUserId":"other","GraceUserId":"test-admin"}}')
+  'an identity repeated under another casing'       = @(200, '{"ReturnValue":{"GraceUserId":"test-admin","graceuserid":"other"}}')
+  'a second identity property'                      = @(200, '{"ReturnValue":{"GraceUserId":"test-admin","UserId":"other"}}')
+  'an identity property beside the envelope'        = @(200, '{"GraceUserId":"other","ReturnValue":{"GraceUserId":"test-admin"}}')
+  'a subject beside the identity'                   = @(200, '{"ReturnValue":{"GraceUserId":"test-admin","sub":"other"}}')
+  'a repeated key deeper in the answer'             = @(200, '{"ReturnValue":{"GraceUserId":"test-admin","Claims":[{"a":1,"A":2}]}}')
+}
+foreach ($case in $badResponses.GetEnumerator()) {
+  $arguments = Get-ProbeArgs
+  $get = New-FakeGet $case.Value[0] $case.Value[1]
+  Assert-FailsClosed "14c: $($case.Key) refuses" { Invoke-IsolatedTestAuthProbe @arguments -Get $get; $true }.GetNewClosure()
+}
+Assert-FailsClosed '14c: a failed request (connection refused) refuses' {
+  $arguments = Get-ProbeArgs
+  Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet $null '' 'No connection could be made.'); $true
+}
+Assert-Holds '14c: a refused response was asked for exactly once' {
+  $probeCalls.Clear()
+  $arguments = Get-ProbeArgs
+  try { Invoke-IsolatedTestAuthProbe @arguments -Get (New-FakeGet 302 '') } catch { }
+  $probeCalls.Count -eq 1
+}
+
+# By source: the real GET follows no redirect, uses no proxy, and hands back the first response it gets.
+Assert-Holds '14d: the default GET sets -MaximumRedirection 0, -NoProxy, and -SkipHttpErrorCheck' {
+  $probeAst = @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-IsolatedTestAuthProbe' }, $true))[0]
+  $default = @($probeAst.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Get' })[0].DefaultValue.Extent.Text
+  $requests = @($probeAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Invoke-WebRequest', 'Invoke-RestMethod' }, $true))
+  $requests.Count -eq 1 -and $default -cmatch '-MaximumRedirection 0 ' -and $default -cmatch '-NoProxy ' -and $default -cmatch '-SkipHttpErrorCheck' -and
+  $requests[0].Extent.Text -cmatch '^Invoke-WebRequest -Method Get -Uri \$Uri -Headers \$Headers -TimeoutSec 10 -MaximumRedirection 0 -NoProxy -SkipHttpErrorCheck$'
 }
 Assert-Holds '14d: the TestAuth probe never names oidc/config and sends only the x-grace-user-id header' {
   $probeText = Get-FunctionText 'Invoke-IsolatedTestAuthProbe'
   $probeText -notmatch 'oidc/config' -and $probeText -cmatch "@\{ 'x-grace-user-id' = \`$BootstrapUserId \}" -and $probeText -notmatch 'Authorization'
 }
 
+# By source: -Isolated refuses -SkipAuthProbe up front, the probe runs unconditionally before the PAT request, and the
+# default launch keeps its OIDC preflight and its -SkipAuthProbe handling.
+Assert-Holds '14e: -Isolated with -SkipAuthProbe stops before any stack work' {
+  $startText = [IO.File]::ReadAllText($startPath)
+  $guard = $startText.IndexOf('if ($Isolated -and $SkipAuthProbe) {')
+  $guard -gt 0 -and $guard -lt $startText.IndexOf('$logRoot = Join-Path $repoRoot ".grace/logs"') -and
+  $startText.Substring($guard, 200) -cmatch '\{\s+throw "-SkipAuthProbe doesn''t apply with -Isolated'
+}
+Assert-Holds '14e: the isolated probe is unconditional, gets the owned endpoint read just before it, and precedes the PAT request' {
+  $startText = [IO.File]::ReadAllText($startPath)
+  $probeCallSites = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Invoke-AuthProbe', 'Invoke-IsolatedTestAuthProbe' }, $true))
+  $isolatedCall = @($probeCallSites | Where-Object { $_.GetCommandName() -eq 'Invoke-IsolatedTestAuthProbe' })
+  $ancestorIfs = 0
+  if ($isolatedCall.Count -eq 1) {
+    $node = $isolatedCall[0].Parent
+    while ($null -ne $node) { if ($node -is [System.Management.Automation.Language.IfStatementAst] -and @($node.Clauses | Where-Object { $_.Item1.Extent.Text -match 'SkipAuthProbe' }).Count -gt 0) { $ancestorIfs++ }; $node = $node.Parent }
+  }
+  $probeAt = $startText.IndexOf('Invoke-IsolatedTestAuthProbe -Isolated:$Isolated')
+  $probeCallSites.Count -eq 2 -and $isolatedCall.Count -eq 1 -and $ancestorIfs -eq 0 -and
+  $isolatedCall[0].Extent.Text -ceq 'Invoke-IsolatedTestAuthProbe -Isolated:$Isolated -SkipAuthProbe:$SkipAuthProbe -GraceServerUri $isolatedServerUri -OwnedServerUri $probeOwnedUri -BootstrapUserId $bootstrap.UserId' -and
+  $startText -match '(?s)\$probeOwnedUri = & \$readOwnedEndpoint \$probeState \(& \$readUtc \$probeState\.StartedAtUtc\) \$runJob\s+Invoke-IsolatedTestAuthProbe -Isolated' -and
+  $probeAt -gt 0 -and $probeAt -lt $startText.IndexOf('Invoke-TokenBootstrap -GraceServerUri $isolatedServerUri') -and
+  $probeAt -lt $startText.IndexOf('Publish-IsolatedCliAccess -Paths $isolatedPaths')
+}
+Assert-Holds '14e: the default launch keeps Invoke-AuthProbe with oidc/config behind its own -SkipAuthProbe' {
+  $startText = [IO.File]::ReadAllText($startPath)
+  $authProbe = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-AuthProbe' }, $true))
+  $authProbe.Count -eq 1 -and $authProbe[0].Extent.Text.Contains('$oidcConfigUri = "$GraceServerUri/authenticate/oidc/config"') -and
+  $startText -match '(?s)if \(-not \$SkipAuthProbe\) \{\s+Invoke-AuthProbe -GraceServerUri \$GraceServerUri -BootstrapUserId \$resolvedBootstrapUserId\s+\} else \{\s+Write-Step "Auth readiness probe skipped by request \(-SkipAuthProbe\)\."'
+}
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
 $red =@($script:results | Where-Object { -not $_.Green })

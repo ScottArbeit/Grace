@@ -700,6 +700,10 @@ if ($Isolated -and $PSBoundParameters.ContainsKey("LaunchProfile")) {
   throw "-LaunchProfile doesn't apply with -Isolated: an isolated stack starts from the DebugLocal profile's settings without its fixed ports."
 }
 
+if ($Isolated -and $SkipAuthProbe) {
+  throw "-SkipAuthProbe doesn't apply with -Isolated: an isolated stack's PAT request runs only after its TestAuth probe of /authenticate/me passes."
+}
+
 $logRoot = Join-Path $repoRoot ".grace/logs"
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 
@@ -987,11 +991,12 @@ if ($Isolated) {
       Write-Detail "Grace.Server is healthy at $isolatedServerUri; recorded $($newState.Processes.Count) process(es) of this stack." "Green"
     }
 
-    if (-not $SkipAuthProbe) {
-      Write-Step "Running auth readiness probe through TestAuth." "Green"
-      Invoke-IsolatedTestAuthProbe -GraceServerUri $isolatedServerUri -BootstrapUserId $bootstrap.UserId
-      Write-Detail "Auth readiness probe passed." "Green"
-    }
+    # The TestAuth probe goes only to the endpoint this stack owns now, and must pass before any PAT request.
+    Write-Step "Running auth readiness probe through TestAuth." "Green"
+    $probeState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
+    $probeOwnedUri = & $readOwnedEndpoint $probeState (& $readUtc $probeState.StartedAtUtc) $runJob
+    Invoke-IsolatedTestAuthProbe -Isolated:$Isolated -SkipAuthProbe:$SkipAuthProbe -GraceServerUri $isolatedServerUri -OwnedServerUri $probeOwnedUri -BootstrapUserId $bootstrap.UserId
+    Write-Detail "Auth readiness probe passed." "Green"
 
     # Check the endpoint again right before the PAT request, so the PAT goes only to this stack's Grace.Server.
     $currentState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState

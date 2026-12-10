@@ -207,8 +207,8 @@ stack's `GRACE_SERVER_URI` and `GRACE_TOKEN` land in your session. From bash or 
 in that session's memory; no file, log, or state the launcher writes holds it.
 
 An isolated stack runs in test mode, so its auth preflight asks only `/authenticate/me`, through TestAuth as the
-bootstrap user, and needs no OIDC settings. It requires that user back and refuses an address that isn't local http.
-`-SkipAuthProbe` skips it.
+bootstrap user, and needs no OIDC settings. It goes only to the endpoint the stack owns, over local http with no proxy
+or redirect, must name exactly that user, and must pass before the PAT request. `-Isolated` refuses `-SkipAuthProbe`.
 
 ```powershell
 & ./scripts/start-debuglocal.ps1 -Isolated

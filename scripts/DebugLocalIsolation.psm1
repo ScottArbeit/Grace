@@ -1589,20 +1589,33 @@ function Write-IsolatedCliEnvironment {
 }
 
 <#
-  The isolated stack's auth preflight. An isolated AppHost starts only with GRACE_TESTING=1 in Local mode, so its
-  Grace.Server authenticates an x-grace-user-id request through TestAuth, the same path the PAT request takes; OIDC
-  settings play no part in it, so this preflight never asks for /authenticate/oidc/config. It requires
-  /authenticate/me to answer 200 for exactly $BootstrapUserId, and refuses an address that isn't plain http on a
-  loopback host. $Get stands in for the HTTP GET in tests: it takes the URI and the headers, returns the response, and
-  throws on a failed request, as Invoke-WebRequest does.
+  The isolated stack's auth preflight, which must pass before the stack's PAT request. An isolated AppHost starts only
+  with GRACE_TESTING=1 in Local mode, so its Grace.Server authenticates an x-grace-user-id request through TestAuth, the
+  same path the PAT request takes; OIDC settings play no part in it, so this preflight never asks for
+  /authenticate/oidc/config. Before any request it refuses: a launch that isn't isolated, -SkipAuthProbe, an address
+  that isn't the endpoint this run was just confirmed to own, an address that isn't plain http on a loopback host, and
+  a blank bootstrap user. It then sends one GET to /authenticate/me, follows no redirect and uses no proxy, and
+  requires exactly one Auth.Me envelope that names exactly $BootstrapUserId (Test-IsolatedAuthMeBody). $Get stands in
+  for the HTTP GET in tests: it takes the URI and the headers and returns the one response it got.
 #>
 function Invoke-IsolatedTestAuthProbe {
   param(
-    [Parameter(Mandatory)][AllowEmptyString()][string] $GraceServerUri,
-    [Parameter(Mandatory)][AllowEmptyString()][string] $BootstrapUserId,
-    [scriptblock] $Get = { param([string] $Uri, [hashtable] $Headers) Invoke-WebRequest -Method Get -Uri $Uri -Headers $Headers -TimeoutSec 10 }
+    [switch] $Isolated,
+    [switch] $SkipAuthProbe,
+    [Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string] $GraceServerUri,
+    [Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string] $OwnedServerUri,
+    [Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string] $BootstrapUserId,
+    [scriptblock] $Get = {
+      param([string] $Uri, [hashtable] $Headers)
+      Invoke-WebRequest -Method Get -Uri $Uri -Headers $Headers -TimeoutSec 10 -MaximumRedirection 0 -NoProxy -SkipHttpErrorCheck
+    }
   )
 
+  if (-not $Isolated) { throw 'Auth probe refused: the TestAuth probe runs only for an isolated stack.' }
+  if ($SkipAuthProbe) { throw 'Auth probe refused: -SkipAuthProbe does not apply with -Isolated; the stack''s PAT request needs this probe first.' }
+  if ([string]::IsNullOrEmpty($OwnedServerUri) -or $GraceServerUri -cne $OwnedServerUri) {
+    throw "Auth probe refused: '$GraceServerUri' isn't the endpoint this stack was just confirmed to own."
+  }
   $server = $null
   if (-not [Uri]::TryCreate($GraceServerUri, [UriKind]::Absolute, [ref] $server) -or $server.Scheme -cne 'http' -or -not $server.IsLoopback -or
     $server.AbsolutePath -cne '/' -or $server.Query -or $server.Fragment -or $server.UserInfo) {
@@ -1617,12 +1630,66 @@ function Invoke-IsolatedTestAuthProbe {
     throw "Auth probe failed at /authenticate/me through TestAuth: $($_.Exception.Message)"
   }
 
-  $userId = $null
-  if ($null -ne $response -and [int] $response.StatusCode -eq 200) {
-    try { $userId = (ConvertFrom-Json -InputObject ([string] $response.Content)).ReturnValue.GraceUserId } catch { $userId = $null }
+  # Only the first response counts: a redirect, or any status but 200, refuses and is never followed.
+  if ($null -eq $response -or $null -eq $response.StatusCode -or [int] $response.StatusCode -ne 200) {
+    $status = if ($null -eq $response -or $null -eq $response.StatusCode) { 'none' } else { [string] [int] $response.StatusCode }
+    throw "Auth probe failed at /authenticate/me through TestAuth: status $status, not 200."
   }
-  if ($userId -isnot [string] -or $userId -cne $BootstrapUserId) {
-    throw "Auth probe failed at /authenticate/me through TestAuth: the answer didn't authenticate $BootstrapUserId."
+  if (-not (Test-IsolatedAuthMeBody -Content ([string] $response.Content) -UserId $BootstrapUserId)) {
+    throw "Auth probe failed at /authenticate/me through TestAuth: the answer isn't one Auth.Me envelope for exactly $BootstrapUserId."
+  }
+}
+
+# Property names that could name an identity, other than the one GraceUserId an Auth.Me answer carries.
+$script:IdentityNamePattern = '(?i)(user|principal|subject|identity|^sub$|^oid$|^name$)'
+
+<#
+  Whether an Auth.Me answer is exactly one envelope for exactly $UserId: a JSON object with one ReturnValue object,
+  which holds one GraceUserId string equal to $UserId, ordinally. No object anywhere in it may repeat a property name,
+  in any casing, and neither the envelope nor ReturnValue may hold another property that could name an identity.
+  Anything else, including JSON that doesn't parse, is $false.
+#>
+function Test-IsolatedAuthMeBody {
+  param([AllowEmptyString()][AllowNull()][string] $Content, [Parameter(Mandatory)][string] $UserId)
+
+  if ([string]::IsNullOrWhiteSpace($Content)) { return $false }
+  $document = $null
+  try { $document = [Text.Json.JsonDocument]::Parse($Content) } catch { return $false }
+  try {
+    $hasDuplicate = $false
+    $pending = [Collections.Generic.Stack[Text.Json.JsonElement]]::new()
+    $pending.Push($document.RootElement)
+    while ($pending.Count -gt 0 -and -not $hasDuplicate) {
+      $element = $pending.Pop()
+      if ($element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($property in $element.EnumerateObject()) {
+          if (-not $names.Add($property.Name)) { $hasDuplicate = $true }
+          $pending.Push($property.Value)
+        }
+      } elseif ($element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($item in $element.EnumerateArray()) { $pending.Push($item) }
+      }
+    }
+    if ($hasDuplicate) { return $false }
+
+    $root = $document.RootElement
+    if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $false }
+    $rootProperties = @($root.EnumerateObject())
+    $envelopes = @($rootProperties | Where-Object { $_.Name -ceq 'ReturnValue' })
+    if ($envelopes.Count -ne 1 -or @($rootProperties | Where-Object { $_.Name -ieq 'ReturnValue' }).Count -ne 1) { return $false }
+    if (@($rootProperties | Where-Object { $_.Name -match $script:IdentityNamePattern }).Count -ne 0) { return $false }
+
+    $value = $envelopes[0].Value
+    if ($value.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $false }
+    $valueProperties = @($value.EnumerateObject())
+    $identities = @($valueProperties | Where-Object { $_.Name -ceq 'GraceUserId' })
+    $candidates = @($valueProperties | Where-Object { $_.Name -match $script:IdentityNamePattern })
+    if ($identities.Count -ne 1 -or $candidates.Count -ne 1) { return $false }
+    $identity = $identities[0].Value
+    return ($identity.ValueKind -eq [Text.Json.JsonValueKind]::String -and $identity.GetString() -ceq $UserId)
+  } finally {
+    $document.Dispose()
   }
 }
 
