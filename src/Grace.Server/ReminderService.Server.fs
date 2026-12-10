@@ -38,6 +38,33 @@ module ReminderService =
         /// Serializes the reminder value for diagnostic logging.
         override this.ToString() = serialize this
 
+    /// Delivers one due reminder, then deletes it only when its handler answers Ok; an Error leaves it stored for the
+    /// next pass. An UploadSession reminder is read from its Reminder grain and handed straight to its UploadSession
+    /// grain, so no Reminder grain call is outstanding while the session handles it and the session may write that
+    /// Reminder without waiting on itself (#1276). Every other reminder goes through the Reminder grain's Remind.
+    let internal deliverDueReminder (reminderId: ReminderId) (correlationId: CorrelationId) =
+        task {
+            let reminderActorProxy = Reminder.CreateActorProxy reminderId correlationId
+            let! reminderDto = reminderActorProxy.Get correlationId
+
+            let! result =
+                if reminderDto.ActorName = ActorName.UploadSession then
+                    // Example ActorId: "uploadsessionactor/da3926330c394275813d95e390a5c374", the scoped primary key.
+                    let primaryKey = Guid.ParseExact(reminderDto.ActorId.Split("/")[1], "N")
+
+                    let uploadSessionActorProxy = UploadSession.CreateActorProxyForPrimaryKey primaryKey reminderDto.RepositoryId correlationId
+
+                    uploadSessionActorProxy.ReceiveReminderAsync reminderDto
+                else
+                    reminderActorProxy.Remind correlationId
+
+            match result with
+            | Ok () -> do! reminderActorProxy.Delete correlationId
+            | Error _ -> ()
+
+            return result
+        }
+
     /// Represents reminder service used by Grace Server APIs and background services.
     type ReminderService() =
         inherit BackgroundService()
@@ -97,8 +124,8 @@ module ReminderService =
 
         /// Processes reminders by:
         ///   1. retrieving them,
-        ///   2. calling .Remind() on each one to send the reminder to the source actor, and
-        ///   3. deleting the reminder from storage.
+        ///   2. delivering each one to its source actor (see deliverDueReminder), and
+        ///   3. deleting the reminder from storage when its handler answers Ok.
         let processReminders (cancellationToken: CancellationToken) =
             task {
                 let start = getCurrentInstant ()
@@ -131,19 +158,8 @@ module ReminderService =
                                                 // Insert random delay to smooth out the processing load.
                                                 do! Task.Delay(Random.Shared.Next(0, timer.Milliseconds))
 
-                                                let reminderActorProxy = Reminder.CreateActorProxy reminder.ReminderId reminder.CorrelationId
-
-                                                match! reminderActorProxy.Remind reminder.CorrelationId with
-                                                | Ok () ->
-                                                    let itemRequestOptions =
-                                                        ItemRequestOptions(
-                                                            PriorityLevel = PriorityLevel.Low,
-                                                            AddRequestHeaders =
-                                                                fun headers -> headers.Add(Constants.CorrelationIdHeaderKey, reminder.CorrelationId)
-                                                        )
-
-                                                    // Delete the reminder from storage to avoid reprocessing.
-                                                    do! reminderActorProxy.Delete reminder.CorrelationId
+                                                match! deliverDueReminder reminder.ReminderId reminder.CorrelationId with
+                                                | Ok () -> ()
                                                 | Error error ->
                                                     log.LogError(
                                                         "{CurrentInstant}: Node: {HostName}; Error processing reminder: {reminder.id}. {error}.",
