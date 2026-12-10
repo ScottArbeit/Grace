@@ -8,9 +8,14 @@ open Microsoft.Azure.Cosmos
 open NodaTime
 open NUnit.Framework
 open System
+open System.IO
 open System.Net
+open System.Net.Http
+open System.Net.Sockets
 open System.Text
 open System.Text.Json.Nodes
+open System.Threading
+open System.Threading.Tasks
 
 /// A local Cosmos DB emulator estimate of the dedupe index's request units (#1175), apart from the hosted fixture. It
 /// writes synthetic dedupe records of its own to a local emulator and never starts one.
@@ -43,8 +48,21 @@ module DedupeIndexLocalRequestUnits =
             | true, address -> IPAddress.IsLoopback address
             | false, _ -> false)
 
+    /// The raw text after the authority of an absolute URI, before `Uri` normalises it: the path, query, and fragment as
+    /// written, so `/./` and `/a/..` are seen as given. A backslash starts it too, since `Uri` reads one as a slash.
+    let private rawAfterAuthority (value: string) =
+        let start =
+            match value.IndexOf("://", StringComparison.Ordinal) with
+            | -1 -> 0
+            | index -> index + 3
+
+        match value.IndexOfAny([| '/'; '?'; '#'; '\\' |], start) with
+        | -1 -> ""
+        | index -> value.Substring index
+
     /// Reads the setting's value as a local emulator endpoint. Anything but an http or https URI with a loopback host and
-    /// no user information, path, query, or fragment is refused, as is a connection string.
+    /// no user information, path, query, or fragment is refused, as is a connection string. The path is checked as
+    /// written, so one that `Uri` would normalise to `/`, such as `/a/..`, is refused too.
     let parseEndpoint (value: string) =
         if String.IsNullOrWhiteSpace value then
             NotConfigured
@@ -66,6 +84,11 @@ module DedupeIndexLocalRequestUnits =
                     ->
                     Refused $"its scheme is {uri.Scheme}, not http or https"
                 | true, uri when not (String.IsNullOrEmpty uri.UserInfo) -> Refused "it has user information"
+                | true, _ when
+                    (let raw = rawAfterAuthority value
+                     raw <> "" && raw <> "/")
+                    ->
+                    Refused "it has a path, query, or fragment"
                 | true, uri when
                     uri.AbsolutePath <> "/"
                     || uri.Query <> ""
@@ -77,6 +100,59 @@ module DedupeIndexLocalRequestUnits =
 
     /// The local estimate's target, from `EndpointVariable` only. No other setting, connection string, or secret is read.
     let targetFrom (getVariable: string -> string) = parseEndpoint (getVariable EndpointVariable)
+
+    /// The addresses the local estimate may connect to for `host`: the loopback addresses for `localhost`, or a loopback
+    /// IP address itself. No name is resolved, so DNS can't send a connection anywhere else.
+    let loopbackAddresses (host: string) : Result<IPAddress array, string> =
+        let host = host.Trim('[', ']')
+
+        if host.Equals("localhost", StringComparison.OrdinalIgnoreCase) then
+            Ok [| IPAddress.IPv6Loopback
+                  IPAddress.Loopback |]
+        else
+            match IPAddress.TryParse host with
+            | true, address when IPAddress.IsLoopback address -> Ok [| address |]
+            | _ -> Error $"{host} is not a loopback address"
+
+    /// Opens a TCP connection for the local estimate's HTTP transport, only to a loopback address of `endpoint`'s host.
+    /// Any other host is refused before a socket is made.
+    let connectLoopbackAsync (endpoint: DnsEndPoint) (cancellationToken: CancellationToken) : ValueTask<Stream> =
+        match loopbackAddresses endpoint.Host with
+        | Error message -> ValueTask<Stream>(Task.FromException<Stream>(HttpRequestException $"The local estimate connects only to loopback: {message}."))
+        | Ok addresses ->
+            ValueTask<Stream>(
+                task {
+                    let socket = new Socket(SocketType.Stream, ProtocolType.Tcp, NoDelay = true)
+
+                    try
+                        do! socket.ConnectAsync(addresses, endpoint.Port, cancellationToken)
+                        return new NetworkStream(socket, ownsSocket = true) :> Stream
+                    with
+                    | ex ->
+                        socket.Dispose()
+                        Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
+                        return Unchecked.defaultof<Stream>
+                }
+            )
+
+    /// The local estimate's own HTTP transport: it follows no redirect, uses no proxy, and connects only to loopback.
+    let localEmulatorHandler () =
+        new SocketsHttpHandler(
+            AllowAutoRedirect = false,
+            UseProxy = false,
+            Proxy = null,
+            ConnectCallback =
+                Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>>(fun context token -> connectLoopbackAsync context.DnsEndPoint token)
+        )
+
+    /// Cosmos client options for the local estimate: gateway mode, held to the given endpoint, over `localEmulatorHandler`.
+    let localEmulatorClientOptions () =
+        CosmosClientOptions(
+            ConnectionMode = ConnectionMode.Gateway,
+            LimitToEndpoint = true,
+            RequestTimeout = TimeSpan.FromSeconds 30.0,
+            HttpClientFactory = Func<HttpClient>(fun () -> new HttpClient(localEmulatorHandler (), disposeHandler = true))
+        )
 
     /// One synthetic index record: its grain type, its key, which is also its partition key, and the grain documents
     /// written to it, in order. The first write creates the record; each later write replaces it.
@@ -279,6 +355,28 @@ module DedupeIndexLocalRequestUnits =
         node["id"] <- JsonValue.Create scratchId
         Encoding.UTF8.GetBytes(node.ToJsonString())
 
+    /// One measured request: its charge, and the bytes of the payload actually sent for it (0 when none was sent).
+    type Sample = { Charge: float; SentBytes: int }
+
+    /// Sets `document`'s id to `scratchId`, sends that payload with `send`, and returns the charge `send` reports with
+    /// the payload's own length.
+    let sendAs (scratchId: string) (document: string) (send: byte array -> Task<float>) =
+        task {
+            let payload = withId scratchId document
+            let! charge = send payload
+            return { Charge = charge; SentBytes = payload.Length }
+        }
+
+    /// One table row: the request count, total and largest charge, and the largest payload sent.
+    let tableRow (operation: string) (samples: Sample array) =
+        let charges = samples |> Array.map (fun sample -> sample.Charge)
+
+        let sent =
+            samples
+            |> Array.map (fun sample -> sample.SentBytes)
+
+        $"| {operation} | {samples.Length} | {Array.sum charges:F2} | {Array.max charges:F2} | {Array.max sent} |"
+
     /// A scratch id no record uses. Cosmos ids can't hold some characters a key can, so it is a GUID only.
     let scratchId () = $"local-ru-{Guid.NewGuid():N}"
 
@@ -329,6 +427,13 @@ type DedupeIndexLocalRequestUnitsTests() =
     [<TestCase("https://localhost:8081/?x=1")>]
     [<TestCase("ftp://localhost:8081/")>]
     [<TestCase("localhost:8081")>]
+    [<TestCase("https://localhost:8081/./")>]
+    [<TestCase("https://localhost:8081/.")>]
+    [<TestCase("https://localhost:8081/a/..")>]
+    [<TestCase("https://localhost:8081/a/../")>]
+    [<TestCase("https://localhost:8081/%2e/")>]
+    [<TestCase("https://localhost:8081\\")>]
+    [<TestCase("https://localhost:8081//")>]
     [<TestCase("AccountEndpoint=https://localhost:8081/;AccountKey=abc==;")>]
     [<TestCase("AccountEndpoint=https://example.documents.azure.com:443/;AccountKey=abc==;")>]
     member _.AnythingButALoopbackEmulatorEndpointIsRefused(value: string) =
@@ -447,6 +552,104 @@ type DedupeIndexLocalRequestUnitsTests() =
 
         Assert.That(keys |> Array.distinct, Has.Length.EqualTo keys.Length, "Every record has its own key")
 
+    /// The local estimate's transport follows no redirect, so a response can't move it to another host.
+    [<Test>]
+    member _.TheLocalTransportFollowsNoRedirect() =
+        use handler = DedupeIndexLocalRequestUnits.localEmulatorHandler ()
+        Assert.That(handler.AllowAutoRedirect, Is.False)
+
+    /// The local estimate's transport uses no proxy, from settings or the environment.
+    [<Test>]
+    member _.TheLocalTransportUsesNoProxy() =
+        use handler = DedupeIndexLocalRequestUnits.localEmulatorHandler ()
+        Assert.That(handler.UseProxy, Is.False)
+        Assert.That(handler.Proxy, Is.Null)
+
+    /// The transport's connect callback is the loopback-only one; any other host is refused before a socket is made, and
+    /// no name is resolved.
+    [<TestCase("10.0.0.5")>]
+    [<TestCase("192.168.1.20")>]
+    [<TestCase("example.documents.azure.com")>]
+    [<TestCase("localhost.example.com")>]
+    member _.TheLocalTransportConnectsOnlyToLoopback(host: string) =
+        use handler = DedupeIndexLocalRequestUnits.localEmulatorHandler ()
+        Assert.That(handler.ConnectCallback, Is.Not.Null)
+
+        let connect = DedupeIndexLocalRequestUnits.connectLoopbackAsync (DnsEndPoint(host, 8081)) CancellationToken.None
+
+        let refused = connect.AsTask()
+        Assert.That(refused.IsFaulted, Is.True, $"Connecting to {host} was not refused at once.")
+        Assert.That(refused.Exception.InnerException, Is.InstanceOf<HttpRequestException>())
+
+    /// Only loopback addresses are offered for a host the estimate may reach.
+    [<Test>]
+    member _.LoopbackHostsGiveOnlyLoopbackAddresses() =
+        for host in [ "localhost"; "127.0.0.1"; "[::1]" ] do
+            match DedupeIndexLocalRequestUnits.loopbackAddresses host with
+            | Ok addresses ->
+                Assert.That(addresses, Is.Not.Empty)
+                Assert.That(addresses |> Array.forall IPAddress.IsLoopback, Is.True, host)
+            | Error message -> Assert.Fail $"{host}: {message}"
+
+        Assert.That(
+            DedupeIndexLocalRequestUnits.loopbackAddresses "10.0.0.5"
+            |> Result.isError,
+            Is.True
+        )
+
+    /// The Cosmos client builds its HTTP client from the local transport, not the SDK's default one.
+    [<Test>]
+    member _.TheLocalClientUsesTheLocalTransport() =
+        let options = DedupeIndexLocalRequestUnits.localEmulatorClientOptions ()
+        Assert.That(options.HttpClientFactory, Is.Not.Null)
+        Assert.That(options.ConnectionMode, Is.EqualTo ConnectionMode.Gateway)
+        Assert.That(options.LimitToEndpoint, Is.True)
+        use client = options.HttpClientFactory.Invoke()
+        Assert.That(client, Is.Not.Null)
+
+    /// A response that reports a charge gives that charge.
+    [<Test>]
+    member _.AReportedRequestChargeIsRead() =
+        let headers = Headers()
+        headers.Add(Measurement.DedupeIndexMeasurement.RequestChargeHeader, "12.34")
+        Assert.That(Measurement.DedupeIndexMeasurement.requestChargeOf headers, Is.EqualTo(Ok 12.34: Result<float, string>))
+
+    /// A response with no charge, or one that is not a number, is an error naming the missing RU data, never 0.
+    [<TestCase(null)>]
+    [<TestCase("")>]
+    [<TestCase("not-a-number")>]
+    member _.AMissingRequestChargeIsNotCountedAsZero(value: string) =
+        let headers = Headers()
+
+        if not (isNull value) then
+            headers.Add(Measurement.DedupeIndexMeasurement.RequestChargeHeader, value)
+
+        match Measurement.DedupeIndexMeasurement.requestChargeOf headers with
+        | Error message -> Assert.That(message, Does.Contain "did not supply RU data")
+        | Ok charge -> Assert.Fail $"A response without a charge read as {charge} RU."
+
+    /// The byte column counts the payload actually sent, with its scratch id, not the document as built.
+    [<Test>]
+    member _.TheByteColumnCountsThePayloadSent() =
+        task {
+            let records = DedupeIndexLocalRequestUnits.build storagePoolId repositoryId scope 1
+            let document = records.Manifest.Writes[0]
+            let scratchId = DedupeIndexLocalRequestUnits.scratchId ()
+            let mutable sent: byte array = null
+
+            let! sample =
+                DedupeIndexLocalRequestUnits.sendAs scratchId document (fun payload ->
+                    sent <- payload
+                    Task.FromResult 3.5)
+
+            Assert.That(Encoding.UTF8.GetByteCount document, Is.Not.EqualTo sent.Length, "The scratch id changes the size")
+            Assert.That(sample.SentBytes, Is.EqualTo sent.Length)
+            Assert.That(sample.Charge, Is.EqualTo 3.5)
+
+            let row = DedupeIndexLocalRequestUnits.tableRow "op" [| sample |]
+            Assert.That(row, Does.EndWith $"| {sent.Length} |")
+        }
+
     /// Estimates, on a local Cosmos DB emulator, the request units the dedupe index spends on one Finalize of
     /// MaxDiscoveryKeyChunkAddresses one-chunk blocks, its upkeep, and one discovery of all its key chunks (#1175).
     ///
@@ -461,7 +664,12 @@ type DedupeIndexLocalRequestUnitsTests() =
     /// and a point read of a missing id for each grain activation that finds no record. Setup creates and scratch
     /// deletes are not counted.
     ///
-    /// Output: a Markdown table labelled "local emulator estimate, not Azure service RU". These are the emulator's
+    /// Transport: the client's own HTTP handler follows no redirect, uses no proxy, and connects only to loopback. A
+    /// response with no request-charge header fails the test as supplying no RU data, so it is never counted as 0.
+    ///
+    /// Output: a Markdown table labelled "local emulator estimate, not Azure service RU". Its byte column is the largest
+    /// payload actually sent for each row, with its scratch id: the replacement for a replace, and the setup create's
+    /// payload, the document then read, for a point read; 0 for a read of a missing item. These are the emulator's
     /// charges, not the Azure service's, and are not a claim that the two match.
     ///
     /// Modelling assumptions: indexing finishes before Save (when Save comes first, each block-window record is one
@@ -479,7 +687,7 @@ type DedupeIndexLocalRequestUnitsTests() =
             | DedupeIndexLocalRequestUnits.Refused reason ->
                 Assert.Fail $"{DedupeIndexLocalRequestUnits.EndpointVariable} was refused: {reason}. Only a loopback Cosmos DB emulator endpoint is accepted."
             | DedupeIndexLocalRequestUnits.LocalEmulator endpoint ->
-                let options = CosmosClientOptions(ConnectionMode = ConnectionMode.Gateway, LimitToEndpoint = true, RequestTimeout = TimeSpan.FromSeconds 30.0)
+                let options = DedupeIndexLocalRequestUnits.localEmulatorClientOptions ()
 
                 use client = new CosmosClient(endpoint.AbsoluteUri, DedupeIndexLocalRequestUnits.EmulatorKey, options)
 
@@ -511,47 +719,41 @@ type DedupeIndexLocalRequestUnitsTests() =
                     let! created = database.Database.CreateContainerAsync(ContainerProperties("dedupe-index", "/PartitionKey"))
                     let container = created.Container
 
-                    let charge (measure: string -> Threading.Tasks.Task<float>) =
-                        task {
-                            let id = DedupeIndexLocalRequestUnits.scratchId ()
-                            return! measure id
-                        }
-
                     let create (key: string) (document: string) =
-                        charge (fun id ->
-                            Measurement.DedupeIndexMeasurement.createScratchChargeAsync container key id (DedupeIndexLocalRequestUnits.withId id document))
+                        let id = DedupeIndexLocalRequestUnits.scratchId ()
+                        DedupeIndexLocalRequestUnits.sendAs id document (Measurement.DedupeIndexMeasurement.createScratchChargeAsync container key id)
 
                     let replace (key: string) (before: string) (after: string) =
-                        charge (fun id ->
-                            Measurement.DedupeIndexMeasurement.replaceScratchChargeAsync
-                                container
-                                key
-                                id
-                                (DedupeIndexLocalRequestUnits.withId id before)
-                                (DedupeIndexLocalRequestUnits.withId id after))
+                        let id = DedupeIndexLocalRequestUnits.scratchId ()
+                        let beforePayload = DedupeIndexLocalRequestUnits.withId id before
+
+                        DedupeIndexLocalRequestUnits.sendAs
+                            id
+                            after
+                            (Measurement.DedupeIndexMeasurement.replaceScratchChargeAsync container key id beforePayload)
 
                     let read (key: string) (document: string) =
-                        charge (fun id ->
-                            Measurement.DedupeIndexMeasurement.pointReadScratchChargeAsync container key id (DedupeIndexLocalRequestUnits.withId id document))
+                        let id = DedupeIndexLocalRequestUnits.scratchId ()
+                        DedupeIndexLocalRequestUnits.sendAs id document (Measurement.DedupeIndexMeasurement.pointReadScratchChargeAsync container key id)
 
-                    let missing (key: string) = charge (fun id -> Measurement.DedupeIndexMeasurement.missingPointReadChargeAsync container key id)
-
-                    /// Charges `measure` once per record, in order.
-                    let each (records: DedupeIndexLocalRequestUnits.SyntheticRecord array) measure =
+                    let missing (key: string) =
                         task {
-                            let charges = ResizeArray<float>()
-
-                            for record in records do
-                                let! value = measure record
-                                charges.Add value
-
-                            return charges.ToArray()
+                            let id = DedupeIndexLocalRequestUnits.scratchId ()
+                            let! charge = Measurement.DedupeIndexMeasurement.missingPointReadChargeAsync container key id
+                            return ({ Charge = charge; SentBytes = 0 }: DedupeIndexLocalRequestUnits.Sample)
                         }
 
-                    let largest (documents: string seq) =
-                        documents
-                        |> Seq.map (fun document -> Encoding.UTF8.GetByteCount document)
-                        |> Seq.max
+                    /// Measures once per record, in order.
+                    let each (records: DedupeIndexLocalRequestUnits.SyntheticRecord array) measure =
+                        task {
+                            let samples = ResizeArray<DedupeIndexLocalRequestUnits.Sample>()
+
+                            for record in records do
+                                let! sample = measure record
+                                samples.Add sample
+
+                            return samples.ToArray()
+                        }
 
                     let manifest = records.Manifest
                     let! manifestRead = each [| manifest |] (fun record -> missing record.Key)
@@ -564,19 +766,11 @@ type DedupeIndexLocalRequestUnitsTests() =
                     let! postingCreate = each records.Postings (fun record -> create record.Key record.Writes[0])
                     let! discoveryPostings = each records.Postings (fun record -> read record.Key record.Writes[0])
                     let! discoveryWindows = each records.BlockWindows (fun record -> read record.Key record.Writes[2])
+                    let row = DedupeIndexLocalRequestUnits.tableRow
 
-                    let row (operation: string) (charges: float array) (bytes: int) =
-                        $"| {operation} | {charges.Length} | {Array.sum charges:F2} | {Array.max charges:F2} | {bytes} |"
-
-                    let windowWrites index =
-                        records.BlockWindows
-                        |> Seq.map (fun record -> record.Writes[index])
-
-                    let postingWrites =
-                        records.Postings
-                        |> Seq.map (fun record -> record.Writes[0])
-
-                    let total (groups: float array list) = groups |> List.sumBy Array.sum
+                    let total (groups: DedupeIndexLocalRequestUnits.Sample array list) =
+                        groups
+                        |> List.sumBy (Array.sumBy (fun sample -> sample.Charge))
 
                     let upkeep =
                         [
@@ -590,28 +784,32 @@ type DedupeIndexLocalRequestUnitsTests() =
 
                     let upkeepRequests = upkeep |> List.sumBy Array.length
                     let upkeepCharge = total upkeep
+                    let discoveryRequests = discoveryPostings.Length + discoveryWindows.Length
+
+                    let discoveryCharge =
+                        total [ discoveryPostings
+                                discoveryWindows ]
 
                     rows.AddRange(
                         [
                             "MEASURE-TABLE-BEGIN"
                             $"Dedupe index request units, local emulator estimate, not Azure service RU: synthetic records for one manifest of {blockCount} one-chunk blocks and a discovery of {records.KeyChunkAddresses.Length} key chunks, at {endpoint}."
                             ""
-                            "| Operation | Requests | Total RU | Max RU per request | Largest document (B) |"
+                            "| Operation | Requests | Total RU | Max RU per request | Largest payload sent (B) |"
                             "|---|---|---|---|---|"
-                            row "Finalize: manifest record activation read, no record yet (awaited)" manifestRead 0
-                            row "Finalize: manifest record create (awaited)" manifestCreate (largest manifest.Writes)
-                            row "Upkeep: block-window record activation read, no record yet" windowRead 0
-                            row "Upkeep: block-window record create, 1 per block (no windows yet)" windowCreate (largest (windowWrites 0))
-                            row "Upkeep: block-window record replace 1 of 2 per block, Save opens the window" windowOpen (largest (windowWrites 1))
-                            row "Upkeep: block-window record replace 2 of 2 per block, window marked posted" windowPosted (largest (windowWrites 2))
-                            row "Upkeep: posting activation read, no record yet" postingRead 0
-                            row "Upkeep: posting create, 1 per posting" postingCreate (largest postingWrites)
-                            row "Discovery: posting point reads" discoveryPostings (largest postingWrites)
-                            row "Discovery: block-window point reads" discoveryWindows (largest (windowWrites 2))
+                            row "Finalize: manifest record activation read, no record yet (awaited)" manifestRead
+                            row "Finalize: manifest record create (awaited)" manifestCreate
+                            row "Upkeep: block-window record activation read, no record yet" windowRead
+                            row "Upkeep: block-window record create, 1 per block (no windows yet)" windowCreate
+                            row "Upkeep: block-window record replace 1 of 2 per block, Save opens the window" windowOpen
+                            row "Upkeep: block-window record replace 2 of 2 per block, window marked posted" windowPosted
+                            row "Upkeep: posting activation read, no record yet" postingRead
+                            row "Upkeep: posting create, 1 per posting" postingCreate
+                            row "Discovery: posting point reads" discoveryPostings
+                            row "Discovery: block-window point reads" discoveryWindows
                             $"| Total: Finalize, awaited | 2 | {total [ manifestRead; manifestCreate ]:F2} | | |"
                             $"| Total: upkeep, after Finalize and Save return | {upkeepRequests} | {upkeepCharge:F2} | | |"
-                            $"| Total: one discovery | {discoveryPostings.Length + discoveryWindows.Length} | {total [ discoveryPostings
-                                                                                                                       discoveryWindows ]:F2} | | |"
+                            $"| Total: one discovery | {discoveryRequests} | {discoveryCharge:F2} | | |"
                             "MEASURE-TABLE-END"
                         ]
                     )

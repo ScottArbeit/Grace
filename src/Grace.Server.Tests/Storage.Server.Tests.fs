@@ -3466,7 +3466,11 @@ type StorageManifestUploadSessionRoutes() =
                     Assert.That(response.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {response.StatusCode}.")
                     use reader = new StreamReader(response.Content)
                     let! json = reader.ReadToEndAsync()
-                    return response.Headers.RequestCharge, int64 (Encoding.UTF8.GetByteCount json), Nodes.JsonNode.Parse json
+
+                    return
+                        Measurement.DedupeIndexMeasurement.requireRequestCharge $"Point read of {partitionKey}" response.Headers,
+                        int64 (Encoding.UTF8.GetByteCount json),
+                        Nodes.JsonNode.Parse json
                 }
 
             /// The stored item in a partition, without Cosmos system properties, and its id. Setup; not charged.

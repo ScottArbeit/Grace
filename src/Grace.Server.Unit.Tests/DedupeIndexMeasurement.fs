@@ -3,6 +3,7 @@ namespace Grace.Server.Tests.Measurement
 open Microsoft.Azure.Cosmos
 open NUnit.Framework
 open System
+open System.Globalization
 open System.IO
 open System.Net
 open System.Runtime.ExceptionServices
@@ -103,6 +104,28 @@ module DedupeIndexMeasurement =
     let pollUntilAsync (timeout: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
         pollUntilWithinAsync TimeProvider.System (TimeProvider.System.GetTimestamp()) timeout isDone
 
+    /// The Cosmos response header that carries a request's charge in request units.
+    [<Literal>]
+    let RequestChargeHeader = "x-ms-request-charge"
+
+    /// The request charge `headers` report, or an error when the endpoint sent no charge or one that is not a number.
+    /// The SDK's `Headers.RequestCharge` reads a missing charge as 0, which would pass for a free request.
+    let requestChargeOf (headers: Headers) : Result<float, string> =
+        match headers.TryGetValue RequestChargeHeader with
+        | true, value ->
+            match Double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture) with
+            | true, charge when Double.IsFinite charge && charge >= 0.0 -> Ok charge
+            | _ -> Error $"The endpoint did not supply RU data: its {RequestChargeHeader} header was '{value}', not a charge."
+        | false, _ -> Error $"The endpoint did not supply RU data: the response had no {RequestChargeHeader} header."
+
+    /// The request charge of the response to `operation`, failing the test when the endpoint supplied none.
+    let requireRequestCharge (operation: string) (headers: Headers) =
+        match requestChargeOf headers with
+        | Ok charge -> charge
+        | Error message ->
+            Assert.Fail $"{operation}: {message}"
+            nan
+
     /// Deletes the one scratch item a measurement created, by its exact id, and nothing else. Not found counts as
     /// deleted. Returns a message when the delete fails, and never throws. Its charge is not counted.
     let deleteScratchAsync (container: Container) (partitionKey: string) (scratchId: string) =
@@ -158,7 +181,7 @@ module DedupeIndexMeasurement =
                 use content = new MemoryStream(payload)
                 use! created = container.CreateItemStreamAsync(content, PartitionKey partitionKey)
                 Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch create of {scratchId} in {partitionKey} returned {created.StatusCode}.")
-                return created.Headers.RequestCharge
+                return requireRequestCharge $"Scratch create of {scratchId}" created.Headers
             })
 
     /// Creates `before` as setup, uncharged, then replaces it with `after`, matching the ETag that create returned, and
@@ -176,7 +199,7 @@ module DedupeIndexMeasurement =
                     container.ReplaceItemStreamAsync(afterContent, scratchId, PartitionKey partitionKey, ItemRequestOptions(IfMatchEtag = created.Headers.ETag))
 
                 Assert.That(replaced.IsSuccessStatusCode, Is.True, $"Scratch replace of {scratchId} in {partitionKey} returned {replaced.StatusCode}.")
-                return replaced.Headers.RequestCharge
+                return requireRequestCharge $"Scratch replace of {scratchId}" replaced.Headers
             })
 
     /// Creates `payload` as setup, uncharged, then point-reads it and returns only the read's request charge. The
@@ -189,7 +212,7 @@ module DedupeIndexMeasurement =
                 Assert.That(created.IsSuccessStatusCode, Is.True, $"Scratch setup create of {scratchId} in {partitionKey} returned {created.StatusCode}.")
                 use! read = container.ReadItemStreamAsync(scratchId, PartitionKey partitionKey)
                 Assert.That(read.IsSuccessStatusCode, Is.True, $"Point read of {scratchId} in {partitionKey} returned {read.StatusCode}.")
-                return read.Headers.RequestCharge
+                return requireRequestCharge $"Point read of {scratchId}" read.Headers
             })
 
     /// Point-reads an id that does not exist, as a grain activation reads a record not yet written, and returns that
@@ -198,5 +221,5 @@ module DedupeIndexMeasurement =
         task {
             use! read = container.ReadItemStreamAsync(missingId, PartitionKey partitionKey)
             Assert.That(read.StatusCode, Is.EqualTo HttpStatusCode.NotFound, $"Point read of missing {missingId} in {partitionKey} returned {read.StatusCode}.")
-            return read.Headers.RequestCharge
+            return requireRequestCharge $"Point read of missing {missingId}" read.Headers
         }
