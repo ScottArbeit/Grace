@@ -11,6 +11,32 @@ $HarnessName = 'grace-sdk-harness'
 $HarnessVersion = '0.1.0'
 $HarnessSchemaVersion = 1
 
+# OpenAPI Generator is fetched from Maven Central into a cache outside the checkout and must match this SHA-256.
+# Maven Central publishes SHA-1 aa154752b82c9b84151cd4998ce2a86ed21f5bd3 and MD5 24803a056bc36a4f8824612fb31c8133
+# for this artifact; both matched the download whose SHA-256 is pinned here.
+$OpenApiGeneratorVersion = '7.22.0'
+$OpenApiGeneratorJarUrl = "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/$OpenApiGeneratorVersion/openapi-generator-cli-$OpenApiGeneratorVersion.jar"
+$OpenApiGeneratorJarSha256 = '3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4a7d4f72ffaf329'
+
+# Spec validation stays on. modelPropertyNaming=original keeps Grace's PascalCase wire names so the generated oneOf
+# decoders match raw JSON keys. The null type mapping keeps 3.1 `type: 'null'` properties from importing a
+# nonexistent Null model.
+$TypeScriptGeneratorOptions = @(
+    '-g', 'typescript-fetch',
+    '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
+    '--additional-properties', 'supportsES6=true,importFileExtension=.js,modelPropertyNaming=original',
+    '--type-mappings', 'null=null',
+    '--language-specific-primitives', 'null'
+)
+$TypeScriptGeneratedClientRelativePath = 'sdk/typescript/grace/src/internal/generated/openapi'
+$TypeScriptGeneratedSourceEntries = @('apis', 'models', 'runtime.ts', 'index.ts')
+
+# Directories under sdk/ that hold installed dependencies, caches or build output, skipped by the Markdown check.
+$SdkScanExcludedDirectoryNames = @(
+    'node_modules', 'dist', 'target', 'bin', 'obj', 'build', '__pycache__', '.pytest_cache', '.mypy_cache',
+    '.ruff_cache', '.venv', 'venv', '.tox'
+)
+
 function Get-RepoRoot {
     $root = git rev-parse --show-toplevel
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($root)) {
@@ -83,6 +109,398 @@ function Write-ToolVersionDiagnostics {
             Write-Host "  $($tool.command): unavailable"
         }
     }
+}
+
+function Get-RelativeRepoPath {
+    param(
+        [string] $RepoRoot,
+        [string] $Path
+    )
+
+    return [IO.Path]::GetRelativePath($RepoRoot, $Path).Replace('\', '/')
+}
+
+function Get-JavaCommand {
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+        $candidates += Join-Path $env:JAVA_HOME 'bin/java.exe'
+        $candidates += Join-Path $env:JAVA_HOME 'bin/java'
+    }
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+
+    $java = Get-Command 'java' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $java) {
+        return $java.Source
+    }
+
+    throw 'OpenAPI Generator needs Java 11 or later. Set JAVA_HOME or put java on PATH.'
+}
+
+function Get-OpenApiGeneratorJar {
+    $cacheBase = [Environment]::GetFolderPath('LocalApplicationData')
+    if ([string]::IsNullOrWhiteSpace($cacheBase)) {
+        $cacheBase = [IO.Path]::GetTempPath()
+    }
+
+    $cacheDirectory = Join-Path $cacheBase "Grace/sdk-tools/openapi-generator-cli/$OpenApiGeneratorVersion"
+    $jarPath = Join-Path $cacheDirectory "openapi-generator-cli-$OpenApiGeneratorVersion.jar"
+
+    if (Test-Path -LiteralPath $jarPath -PathType Leaf) {
+        $cachedSha256 = Get-FileSha256 $jarPath
+        if ($cachedSha256 -eq $OpenApiGeneratorJarSha256) {
+            return $jarPath
+        }
+
+        throw "Cached OpenAPI Generator jar at $jarPath has SHA-256 $cachedSha256, expected $OpenApiGeneratorJarSha256. Delete it to download again."
+    }
+
+    New-Item -ItemType Directory -Force -Path $cacheDirectory | Out-Null
+    $downloadPath = "$jarPath.$([guid]::NewGuid().ToString('N')).download"
+    try {
+        Write-Host "Downloading OpenAPI Generator $OpenApiGeneratorVersion from $OpenApiGeneratorJarUrl."
+        Invoke-WebRequest -Uri $OpenApiGeneratorJarUrl -OutFile $downloadPath -UseBasicParsing
+        $downloadedSha256 = Get-FileSha256 $downloadPath
+        if ($downloadedSha256 -ne $OpenApiGeneratorJarSha256) {
+            throw "Downloaded OpenAPI Generator jar has SHA-256 $downloadedSha256, expected $OpenApiGeneratorJarSha256."
+        }
+
+        Move-Item -LiteralPath $downloadPath -Destination $jarPath -Force
+    }
+    finally {
+        if (Test-Path -LiteralPath $downloadPath) {
+            Remove-Item -LiteralPath $downloadPath -Force
+        }
+    }
+
+    return $jarPath
+}
+
+function New-StagingDirectory {
+    param([string] $RepoRoot)
+
+    $staging = Join-Path ([IO.Path]::GetTempPath()) "grace-sdk-generate-$([guid]::NewGuid().ToString('N'))"
+    $resolvedRoot = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if ([IO.Path]::GetFullPath($staging).StartsWith($resolvedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to stage generated output inside the checkout: $staging"
+    }
+
+    New-Item -ItemType Directory -Force -Path $staging | Out-Null
+    return $staging
+}
+
+# Generates the TypeScript Fetch client outside the checkout and returns the required source files, keyed by their
+# path relative to the generated client directory.
+function Invoke-TypeScriptClientGeneration {
+    param(
+        [string] $ProjectionPath,
+        [string] $StagingDirectory
+    )
+
+    $java = Get-JavaCommand
+    $jar = Get-OpenApiGeneratorJar
+    $rawOutput = Join-Path $StagingDirectory 'typescript-fetch'
+    $generatorArguments = @('-jar', $jar, 'generate', '-i', $ProjectionPath, '-o', $rawOutput) + $TypeScriptGeneratorOptions
+
+    Write-Host "Generating TypeScript client with OpenAPI Generator $OpenApiGeneratorVersion."
+    $output = & $java @generatorArguments 2>&1
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        $output | ForEach-Object { Write-Host $_ }
+        throw "OpenAPI Generator failed for typescript-fetch with exit code $exitCode."
+    }
+
+    $output | Where-Object { $_ -match '\b(WARN|ERROR)\b' } | ForEach-Object { Write-Host "  $_" }
+
+    # Ordinal keys keep case-only differences distinct on every platform.
+    $files = [System.Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $TypeScriptGeneratedSourceEntries) {
+        $entryPath = Join-Path $rawOutput $entry
+        if (-not (Test-Path -LiteralPath $entryPath)) {
+            throw "OpenAPI Generator did not produce $entry for typescript-fetch."
+        }
+
+        $entryFiles = if (Test-Path -LiteralPath $entryPath -PathType Leaf) {
+            @(Get-Item -LiteralPath $entryPath)
+        }
+        else {
+            @(Get-ChildItem -LiteralPath $entryPath -Recurse -File)
+        }
+
+        foreach ($file in $entryFiles) {
+            $relative = [IO.Path]::GetRelativePath($rawOutput, $file.FullName).Replace('\', '/')
+            if ($file.Extension -ne '.ts') {
+                throw "OpenAPI Generator produced a non-TypeScript file in the required source: $relative"
+            }
+
+            # Normalize to LF, no trailing whitespace and one final newline so the client passes git diff --check.
+            $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
+            $files[$relative] = $text.TrimEnd("`n") + "`n"
+        }
+    }
+
+    return , $files
+}
+
+function Get-TrackedGeneratedClientFiles {
+    param([string] $ClientDirectory)
+
+    $files = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    if (-not (Test-Path -LiteralPath $ClientDirectory -PathType Container)) {
+        return , $files
+    }
+
+    foreach ($file in Get-ChildItem -LiteralPath $ClientDirectory -Recurse -File -Force) {
+        $relative = [IO.Path]::GetRelativePath($ClientDirectory, $file.FullName).Replace('\', '/')
+        $files[$relative] = $file.FullName
+    }
+
+    return , $files
+}
+
+function Assert-StagedClient {
+    param(
+        [string] $Directory,
+        $ExpectedFiles
+    )
+
+    $staged = Get-TrackedGeneratedClientFiles $Directory
+    if ($staged.Count -ne $ExpectedFiles.Count) {
+        throw "Staged client at $Directory has $($staged.Count) files, expected $($ExpectedFiles.Count)."
+    }
+
+    foreach ($relative in $ExpectedFiles.Keys) {
+        if (-not $staged.ContainsKey($relative)) {
+            throw "Staged client at $Directory is missing $relative."
+        }
+
+        if ([IO.File]::ReadAllText($staged[$relative]) -cne $ExpectedFiles[$relative]) {
+            throw "Staged client file $relative does not match the generated content."
+        }
+
+        if ($relative -match '\.(md|markdown)$') {
+            throw "Staged client contains Markdown: $relative"
+        }
+    }
+}
+
+# Renames land at exactly the destination path or throw; they never move into an existing directory.
+function Move-ExactFile {
+    param([string] $Source, [string] $Destination)
+    [IO.File]::Move($Source, $Destination)
+}
+
+function Move-ExactDirectory {
+    param([string] $Source, [string] $Destination)
+    [IO.Directory]::Move($Source, $Destination)
+}
+
+function Remove-ExactFile {
+    param([string] $Path)
+    [IO.File]::Delete($Path)
+}
+
+function Remove-ExactDirectory {
+    param([string] $Path)
+    [IO.Directory]::Delete($Path, $true)
+}
+
+function Get-PathKind {
+    param([string] $Path)
+
+    if ([IO.Directory]::Exists($Path)) {
+        return 'directory'
+    }
+
+    if ([IO.File]::Exists($Path)) {
+        return 'file'
+    }
+
+    return 'absent'
+}
+
+# Stages the client and every metadata file next to its target, verifies them, then swaps them in by exact rename.
+# Every target is checked before anything is written. If a swap fails, each path is restored independently; any path
+# that cannot be restored is reported with the backup that was kept, and the run fails.
+function Publish-GeneratedOutputs {
+    param(
+        [object[]] $GeneratedFiles,
+        [string] $ClientDirectory,
+        $ClientFiles
+    )
+
+    $token = [guid]::NewGuid().ToString('N')
+    $client = [pscustomobject]@{
+        target = $ClientDirectory
+        incoming = "$ClientDirectory.incoming-$token"
+        previous = "$ClientDirectory.previous-$token"
+        rejected = "$ClientDirectory.rejected-$token"
+        hadPrevious = $false
+        movedAside = $false
+        swapped = $false
+    }
+    $files = @($GeneratedFiles | ForEach-Object {
+            [pscustomobject]@{
+                target = $_.path
+                text = $_.text -replace "`r`n", "`n"
+                incoming = "$($_.path).incoming-$token"
+                previous = "$($_.path).previous-$token"
+                hadPrevious = $false
+                movedAside = $false
+                swapped = $false
+            }
+        })
+
+    $clientKind = Get-PathKind $client.target
+    if ($clientKind -eq 'file') {
+        throw "Generated client path $($client.target) is a file; expected a directory or nothing."
+    }
+
+    $client.hadPrevious = $clientKind -eq 'directory'
+    foreach ($file in $files) {
+        $kind = Get-PathKind $file.target
+        if ($kind -eq 'directory') {
+            throw "Generated file path $($file.target) is a directory; expected a file or nothing."
+        }
+
+        $file.hadPrevious = $kind -eq 'file'
+    }
+
+    $failures = New-Object System.Collections.Generic.List[string]
+    $publishError = $null
+
+    try {
+        foreach ($relative in $ClientFiles.Keys) {
+            Write-Utf8NoBomLfFile (Join-Path $client.incoming $relative) $ClientFiles[$relative]
+        }
+
+        Assert-StagedClient $client.incoming $ClientFiles
+
+        foreach ($file in $files) {
+            Write-Utf8NoBomLfFile $file.incoming $file.text
+            if ([IO.File]::ReadAllText($file.incoming) -cne $file.text) {
+                throw "Staged file $($file.incoming) does not match the generated content."
+            }
+        }
+
+        if ($client.hadPrevious) {
+            Move-ExactDirectory $client.target $client.previous
+            $client.movedAside = $true
+        }
+
+        Move-ExactDirectory $client.incoming $client.target
+        $client.swapped = $true
+        Assert-StagedClient $client.target $ClientFiles
+
+        foreach ($file in $files) {
+            if ($file.hadPrevious) {
+                Move-ExactFile $file.target $file.previous
+                $file.movedAside = $true
+            }
+
+            Move-ExactFile $file.incoming $file.target
+            $file.swapped = $true
+            if ((Get-PathKind $file.target) -ne 'file' -or [IO.File]::ReadAllText($file.target) -cne $file.text) {
+                throw "Published file $($file.target) is not the generated file."
+            }
+        }
+    }
+    catch {
+        $publishError = $_
+        $failures.Add("Publication failed: $($_.Exception.Message)")
+
+        for ($index = $files.Count - 1; $index -ge 0; $index--) {
+            $file = $files[$index]
+            try {
+                if ($file.swapped) {
+                    Remove-ExactFile $file.target
+                }
+
+                if ($file.movedAside) {
+                    Move-ExactFile $file.previous $file.target
+                }
+            }
+            catch {
+                $backup = if ($file.movedAside -and (Test-Path -LiteralPath $file.previous)) { "; previous copy kept at $($file.previous)" } else { '' }
+                $failures.Add("Not restored: $($file.target) ($($_.Exception.Message))$backup")
+            }
+        }
+
+        try {
+            if ($client.swapped) {
+                Move-ExactDirectory $client.target $client.rejected
+            }
+
+            if ($client.movedAside) {
+                Move-ExactDirectory $client.previous $client.target
+            }
+        }
+        catch {
+            $backup = if ($client.movedAside -and (Test-Path -LiteralPath $client.previous)) { "; previous copy kept at $($client.previous)" } else { '' }
+            $failures.Add("Not restored: $($client.target) ($($_.Exception.Message))$backup")
+        }
+    }
+
+    # Remove what this run created, path by path. A backup is deleted only after a successful publication.
+    $cleanup = New-Object System.Collections.Generic.List[object]
+    $cleanup.Add(@($client.incoming, 'directory'))
+    $cleanup.Add(@($client.rejected, 'directory'))
+    foreach ($file in $files) {
+        $cleanup.Add(@($file.incoming, 'file'))
+    }
+
+    if ($null -eq $publishError) {
+        $cleanup.Add(@($client.previous, 'directory'))
+        foreach ($file in $files) {
+            $cleanup.Add(@($file.previous, 'file'))
+        }
+    }
+
+    foreach ($entry in $cleanup) {
+        $path = $entry[0]
+        try {
+            switch (Get-PathKind $path) {
+                'directory' { Remove-ExactDirectory $path }
+                'file' { Remove-ExactFile $path }
+            }
+        }
+        catch {
+            $failures.Add("Not removed: $path ($($_.Exception.Message))")
+        }
+    }
+
+    if ($failures.Count -gt 0) {
+        $failures | ForEach-Object { Write-Host "[FAIL] $_" }
+        throw "Generated SDK output publication did not finish cleanly. $($failures.Count) problem(s) listed above."
+    }
+}
+
+function Get-SdkMarkdownFiles {
+    param([string] $RepoRoot)
+
+    $found = New-Object System.Collections.Generic.List[string]
+    $pending = New-Object System.Collections.Generic.Stack[string]
+    $pending.Push((Join-Path $RepoRoot 'sdk'))
+
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        foreach ($child in Get-ChildItem -LiteralPath $directory -Force) {
+            if ($child.PSIsContainer) {
+                if ($SdkScanExcludedDirectoryNames -notcontains $child.Name -and $child.Name -notlike '*.egg-info') {
+                    $pending.Push($child.FullName)
+                }
+            }
+            elseif ($child.Extension -ieq '.md' -or $child.Extension -ieq '.markdown') {
+                $found.Add((Get-RelativeRepoPath $RepoRoot $child.FullName))
+            }
+        }
+    }
+
+    return @($found | Sort-Object)
 }
 
 function Get-OpenApiMetadata {
@@ -242,20 +660,75 @@ $report = [ordered]@{
                 kind = $_.kind
             }
         })
+    generatedClients = @(
+        [ordered]@{
+            path = $TypeScriptGeneratedClientRelativePath
+            kind = 'typescript-generated-client'
+            generator = 'openapi-generator-cli'
+            generatorVersion = $OpenApiGeneratorVersion
+            generatorJarSha256 = $OpenApiGeneratorJarSha256
+            generatorOptions = $TypeScriptGeneratorOptions
+            sourceEntries = $TypeScriptGeneratedSourceEntries
+        }
+    )
 }
 
 $reportJson = $report | ConvertTo-Json -Depth 10
 $generatedFiles[0].text = "$reportJson`n"
 Write-ToolVersionDiagnostics $toolVersions
 
+$typeScriptClientDirectory = Join-Path $repoRoot $TypeScriptGeneratedClientRelativePath
+$stagingDirectory = New-StagingDirectory $repoRoot
+try {
+    # Generation finishes outside the checkout before anything is written, so a failure leaves the last good client.
+    $typeScriptClientFiles = Invoke-TypeScriptClientGeneration $projectionPath $stagingDirectory
+}
+finally {
+    Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if ($Mode -eq 'Generate') {
+    # Refuse before writing anything, so a Markdown hit leaves the last good client and metadata in place.
+    $markdownFiles = @(Get-SdkMarkdownFiles $repoRoot)
+    if ($markdownFiles.Count -gt 0) {
+        $markdownFiles | ForEach-Object { Write-Host "[FAIL] Markdown is not allowed under sdk/: $_." }
+        throw 'Markdown files exist under sdk/. Remove them; generated SDK trees must not contain Markdown.'
+    }
+
+    Publish-GeneratedOutputs $generatedFiles $typeScriptClientDirectory $typeScriptClientFiles
+
     foreach ($file in $generatedFiles) {
-        Write-Utf8NoBomLfFile $file.path $file.text
         Write-Host "Generated $([IO.Path]::GetRelativePath($repoRoot, $file.path))."
     }
+
+    Write-Host "Generated $TypeScriptGeneratedClientRelativePath ($($typeScriptClientFiles.Count) files)."
 }
 else {
     $mismatches = New-Object System.Collections.Generic.List[string]
+
+    $trackedClientFiles = Get-TrackedGeneratedClientFiles $typeScriptClientDirectory
+    foreach ($relative in $typeScriptClientFiles.Keys) {
+        $displayPath = "$TypeScriptGeneratedClientRelativePath/$relative"
+        if (-not $trackedClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Missing $displayPath.")
+            continue
+        }
+
+        $actual = ([IO.File]::ReadAllText($trackedClientFiles[$relative])) -replace "`r`n", "`n"
+        if ($actual -cne $typeScriptClientFiles[$relative]) {
+            $mismatches.Add("Stale $displayPath.")
+        }
+    }
+
+    foreach ($relative in @($trackedClientFiles.Keys | Sort-Object -CaseSensitive)) {
+        if (-not $typeScriptClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Unexpected $TypeScriptGeneratedClientRelativePath/$relative.")
+        }
+    }
+
+    foreach ($markdownFile in Get-SdkMarkdownFiles $repoRoot) {
+        $mismatches.Add("Markdown is not allowed under sdk/: $markdownFile.")
+    }
 
     foreach ($file in $generatedFiles) {
         if (-not (Test-Path -LiteralPath $file.path -PathType Leaf)) {
@@ -273,7 +746,7 @@ else {
     }
 
     if ($mismatches.Count -gt 0) {
-        $mismatches | ForEach-Object { Write-Error $_ }
+        $mismatches | ForEach-Object { Write-Host "[FAIL] $_" }
         throw "SDK generated client harness freshness check failed. Run 'pwsh ./sdk/scripts/generate-sdk-clients.ps1 -Mode Generate'."
     }
 

@@ -40,5 +40,32 @@
       "path": "sdk/dotnet/Grace.Sdk.Harness/Internal/Generated/GraceRawClientMetadata.cs",
       "kind": "dotnet-generated-metadata"
     }
+  ],
+  "generatedClients": [
+    {
+      "path": "sdk/typescript/grace/src/internal/generated/openapi",
+      "kind": "typescript-generated-client",
+      "generator": "openapi-generator-cli",
+      "generatorVersion": "7.22.0",
+      "generatorJarSha256": "3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4a7d4f72ffaf329",
+      "generatorOptions": [
+        "-g",
+        "typescript-fetch",
+        "--global-property",
+        "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
+        "--additional-properties",
+        "supportsES6=true,importFileExtension=.js,modelPropertyNaming=original",
+        "--type-mappings",
+        "null=null",
+        "--language-specific-primitives",
+        "null"
+      ],
+      "sourceEntries": [
+        "apis",
+        "models",
+        "runtime.ts",
+        "index.ts"
+      ]
+    }
   ]
 }
