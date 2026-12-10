@@ -79,6 +79,11 @@ jobs:
         run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
       - name: Check generated SDK client harness freshness
         run: pwsh -NoProfile -File ./sdk/scripts/generate-sdk-clients.ps1 -Mode Check
+      - name: Test the TypeScript SDK package and its generated client wire check
+        working-directory: sdk/typescript/grace
+        run: |
+          npm ci
+          npm test
 
   full:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
