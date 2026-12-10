@@ -1,0 +1,134 @@
+[CmdletBinding()]
+param()
+Set-StrictMode -Version 3.0
+$ErrorActionPreference = 'Stop'
+
+# Checks that the isolated launcher's ownership decisions fail closed, calling the module's own functions with process
+# tables, listener ids, launcher state, and address files written here. Nothing here lists, queries, or stops a real
+# process or port: Stop gets fake process-table, stop, container, and wait steps. Each case reports GREEN when the
+# current code refuses (or throws, which ends the launch) and RED when it accepts; a RED case is a finding about the
+# current contract, left failing on purpose.
+
+Import-Module (Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1') -Force
+$script:results = [Collections.Generic.List[object]]::new()
+
+function Assert-FailsClosed([string] $Case, [scriptblock] $Accepted) {
+  $outcome = try { if (& $Accepted) { 'accepted' } else { 'refused' } } catch { "threw: $($_.Exception.Message.Split([Environment]::NewLine)[0])" }
+  $green = $outcome -ne 'accepted'
+  $script:results.Add([pscustomobject]@{ Case = $Case; Green = $green; Outcome = $outcome })
+  Write-Output "$(if ($green) { 'GREEN' } else { 'RED' }): $Case ($outcome)"
+}
+
+$runId = 'wt-0000000000aa'
+$marker = "--grace-isolated-run-id=$runId"
+$t0 = [datetime]::new(2026, 12, 9, 12, 0, 0, [DateTimeKind]::Utc)
+$launchedAt = $t0.AddMinutes(1)
+$address = 'http://127.0.0.1:50080'
+$scratch = Join-Path ([IO.Path]::GetTempPath()) "grace-1258-ownership-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+
+function New-Process([int] $Id, [int] $Parent, $Minute, [string] $Name, [string] $CommandLine = '') {
+  $created = if ($Minute -is [datetime]) { $Minute } elseif ($null -eq $Minute) { $null } else { $t0.AddMinutes($Minute) }
+  [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $created; Name = $Name; CommandLine = $CommandLine }
+}
+
+# The launcher's state records the AppHost it started, by id and creation time, without the marker on the record.
+$state = [pscustomobject]@{
+  RunId           = $runId
+  ServiceBusTopic = $null
+  Processes       = @([pscustomobject]@{ ProcessId = 102; CreatedTicks = $t0.AddMinutes(1).Ticks; Name = 'Grace.Aspire.AppHost.exe' })
+}
+
+function Test-Owned($Table, [int[]] $Listeners, [datetime] $WrittenAt = $t0.AddMinutes(5)) {
+  (Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $WrittenAt -LaunchedAtUtc $launchedAt `
+      -ProcessTable $Table -ListenerProcessIds $Listeners).Owned
+}
+
+# A recorded AppHost without its marker on the command line, so only the launcher's record and ancestry can own things.
+$appHost = New-Process 102 1 1 'Grace.Aspire.AppHost.exe' 'Grace.Aspire.AppHost.exe'
+$dcp = New-Process 103 102 2 'dcp.exe' 'dcp.exe start-apiserver'
+$server = New-Process 104 103 3 'Grace.Server.exe' 'Grace.Server.exe'
+
+# The baseline the fail-closed cases depart from: an intact chain is owned.
+$baselineOwned = Test-Owned @($appHost, $dcp, $server) @(104)
+Write-Output "baseline: an intact recorded chain is $(if ($baselineOwned) { 'owned' } else { 'NOT owned' })"
+if (-not $baselineOwned) { throw 'The baseline intact chain should be owned; the cases below would prove nothing.' }
+
+# ----- 1. A reused process id: the creation time doesn't match the recorded root or the ancestor -----
+
+Assert-FailsClosed '1a: the recorded AppHost id now names a newer process' {
+  $reusedRoot = New-Process 102 1 9 'notepad.exe' 'notepad.exe'
+  Test-Owned @($reusedRoot, $dcp, $server) @(104)
+}
+Assert-FailsClosed '1b: an ancestor''s id now names a newer process' {
+  $reusedDcp = New-Process 103 102 5 'notepad.exe' 'notepad.exe'
+  Test-Owned @($appHost, $reusedDcp, $server) @(104)
+}
+
+# ----- 2. A child created before its parent -----
+
+Assert-FailsClosed '2: a child created before its parent' {
+  $early = New-Process 104 103 $t0.AddMinutes(2).AddSeconds(-30) 'Grace.Server.exe' 'Grace.Server.exe'
+  Test-Owned @($appHost, $dcp, $early) @(104)
+}
+
+# ----- 3. A broken chain: the parent is missing or has exited -----
+
+Assert-FailsClosed '3: the listener''s parent has exited' { Test-Owned @($appHost, $server) @(104) }
+
+# ----- 4. A listener outside the owned tree -----
+
+$foreign = New-Process 400 1 0 'LM Studio.exe' 'LM Studio.exe'
+Assert-FailsClosed '4a: only a foreign process listens' { Test-Owned @($appHost, $dcp, $server, $foreign) @(400) }
+Assert-FailsClosed '4b: a foreign process listens beside the owned server' { Test-Owned @($appHost, $dcp, $server, $foreign) @(104, 400) }
+
+# ----- 5. The address file: written before the launch, missing, or unreadable -----
+
+Assert-FailsClosed '5a: the address file was written before the launch' { Test-Owned @($appHost, $dcp, $server) @(104) $t0 }
+Assert-FailsClosed '5b: the address file is missing' { $null -ne (Read-IsolatedServerAddress -AddressFile (Join-Path $scratch 'missing.address')) }
+Assert-FailsClosed '5c: the address file can''t be read' {
+  $locked = Join-Path $scratch 'locked.address'
+  Set-Content -LiteralPath $locked -Value $address
+  $handle = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  try { $null -ne (Read-IsolatedServerAddress -AddressFile $locked) } finally { $handle.Dispose() }
+}
+
+# ----- 6. Self-assertion: the run marker, or an address file naming a process id, outside the owned tree -----
+
+$markedStranger = New-Process 500 1 0 'Grace.Server.exe' "Grace.Server.exe $marker"
+Assert-FailsClosed '6a: a process outside the tree carrying the run marker listens' { Test-Owned @($appHost, $markedStranger) @(500) }
+Assert-FailsClosed '6b: Stop must not stop a process outside the tree that only carries the run marker' {
+  $stopped = [Collections.Generic.List[int]]::new()
+  $table = @($appHost, $markedStranger)
+  $null = Stop-IsolatedDebugLocal -RunId $runId -State $state -GetProcessTable { $table }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  $stopped.Contains(500)
+}
+Assert-FailsClosed '6c: an address file that names a foreign listener''s process id' {
+  $claiming = Join-Path $scratch 'claiming.address'
+  Set-Content -LiteralPath $claiming -Value @('pid=400', $address)
+  $read = Read-IsolatedServerAddress -AddressFile $claiming
+  $read -eq $address -and (Test-Owned @($appHost, $dcp, $server, $foreign) @(400))
+}
+
+# ----- 7. Ambiguity: two candidates, or a process table that can't be read -----
+
+Assert-FailsClosed '7a: two owned processes listen on the address' {
+  $secondServer = New-Process 105 103 4 'Grace.Server.exe' 'Grace.Server.exe'
+  Test-Owned @($appHost, $dcp, $server, $secondServer) @(104, 105)
+}
+Assert-FailsClosed '7b: the process table couldn''t be read' { Test-Owned $null @(104) }
+Assert-FailsClosed '7c: a process in the tree has an unreadable creation time' {
+  $unreadable = New-Process 104 103 $null 'Grace.Server.exe' 'Grace.Server.exe'
+  Test-Owned @($appHost, $dcp, $unreadable) @(104)
+}
+Assert-FailsClosed '7d: no listener was found' { Test-Owned @($appHost, $dcp, $server) @() }
+
+if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+
+$red = @($script:results | Where-Object { -not $_.Green })
+Write-Output "$(@($script:results).Count - $red.Count) green, $($red.Count) red of $(@($script:results).Count) cases."
+if ($red.Count -gt 0) {
+  throw "$($red.Count) case(s) don't fail closed:`n$(($red | ForEach-Object { "$($_.Case) ($($_.Outcome))" }) -join "`n")"
+}
