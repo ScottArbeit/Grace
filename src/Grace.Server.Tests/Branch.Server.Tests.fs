@@ -3096,37 +3096,48 @@ type BranchServer() =
                         secondRoot
                     ]
 
-            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch firstRoot.DirectoryVersionId firstRoot.Sha256Hash
+            Assert.That(firstRoot.Sha256Hash, Is.Not.EqualTo(secondRoot.Sha256Hash))
 
-            do! BranchServerTestHelpers.assertOk saveResponse
+            // Both roots are saved on the same branch, so both are visible and both match the shared BLAKE3 prefix.
+            let! firstSaveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch firstRoot.DirectoryVersionId firstRoot.Sha256Hash
+            do! BranchServerTestHelpers.assertOk firstSaveResponse
 
-            let! listContentsResponse =
-                BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync repositoryId branch firstRoot.Sha256Hash (Blake3Hash sharedPrefix)
+            let! secondSaveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch secondRoot.DirectoryVersionId secondRoot.Sha256Hash
+            do! BranchServerTestHelpers.assertOk secondSaveResponse
 
-            let! listContentsBody = listContentsResponse.Content.ReadAsStringAsync()
-            Assert.That(listContentsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listContentsBody)
+            /// Asserts that the SHA-256 selector, with the shared BLAKE3 prefix, reads the selected root and not the other one.
+            let assertShaSelects (selected: Grace.Types.Common.DirectoryVersion) (other: Grace.Types.Common.DirectoryVersion) =
+                task {
+                    let! listContentsResponse =
+                        BranchServerTestHelpers.listContentsByShaAndBlake3HashResponseAsync repositoryId branch selected.Sha256Hash (Blake3Hash sharedPrefix)
 
-            let listContents =
-                (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody)
-                    .ReturnValue
+                    let! listContentsBody = listContentsResponse.Content.ReadAsStringAsync()
+                    Assert.That(listContentsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), listContentsBody)
 
-            Assert.That(
-                listContents
-                |> Array.exists (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.DirectoryVersionId = firstRoot.DirectoryVersionId),
-                Is.True
-            )
+                    let listedIds =
+                        (deserialize<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> listContentsBody)
+                            .ReturnValue
+                        |> Array.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.DirectoryVersionId)
 
-            let! getVersionResponse =
-                BranchServerTestHelpers.getVersionByShaAndBlake3HashResponseAsync repositoryId branch firstRoot.Sha256Hash (Blake3Hash sharedPrefix)
+                    Assert.That(listedIds, Does.Contain(selected.DirectoryVersionId), listContentsBody)
+                    Assert.That(listedIds, Does.Not.Contain(other.DirectoryVersionId), listContentsBody)
 
-            let! getVersionBody = getVersionResponse.Content.ReadAsStringAsync()
-            Assert.That(getVersionResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), getVersionBody)
+                    let! getVersionResponse =
+                        BranchServerTestHelpers.getVersionByShaAndBlake3HashResponseAsync repositoryId branch selected.Sha256Hash (Blake3Hash sharedPrefix)
 
-            let directoryIds =
-                (deserialize<GraceReturnValue<Guid array>> getVersionBody)
-                    .ReturnValue
+                    let! getVersionBody = getVersionResponse.Content.ReadAsStringAsync()
+                    Assert.That(getVersionResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), getVersionBody)
 
-            Assert.That(directoryIds, Does.Contain(firstRoot.DirectoryVersionId))
+                    let directoryIds =
+                        (deserialize<GraceReturnValue<Guid array>> getVersionBody)
+                            .ReturnValue
+
+                    Assert.That(directoryIds, Does.Contain(selected.DirectoryVersionId), getVersionBody)
+                    Assert.That(directoryIds, Does.Not.Contain(other.DirectoryVersionId), getVersionBody)
+                }
+
+            do! assertShaSelects firstRoot secondRoot
+            do! assertShaSelects secondRoot firstRoot
         }
 
     /// Verifies the save with child directory version ID and SHA prefix does not create root reference scenario.
