@@ -88,6 +88,9 @@ jobs:
       - name: Check generated SDK client harness freshness
         working-directory: sdk-check
         run: pwsh -NoProfile -File ./sdk/scripts/generate-sdk-clients.ps1 -Mode Check
+      - name: Test the SDK generator's publication and freshness helpers
+        working-directory: sdk-check
+        run: pwsh -NoProfile -File ./sdk/scripts/test-generate-sdk-clients.ps1
       - name: Test the TypeScript SDK package and its generated client wire check
         working-directory: sdk-check/sdk/typescript/grace
         run: |
