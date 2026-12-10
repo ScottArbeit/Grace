@@ -523,7 +523,38 @@ foreach ($name in $gateRows.Keys) {
   }.GetNewClosure()
 }
 
-Assert-Holds '10s: Live.ps1''s preflight and its teardown check both use Get-RunningProcesses, which decides through the shared Select-IsolatedBlockingProcesses with one state read and one table read' {
+# Says, from source alone, whether a Get-RunningProcesses definition reads the process table and then the launcher state,
+# each once, each assigned to a variable on its own, before anything uses them: neither read sits inside another call.
+function Test-GateReadOrder($Definition) {
+  $reads = @($Definition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Get-ProcessTable', 'Read-IsolatedLauncherState' }, $true))
+  $table = @($reads | Where-Object { $_.GetCommandName() -eq 'Get-ProcessTable' })
+  $launcherState = @($reads | Where-Object { $_.GetCommandName() -eq 'Read-IsolatedLauncherState' })
+  if ($table.Count -ne 1 -or $launcherState.Count -ne 1) { return $false }
+  foreach ($read in $table[0], $launcherState[0]) {
+    $assigned = $false
+    for ($parent = $read.Parent; $null -ne $parent -and $parent -ne $Definition; $parent = $parent.Parent) {
+      if ($parent -is [System.Management.Automation.Language.CommandAst]) { return $false }
+      if ($parent -is [System.Management.Automation.Language.AssignmentStatementAst]) { $assigned = $true; break }
+    }
+    if (-not $assigned) { return $false }
+  }
+  return $table[0].Extent.StartOffset -lt $launcherState[0].Extent.StartOffset
+}
+
+function Get-FixtureDefinition([string] $Source) {
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref] $null, [ref] $null)
+  $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+}
+Assert-Holds '10t: the read-order check rejects the 7b5d8198 order, a state-first order, and a read inside the helper call' {
+  # 7b5d8198's Get-RunningProcesses: the state is read first, and both reads sit inside the helper call.
+  $at7b5d8198 = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State (Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState) -ProcessTable (Get-ProcessTable)) }'
+  $stateFirst = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { $launcherState = Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState; $table = @(Get-ProcessTable); return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State $launcherState -ProcessTable $table) }'
+  $tableInside = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { $launcherState = Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState; return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State $launcherState -ProcessTable (Get-ProcessTable)) }'
+  $tableFirst = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { $table = @(Get-ProcessTable); $launcherState = Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState; return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State $launcherState -ProcessTable $table) }'
+  -not (Test-GateReadOrder $at7b5d8198) -and -not (Test-GateReadOrder $stateFirst) -and -not (Test-GateReadOrder $tableInside) -and (Test-GateReadOrder $tableFirst)
+}
+
+Assert-Holds '10s: Live.ps1''s preflight and its teardown check both use Get-RunningProcesses, which reads the process table and then the launcher state, each once into a variable, and decides through the shared Select-IsolatedBlockingProcesses' {
   $commands = @($runningDefinition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() })
   $shared = @($commands | Where-Object { $_ -eq 'Select-IsolatedBlockingProcesses' }).Count -eq 1
   $oneEachRead = @($commands | Where-Object { $_ -eq 'Get-ProcessTable' }).Count -eq 1 -and @($commands | Where-Object { $_ -eq 'Read-IsolatedLauncherState' }).Count -eq 1
@@ -531,7 +562,7 @@ Assert-Holds '10s: Live.ps1''s preflight and its teardown check both use Get-Run
   $calls = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-RunningProcesses' }, $true))
   $preflight = @($calls | Where-Object { $at = $_.Extent.StartLineNumber; @($lines[($at - 1)..([Math]::Min($at + 2, $lines.Count - 1))] | Where-Object { $_ -match 'is already running' }).Count -gt 0 }).Count -eq 1
   $teardown = @($calls | Where-Object { $lines[$_.Extent.StartLineNumber - 1] -match 'processes are gone' }).Count -eq 1
-  $shared -and $oneEachRead -and $preflight -and $teardown -and $calls.Count -eq 2
+  $shared -and $oneEachRead -and (Test-GateReadOrder $runningDefinition) -and $preflight -and $teardown -and $calls.Count -eq 2
 }
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
