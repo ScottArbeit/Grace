@@ -9,8 +9,35 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Net
+open System.Runtime.ExceptionServices
 open System.Text.Json
 open System.Threading
+
+/// Cleans up a test's own temporary directory without hiding a failure from the test's body. Its messages name exception
+/// types only, never paths or captured output.
+module internal OwnedTestDirectory =
+
+    /// Deletes the directory, or describes why it couldn't. A directory that's already gone needs no cleanup.
+    let tryDelete (path: string) =
+        try
+            Directory.Delete(path, true)
+            None
+        with
+        | :? DirectoryNotFoundException -> None
+        | :? IOException as ex -> Some $"The test's temporary directory could not be deleted ({ex.GetType().Name})."
+        | :? UnauthorizedAccessException as ex -> Some $"The test's temporary directory could not be deleted ({ex.GetType().Name})."
+
+    /// Rethrows the body's failure, if any, so it stays primary, and writes any cleanup problem to the test's error output
+    /// beside it. When the body passed, a cleanup problem fails the test.
+    let finish (bodyFailure: ExceptionDispatchInfo option) (cleanupProblem: string option) =
+        match bodyFailure, cleanupProblem with
+        | Some failure, problem ->
+            problem
+            |> Option.iter (fun problem -> TestContext.Error.WriteLine(problem))
+
+            failure.Throw()
+        | None, Some problem -> Assert.Fail(problem)
+        | None, None -> ()
 
 /// One owner holding an organization named `sandbox` that holds a repository named `hello`.
 type internal NamedScope = { OwnerId: string; OwnerName: string; OrganizationId: string; RepositoryId: string }
@@ -113,6 +140,7 @@ type NameResolutionAspireTests() =
             let workingCopy = Path.Combine(testRoot, "work")
             let home = Path.Combine(testRoot, "home")
             let mutable cliProcess: Process = null
+            let mutable bodyFailure: ExceptionDispatchInfo option = None
 
             try
                 Directory.CreateDirectory(home) |> ignore
@@ -206,32 +234,33 @@ type NameResolutionAspireTests() =
                     Is.EqualTo(second.RepositoryId).IgnoreCase,
                     "grace connect reported another RepositoryId."
                 )
-            finally
-                // Stop the child if it's still running, and delete the test's directory only once the child has exited.
-                let childExited =
-                    if isNull cliProcess then
-                        true
-                    else
-                        if not cliProcess.HasExited then
-                            try
-                                cliProcess.Kill(entireProcessTree = true)
-                            with
-                            | :? InvalidOperationException -> () // It exited between the check and the kill.
+            with
+            | ex -> bodyFailure <- Some(ExceptionDispatchInfo.Capture ex)
 
-                            cliProcess.WaitForExit(TimeSpan.FromSeconds(30.0))
-                            |> ignore
+            // Stop the child if it's still running, and delete the test's directory only once the child has exited.
+            let childExited =
+                if isNull cliProcess then
+                    true
+                else
+                    if not cliProcess.HasExited then
+                        try
+                            cliProcess.Kill(entireProcessTree = true)
+                        with
+                        | :? InvalidOperationException -> () // It exited between the check and the kill.
 
-                        cliProcess.HasExited
+                        cliProcess.WaitForExit(TimeSpan.FromSeconds(30.0))
+                        |> ignore
 
+                    cliProcess.HasExited
+
+            let cleanupProblem =
                 if childExited then
                     if not (isNull cliProcess) then cliProcess.Dispose()
-
-                    try
-                        Directory.Delete(testRoot, true)
-                    with
-                    | _ -> ()
+                    OwnedTestDirectory.tryDelete testRoot
                 else
-                    Assert.Fail("grace connect did not exit after it was stopped, so its temporary directory was left in place.")
+                    Some "grace connect did not exit after it was stopped, so its temporary directory was left in place."
+
+            OwnedTestDirectory.finish bodyFailure cleanupProblem
         }
 
     [<Test>]
@@ -243,3 +272,73 @@ type NameResolutionAspireTests() =
             do! assertRepositoryByNamesAsync first
             do! assertRepositoryByNamesAsync second
         }
+
+namespace Grace.Server.TestDiagnostics
+
+open Grace.Server.Tests
+open NUnit.Framework
+open System
+open System.IO
+open System.Runtime.ExceptionServices
+
+/// Checks the connect test's cleanup handling offline. These tests sit outside the Grace.Server.Tests namespace, so the
+/// hosted suite's setup doesn't run for them. Each uses only a temporary directory it creates.
+type OwnedTestDirectoryTests() =
+
+    [<Test>]
+    member _.``a directory that can't be deleted is reported by exception type``() =
+        if
+            not (OperatingSystem.IsWindows())
+            && Environment.UserName = "root"
+        then
+            Assert.Ignore("The root user can delete inside a read-only directory.")
+
+        let testRoot = Path.Combine(Path.GetTempPath(), $"grace-1176-cleanup-{Guid.NewGuid():N}")
+        let locked = Path.Combine(testRoot, "locked")
+        Directory.CreateDirectory(locked) |> ignore
+        let heldFile = Path.Combine(locked, "held.txt")
+        File.WriteAllText(heldFile, "synthetic")
+
+        // Windows can't delete a file that's held open; Linux and macOS can't delete inside a read-only directory.
+        let held =
+            if OperatingSystem.IsWindows() then
+                new FileStream(heldFile, FileMode.Open, FileAccess.Read, FileShare.None) :> IDisposable
+            else
+                File.SetUnixFileMode(locked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
+
+                { new IDisposable with
+                    member _.Dispose() =
+                        File.SetUnixFileMode(
+                            locked,
+                            UnixFileMode.UserRead
+                            ||| UnixFileMode.UserWrite
+                            ||| UnixFileMode.UserExecute
+                        )
+                }
+
+        try
+            let problem =
+                try
+                    OwnedTestDirectory.tryDelete locked
+                finally
+                    held.Dispose()
+
+            Assert.That(problem.IsSome, Is.True, "A failed deletion was not reported.")
+            Assert.That(problem.Value, Does.Contain("Exception"))
+            Assert.That(problem.Value, Does.Not.Contain(testRoot))
+            Assert.That(OwnedTestDirectory.tryDelete testRoot, Is.EqualTo(None), "A deletion that succeeded was reported.")
+        finally
+            if Directory.Exists(testRoot) then Directory.Delete(testRoot, true)
+
+    [<Test>]
+    member _.``a cleanup problem fails a test whose body passed``() =
+        Assert.Throws<AssertionException>(fun () -> OwnedTestDirectory.finish None (Some "synthetic cleanup problem"))
+        |> ignore
+
+    [<Test>]
+    member _.``a cleanup problem doesn't hide the body's failure``() =
+        let bodyFailure = ExceptionDispatchInfo.Capture(InvalidOperationException("synthetic body failure"))
+
+        let thrown = Assert.Throws<InvalidOperationException>(fun () -> OwnedTestDirectory.finish (Some bodyFailure) (Some "synthetic cleanup problem"))
+
+        Assert.That(thrown.Message, Is.EqualTo("synthetic body failure"))
