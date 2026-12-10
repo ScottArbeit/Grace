@@ -209,6 +209,20 @@ Assert-Holds '8g: an unrecorded marked process with an unreadable creation time 
   $record = @($run.Result.UnresolvedProcesses)
   $run.Stopped.Count -eq 0 -and -not $run.Result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 102 -and $record[0].Name -eq 'Grace.Aspire.AppHost.exe'
 }
+Assert-Holds '8h: a marked process reusing the recorded AppHost''s id with an unreadable creation time is reported with unknown status, not stopped' {
+  # Stop's looks find the recorded AppHost until Stop ends it; every later look finds a replacement with its id and no
+  # creation time.
+  $replacement = New-Process 102 1 $null 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
+  $stoppedCreations = [Collections.Generic.List[object]]::new()
+  $result = Stop-IsolatedDebugLocal -RunId $runId -State $state `
+    -GetProcessTable { if ($stoppedCreations.Count -eq 0) { @($appHost, $foreign) } else { @($replacement, $foreign) } }.GetNewClosure() `
+    -StopProcess { param($Process) $stoppedCreations.Add($Process.CreationDate); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  $onlyOriginalStopped = $stoppedCreations.Count -ge 1 -and @($stoppedCreations | Where-Object { $_ -ne $appHost.CreationDate }).Count -eq 0
+  $record = @($result.UnresolvedProcesses)
+  $onlyOriginalStopped -and -not $result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 102 -and $record[0].Name -eq 'Grace.Aspire.AppHost.exe' -and
+  @($result.Actions | Where-Object { $_ -like 'left process 102 (Grace.Aspire.AppHost.exe) with unknown status*' }).Count -eq 1
+}
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 

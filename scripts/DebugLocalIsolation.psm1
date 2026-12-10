@@ -725,6 +725,17 @@ function Test-SameCreation {
   return [Math]::Abs($Left - $Right) -lt $script:CreationTolerance
 }
 
+<#
+  Reports whether a process in the table is the one with the given creation time. An identity whose creation time is
+  missing or unreadable is incomplete, so it never matches: such a process is never owned and never stopped.
+#>
+function Test-SameProcessIdentity {
+  param($Process, $CreatedTicks)
+  $ticks = Get-OptionalCreationTicks $Process
+  if ($null -eq $ticks -or $null -eq $CreatedTicks) { return $false }
+  return Test-SameCreation $ticks ([long] $CreatedTicks)
+}
+
 <# Describes one process for the launcher state: its id and creation time, which together name it even after its id is reused. #>
 function ConvertTo-ProcessRecord {
   param([Parameter(Mandatory)] $Process)
@@ -775,7 +786,7 @@ function Add-IsolatedOwnedProcesses {
     foreach ($record in @($State.Processes)) {
       if ($null -eq $record) { continue }
       $process = $null
-      if ($byId.TryGetValue([int] $record.ProcessId, [ref] $process) -and (Test-SameCreation (Get-CreationTicks $process.CreationDate) ([long] $record.CreatedTicks))) {
+      if ($byId.TryGetValue([int] $record.ProcessId, [ref] $process) -and (Test-SameProcessIdentity -Process $process -CreatedTicks $record.CreatedTicks)) {
         if (-not $Known.ContainsKey([int] $process.ProcessId)) { $Known[[int] $process.ProcessId] = $process }
       }
     }
@@ -793,7 +804,7 @@ function Add-IsolatedOwnedProcesses {
 
       # A live process now holding the parent's id with another creation time isn't the parent we know.
       $liveParent = $null
-      if ($byId.TryGetValue($parentId, [ref] $liveParent) -and -not (Test-SameCreation (Get-CreationTicks $liveParent.CreationDate) (Get-CreationTicks $parent.CreationDate))) { continue }
+      if ($byId.TryGetValue($parentId, [ref] $liveParent) -and -not (Test-SameProcessIdentity -Process $liveParent -CreatedTicks (Get-OptionalCreationTicks $parent))) { continue }
 
       if ((Get-CreationTicks $process.CreationDate) -ge (Get-CreationTicks $parent.CreationDate) - $script:CreationTolerance) {
         $Known[$id] = $process
@@ -843,7 +854,7 @@ function Get-RunningKnownProcesses {
   foreach ($process in $ProcessTable) { $byId[[int] $process.ProcessId] = $process }
   return @($Known.Values | Where-Object {
       $live = $byId[[int] $_.ProcessId]
-      $null -ne $live -and (Test-SameCreation (Get-CreationTicks $live.CreationDate) (Get-CreationTicks $_.CreationDate))
+      $null -ne $live -and (Test-SameProcessIdentity -Process $live -CreatedTicks (Get-OptionalCreationTicks $_))
     })
 }
 
@@ -971,7 +982,8 @@ function Stop-IsolatedDebugLocal {
   # by id and creation time, are excluded, so a marked process that reuses the id of an exited owned one is reported.
   $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $lastLook.Table -OwnedProcessIds $stillRunningIds)
   foreach ($process in $unresolved) {
-    $actions.Add("left process $([int] $process.ProcessId) ($($process.Name)) running: it carries this run's marker, but no launcher state records it, so no stop ends it. Check it before you end it yourself.")
+    $status = if ($null -eq (Get-OptionalCreationTicks $process)) { "with unknown status (its creation time couldn't be read)" } else { 'running' }
+    $actions.Add("left process $([int] $process.ProcessId) ($($process.Name)) $($status): it carries this run's marker, but no launcher state records it, so no stop ends it. Check it before you end it yourself.")
     $complete = $false
   }
 
