@@ -457,6 +457,12 @@ Assert-Holds '9h: the predicate reads nothing itself: the same inputs give the s
   $two = Get-IsolatedLaunchState -RunId $runId -State $state -ProcessTable @($appHost, $dcp, $server) -ContainerNames @()
   ($one | ConvertTo-Json -Depth 10) -eq ($two | ConvertTo-Json -Depth 10) -and ($state | ConvertTo-Json -Depth 10) -eq $before
 }
+Assert-Holds '9i: the start blocker reads the launcher state before it lists containers, so a listing that clears the state''s processes still blocks' {
+  $mutable = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = $null; Processes = @($state.Processes[0]) }
+  $clearing = { $mutable.Processes = @(); , @() }.GetNewClosure()
+  $blocker = Get-IsolatedStartBlocker -RunId $runId -State $mutable -ListContainers $clearing
+  $null -ne $blocker -and $blocker.Contains('(1 process(es))', [StringComparison]::Ordinal) -and @($mutable.Processes).Count -eq 0
+}
 
 # Every snapshot the cases above left, as-is and after a JSON round trip.
 foreach ($snapshot in @($script:launchSnapshots)) {

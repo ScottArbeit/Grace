@@ -1143,13 +1143,27 @@ function Stop-IsolatedDebugLocal {
 function Get-IsolatedStartBlocker {
   param([Parameter(Mandatory)][string] $RunId, $State, [scriptblock] $ListContainers = { Get-DockerContainerNames })
 
-  $listed = @()
-  $listingError = $null
-  try { $listed = & $ListContainers } catch { $listingError = "its containers couldn't be listed: $($_.Exception.Message)" }
   $left = [Collections.Generic.List[string]]::new()
-  foreach ($item in @(Get-IsolatedLeftovers -RunId $RunId -State $State -ContainerNames @($listed))) { $left.Add($item) }
-  if ($null -ne $listingError) { $left.Add($listingError) }
-  return Format-IsolatedLeftoverBlocker -Leftovers $left.ToArray()
+  if ($null -ne $State) {
+    $processes = $State.PSObject.Properties['Processes']
+    if ($null -ne $processes -and @($processes.Value).Count -gt 0) { $left.Add("$(@($processes.Value).Count) process(es)") }
+    $topic = $State.PSObject.Properties['ServiceBusTopic']
+    if ($null -ne $topic -and -not [string]::IsNullOrWhiteSpace([string] $topic.Value)) { $left.Add("Service Bus topic $($topic.Value)") }
+    $unresolved = $State.PSObject.Properties['UnresolvedProcesses']
+    if ($null -ne $unresolved -and @($unresolved.Value | Where-Object { $null -ne $_ }).Count -gt 0) {
+      $described = (@($unresolved.Value | Where-Object { $null -ne $_ }) | ForEach-Object { "$([int] $_.ProcessId) ($($_.Name))" }) -join ', '
+      $left.Add("unresolved process(es) $described, which no stop ends: check them before you end them yourself")
+    }
+  }
+  try {
+    $listed = & $ListContainers
+    $containers = @(Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed))
+    if ($containers.Count -gt 0) { $left.Add("container(s) $($containers -join ', ')") }
+  } catch {
+    $left.Add("its containers couldn't be listed: $($_.Exception.Message)")
+  }
+  if ($left.Count -eq 0) { return $null }
+  return "The last stop of this worktree's isolated stack didn't finish ($($left -join '; ')). Run it again first: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop"
 }
 
 <#
