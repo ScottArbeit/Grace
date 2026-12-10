@@ -714,7 +714,7 @@ type StorageContentBlockSasRoutes() =
             Assert.That(unauthUpload.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! deniedUpload = unprivilegedClient.PostAsync("/storage/getContentBlockUploadUri", createJsonContent parameters)
-            Assert.That(deniedUpload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedUpload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedUpload = writerClient.PostAsync("/storage/getContentBlockUploadUri", createJsonContent parameters)
             do! assertBadRequestContains "UploadSessionId is required" allowedUpload
@@ -804,7 +804,7 @@ type StorageContentBlockSasRoutes() =
             Assert.That(unauthDownload.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! deniedDownload = unprivilegedClient.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent parameters)
-            Assert.That(deniedDownload.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedDownload.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedDownload = readerClient.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent parameters)
             do! assertBadRequestContains "ManifestAddress" allowedDownload
@@ -1038,7 +1038,7 @@ type StorageContentBlockDiscoveryRoutes() =
             Assert.That(unauthDiscovery.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized))
 
             let! deniedDiscovery = postDiscoveryAsync unprivilegedClient repositoryId requestedChunkAddresses
-            Assert.That(deniedDiscovery.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
+            Assert.That(deniedDiscovery.StatusCode, Is.EqualTo(HttpStatusCode.NotFound))
 
             let! allowedDiscovery = postDiscoveryAsync readerClient repositoryId requestedChunkAddresses
             let! body = allowedDiscovery.Content.ReadAsStringAsync()
@@ -3988,9 +3988,9 @@ module LibraryRestartScenarios =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(deniedCatalogResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden), deniedCatalogBody)
+                    Assert.That(deniedCatalogResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), deniedCatalogBody)
                     Assert.That(deniedCatalogBody, Does.Not.Contain(configuredCatalog.Version.ToString("D")))
-                    Assert.That(deniedSubmitResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden), deniedSubmitBody)
+                    Assert.That(deniedSubmitResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), deniedSubmitBody)
                     Assert.That(deniedSubmitBody, Does.Not.Contain(firstReceipt.Change.Value.Item.ItemId.ToString("D"))))
             )
 

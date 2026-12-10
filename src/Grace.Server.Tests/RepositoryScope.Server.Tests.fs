@@ -133,7 +133,7 @@ type RepositoryScopeAspireTests() =
 
     /// Asks `get` for `present` (a repository recorded in organization A) under the other organization, then for
     /// `missing` (one no repository has) under the same organization. Both must get the missing-repository answer, the
-    /// same status and body, which on a ValidateIds route is 400 (Decision 3 on #1137).
+    /// same status and body, which on a ValidateIds route is the shared 404 (#1117).
     let assertAnswersLikeMissingWithAsync
         (get: string -> string -> string -> Task<HttpStatusCode * string>)
         (present: string)
@@ -148,7 +148,7 @@ type RepositoryScopeAspireTests() =
             TestContext.Progress.WriteLine($"{situation}: wrong organization -> {int wrongStatus} {wrongBody}")
             TestContext.Progress.WriteLine($"{situation}: missing repository -> {int missingStatus} {missingBody}")
 
-            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.BadRequest, $"{situation}: a missing repository's answer. Body: {missingBody}")
+            Assert.That(missingStatus, Is.EqualTo HttpStatusCode.NotFound, $"{situation}: a missing repository's answer. Body: {missingBody}")
             Assert.That(wrongStatus, Is.EqualTo missingStatus, $"{situation}: status. Wrong-organization body: {wrongBody}")
             Assert.That(normalize present wrongBody, Is.EqualTo(normalize missing missingBody), $"{situation}: body.")
         }
