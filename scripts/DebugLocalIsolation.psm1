@@ -547,7 +547,9 @@ function Get-IsolatedListenerDiagnostic {
     }
 
     $listenerTicks = Get-OptionalCreationTicks $listener
-    $created = if ($null -eq $listenerTicks) { 'Unknown' } elseif ($listenerTicks -ge $launchedTicks - $script:CreationTolerance) { 'AfterLaunch' } else { 'BeforeLaunch' }
+    # The launch time is a timestamp, not a process identity, so it's compared exactly: a listener created at the
+    # launch time or later started after the launch, and one created even a tick earlier started before it.
+    $created = if ($null -eq $listenerTicks) { 'Unknown' } elseif ($listenerTicks -ge $launchedTicks) { 'AfterLaunch' } else { 'BeforeLaunch' }
 
     $ancestry = [Collections.Generic.List[string]]::new()
     $current = $listener

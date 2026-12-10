@@ -136,6 +136,21 @@ $unknownTime = @(
 $unknownDiagnostic = Get-Diagnostic $unknownTime @(140)
 Assert-That 'a listener with no creation time is Unknown' ($unknownDiagnostic -ceq '1 listener(s) outside this stack: #1 image=Dotnet created=Unknown ancestry=(none) stop=ParentMissing') "got: $unknownDiagnostic"
 
+# ----- Launch timing compares the creation time with the launch time exactly: at the launch time or later is after it -----
+
+function New-ProcessAt([int] $Id, [datetime] $Created) {
+  [pscustomobject]@{ ProcessId = $Id; ParentProcessId = 0; CreationDate = $Created; Name = 'LM Studio.exe'; CommandLine = '' }
+}
+$aroundLaunch = @(
+  New-Process 102 1 1 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
+  New-ProcessAt 160 $launchedAt.AddMilliseconds(-5)
+  New-ProcessAt 161 $launchedAt
+)
+$fiveBefore = Get-Diagnostic $aroundLaunch @(160)
+$atLaunch = Get-Diagnostic $aroundLaunch @(161)
+Assert-That 'a listener created 5 ms before the launch started before it' ($fiveBefore -match 'created=BeforeLaunch ') "got: $fiveBefore"
+Assert-That 'a listener created exactly at the launch time started after it' ($atLaunch -match 'created=AfterLaunch ') "got: $atLaunch"
+
 # ----- One owned and one foreign listener: the endpoint is still refused, and only the foreign one is described -----
 
 $withForeign = @($intact) + @(New-Process 400 0 0 'LM Studio.exe' '"C:\Program Files\LM Studio\LM Studio.exe" --port 1234')
