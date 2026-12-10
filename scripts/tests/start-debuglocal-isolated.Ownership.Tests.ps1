@@ -472,35 +472,12 @@ foreach ($snapshot in @($script:launchSnapshots)) {
   }.GetNewClosure()
 }
 
-# ----- 10. The live gate's running check, taken from Live.ps1's source and run only over fake inputs -----
+# ----- 10. The live gate's running check: the shared decision over fake inputs, and Live.ps1's wiring by its source -----
 
-# Live.ps1 is parsed, never run. Its Get-RunningProcesses is lifted out with its two reads, the process table and the
-# launcher state, renamed to fakes; it runs only if no real read is left in it.
-$liveAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'), [ref] $null, [ref] $null)
-$runningDefinition = $liveAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-RunningProcesses' }, $true)
-$readNames = @{ 'Get-ProcessTable' = 'Get-FakeProcessTable'; 'Read-IsolatedLauncherState' = 'Read-FakeLauncherState' }
-$readCalls = @($runningDefinition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $readNames.ContainsKey([string] $n.GetCommandName()) }, $true) |
-    Sort-Object { $_.CommandElements[0].Extent.StartOffset } -Descending)
-$gateText = $runningDefinition.Extent.Text
-foreach ($call in $readCalls) {
-  $name = $call.CommandElements[0].Extent
-  $start = $name.StartOffset - $runningDefinition.Extent.StartOffset
-  $gateText = $gateText.Substring(0, $start) + $readNames[$call.GetCommandName()] + $gateText.Substring($start + ($name.EndOffset - $name.StartOffset))
-}
-$rewritten = [System.Management.Automation.Language.Parser]::ParseInput($gateText, [ref] $null, [ref] $null)
-$realReadsLeft = @($rewritten.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $readNames.ContainsKey([string] $n.GetCommandName()) }, $true)).Count
-if ($realReadsLeft -ne 0) { throw "Live.ps1's Get-RunningProcesses still makes $realReadsLeft real read(s) after the rewrite; it must not run." }
-
-# The gate's decision over one fake state and table: how many processes keep its preflight from launching, which is also
-# what its teardown check requires to be zero.
+# The decision the gate's preflight and its teardown check share: how many of a run's processes keep a fresh launch from
+# starting. The preflight refuses when it isn't zero; the teardown check requires it to be zero.
 function Get-GateRunningCount($GateState, $GateTable) {
-  $stack = [pscustomobject]@{ RunId = $runId; Paths = [pscustomobject]@{ LauncherState = 'fake-launcher-state.json' } }
-  & {
-    function Get-FakeProcessTable { $GateTable }
-    function Read-FakeLauncherState { param($Path) $GateState }
-    . ([scriptblock]::Create($gateText))
-    @(Get-RunningProcesses $stack).Count
-  }
+  @(Select-IsolatedBlockingProcesses -RunId $runId -State $GateState -ProcessTable $GateTable).Count
 }
 
 function Find-LaunchSnapshot([string] $Label) { $script:launchSnapshots | Where-Object { $_.Label -eq $Label } | Select-Object -First 1 }
@@ -516,53 +493,119 @@ $gateRows = [ordered]@{
 }
 foreach ($name in $gateRows.Keys) {
   $row = $gateRows[$name]
-  $expected = if ($row.Blocks) { 'preflight refuses and the teardown check fails' } else { 'preflight allows and the teardown check passes' }
+  $expected = if ($row.Blocks) { 'the shared decision refuses the preflight and fails the teardown check' } else { 'the shared decision allows the preflight and passes the teardown check' }
   Assert-Holds "${name}: $expected" {
     $count = Get-GateRunningCount $row.State $row.Table
     if ($row.Blocks) { $count -gt 0 } else { $count -eq 0 }
   }.GetNewClosure()
 }
 
-# Says, from source alone, whether a Get-RunningProcesses definition reads the process table and then the launcher state,
-# each once, each assigned to a variable on its own, before anything uses them: neither read sits inside another call.
+# Says, from a parsed definition alone, whether Get-RunningProcesses has exactly the gate's shape: its body is three
+# top-level statements, `$table = @(Get-ProcessTable)`, then `$state = Read-IsolatedLauncherState -Path ...`, then
+# `return @(Select-IsolatedBlockingProcesses ... -State $state -ProcessTable $table)` taking those two variables. Nothing
+# else in it calls a command, assigns, or holds a script block.
 function Test-GateReadOrder($Definition) {
-  $reads = @($Definition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Get-ProcessTable', 'Read-IsolatedLauncherState' }, $true))
-  $table = @($reads | Where-Object { $_.GetCommandName() -eq 'Get-ProcessTable' })
-  $launcherState = @($reads | Where-Object { $_.GetCommandName() -eq 'Read-IsolatedLauncherState' })
-  if ($table.Count -ne 1 -or $launcherState.Count -ne 1) { return $false }
-  foreach ($read in $table[0], $launcherState[0]) {
-    $assigned = $false
-    for ($parent = $read.Parent; $null -ne $parent -and $parent -ne $Definition; $parent = $parent.Parent) {
-      if ($parent -is [System.Management.Automation.Language.CommandAst]) { return $false }
-      if ($parent -is [System.Management.Automation.Language.AssignmentStatementAst]) { $assigned = $true; break }
-    }
-    if (-not $assigned) { return $false }
+  $ast = [System.Management.Automation.Language.Ast]
+  $body = $Definition.Body
+  if ($null -ne $body.BeginBlock -or $null -ne $body.ProcessBlock -or $null -ne $body.DynamicParamBlock -or $null -eq $body.EndBlock) { return $false }
+  $statements = @($body.EndBlock.Statements)
+  if ($statements.Count -ne 3) { return $false }
+  if (@($Definition.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)).Count -ne 2) { return $false }
+  if (@($Definition.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)).Count -ne 0) { return $false }
+  if (@($Definition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)).Count -ne 3) { return $false }
+
+  # The single command a pipeline runs, or $null when it runs anything else.
+  $only = {
+    param($Pipeline)
+    if ($Pipeline -isnot [System.Management.Automation.Language.PipelineAst] -or @($Pipeline.PipelineElements).Count -ne 1) { return $null }
+    $element = $Pipeline.PipelineElements[0]
+    if ($element -is [System.Management.Automation.Language.CommandAst]) { return $element }
+    return $null
   }
-  return $table[0].Extent.StartOffset -lt $launcherState[0].Extent.StartOffset
+  # The single command inside `@( ... )`, or $null.
+  $inArray = {
+    param($Statement)
+    $pipeline = $Statement
+    if ($pipeline -is [System.Management.Automation.Language.PipelineAst] -and @($pipeline.PipelineElements).Count -eq 1) { $pipeline = $pipeline.PipelineElements[0] }
+    if ($pipeline -isnot [System.Management.Automation.Language.CommandExpressionAst] -or $pipeline.Expression -isnot [System.Management.Automation.Language.ArrayExpressionAst]) { return $null }
+    $inner = @($pipeline.Expression.SubExpression.Statements)
+    if ($inner.Count -ne 1) { return $null }
+    return & $only $inner[0]
+  }
+  # The argument a command gives a parameter, or $null.
+  $argument = {
+    param($Command, [string] $Parameter)
+    $elements = @($Command.CommandElements)
+    for ($i = 1; $i -lt $elements.Count; $i++) {
+      if ($elements[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $elements[$i].ParameterName -eq $Parameter) {
+        if ($null -ne $elements[$i].Argument) { return $elements[$i].Argument }
+        if ($i + 1 -lt $elements.Count) { return $elements[$i + 1] }
+      }
+    }
+    return $null
+  }
+
+  $first, $second, $third = $statements
+  if ($first -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or $first.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
+  $tableRead = & $inArray $first.Right
+  if ($null -eq $tableRead -or $tableRead.GetCommandName() -ne 'Get-ProcessTable' -or @($tableRead.CommandElements).Count -ne 1) { return $false }
+
+  if ($second -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or $second.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
+  $stateRead = & $only $second.Right
+  if ($null -eq $stateRead -or $stateRead.GetCommandName() -ne 'Read-IsolatedLauncherState') { return $false }
+
+  $tableName = $first.Left.VariablePath.UserPath
+  $stateName = $second.Left.VariablePath.UserPath
+  if ($tableName -eq $stateName) { return $false }
+
+  if ($third -isnot [System.Management.Automation.Language.ReturnStatementAst]) { return $false }
+  $decision = & $inArray $third.Pipeline
+  if ($null -eq $decision -or $decision.GetCommandName() -ne 'Select-IsolatedBlockingProcesses') { return $false }
+  $stateArgument = & $argument $decision 'State'
+  $tableArgument = & $argument $decision 'ProcessTable'
+  return $stateArgument -is [System.Management.Automation.Language.VariableExpressionAst] -and $stateArgument.VariablePath.UserPath -eq $stateName -and
+    $tableArgument -is [System.Management.Automation.Language.VariableExpressionAst] -and $tableArgument.VariablePath.UserPath -eq $tableName
 }
 
+# Parses a fixture's source; nothing here runs it.
 function Get-FixtureDefinition([string] $Source) {
   $ast = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref] $null, [ref] $null)
   $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 }
-Assert-Holds '10t: the read-order check rejects the 7b5d8198 order, a state-first order, and a read inside the helper call' {
-  # 7b5d8198's Get-RunningProcesses: the state is read first, and both reads sit inside the helper call.
-  $at7b5d8198 = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State (Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState) -ProcessTable (Get-ProcessTable)) }'
-  $stateFirst = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { $launcherState = Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState; $table = @(Get-ProcessTable); return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State $launcherState -ProcessTable $table) }'
-  $tableInside = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { $launcherState = Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState; return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State $launcherState -ProcessTable (Get-ProcessTable)) }'
-  $tableFirst = Get-FixtureDefinition 'function Get-RunningProcesses($Stack) { $table = @(Get-ProcessTable); $launcherState = Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState; return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State $launcherState -ProcessTable $table) }'
-  -not (Test-GateReadOrder $at7b5d8198) -and -not (Test-GateReadOrder $stateFirst) -and -not (Test-GateReadOrder $tableInside) -and (Test-GateReadOrder $tableFirst)
+
+$readTable = '$table = @(Get-ProcessTable)'
+$readState = '$launcherState = Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState'
+$decide = 'return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State $launcherState -ProcessTable $table)'
+$guardFixtures = [ordered]@{
+  'f3072255 production shape'                          = @{ Accept = $true; Body = "$readTable`n$readState`n$decide" }
+  '7b5d8198 order: both reads inside the helper call'   = @{ Accept = $false; Body = 'return @(Select-IsolatedBlockingProcesses -RunId $Stack.RunId -State (Read-IsolatedLauncherState -Path $Stack.Paths.LauncherState) -ProcessTable (Get-ProcessTable))' }
+  'state read before the table read'                    = @{ Accept = $false; Body = "$readState`n$readTable`n$decide" }
+  'table read inside the helper call'                   = @{ Accept = $false; Body = "$readState`nreturn @(Select-IsolatedBlockingProcesses -RunId `$Stack.RunId -State `$launcherState -ProcessTable (Get-ProcessTable))" }
+  'helper given an inline state read'                   = @{ Accept = $false; Body = "$readTable`n$readState`nreturn @(Select-IsolatedBlockingProcesses -RunId `$Stack.RunId -State (Read-IsolatedLauncherState -Path `$Stack.Paths.LauncherState) -ProcessTable `$table)" }
+  'helper given the two variables swapped'              = @{ Accept = $false; Body = "$readTable`n$readState`nreturn @(Select-IsolatedBlockingProcesses -RunId `$Stack.RunId -State `$table -ProcessTable `$launcherState)" }
+  'helper called before either read'                    = @{ Accept = $false; Body = "`$blocking = @(Select-IsolatedBlockingProcesses -RunId `$Stack.RunId -State `$launcherState -ProcessTable `$table)`n$readTable`n$readState`nreturn `$blocking" }
+  'table assignment nested in a script block'           = @{ Accept = $false; Body = "& { $readTable }`n$readState`n$decide" }
+  'table assignment nested in a pipeline'               = @{ Accept = $false; Body = "@(Get-ProcessTable) | ForEach-Object { `$table = `$_ }`n$readState`n$decide" }
+  'table assignment nested in an if'                    = @{ Accept = $false; Body = "if (`$true) { $readTable }`n$readState`n$decide" }
+  'state assignment nested in the helper''s arguments'  = @{ Accept = $false; Body = "$readTable`nreturn @(Select-IsolatedBlockingProcesses -RunId `$Stack.RunId -State `$($readState; `$launcherState) -ProcessTable `$table)" }
+}
+foreach ($fixture in $guardFixtures.Keys) {
+  $case = $guardFixtures[$fixture]
+  Assert-Holds "10t: the read-order guard $(if ($case.Accept) { 'accepts' } else { 'rejects' }) $fixture" {
+    $definition = Get-FixtureDefinition "function Get-RunningProcesses(`$Stack) {`n$($case.Body)`n}"
+    $null -ne $definition -and (Test-GateReadOrder $definition) -eq $case.Accept
+  }.GetNewClosure()
 }
 
-Assert-Holds '10s: Live.ps1''s preflight and its teardown check both use Get-RunningProcesses, which reads the process table and then the launcher state, each once into a variable, and decides through the shared Select-IsolatedBlockingProcesses' {
-  $commands = @($runningDefinition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() })
-  $shared = @($commands | Where-Object { $_ -eq 'Select-IsolatedBlockingProcesses' }).Count -eq 1
-  $oneEachRead = @($commands | Where-Object { $_ -eq 'Get-ProcessTable' }).Count -eq 1 -and @($commands | Where-Object { $_ -eq 'Read-IsolatedLauncherState' }).Count -eq 1
+# Live.ps1 is parsed, never run.
+$liveAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'), [ref] $null, [ref] $null)
+Assert-Holds '10s: Live.ps1''s Get-RunningProcesses has exactly the gate''s shape, and its preflight and its teardown check are its only two callers' {
+  $definitions = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-RunningProcesses' }, $true))
   $lines = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'))
   $calls = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-RunningProcesses' }, $true))
   $preflight = @($calls | Where-Object { $at = $_.Extent.StartLineNumber; @($lines[($at - 1)..([Math]::Min($at + 2, $lines.Count - 1))] | Where-Object { $_ -match 'is already running' }).Count -gt 0 }).Count -eq 1
   $teardown = @($calls | Where-Object { $lines[$_.Extent.StartLineNumber - 1] -match 'processes are gone' }).Count -eq 1
-  $shared -and $oneEachRead -and (Test-GateReadOrder $runningDefinition) -and $preflight -and $teardown -and $calls.Count -eq 2
+  $definitions.Count -eq 1 -and (Test-GateReadOrder $definitions[0]) -and $preflight -and $teardown -and $calls.Count -eq 2
 }
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
