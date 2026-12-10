@@ -1297,12 +1297,15 @@ function Compare-ConfigJson([string] $Json, [string] $Directory, [string] $Serve
   try { $node = [Text.Json.Nodes.JsonNode]::Parse($Json) } catch { return , @('<not JSON>') }
   if ($null -eq $node -or $node.GetValueKind() -ne [Text.Json.JsonValueKind]::Object) { return , @('<not an object>') }
   $expected = Get-ExpectedConfig $Directory $ServerUri
-  $actual = [ordered]@{}
-  foreach ($property in $node.AsObject()) { $actual[$property.Key] = $property.Value }
+  # Member names compare ordinally: PowerShell's own dictionaries ignore case, and would take prefetch for Prefetch.
+  $expectedNames = [string[]] @($expected.Keys)
+  $actual = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+  $actualNames = [Collections.Generic.List[string]]::new()
+  foreach ($property in $node.AsObject()) { $actual[$property.Key] = $property.Value; $actualNames.Add($property.Key) }
   $wrong = [Collections.Generic.List[string]]::new()
-  foreach ($name in $actual.Keys) { if (-not $expected.Contains($name)) { $wrong.Add("$name (unexpected)") } }
-  foreach ($name in $expected.Keys) {
-    if (-not $actual.Contains($name)) { $wrong.Add("$name (missing)"); continue }
+  foreach ($name in $actualNames) { if ($expectedNames -cnotcontains $name) { $wrong.Add("$name (unexpected)") } }
+  foreach ($name in $expectedNames) {
+    if (-not $actual.ContainsKey($name)) { $wrong.Add("$name (missing)"); continue }
     $value = $actual[$name]
     $kind = if ($null -eq $value) { 'Null' } else { [string] $value.GetValueKind() }
     $json = if ($null -eq $value) { 'null' } else { $value.ToJsonString() }
@@ -1315,6 +1318,8 @@ function Compare-ConfigJson([string] $Json, [string] $Directory, [string] $Serve
 # records every file and folder under the parent, with each file's length, write time, and hash.
 function New-ConfigSandbox([string] $Name) {
   $parent = Join-Path $scratch $Name
+  # Each case gets its own sandbox, starting with no configuration.
+  if (Test-Path -LiteralPath $parent) { throw "The sandbox $Name already exists." }
   $work = Join-Path $parent 'cli-wt-0000000000aa'
   $null = New-Item -ItemType Directory -Path $work, (Join-Path $parent 'sibling') -Force
   [IO.File]::WriteAllText((Join-Path $parent 'parent.txt'), 'parent')
@@ -1375,9 +1380,10 @@ Assert-Holds '15b: the written file has exactly the expected members, each of th
   $wrong.Count -eq 0
 }
 <# The written configuration with one member replaced or removed, as a writer that got it wrong would write it. #>
-function Edit-WrittenConfig([string] $Name, $Json) {
+function Edit-WrittenConfig([string] $Name, $Json, [string] $RenameTo = '') {
   $object = [Text.Json.Nodes.JsonNode]::Parse($writtenJson).AsObject()
-  if ($null -eq $Json) { $null = $object.Remove($Name) } else { $object[$Name] = [Text.Json.Nodes.JsonNode]::Parse($Json) }
+  if ($RenameTo -ne '') { $value = $object[$Name]; $null = $object.Remove($Name); $object[$RenameTo] = $value }
+  elseif ($null -eq $Json) { $null = $object.Remove($Name) } else { $object[$Name] = [Text.Json.Nodes.JsonNode]::Parse($Json) }
   return $object.ToJsonString()
 }
 $wrongConfigs = [ordered]@{
@@ -1392,6 +1398,8 @@ $wrongConfigs = [ordered]@{
   'an extra OwnerId'                   = Edit-WrittenConfig 'OwnerId' '"00000000-0000-0000-0000-000000000000"'
   'a derived RootDirectory'            = Edit-WrittenConfig 'RootDirectory' '"C:\\scratch"'
   'an array, not an object'            = '[]'
+  'Prefetch named prefetch'            = Edit-WrittenConfig 'Prefetch' $null -RenameTo 'prefetch'
+  'ServerUri named serverUri'          = Edit-WrittenConfig 'ServerUri' $null -RenameTo 'serverUri'
 }
 foreach ($case in $wrongConfigs.GetEnumerator()) {
   $json = $case.Value; $work = $written.Box.Work
@@ -1412,22 +1420,33 @@ Assert-Holds '15c: a later run in the same folder changes only that file, now po
   ($changes -join "`n") -ceq "changed $($written.Box.Config)" -and
   (Compare-ConfigJson ([IO.File]::ReadAllText($written.Box.Config)) $written.Box.Work 'http://127.0.0.1:55222').Count -eq 0
 }
-# Writers that would also touch the disk elsewhere, each caught by the same sandbox check.
+# Writers that would also touch the disk elsewhere, each in its own sandbox, each caught by the same sandbox check
+# with its own stray change seen. Change names that change, relative to the sandbox's parent.
 $strayWriters = [ordered]@{
-  'a sibling file'            = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::WriteAllText((Join-Path (Split-Path $Work) 'userconfig.json'), '{}') }
-  'a parent-level folder'     = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; $null = New-Item -ItemType Directory -Path (Join-Path (Split-Path $Work) '.grace') }
-  'a changed sibling'         = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::AppendAllText((Join-Path (Join-Path (Split-Path $Work) 'sibling') 'sibling.txt'), 'x') }
-  'a removed scratch file'    = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::Delete((Join-Path $Work 'existing.txt')) }
-  'a second file in .grace'   = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::WriteAllText((Join-Path (Join-Path $Work '.grace') 'history.jsonl'), '') }
-  'no configuration at all'   = { param($Work) }
+  'a sibling file'          = @{ Change = 'added userconfig.json'; Writer = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::WriteAllText((Join-Path (Split-Path $Work) 'userconfig.json'), '{}') } }
+  'a parent-level folder'   = @{ Change = 'added .grace'; Writer = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; $null = New-Item -ItemType Directory -Path (Join-Path (Split-Path $Work) '.grace') } }
+  'a changed sibling'       = @{ Change = 'changed sibling\sibling.txt'; Writer = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::AppendAllText((Join-Path (Join-Path (Split-Path $Work) 'sibling') 'sibling.txt'), 'x') } }
+  'a removed scratch file'  = @{ Change = 'removed cli-wt-0000000000aa\existing.txt'; Writer = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::Delete((Join-Path $Work 'existing.txt')) } }
+  'a second file in .grace' = @{ Change = 'added cli-wt-0000000000aa\.grace\history.jsonl'; Writer = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri; [IO.File]::WriteAllText((Join-Path (Join-Path $Work '.grace') 'history.jsonl'), '') } }
+  'no configuration at all' = @{ Change = $null; Writer = { param($Work) } }
 }
 $strayIndex = 0
 foreach ($case in $strayWriters.GetEnumerator()) {
-  $writer = $case.Value; $name = "config-stray-$($strayIndex++)"
-  Assert-FailsClosed "15c: the sandbox check catches a writer that leaves $($case.Key)" { Test-OnlyConfigAdded (Invoke-InConfigSandbox $name $writer) }.GetNewClosure()
+  $strayIndex += 1
+  $writer = $case.Value.Writer; $change = $case.Value.Change; $name = "config-stray-$strayIndex"
+  Assert-Holds "15c: in its own sandbox, the check catches a writer that leaves $($case.Key), and sees that change" {
+    $run = Invoke-InConfigSandbox $name $writer
+    $seen = if ($null -eq $change) { $run.Changes.Count -eq 0 } else {
+      $state, $relative = $change.Split(' ', 2)
+      $run.Changes -ccontains "$state $(Join-Path $run.Box.Parent $relative)"
+    }
+    $seen -and -not (Test-OnlyConfigAdded $run)
+  }.GetNewClosure()
 }
+Assert-Holds '15c: the stray writers ran in distinct sandboxes' { @(Get-ChildItem -LiteralPath $scratch -Directory -Filter 'config-stray-*').Count -eq $strayWriters.Count }
 foreach ($bad in '', 'relative/path', 'ftp://127.0.0.1:55221', '127.0.0.1:55221') {
-  $name = "config-bad-$($strayIndex++)"
+  $strayIndex += 1
+  $name = "config-bad-$strayIndex"
   Assert-Holds "15c: the endpoint '$bad' refuses and writes nothing" {
     $box = New-ConfigSandbox $name
     $before = Get-TreeSnapshot $box.Parent
@@ -1462,40 +1481,42 @@ Assert-Holds '15d: the gate scans its scratch folders, configurations included, 
 }
 
 # 16. The gate's check that stack B's containers are gone reads each container, running or stopped, from a fake Docker:
-# a failed read is never gone, and only an exact name counts.
+# a failed read or a malformed record is never gone, and only an exact name counts.
 $runB = 'wt-00000000000b'
 $namesB = [string[]] (Get-IsolatedContainerNames -RunId $runB)
 $idB = '0123456789ab'
-<# A fake Docker query: each name's exit code and lines, or a throw for a name in $Throw. #>
+<# A fake Docker query: each name's exit code and output records, no record when a name has none, or a throw. #>
 function New-FakeContainerQuery([hashtable] $Lines = @{}, [hashtable] $ExitCodes = @{}, [string[]] $Throw = @()) {
   {
     param($Name)
     if ($Throw -ccontains $Name) { throw 'docker: command not found' }
     $code = if ($ExitCodes.ContainsKey($Name)) { $ExitCodes[$Name] } else { 0 }
-    [pscustomobject]@{ ExitCode = $code; Lines = @($Lines[$Name]) }
+    $records = if ($Lines.ContainsKey($Name)) { , @($Lines[$Name]) } else { , @() }
+    [pscustomobject]@{ ExitCode = $code; Lines = $records }
   }.GetNewClosure()
 }
-function New-ContainerRow([string] $Name, [string] $State = 'running', [string] $Id = $idB) { "$Id`t$Name`t$State`t2026-12-10 09:00:00 -0500 EST" }
+function New-ContainerRow([string] $Name, [string] $State = 'running', [string] $Id = $idB) { "$Id`t$Name`t$State" }
 function Read-FakeContainers([hashtable] $Lines = @{}, [hashtable] $ExitCodes = @{}, [string[]] $Throw = @()) {
   @(Read-GateContainers -Names $namesB -Query (New-FakeContainerQuery $Lines $ExitCodes $Throw))
 }
 $cosmosB = $namesB[0]
+$malformedReason = "${cosmosB}: query failed, docker printed a record that does not parse"
 
-Assert-Holds '16a: no container listed under any exact name is gone' {
+Assert-Holds '16a: a successful query with no record for any name is gone' {
   $reads = Read-FakeContainers
   $gone = Get-GateContainersGone $reads
   @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 3 -and $gone.Gone -and $gone.Detail -eq ''
 }
-Assert-Holds '16a: only containers with other names, which the name filter can also match, are gone' {
+Assert-Holds '16a: only valid containers with other names, which the name filter can also match, are gone' {
   $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow "$cosmosB-old"), (New-ContainerRow "x$cosmosB" 'exited')) }
   @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 3 -and (Get-GateContainersGone $reads).Gone
 }
 foreach ($state in 'running', 'exited', 'created', 'paused', 'dead') {
-  Assert-Holds "16b: a container present under its exact name, $state, isn't gone, and the detail gives its id, state, and creation time" {
+  Assert-Holds "16b: a container present under its exact name, $state, isn't gone, and the detail gives only its id and state" {
     $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow "$cosmosB-old"), (New-ContainerRow $cosmosB $state)) }
     $gone = Get-GateContainersGone $reads
     $reads[0].Outcome -ceq 'Present' -and @($reads[0].Rows).Count -eq 1 -and $reads[0].Rows[0].Id -ceq $idB -and $reads[0].Rows[0].State -ceq $state -and
-    -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: present, id $idB, state $state, created 2026-12-10 09:00:00 -0500 EST"
+    -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: present, id $idB, state $state"
   }.GetNewClosure()
 }
 Assert-Holds '16c: a Docker query that exits non-zero is a failed read, not gone, and the detail gives the exit code' {
@@ -1503,24 +1524,49 @@ Assert-Holds '16c: a Docker query that exits non-zero is a failed read, not gone
   $gone = Get-GateContainersGone $reads
   $reads[0].Outcome -ceq 'QueryFailed' -and $reads[0].ExitCode -eq 1 -and -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: query failed, docker exited with code 1"
 }
+Assert-Holds '16c: a Docker query that exits non-zero with no record is still a failed read' {
+  $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = 125 }
+  $reads[0].Outcome -ceq 'QueryFailed' -and -not (Get-GateContainersGone $reads).Gone
+}
+Assert-Holds '16c: a query with no exit code is a failed read' {
+  $reads = Read-FakeContainers -ExitCodes @{ $cosmosB = $null }
+  $reads[0].Outcome -ceq 'QueryFailed' -and (Get-GateContainersGone $reads).Detail -ceq "${cosmosB}: query failed, docker gave no exit code"
+}
 Assert-Holds '16c: a Docker that cannot be run is a failed read, not gone' {
   $reads = Read-FakeContainers -Throw $namesB
   @($reads | Where-Object Outcome -ceq 'QueryFailed').Count -eq 3 -and -not (Get-GateContainersGone $reads).Gone
 }
-$unparsable = [ordered]@{
-  'a row with too few columns'      = "$idB`t$cosmosB`trunning"
-  'a row with an extra column'      = "$idB`t$cosmosB`trunning`tcreated`tsecret-label=x"
-  'a row with no id'                = "`t$cosmosB`trunning`tcreated"
-  'a row with an unknown state'     = "$idB`t$cosmosB`tsomething`tcreated"
-  'a row that is free text'         = 'Cannot connect to the Docker daemon'
+# Malformed records, each carrying a marker that must never reach the detail.
+$marker = 'ROWTEXT-1258'
+$malformed = [ordered]@{
+  'a tab-only record'                       = "`t`t"
+  'an empty record'                         = ''
+  'a whitespace-only record'                = '   '
+  'a record with a whitespace-only name'    = "$idB`t   `trunning"
+  'a record with too few columns'           = "$idB`t$cosmosB"
+  'a record with free text in an extra column' = "$idB`t$cosmosB`trunning`t$marker"
+  'a record with no id'                     = "`t$cosmosB`trunning"
+  'a record with an invalid id'             = "$marker`t$cosmosB`trunning"
+  'a record with an uppercase hex id'       = "0123456789AB`t$cosmosB`trunning"
+  'a record with an invalid state'          = "$idB`t$cosmosB`t$marker"
+  'a record with an invalid name'           = "$idB`t$marker/$cosmosB`trunning"
+  'a record that is free text'              = "Cannot connect to the Docker daemon $marker"
 }
-foreach ($case in $unparsable.GetEnumerator()) {
+foreach ($case in $malformed.GetEnumerator()) {
   $line = $case.Value
-  Assert-Holds "16c: $($case.Key) is a failed read, not gone, and the detail doesn't repeat the row" {
+  Assert-Holds "16c: $($case.Key) is a failed read, not gone, and the detail is the fixed message" {
     $reads = Read-FakeContainers @{ $cosmosB = @($line) }
     $gone = Get-GateContainersGone $reads
-    $reads[0].Outcome -ceq 'QueryFailed' -and -not $gone.Gone -and $gone.Detail -ceq "${cosmosB}: query failed, docker printed a row that does not parse"
+    $reads[0].Outcome -ceq 'QueryFailed' -and @($reads[0].Rows).Count -eq 0 -and -not $gone.Gone -and $gone.Detail -ceq $malformedReason -and -not $gone.Detail.Contains($marker)
   }.GetNewClosure()
+  Assert-Holds "16c: $($case.Key) after a valid exact record is still a failed read" {
+    $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow $cosmosB), $line) }
+    $reads[0].Outcome -ceq 'QueryFailed' -and (Get-GateContainersGone $reads).Detail -ceq $malformedReason
+  }.GetNewClosure()
+}
+Assert-Holds '16c: a null record is a failed read' {
+  $reads = Read-FakeContainers @{ $cosmosB = @($null) }
+  $reads[0].Outcome -ceq 'QueryFailed' -and -not (Get-GateContainersGone $reads).Gone
 }
 Assert-Holds '16c: two containers under the same exact name are a failed read' {
   $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow $cosmosB), (New-ContainerRow $cosmosB 'exited' 'ba9876543210')) }
@@ -1531,9 +1577,9 @@ Assert-Holds '16c: one failed read keeps the rest from being gone, even when the
   @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 2 -and -not (Get-GateContainersGone $reads).Gone
 }
 Assert-Holds '16c: no reads at all are not gone' { -not (Get-GateContainersGone @()).Gone }
-Assert-Holds '16d: the default query lists stopped containers too, by an anchored name, with only the four columns, and reads Docker''s exit code' {
+Assert-Holds '16d: the default query lists stopped containers too, by an anchored name, with only the id, names, and state, and reads Docker''s exit code' {
   $text = (Get-Command Read-GateContainers).ScriptBlock.Ast.Body.ParamBlock.Extent.Text
-  $text.Contains('& docker ps -a --filter "name=^/$Name$" --format ''{{.ID}}\t{{.Names}}\t{{.State}}\t{{.CreatedAt}}''') -and $text.Contains('ExitCode = $LASTEXITCODE')
+  $text.Contains('& docker ps -a --filter "name=^/$Name$" --format ''{{.ID}}\t{{.Names}}\t{{.State}}'' 2>$null') -and $text.Contains('ExitCode = $LASTEXITCODE')
 }
 Assert-Holds '16d: the gate decides stack B''s containers are gone only from Read-GateContainers and Get-GateContainersGone' {
   $liveText = $liveAst.Extent.Text
