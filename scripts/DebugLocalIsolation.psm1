@@ -1143,6 +1143,22 @@ function Stop-IsolatedDebugLocal {
 function Get-IsolatedStartBlocker {
   param([Parameter(Mandatory)][string] $RunId, $State, [scriptblock] $ListContainers = { Get-DockerContainerNames })
 
+  $listed = @()
+  $listingError = $null
+  try { $listed = & $ListContainers } catch { $listingError = "its containers couldn't be listed: $($_.Exception.Message)" }
+  $left = [Collections.Generic.List[string]]::new()
+  foreach ($item in @(Get-IsolatedLeftovers -RunId $RunId -State $State -ContainerNames @($listed))) { $left.Add($item) }
+  if ($null -ne $listingError) { $left.Add($listingError) }
+  return Format-IsolatedLeftoverBlocker -Leftovers $left.ToArray()
+}
+
+<#
+  Lists, as text, what an unfinished stop left of a run: the processes and topic its launcher state still records, the
+  unresolved processes the state keeps, and the run's containers among $ContainerNames. Pure: the caller lists them.
+#>
+function Get-IsolatedLeftovers {
+  param([Parameter(Mandatory)][string] $RunId, $State, [string[]] $ContainerNames = @())
+
   $left = [Collections.Generic.List[string]]::new()
   if ($null -ne $State) {
     $processes = $State.PSObject.Properties['Processes']
@@ -1155,15 +1171,59 @@ function Get-IsolatedStartBlocker {
       $left.Add("unresolved process(es) $described, which no stop ends: check them before you end them yourself")
     }
   }
-  try {
-    $listed = & $ListContainers
-    $containers = @(Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($listed))
-    if ($containers.Count -gt 0) { $left.Add("container(s) $($containers -join ', ')") }
-  } catch {
-    $left.Add("its containers couldn't be listed: $($_.Exception.Message)")
+  $containers = @(Select-IsolatedOwnedContainers -RunId $RunId -ContainerNames @($ContainerNames))
+  if ($containers.Count -gt 0) { $left.Add("container(s) $($containers -join ', ')") }
+  return $left.ToArray()
+}
+
+<# Says why a new launch must wait for a stop to finish, given what it left, or $null when it left nothing. #>
+function Format-IsolatedLeftoverBlocker {
+  param([string[]] $Leftovers)
+  if (@($Leftovers).Count -eq 0) { return $null }
+  return "The last stop of this worktree's isolated stack didn't finish ($($Leftovers -join '; ')). Run it again first: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop"
+}
+
+<#
+  Classifies a run for a launch from one launcher state, one process table, and the container names the caller listed,
+  with no reads of its own. Owned processes come only from the launcher's record and the ancestry below it; the run's
+  marker and the address file grant nothing. Kept unresolved entries pass through as the state holds them: only a stop
+  clears one.
+    MayReuse  - processes of the stack run, and nothing unresolved or unverifiable sits beside them; readiness still
+                decides whether the running stack is used.
+    MayLaunch - nothing runs, nothing is unresolved, and no stop left anything.
+  Blockers holds the reasons a fresh launch can't start: the unresolved processes, then what a stop left.
+#>
+function Get-IsolatedLaunchState {
+  param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable, [string[]] $ContainerNames = @())
+
+  $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable)
+  $ownedIds = @($owned | ForEach-Object { [int] $_.ProcessId })
+  $unrecorded = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $ProcessTable -OwnedProcessIds $ownedIds)
+  $unverifiable = @(Select-IsolatedUnverifiableProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable)
+  $kept = @(if ($null -ne $State -and $null -ne $State.PSObject.Properties['UnresolvedProcesses']) { $State.UnresolvedProcesses | Where-Object { $null -ne $_ } })
+  $leftovers = @(Get-IsolatedLeftovers -RunId $RunId -State $State -ContainerNames $ContainerNames)
+
+  # Each unresolved id once, in the order it was found: unrecorded, then unverifiable, then kept.
+  $named = [Collections.Generic.List[object]]::new()
+  $seen = [Collections.Generic.HashSet[int]]::new()
+  foreach ($process in @($unrecorded) + @($unverifiable) + @($kept)) { if ($seen.Add([int] $process.ProcessId)) { $named.Add($process) } }
+
+  $blockers = @(
+    (Get-IsolatedUnresolvedBlocker -RunId $RunId -UnresolvedProcesses $named.ToArray()),
+    (Format-IsolatedLeftoverBlocker -Leftovers $leftovers)
+  ) | Where-Object { $null -ne $_ }
+  $nothingUnresolved = $unrecorded.Count -eq 0 -and $unverifiable.Count -eq 0 -and $kept.Count -eq 0
+
+  return [pscustomobject]@{
+    Owned        = $owned
+    Unrecorded   = $unrecorded
+    Unverifiable = $unverifiable
+    Kept         = $kept
+    Leftovers    = $leftovers
+    Blockers     = @($blockers)
+    MayReuse     = $owned.Count -gt 0 -and $nothingUnresolved
+    MayLaunch    = $owned.Count -eq 0 -and $nothingUnresolved -and $leftovers.Count -eq 0
   }
-  if ($left.Count -eq 0) { return $null }
-  return "The last stop of this worktree's isolated stack didn't finish ($($left -join '; ')). Run it again first: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop"
 }
 
 # ----- What the CLI uses -----

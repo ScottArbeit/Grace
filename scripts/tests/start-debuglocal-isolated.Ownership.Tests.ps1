@@ -52,6 +52,17 @@ function Test-Owned($Table, [int[]] $Listeners, [datetime] $WrittenAt = $t0.AddM
       -ProcessTable $Table -ListenerProcessIds $Listeners).Owned
 }
 
+# What the launcher writes after a stop (start-debuglocal.ps1's stop step): the remaining owned processes, and the
+# unresolved ones kept apart from them.
+function Update-FakeLauncherState($Before, $Result) {
+  [pscustomobject]@{ RunId = $Before.RunId; ServiceBusTopic = $null; Processes = @($Result.RemainingProcesses); UnresolvedProcesses = @($Result.UnresolvedProcesses) }
+}
+
+# The launcher state and process table each case leaves, for the launch-state sweep at the end (section 9).
+$script:launchSnapshots = [Collections.Generic.List[object]]::new()
+function Save-LaunchSnapshot([string] $Label, $State, $Table) {
+  $script:launchSnapshots.Add([pscustomobject]@{ Label = $Label; State = $State; Table = @($Table) })
+}
 # A recorded AppHost without its marker on the command line, so only the launcher's record and ancestry can own things.
 $appHost = New-Process 102 1 1 'Grace.Aspire.AppHost.exe' 'Grace.Aspire.AppHost.exe'
 $dcp = New-Process 103 102 2 'dcp.exe' 'dcp.exe start-apiserver'
@@ -153,6 +164,7 @@ $unrecordedAppHost = New-Process 102 1 1 'Grace.Aspire.AppHost.exe' "Grace.Aspir
 $unrecordedTable = @($unrecordedAppHost, (New-Process 103 102 2 'dcp.exe' 'dcp.exe start-apiserver'), $foreign)
 
 Assert-FailsClosed '8a: an unrecorded marked process is owned' {
+  Save-LaunchSnapshot '8a' $unrecordedState $unrecordedTable
   @(Select-IsolatedOwnedProcesses -RunId $runId -State $unrecordedState -ProcessTable $unrecordedTable).Count -gt 0
 }
 Assert-Holds '8b: an unrecorded marked process is classified as an unresolved launch, and nothing else is' {
@@ -162,6 +174,7 @@ Assert-Holds '8b: an unrecorded marked process is classified as an unresolved la
 Assert-Holds '8c: a recorded marked process is owned, not unresolved' {
   $markedAppHost = New-Process 102 1 1 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
   $table = @($markedAppHost, $dcp, $server)
+  Save-LaunchSnapshot '8c' $state $table
   $owned = @(Select-IsolatedOwnedProcesses -RunId $runId -State $state -ProcessTable $table | ForEach-Object { [int] $_.ProcessId })
   @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $table -OwnedProcessIds $owned).Count -eq 0
 }
@@ -176,6 +189,7 @@ Assert-Holds '8e: Stop reports an unrecorded marked process, leaves it running, 
   $result = Stop-IsolatedDebugLocal -RunId $runId -State $unrecordedState -GetProcessTable { $table }.GetNewClosure() `
     -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
     -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  Save-LaunchSnapshot '8e' (Update-FakeLauncherState $unrecordedState $result) $table
   $reported = @($result.Actions | Where-Object { $_ -like 'left process 102 (Grace.Aspire.AppHost.exe) running*' }).Count -eq 1
   $stopped.Count -eq 0 -and -not $result.Complete -and $reported -and
   (@($result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '102' -and @($result.RemainingProcesses).Count -eq 0
@@ -199,6 +213,7 @@ Assert-Holds '8f: once Stop ends the recorded AppHost, a newer marked process re
     -GetProcessTable { $looks.Add(1); if ($looks.Count -eq 1) { @($appHost, $foreign) } else { @($reused, $foreign) } }.GetNewClosure() `
     -StopProcess { param($Process) $stoppedCreations.Add($Process.CreationDate); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
     -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  Save-LaunchSnapshot '8f' (Update-FakeLauncherState $state $result) @($reused, $foreign)
   $onlyOriginalStopped = @($stoppedCreations | Where-Object { $_ -ne $appHost.CreationDate }).Count -eq 0
   $onlyOriginalStopped -and -not $result.Complete -and (@($result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '102' -and
   @($result.Actions | Where-Object { $_ -like 'left process 102 (Grace.Aspire.AppHost.exe) running*' }).Count -eq 1
@@ -206,6 +221,7 @@ Assert-Holds '8f: once Stop ends the recorded AppHost, a newer marked process re
 Assert-Holds '8g: an unrecorded marked process with an unreadable creation time is still reported by id and name' {
   $timeless = New-Process 102 1 $null 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"
   $run = Invoke-FakeStop $unrecordedState @($timeless, $foreign)
+  Save-LaunchSnapshot '8g' (Update-FakeLauncherState $unrecordedState $run.Result) @($timeless, $foreign)
   $record = @($run.Result.UnresolvedProcesses)
   $run.Stopped.Count -eq 0 -and -not $run.Result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 102 -and $record[0].Name -eq 'Grace.Aspire.AppHost.exe'
 }
@@ -218,6 +234,7 @@ Assert-Holds '8h: a marked process reusing the recorded AppHost''s id with an un
     -GetProcessTable { if ($stoppedCreations.Count -eq 0) { @($appHost, $foreign) } else { @($replacement, $foreign) } }.GetNewClosure() `
     -StopProcess { param($Process) $stoppedCreations.Add($Process.CreationDate); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
     -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  Save-LaunchSnapshot '8h' (Update-FakeLauncherState $state $result) @($replacement, $foreign)
   $onlyOriginalStopped = $stoppedCreations.Count -ge 1 -and @($stoppedCreations | Where-Object { $_ -ne $appHost.CreationDate }).Count -eq 0
   $record = @($result.UnresolvedProcesses)
   $onlyOriginalStopped -and -not $result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 102 -and $record[0].Name -eq 'Grace.Aspire.AppHost.exe' -and
@@ -237,6 +254,7 @@ Assert-Holds '8i: an unmarked descendant Stop found, whose creation time later c
     }.GetNewClosure() `
     -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
     -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  Save-LaunchSnapshot '8i' (Update-FakeLauncherState $state $result) @($timelessServer, $foreign)
   $record = @($result.UnresolvedProcesses)
   -not $stopped.Contains(104) -and -not $result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 104 -and $record[0].Name -eq 'Grace.Server.exe' -and
   @($result.Actions | Where-Object { $_ -like 'left process 104 (Grace.Server.exe) with unknown status*' }).Count -eq 1 -and
@@ -249,16 +267,12 @@ Assert-Holds '8j: readiness refuses, without throwing, when a recorded process''
     Processes       = @($state.Processes[0], [pscustomobject]@{ ProcessId = 200; CreatedTicks = $t0.AddMinutes(1).Ticks; Name = 'dotnet.exe' })
   }
   $timelessRecorded = New-Process 200 1 $null 'dotnet.exe' 'dotnet.exe'
+  Save-LaunchSnapshot '8j' $twoRecords @($appHost, $dcp, $server, $timelessRecorded)
   $readiness = Test-IsolatedEndpointOwned -RunId $runId -State $twoRecords -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
     -ProcessTable @($appHost, $dcp, $server, $timelessRecorded) -ListenerProcessIds @(104)
   -not $readiness.Owned -and $readiness.Reason -like '*200*creation times couldn''t be read*'
 }
 
-# What the launcher writes after a stop (start-debuglocal.ps1's stop step): the remaining owned processes, and the
-# unresolved ones kept apart from them.
-function Update-FakeLauncherState($Before, $Result) {
-  [pscustomobject]@{ RunId = $Before.RunId; ServiceBusTopic = $null; Processes = @($Result.RemainingProcesses); UnresolvedProcesses = @($Result.UnresolvedProcesses) }
-}
 
 Assert-Holds '8k: a retried Stop still reports an unverifiable process it left, isn''t complete, and the next launch refuses' {
   $timelessServer = New-Process 104 103 $null 'Grace.Server.exe' 'Grace.Server.exe'
@@ -278,6 +292,7 @@ Assert-Holds '8k: a retried Stop still reports an unverifiable process it left, 
   $afterSecond = Update-FakeLauncherState $afterFirst $second.Result
   $blocker = Get-IsolatedStartBlocker -RunId $runId -State $afterSecond -ListContainers { , @() }
   $ownedAfter = @(Select-IsolatedOwnedProcesses -RunId $runId -State $afterSecond -ProcessTable @($timelessServer, $foreign))
+  Save-LaunchSnapshot '8k' $afterSecond @($timelessServer, $foreign)
   -not $first.Complete -and -not $second.Result.Complete -and $second.Stopped.Count -eq 0 -and
   (@($second.Result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '104' -and
   @($second.Result.Actions | Where-Object { $_ -like 'left process 104 (Grace.Server.exe) with unknown status*' }).Count -eq 1 -and
@@ -297,6 +312,7 @@ Assert-Holds '8l: a kept unresolved entry clears only once its id is gone or ver
   }
   foreach ($name in $tables.Keys) {
     $run = Invoke-FakeStop $kept $tables[$name]
+    Save-LaunchSnapshot "8l ($name)" (Update-FakeLauncherState $kept $run.Result) $tables[$name]
     $outcome[$name] = [pscustomobject]@{ Complete = $run.Result.Complete; Kept = @($run.Result.UnresolvedProcesses).Count; Stopped = $run.Stopped.Count }
   }
   $outcome.gone.Complete -and $outcome.gone.Kept -eq 0 -and $outcome.different.Complete -and $outcome.different.Kept -eq 0 -and
@@ -322,6 +338,7 @@ Assert-Holds '8m: a reused id whose time was unreadable stays unresolved after a
   $afterSecond = Read-IsolatedLauncherState -Path $statePath
   $blocker = Get-IsolatedStartBlocker -RunId $runId -State $afterSecond -ListContainers { , @() }
   $kept = @($afterSecond.UnresolvedProcesses)
+  Save-LaunchSnapshot '8m' $afterSecond @($readable, $foreign)
   (@($stopped) -join ',') -eq '102' -and -not $first.Complete -and $null -eq @($first.UnresolvedProcesses)[0].CreatedTicks -and
   -not $second.Result.Complete -and $second.Stopped.Count -eq 0 -and (@($second.Result.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '102' -and
   $kept.Count -eq 1 -and $kept[0].ProcessId -eq 102 -and $null -eq $kept[0].CreatedTicks -and
@@ -342,8 +359,10 @@ Assert-Holds '8n: a marked process kept with a readable time, then replaced at i
   $afterFirst = Invoke-StateRoundTrip (Update-FakeLauncherState $noRecords $first.Result)
   $second = Invoke-FakeStop $afterFirst @((New-Process 300 1 $null 'Grace.Aspire.AppHost.exe' "Grace.Aspire.AppHost.exe $marker"), $foreign)
   $afterSecond = Invoke-StateRoundTrip (Update-FakeLauncherState $afterFirst $second.Result)
-  $third = Invoke-FakeStop $afterSecond @((New-Process 300 1 9 'Grace.Aspire.AppHost.exe' ''), $foreign)
+  $thirdTable = @((New-Process 300 1 9 'Grace.Aspire.AppHost.exe' ''), $foreign)
+  $third = Invoke-FakeStop $afterSecond $thirdTable
   $afterThird = Invoke-StateRoundTrip (Update-FakeLauncherState $afterSecond $third.Result)
+  Save-LaunchSnapshot '8n' $afterThird $thirdTable
   $blocker = Get-IsolatedStartBlocker -RunId $runId -State $afterThird -ListContainers { , @() }
   @($first.Stopped + $second.Stopped + $third.Stopped).Count -eq 0 -and -not $third.Result.Complete -and
   (@($afterThird.UnresolvedProcesses | ForEach-Object ProcessId) -join ',') -eq '300' -and $null -eq @($afterThird.UnresolvedProcesses)[0].CreatedTicks -and
@@ -363,15 +382,17 @@ foreach ($kept in 'known', 'unknown') {
         $expectRetained = -not ($differs -and $commandLine -eq 'unavailable')
         $expectTicks = if ($kept -eq 'known' -and $observed -eq 'readable-equal') { $keptTicks } elseif ($differs) { $t0.AddMinutes(9).Ticks } else { $null }
         $label = "8o: kept $kept, observed $observed, command line $commandLine, $(if ($restart) { 'after a restart' } else { 'no restart' }): $(if ($expectRetained) { "retained, time $(if ($null -eq $expectTicks) { 'unknown' } else { 'known' })" } else { 'cleared' })"
-        $row = @{ Kept = $kept; Minute = $minute; CommandLine = $commandLine; Restart = $restart; ExpectRetained = $expectRetained; ExpectTicks = $expectTicks }
+        $row = @{ Label = $label; Kept = $kept; Minute = $minute; CommandLine = $commandLine; Restart = $restart; ExpectRetained = $expectRetained; ExpectTicks = $expectTicks }
         Assert-Holds $label {
           $entry = [pscustomobject]@{ ProcessId = 300; Name = 'Grace.Aspire.AppHost.exe'; CreatedTicks = $(if ($row.Kept -eq 'known') { $keptTicks } else { $null }) }
           $before = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = $null; Processes = @(); UnresolvedProcesses = @($entry) }
           if ($row.Restart) { $before = Invoke-StateRoundTrip $before }
           $line = if ($row.CommandLine -eq 'available') { "Grace.Aspire.AppHost.exe $marker" } else { '' }
-          $run = Invoke-FakeStop $before @((New-Process 300 1 $row.Minute 'Grace.Aspire.AppHost.exe' $line), $foreign)
+          $observedTable = @((New-Process 300 1 $row.Minute 'Grace.Aspire.AppHost.exe' $line), $foreign)
+          $run = Invoke-FakeStop $before $observedTable
           $after = Update-FakeLauncherState $before $run.Result
           if ($row.Restart) { $after = Invoke-StateRoundTrip $after }
+          Save-LaunchSnapshot $row.Label $after $observedTable
           $keptAfter = @($after.UnresolvedProcesses | Where-Object { $null -ne $_ })
           $blocker = Get-IsolatedStartBlocker -RunId $runId -State $after -ListContainers { , @() }
           $shape = if ($row.ExpectRetained) {
@@ -384,6 +405,65 @@ foreach ($kept in 'known', 'unknown') {
       }
     }
   }
+}
+
+# ----- 9. The launch-state predicate: one input at a time, then every snapshot above against today's Start -----
+
+# Start's preflight today (start-debuglocal.ps1, the isolated preflight before a launch), over the same inputs: unresolved
+# processes refuse; owned ones go to the reuse path; otherwise what a stop left refuses; otherwise it launches.
+function Get-StartTodayDecision($State, $Table, [string[]] $Containers = @()) {
+  $owned = @(Select-IsolatedOwnedProcesses -RunId $runId -State $State -ProcessTable $Table)
+  $unresolvedNow = @(Select-IsolatedUnresolvedProcesses -RunId $runId -ProcessTable $Table -OwnedProcessIds @($owned | ForEach-Object { [int] $_.ProcessId }))
+  $kept = if ($null -ne $State -and $null -ne $State.PSObject.Properties['UnresolvedProcesses']) { @($State.UnresolvedProcesses) } else { @() }
+  $unresolvedNow = @($unresolvedNow) + @($kept | Where-Object { $null -ne $_ -and @($unresolvedNow | ForEach-Object { [int] $_.ProcessId }) -notcontains [int] $_.ProcessId })
+  if ($null -ne (Get-IsolatedUnresolvedBlocker -RunId $runId -UnresolvedProcesses $unresolvedNow)) { return 'Refuse' }
+  if ($owned.Count -gt 0) { return 'Reuse' }
+  if ($null -ne (Get-IsolatedStartBlocker -RunId $runId -State $State -ListContainers { , @($Containers) }.GetNewClosure())) { return 'Refuse' }
+  return 'Launch'
+}
+
+# The predicate agrees with today's Start: it allows a fresh launch exactly when Start would launch, it allows reuse
+# only when Start would reuse, and it names a blocker whenever it refuses a fresh launch.
+function Test-AgreesWithStart($State, $Table, [string[]] $Containers = @()) {
+  $launch = Get-IsolatedLaunchState -RunId $runId -State $State -ProcessTable $Table -ContainerNames $Containers
+  $start = Get-StartTodayDecision $State $Table $Containers
+  $launch.MayLaunch -eq ($start -eq 'Launch') -and (-not $launch.MayReuse -or $start -eq 'Reuse') -and
+  ($launch.MayLaunch -eq (@($launch.Blockers).Count -eq 0))
+}
+
+$keptOnly = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = $null; Processes = @(); UnresolvedProcesses = @([pscustomobject]@{ ProcessId = 300; Name = 'Grace.Aspire.AppHost.exe'; CreatedTicks = $null }) }
+$topicOnly = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = 'grace-test-0000'; Processes = @() }
+$emptyState = [pscustomobject]@{ RunId = $runId; ServiceBusTopic = $null; Processes = @() }
+$blockingInputs = [ordered]@{
+  '9a: a kept unresolved entry only'                = @{ State = $keptOnly; Table = @($foreign); Containers = @(); Expect = 'neither'; Part = { param($s) $s.Kept.Count -eq 1 } }
+  '9b: an unverifiable recorded process only'       = @{ State = $state; Table = @((New-Process 102 1 $null 'Grace.Aspire.AppHost.exe' 'Grace.Aspire.AppHost.exe'), $foreign); Containers = @(); Expect = 'neither'; Part = { param($s) $s.Unverifiable.Count -eq 1 -and $s.Owned.Count -eq 0 } }
+  '9c: a recorded process with no match only'       = @{ State = $state; Table = @($foreign); Containers = @(); Expect = 'neither'; Part = { param($s) @($s.Leftovers) -contains '1 process(es)' } }
+  '9d: a recorded topic only'                       = @{ State = $topicOnly; Table = @($foreign); Containers = @(); Expect = 'neither'; Part = { param($s) @($s.Leftovers) -contains 'Service Bus topic grace-test-0000' } }
+  '9e: one of the run''s containers only'           = @{ State = $emptyState; Table = @($foreign); Containers = @("azurite-$runId", 'azurite-wt-ffffffffffff'); Expect = 'neither'; Part = { param($s) @($s.Leftovers) -contains "container(s) azurite-$runId" } }
+  '9f: the owned stack runs, with nothing beside it' = @{ State = $state; Table = @($appHost, $dcp, $server, $foreign); Containers = @(); Expect = 'reuse'; Part = { param($s) $s.Owned.Count -eq 3 } }
+  '9g: nothing at all'                              = @{ State = $emptyState; Table = @($foreign); Containers = @('azurite-wt-ffffffffffff'); Expect = 'launch'; Part = { param($s) @($s.Blockers).Count -eq 0 } }
+}
+foreach ($name in $blockingInputs.Keys) {
+  $case = $blockingInputs[$name]
+  Assert-Holds "$name -> $($case.Expect)" {
+    $s = Get-IsolatedLaunchState -RunId $runId -State $case.State -ProcessTable $case.Table -ContainerNames $case.Containers
+    $shape = switch ($case.Expect) { 'launch' { $s.MayLaunch -and -not $s.MayReuse } 'reuse' { $s.MayReuse -and -not $s.MayLaunch } default { -not $s.MayLaunch -and -not $s.MayReuse } }
+    $shape -and (& $case.Part $s) -and (Test-AgreesWithStart $case.State $case.Table $case.Containers)
+  }.GetNewClosure()
+}
+Assert-Holds '9h: the predicate reads nothing itself: the same inputs give the same answer, and the inputs are unchanged' {
+  $before = ($state | ConvertTo-Json -Depth 10)
+  $one = Get-IsolatedLaunchState -RunId $runId -State $state -ProcessTable @($appHost, $dcp, $server) -ContainerNames @()
+  $two = Get-IsolatedLaunchState -RunId $runId -State $state -ProcessTable @($appHost, $dcp, $server) -ContainerNames @()
+  ($one | ConvertTo-Json -Depth 10) -eq ($two | ConvertTo-Json -Depth 10) -and ($state | ConvertTo-Json -Depth 10) -eq $before
+}
+
+# Every snapshot the cases above left, as-is and after a JSON round trip.
+foreach ($snapshot in @($script:launchSnapshots)) {
+  Assert-Holds "9 sweep: $($snapshot.Label)" {
+    $sweepState = $snapshot.State
+    (Test-AgreesWithStart $sweepState $snapshot.Table) -and (Test-AgreesWithStart (Invoke-StateRoundTrip $sweepState) $snapshot.Table)
+  }.GetNewClosure()
 }
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
