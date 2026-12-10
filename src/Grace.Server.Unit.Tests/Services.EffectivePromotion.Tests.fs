@@ -197,7 +197,10 @@ type ServicesEffectivePromotionTests() =
             |> Seq.filter Services.terminalPromotionCanPublishBranchAuthority
             |> Services.tryGetLatestEffectivePromotionReference
 
+        let intermediateOnly = Services.tryGetLatestEffectivePromotionReference [ publicIntermediate ]
+
         Assert.That(Services.isEffectivePromotionBaseCandidate publicIntermediate, Is.False)
+        Assert.That(intermediateOnly, Is.EqualTo(Option.None))
         Assert.That(selected, Is.EqualTo(Some directPromotion))
 
     /// Verifies that hidden and intermediate candidates do not stop fallback to an older terminal promotion.
