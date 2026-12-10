@@ -206,6 +206,10 @@ Run the script with `&` or `pwsh -File`; dot-sourcing it isn't supported. Run it
 stack's `GRACE_SERVER_URI` and `GRACE_TOKEN` land in your session. From bash or zsh, start `pwsh` first. The PAT stays
 in that session's memory; no file, log, or state the launcher writes holds it.
 
+An isolated stack runs in test mode, so its auth preflight asks only `/authenticate/me`, through TestAuth as the
+bootstrap user, and needs no OIDC settings. It requires that user back and refuses an address that isn't local http.
+`-SkipAuthProbe` skips it.
+
 ```powershell
 & ./scripts/start-debuglocal.ps1 -Isolated
 & ./scripts/start-debuglocal.ps1 -Isolated -Stop

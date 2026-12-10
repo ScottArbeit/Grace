@@ -1011,9 +1011,90 @@ Assert-Holds '13d: the old helper is gone, and the launcher reads listeners at e
   $startText -notmatch '@\(\s*Read-IsolatedTcpListeners'
 }
 
+# 14. The isolated auth preflight asks /authenticate/me through TestAuth, with a fake GET; nothing here sends a request.
+$probeCalls = [Collections.Generic.List[object]]::new()
+function New-FakeGet($Status, [string] $Content, [string] $Throw) {
+  $calls = $probeCalls
+  {
+    param([string] $Uri, [hashtable] $Headers)
+    $calls.Add([pscustomobject]@{ Uri = $Uri; User = $Headers['x-grace-user-id']; Names = @($Headers.Keys) })
+    if ($Throw) { throw $Throw }
+    [pscustomobject]@{ StatusCode = $Status; Content = $Content }
+  }.GetNewClosure()
+}
+function New-MeBody([string] $UserId) { @{ ReturnValue = @{ GraceUserId = $UserId; Claims = @(); RawClaims = @() }; CorrelationId = 'c' } | ConvertTo-Json -Depth 4 }
+$probeUri = 'http://127.0.0.1:55221'
+
+Assert-Holds '14a: a 200 that authenticates the bootstrap user passes, with one TestAuth GET to /authenticate/me and none to oidc/config' {
+  $probeCalls.Clear()
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin'))
+  $probeCalls.Count -eq 1 -and $probeCalls[0].Uri -ceq "$probeUri/authenticate/me" -and $probeCalls[0].User -ceq 'test-admin' -and
+  @($probeCalls[0].Names).Count -eq 1
+}
+Assert-Holds '14a: localhost and [::1] are local addresses too' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri 'http://localhost:55221' -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin'))
+  Invoke-IsolatedTestAuthProbe -GraceServerUri 'http://[::1]:55221/' -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin'))
+  $true
+}
+
+Assert-FailsClosed '14b: a failed /authenticate/me (401) refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet $null '' 'Response status code does not indicate success: 401 (Unauthorized).'); $true
+}
+Assert-FailsClosed '14b: an unreachable server refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet $null '' 'No connection could be made.'); $true
+}
+Assert-FailsClosed '14b: a 200 for another user refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'someone-else')); $true
+}
+Assert-FailsClosed '14b: a 200 for a differently cased user refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'Test-Admin')); $true
+}
+Assert-FailsClosed '14b: a 200 with no user id refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 '{"ReturnValue":{}}'); $true
+}
+Assert-FailsClosed '14b: a 200 with a body that isn''t JSON refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 '<html>ok</html>'); $true
+}
+Assert-FailsClosed '14b: a 2xx other than 200 refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get (New-FakeGet 204 (New-MeBody 'test-admin')); $true
+}
+Assert-FailsClosed '14b: no response refuses' {
+  Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId 'test-admin' -Get { param($Uri, $Headers) $null }; $true
+}
+Assert-FailsClosed '14b: an empty bootstrap user refuses before any request' {
+  $probeCalls.Clear()
+  try { Invoke-IsolatedTestAuthProbe -GraceServerUri $probeUri -BootstrapUserId ' ' -Get (New-FakeGet 200 (New-MeBody ' ')) } finally { if ($probeCalls.Count -ne 0) { throw 'a request was sent' } }
+  $true
+}
+foreach ($address in 'https://127.0.0.1:55221', 'http://example.com:55221', 'http://10.0.0.5:55221', 'http://0.0.0.0:55221', 'http://127.0.0.1:55221/grace',
+  'http://127.0.0.1:55221/?x=1', 'http://user@127.0.0.1:55221', '127.0.0.1:55221', '', 'not a uri') {
+  Assert-FailsClosed "14c: the address '$address' refuses before any request" {
+    $probeCalls.Clear()
+    try { Invoke-IsolatedTestAuthProbe -GraceServerUri $address -BootstrapUserId 'test-admin' -Get (New-FakeGet 200 (New-MeBody 'test-admin')) } finally { if ($probeCalls.Count -ne 0) { throw 'a request was sent' } }
+    $true
+  }.GetNewClosure()
+}
+
+# By source: only the isolated path changed; the default launch keeps its OIDC preflight and -SkipAuthProbe.
+Assert-Holds '14d: the isolated path uses the TestAuth probe, behind -SkipAuthProbe, before the PAT request; the default path keeps Invoke-AuthProbe' {
+  $startText = [IO.File]::ReadAllText($startPath)
+  $probeCallSites = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Invoke-AuthProbe', 'Invoke-IsolatedTestAuthProbe' }, $true) | ForEach-Object Extent | ForEach-Object Text)
+  $authProbe = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-AuthProbe' }, $true))
+  $probeCallSites.Count -eq 2 -and
+  $probeCallSites -ccontains 'Invoke-IsolatedTestAuthProbe -GraceServerUri $isolatedServerUri -BootstrapUserId $bootstrap.UserId' -and
+  $probeCallSites -ccontains 'Invoke-AuthProbe -GraceServerUri $GraceServerUri -BootstrapUserId $resolvedBootstrapUserId' -and
+  $authProbe.Count -eq 1 -and $authProbe[0].Extent.Text.Contains('$oidcConfigUri = "$GraceServerUri/authenticate/oidc/config"') -and
+  $startText -match '(?s)if \(-not \$SkipAuthProbe\) \{\s+Write-Step "Running auth readiness probe through TestAuth\." "Green"\s+Invoke-IsolatedTestAuthProbe .{0,2000}Publish-IsolatedCliAccess' -and
+  $startText -match '(?s)if \(-not \$SkipAuthProbe\) \{\s+Invoke-AuthProbe -GraceServerUri \$GraceServerUri'
+}
+Assert-Holds '14d: the TestAuth probe never names oidc/config and sends only the x-grace-user-id header' {
+  $probeText = Get-FunctionText 'Invoke-IsolatedTestAuthProbe'
+  $probeText -notmatch 'oidc/config' -and $probeText -cmatch "@\{ 'x-grace-user-id' = \`$BootstrapUserId \}" -and $probeText -notmatch 'Authorization'
+}
+
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
-$red = @($script:results | Where-Object { -not $_.Green })
+$red =@($script:results | Where-Object { -not $_.Green })
 Write-Output "$(@($script:results).Count - $red.Count) green, $($red.Count) red of $(@($script:results).Count) cases."
 if ($red.Count -gt 0) {
   throw "$($red.Count) case(s) don't fail closed:`n$(($red | ForEach-Object { "$($_.Case) ($($_.Outcome))" }) -join "`n")"

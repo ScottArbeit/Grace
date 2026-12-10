@@ -988,7 +988,9 @@ if ($Isolated) {
     }
 
     if (-not $SkipAuthProbe) {
-      Invoke-AuthProbe -GraceServerUri $isolatedServerUri -BootstrapUserId $bootstrap.UserId
+      Write-Step "Running auth readiness probe through TestAuth." "Green"
+      Invoke-IsolatedTestAuthProbe -GraceServerUri $isolatedServerUri -BootstrapUserId $bootstrap.UserId
+      Write-Detail "Auth readiness probe passed." "Green"
     }
 
     # Check the endpoint again right before the PAT request, so the PAT goes only to this stack's Grace.Server.

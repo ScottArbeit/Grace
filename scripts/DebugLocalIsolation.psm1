@@ -1589,6 +1589,44 @@ function Write-IsolatedCliEnvironment {
 }
 
 <#
+  The isolated stack's auth preflight. An isolated AppHost starts only with GRACE_TESTING=1 in Local mode, so its
+  Grace.Server authenticates an x-grace-user-id request through TestAuth, the same path the PAT request takes; OIDC
+  settings play no part in it, so this preflight never asks for /authenticate/oidc/config. It requires
+  /authenticate/me to answer 200 for exactly $BootstrapUserId, and refuses an address that isn't plain http on a
+  loopback host. $Get stands in for the HTTP GET in tests: it takes the URI and the headers, returns the response, and
+  throws on a failed request, as Invoke-WebRequest does.
+#>
+function Invoke-IsolatedTestAuthProbe {
+  param(
+    [Parameter(Mandatory)][AllowEmptyString()][string] $GraceServerUri,
+    [Parameter(Mandatory)][AllowEmptyString()][string] $BootstrapUserId,
+    [scriptblock] $Get = { param([string] $Uri, [hashtable] $Headers) Invoke-WebRequest -Method Get -Uri $Uri -Headers $Headers -TimeoutSec 10 }
+  )
+
+  $server = $null
+  if (-not [Uri]::TryCreate($GraceServerUri, [UriKind]::Absolute, [ref] $server) -or $server.Scheme -cne 'http' -or -not $server.IsLoopback -or
+    $server.AbsolutePath -cne '/' -or $server.Query -or $server.Fragment -or $server.UserInfo) {
+    throw "Auth probe refused: '$GraceServerUri' isn't an isolated stack's local http address."
+  }
+  if ([string]::IsNullOrWhiteSpace($BootstrapUserId)) { throw 'Auth probe refused: no bootstrap user id.' }
+
+  $meUri = "$($server.GetLeftPart([UriPartial]::Authority))/authenticate/me"
+  try {
+    $response = & $Get $meUri @{ 'x-grace-user-id' = $BootstrapUserId }
+  } catch {
+    throw "Auth probe failed at /authenticate/me through TestAuth: $($_.Exception.Message)"
+  }
+
+  $userId = $null
+  if ($null -ne $response -and [int] $response.StatusCode -eq 200) {
+    try { $userId = (ConvertFrom-Json -InputObject ([string] $response.Content)).ReturnValue.GraceUserId } catch { $userId = $null }
+  }
+  if ($userId -isnot [string] -or $userId -cne $BootstrapUserId) {
+    throw "Auth probe failed at /authenticate/me through TestAuth: the answer didn't authenticate $BootstrapUserId."
+  }
+}
+
+<#
   Hands a started stack to the CLI. It asks $CreateToken for a PAT first; only once that PAT exists does it write the
   endpoint files and put the endpoint and the PAT in this process's GRACE_SERVER_URI and GRACE_TOKEN, where the session
   that ran the launcher and its child processes find them. A failed PAT request changes neither. Without $CreateToken,
