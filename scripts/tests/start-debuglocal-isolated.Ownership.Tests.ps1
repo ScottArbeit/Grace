@@ -608,6 +608,125 @@ Assert-Holds '10s: Live.ps1''s Get-RunningProcesses has exactly the gate''s shap
   $definitions.Count -eq 1 -and (Test-GateReadOrder $definitions[0]) -and $preflight -and $teardown -and $calls.Count -eq 2
 }
 
+# ----- 11. The launch's job: fake membership lists fed to the decisions, and the job's wiring by its source -----
+
+# The live failure's shape: Grace.Server's DCP parent has exited, so ancestry from the recorded AppHost is lost.
+$orphanedServer = New-Process 104 103 3 'Grace.Server.exe' 'Grace.Server.exe'
+$liveShape = @($appHost, $orphanedServer)
+function Test-JobOwned($Table, [int[]] $Listeners, [AllowNull()][int[]] $Members, $State = $state, [datetime] $WrittenAt = $t0.AddMinutes(5)) {
+  (Test-IsolatedEndpointOwned -RunId $runId -State $State -Address $address -AddressWrittenAtUtc $WrittenAt -LaunchedAtUtc $launchedAt `
+      -ProcessTable $Table -ListenerProcessIds $Listeners -JobMembers $Members).Owned
+}
+
+Assert-Holds '11a: a listener the launch''s job holds is owned although its DCP parent has exited' { Test-JobOwned $liveShape @(104) @(102, 104) }
+Assert-Holds '11a: without the job, the same orphaned listener is still refused, as before' { -not (Test-Owned $liveShape @(104)) }
+Assert-FailsClosed '11b: the job couldn''t be read, so membership is unknown, even for an intact chain' { Test-JobOwned @($appHost, $dcp, $server) @(104) $null }
+Assert-Holds '11b: unknown membership says why' {
+  $verdict = Test-IsolatedEndpointOwned -RunId $runId -State $state -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable @($appHost, $dcp, $server) -ListenerProcessIds @(104) -JobMembers $null
+  -not $verdict.Owned -and $verdict.Reason -match "job couldn't be read"
+}
+Assert-FailsClosed '11c: with the job read, an intact ancestry chain grants nothing to a listener outside the job' { Test-JobOwned @($appHost, $dcp, $server) @(104) @(102, 103) }
+Assert-FailsClosed '11c: an empty job owns nothing' { Test-JobOwned @($appHost, $dcp, $server) @(104) @() }
+Assert-FailsClosed '11d: a process outside the job listens beside a member' { Test-JobOwned @($appHost, $orphanedServer, (New-Process 400 1 0 'LM Studio.exe')) @(104, 400) @(102, 104) }
+Assert-FailsClosed '11e: two members listen on the address' { Test-JobOwned @($appHost, $orphanedServer, (New-Process 105 103 3 'Grace.Server.exe')) @(104, 105) @(102, 104, 105) }
+Assert-FailsClosed '11f: a member listens, but a recorded process''s creation time can''t be read' {
+  $timeless = New-Process 102 1 $null 'Grace.Aspire.AppHost.exe'
+  Test-JobOwned @($timeless, $orphanedServer) @(104) @(102, 104)
+}
+Assert-FailsClosed '11g: a member listens, but the address file predates the launch' { Test-JobOwned $liveShape @(104) @(102, 104) -WrittenAt $t0 }
+Assert-FailsClosed '11g: no listener was found, whatever the job holds' { Test-JobOwned $liveShape @() @(102, 104) }
+
+# Two stacks: each launch reads only its own job, so neither owns the other's listener.
+$otherRunId = 'wt-0000000000bb'
+$otherState = [pscustomobject]@{ RunId = $otherRunId; ServiceBusTopic = $null; Processes = @([pscustomobject]@{ ProcessId = 202; CreatedTicks = $t0.AddMinutes(1).Ticks; Name = 'Grace.Aspire.AppHost.exe' }) }
+$twoStacks = @($appHost, $orphanedServer, (New-Process 202 1 1 'Grace.Aspire.AppHost.exe'), (New-Process 204 203 3 'Grace.Server.exe'))
+Assert-FailsClosed '11h: stack A''s launch refuses stack B''s Grace.Server, which only B''s job holds' { Test-JobOwned $twoStacks @(204) @(102, 104) }
+Assert-Holds '11h: each stack''s launch owns its own listener by its own job' {
+  (Test-JobOwned $twoStacks @(104) @(102, 104)) -and
+  (Test-IsolatedEndpointOwned -RunId $otherRunId -State $otherState -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable $twoStacks -ListenerProcessIds @(204) -JobMembers @(202, 204)).Owned
+}
+
+# What the launch records once ready, and what a later look then owns by that record alone.
+$memberBuildServer = New-Process 130 103 2 'dotnet.exe' 'dotnet.exe MSBuild.dll /nodemode:1'
+$memberTimeless = New-Process 131 103 $null 'conhost.exe'
+$recordTable = @($appHost, $orphanedServer, $memberBuildServer, $memberTimeless, (New-Process 400 1 0 'LM Studio.exe'))
+Assert-Holds '11i: the record holds what the run owns and what its job holds, once each, without a build server or a timeless member' {
+  $recorded = @(Select-IsolatedRecordedProcesses -RunId $runId -State $state -ProcessTable $recordTable -JobMembers @(102, 104, 130, 131) | ForEach-Object { [int] $_.ProcessId })
+  (($recorded | Sort-Object) -join ',') -eq '102,104'
+}
+Assert-Holds '11i: with no job members read, the record holds only what the run owns, as before' {
+  $recorded = @(Select-IsolatedRecordedProcesses -RunId $runId -State $state -ProcessTable $recordTable -JobMembers $null | ForEach-Object { [int] $_.ProcessId })
+  ($recorded -join ',') -eq '102'
+}
+$recordedState = [pscustomobject]@{
+  RunId           = $runId
+  ServiceBusTopic = $null
+  Processes       = @(Select-IsolatedRecordedProcesses -RunId $runId -State $state -ProcessTable $recordTable -JobMembers @(102, 104) | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
+}
+Assert-Holds '11j: a later look, with no job, owns the recorded Grace.Server by its record though its ancestry is lost' {
+  (Test-IsolatedEndpointOwned -RunId $runId -State $recordedState -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable $liveShape -ListenerProcessIds @(104)).Owned
+}
+Assert-FailsClosed '11j: a later look refuses a process that took the recorded Grace.Server''s id' {
+  Test-IsolatedEndpointOwned -RunId $runId -State $recordedState -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable @($appHost, (New-Process 104 1 9 'notepad.exe')) -ListenerProcessIds @(104) | ForEach-Object Owned
+}
+Assert-Holds '11k: no job handle means no members: $null, never an empty list' { $null -eq (Get-IsolatedJobMembers -Job $null) }
+
+# The job's wiring, read from source and never run: no job is created here.
+$modulePath = Join-Path $PSScriptRoot '../DebugLocalIsolation.psm1'
+$startPath = Join-Path $PSScriptRoot '../start-debuglocal.ps1'
+$moduleAst = [System.Management.Automation.Language.Parser]::ParseFile($modulePath, [ref] $null, [ref] $null)
+$startAst = [System.Management.Automation.Language.Parser]::ParseFile($startPath, [ref] $null, [ref] $null)
+$jobSource = @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:RunJobSource' }, $true))
+function Get-FunctionText([string] $Name) {
+  @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }.GetNewClosure(), $true))[0].Extent.Text
+}
+
+Assert-Holds '11l: the job''s Win32 calls live in one place: three imports, an unnamed job, no limits, no breakaway, no reopening' {
+  $text = $jobSource[0].Right.Extent.Text
+  $moduleText = [IO.File]::ReadAllText($modulePath)
+  $startText = [IO.File]::ReadAllText($startPath)
+  $jobSource.Count -eq 1 -and
+  ([regex]::Matches($text, 'DllImport')).Count -eq 3 -and ([regex]::Matches($moduleText, 'DllImport')).Count -eq 3 -and $startText -notmatch 'DllImport|Add-Type' -and
+  $text -match 'CreateJobObjectW\(IntPtr\.Zero, null\)' -and
+  $text -notmatch 'SetInformationJobObject|BREAKAWAY|KILL_ON_JOB_CLOSE|OpenJobObject|TerminateJobObject|LimitFlags'
+}
+Assert-Holds '11m: Start-IsolatedAppHost starts the AppHost suspended, assigns it to the job, then resumes it, and ends it only if it never resumed' {
+  $text = Get-FunctionText 'Start-IsolatedAppHost'
+  $suspend = $text.IndexOf('$start.StartSuspended = $true')
+  $create = $text.IndexOf('[Microsoft.Win32.SafeHandles.SafeProcessHandle]::Start($start)')
+  $assign = $text.IndexOf('[Grace.DebugLocal.RunJob]::Assign($Job, $suspended)')
+  $resume = $text.IndexOf('$suspended.Resume()')
+  $resumed = $text.IndexOf('$resumed = $true')
+  $suspend -ge 0 -and $suspend -lt $create -and $create -lt $assign -and $assign -lt $resume -and $resume -lt $resumed -and
+  ([regex]::Matches($text, '\.Kill\(\)')).Count -eq 1 -and $text -match 'if \(-not \$resumed\) \{ try \{ \$suspended\.Kill\(\) \}'
+}
+Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads it for readiness and the PAT check, records by it, and disposes it' {
+  $commands = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+  $newJob = @($commands | Where-Object { $_.GetCommandName() -eq 'New-IsolatedRunJob' })
+  $startHost = @($commands | Where-Object { $_.GetCommandName() -eq 'Start-IsolatedAppHost' })
+  $readiness = @($commands | Where-Object { $_.Extent.Text -match '^& \$readOwnedEndpoint ' })
+  $startText = [IO.File]::ReadAllText($startPath)
+  $newJob.Count -eq 1 -and $startHost.Count -eq 1 -and $startHost[0].Extent.Text -match '-Job \$runJob$' -and
+  $newJob[0].Extent.StartOffset -lt $startHost[0].Extent.StartOffset -and
+  $readiness.Count -eq 3 -and
+  @($readiness | Where-Object { $_.Extent.Text -ceq '& $readOwnedEndpoint $newState $launchedAtUtc $runJob' }).Count -eq 1 -and
+  @($readiness | Where-Object { $_.Extent.Text -match '\$currentState .* \$runJob$' }).Count -eq 1 -and
+  @($readiness | Where-Object { $_.Extent.Text -match '^& \$readOwnedEndpoint \$isolatedState ' -and $_.Extent.Text -notmatch 'runJob' }).Count -eq 1 -and
+  $startText -match 'Select-IsolatedRecordedProcesses -RunId \$isolatedRunId -State \$newState -ProcessTable \$recordTable -JobMembers \$recordMembers' -and
+  $startText -match 'if \(\$null -ne \$runJob\) \{ \$runJob\.Dispose\(\) \}'
+}
+Assert-Holds '11o: readiness reads the job after the listeners, and passes membership only when it has a job' {
+  $block = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$readOwnedEndpoint' }, $true))[0].Right.Extent.Text
+  $listeners = $block.IndexOf('Get-TcpListenerProcessIds')
+  $members = $block.IndexOf('if ($null -ne $Job) { $membership.JobMembers = Get-IsolatedJobMembers -Job $Job }')
+  $verdict = $block.IndexOf('Test-IsolatedEndpointOwned')
+  $listeners -ge 0 -and $listeners -lt $members -and $members -lt $verdict -and $block -match '-ListenerProcessIds \$listenerProcessIds @membership'
+}
+
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
 $red = @($script:results | Where-Object { -not $_.Green })

@@ -764,6 +764,8 @@ if ($Isolated) {
   $isolatedStdoutLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stdout.log"
   $isolatedStderrLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stderr.log"
   $isolatedNeedsCleanup = $false
+  # This launch's job, once it starts an AppHost; the reuse path has none and trusts the record.
+  $runJob = $null
   $isolatedLock = Enter-IsolatedRunLock -Paths $isolatedPaths
   $savedServiceBusSettings = Remove-IsolatedServiceBusSettings
 
@@ -799,9 +801,10 @@ if ($Isolated) {
     # Returns this stack's Grace.Server address once Grace.Server wrote it after $LaunchedAtUtc, answers health checks,
     # and is the only process listening on it; otherwise $null, with the reason in $script:IsolatedEndpointReason. A
     # refused endpoint also keeps that look's process table and listener ids in $script:IsolatedEndpointEvidence, so a
-    # launch that times out can describe where its listeners' ancestry was lost without looking again.
+    # launch that times out can describe where its listeners' ancestry was lost without looking again. With $Job, the
+    # launch's own job decides which listener is this stack's, read after the listeners; without it, the record does.
     $readOwnedEndpoint = {
-      param($State, [datetime] $LaunchedAtUtc)
+      param($State, [datetime] $LaunchedAtUtc, $Job = $null)
       $script:IsolatedEndpointEvidence = $null
       $address = Read-IsolatedServerAddress -AddressFile $isolatedPaths.AddressFile
       if ($null -eq $address) {
@@ -812,6 +815,8 @@ if ($Isolated) {
       $addressWrittenAtUtc = (Get-Item -LiteralPath $isolatedPaths.AddressFile).LastWriteTimeUtc
       $processTable = Get-ProcessTable
       $listenerProcessIds = Get-TcpListenerProcessIds -Port ([Uri] $address).Port
+      $membership = @{}
+      if ($null -ne $Job) { $membership.JobMembers = Get-IsolatedJobMembers -Job $Job }
       $ownership = Test-IsolatedEndpointOwned `
         -RunId $isolatedRunId `
         -State $State `
@@ -819,7 +824,7 @@ if ($Isolated) {
         -AddressWrittenAtUtc $addressWrittenAtUtc `
         -LaunchedAtUtc $LaunchedAtUtc `
         -ProcessTable $processTable `
-        -ListenerProcessIds $listenerProcessIds
+        -ListenerProcessIds $listenerProcessIds @membership
       $script:IsolatedEndpointReason = $ownership.Reason
       if (-not $ownership.Owned) {
         $script:IsolatedEndpointEvidence = [pscustomobject]@{ State = $State; ProcessTable = $processTable; ListenerProcessIds = $listenerProcessIds; LaunchedAtUtc = $LaunchedAtUtc }
@@ -912,7 +917,9 @@ if ($Isolated) {
       Write-Detail "AppHost stderr log: $isolatedStderrLog"
 
       # Only this process gets the connection string. The AppHost takes it out of its own environment before Aspire
-      # starts anything, and gives it to Grace.Server alone.
+      # starts anything, and gives it to Grace.Server alone. It joins this launch's job before it runs, so everything
+      # it starts is a member; this launcher holds the job's only handle until it exits.
+      $runJob = New-IsolatedRunJob
       $appHostProcess = Start-IsolatedAppHost `
         -FilePath $appHostExecutable `
         -Arguments $plan.AppHostArgs `
@@ -920,7 +927,8 @@ if ($Isolated) {
         -Environment $plan.Environment `
         -ConnectionString $serviceBusConnection `
         -StdoutLog $isolatedStdoutLog `
-        -StderrLog $isolatedStderrLog
+        -StderrLog $isolatedStderrLog `
+        -Job $runJob
 
       $launcher = Get-ProcessTable | Where-Object { $_.ProcessId -eq $appHostProcess.Id } | Select-Object -First 1
       if ($null -ne $launcher) { $newState.Processes = @(ConvertTo-ProcessRecord -Process $launcher) }
@@ -951,7 +959,7 @@ if ($Isolated) {
           throw "This stack's Grace.Server wasn't ready within $StartupTimeoutSeconds second(s): $($script:IsolatedEndpointReason).$diagnosticText See $isolatedStdoutLog."
         }
 
-        $isolatedServerUri = & $readOwnedEndpoint $newState $launchedAtUtc
+        $isolatedServerUri = & $readOwnedEndpoint $newState $launchedAtUtc $runJob
         if ($null -eq $isolatedServerUri) {
           $attempt++
           if ($attempt % 20 -eq 1) { Write-Detail "Waiting: $($script:IsolatedEndpointReason)." }
@@ -959,8 +967,12 @@ if ($Isolated) {
         }
       }
 
+      # Recorded by id and creation time: what the run owns and what its job holds, read after the process table, so a
+      # later look owns this Grace.Server by the record even though its ancestry is lost.
       $newState.GraceServerUri = $isolatedServerUri
-      $newState.Processes = @(Select-IsolatedOwnedProcesses -RunId $isolatedRunId -State $newState -ProcessTable (Get-ProcessTable) |
+      $recordTable = @(Get-ProcessTable)
+      $recordMembers = Get-IsolatedJobMembers -Job $runJob
+      $newState.Processes = @(Select-IsolatedRecordedProcesses -RunId $isolatedRunId -State $newState -ProcessTable $recordTable -JobMembers $recordMembers |
           ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
       Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $newState
       Write-Detail "Grace.Server is healthy at $isolatedServerUri; recorded $($newState.Processes.Count) process(es) of this stack." "Green"
@@ -972,7 +984,7 @@ if ($Isolated) {
 
     # Check the endpoint again right before the PAT request, so the PAT goes only to this stack's Grace.Server.
     $currentState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
-    $confirmedUri = & $readOwnedEndpoint $currentState (& $readUtc $currentState.StartedAtUtc)
+    $confirmedUri = & $readOwnedEndpoint $currentState (& $readUtc $currentState.StartedAtUtc) $runJob
     if ($confirmedUri -ne $isolatedServerUri) {
       throw "This stack's Grace.Server endpoint changed before the PAT request: $($script:IsolatedEndpointReason). No PAT was requested."
     }
@@ -1014,6 +1026,8 @@ if ($Isolated) {
     }
     throw $isolatedError
   } finally {
+    # Closing the job's handle ends nothing: the job has no limits, and its processes run on.
+    if ($null -ne $runJob) { $runJob.Dispose() }
     Restore-IsolatedServiceBusSettings -Saved $savedServiceBusSettings
     Exit-IsolatedRunLock -Lock $isolatedLock
   }
