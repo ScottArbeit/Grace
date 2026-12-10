@@ -481,6 +481,12 @@ function Test-IsolatedEndpointOwned {
   $listeners = @(@($ListenerProcessIds) | Where-Object { $null -ne $_ } | Sort-Object -Unique)
   if ($listeners.Count -eq 0) { return [pscustomobject]@{ Owned = $false; Reason = "nothing listens on $Address yet" } }
 
+  # A recorded process whose identity can't be verified may still be this stack's, so readiness can't be decided.
+  $unverifiable = @(Select-IsolatedUnverifiableProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable | ForEach-Object { [int] $_.ProcessId })
+  if ($unverifiable.Count -gt 0) {
+    return [pscustomobject]@{ Owned = $false; Reason = "process(es) $($unverifiable -join ', ') hold ids this run recorded, but their creation times couldn't be read" }
+  }
+
   $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable | ForEach-Object { [int] $_.ProcessId })
   $foreign = @($listeners | Where-Object { $owned -notcontains $_ })
   if ($foreign.Count -gt 0) {
@@ -836,6 +842,22 @@ function Select-IsolatedUnresolvedProcesses {
     })
 }
 
+<#
+  Returns the processes in a process table whose identity can't be verified: each holds the id of a process the run
+  recorded, or of one in $Known, but its creation time is missing or unreadable, so it may or may not be that process.
+  It is never owned or stopped; a stop reports it as unresolved and readiness refuses.
+#>
+function Select-IsolatedUnverifiableProcesses {
+  param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable, $Known = $null)
+
+  $ids = [Collections.Generic.HashSet[int]]::new()
+  if ($null -ne $State -and $State.RunId -eq $RunId) {
+    foreach ($record in @($State.Processes)) { if ($null -ne $record) { [void] $ids.Add([int] $record.ProcessId) } }
+  }
+  if ($null -ne $Known) { foreach ($id in @($Known.Keys)) { [void] $ids.Add([int] $id) } }
+  return @($ProcessTable | Where-Object { $null -ne $_ -and $ids.Contains([int] $_.ProcessId) -and $null -eq (Get-OptionalCreationTicks $_) })
+}
+
 <# Says why a new launch must wait for unresolved processes of the run, which no stop ends, or $null when there are none. #>
 function Get-IsolatedUnresolvedBlocker {
   param([Parameter(Mandatory)][string] $RunId, $UnresolvedProcesses)
@@ -964,9 +986,15 @@ function Stop-IsolatedDebugLocal {
 
   $stillRunning = & $refresh
   $stillRunningIds = @($stillRunning | ForEach-Object { [int] $_.ProcessId })
+  # A process now holding the id of one the run recorded or found, with no readable creation time, may still be that
+  # process: it is neither stopped nor reported as exited, but reported as unresolved below.
+  $unverifiable = @(Select-IsolatedUnverifiableProcesses -RunId $RunId -State $State -ProcessTable $lastLook.Table -Known $known)
+  $unverifiableIds = @($unverifiable | ForEach-Object { [int] $_.ProcessId })
   foreach ($process in $known.Values) {
     $id = [int] $process.ProcessId
-    if ($stillRunningIds -contains $id) {
+    if ($unverifiableIds -contains $id) {
+      continue
+    } elseif ($stillRunningIds -contains $id) {
       $reason = if ($errors.Contains($id)) { ": $($errors[$id])" } else { '' }
       $actions.Add("could not stop process $id ($($process.Name))$reason")
       $complete = $false
@@ -980,12 +1008,18 @@ function Stop-IsolatedDebugLocal {
   # A process with the run's marker that the run never recorded isn't the stop's to end, and while it runs the stack
   # isn't gone: the stop reports it and doesn't claim to be complete. Only the owned processes the last look still finds,
   # by id and creation time, are excluded, so a marked process that reuses the id of an exited owned one is reported.
-  $unresolved = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $lastLook.Table -OwnedProcessIds $stillRunningIds)
-  foreach ($process in $unresolved) {
+  $unrecorded = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $lastLook.Table -OwnedProcessIds $stillRunningIds |
+      Where-Object { $unverifiableIds -notcontains [int] $_.ProcessId })
+  foreach ($process in $unverifiable) {
+    $actions.Add("left process $([int] $process.ProcessId) ($($process.Name)) with unknown status (its creation time couldn't be read): its id belongs to a process this run recorded or found, but no stop can verify it's the same one, so no stop ends it. Check it before you end it yourself.")
+    $complete = $false
+  }
+  foreach ($process in $unrecorded) {
     $status = if ($null -eq (Get-OptionalCreationTicks $process)) { "with unknown status (its creation time couldn't be read)" } else { 'running' }
     $actions.Add("left process $([int] $process.ProcessId) ($($process.Name)) $($status): it carries this run's marker, but no launcher state records it, so no stop ends it. Check it before you end it yourself.")
     $complete = $false
   }
+  $unresolved = @($unverifiable) + @($unrecorded)
 
   # The run's containers are gone only when a listing taken after the last removal shows none of them. A container that
   # appears in a later listing is removed in the next round, and the final listing decides what is left.

@@ -223,6 +223,36 @@ Assert-Holds '8h: a marked process reusing the recorded AppHost''s id with an un
   $onlyOriginalStopped -and -not $result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 102 -and $record[0].Name -eq 'Grace.Aspire.AppHost.exe' -and
   @($result.Actions | Where-Object { $_ -like 'left process 102 (Grace.Aspire.AppHost.exe) with unknown status*' }).Count -eq 1
 }
+Assert-Holds '8i: an unmarked descendant Stop found, whose creation time later can''t be read, is reported with unknown status, not stopped, and Stop isn''t complete' {
+  # Stop's first look reads the whole recorded tree; later looks read the server's id with no creation time. A process
+  # Stop ends leaves the table.
+  $timelessServer = New-Process 104 103 $null 'Grace.Server.exe' 'Grace.Server.exe'
+  $looks = [Collections.Generic.List[int]]::new()
+  $stopped = [Collections.Generic.List[int]]::new()
+  $result = Stop-IsolatedDebugLocal -RunId $runId -State $state `
+    -GetProcessTable {
+      $looks.Add(1)
+      $table = if ($looks.Count -eq 1) { @($appHost, $dcp, $server, $foreign) } else { @($appHost, $dcp, $timelessServer, $foreign) }
+      @($table | Where-Object { -not $stopped.Contains([int] $_.ProcessId) })
+    }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  $record = @($result.UnresolvedProcesses)
+  -not $stopped.Contains(104) -and -not $result.Complete -and $record.Count -eq 1 -and $record[0].ProcessId -eq 104 -and $record[0].Name -eq 'Grace.Server.exe' -and
+  @($result.Actions | Where-Object { $_ -like 'left process 104 (Grace.Server.exe) with unknown status*' }).Count -eq 1 -and
+  @($result.Actions | Where-Object { $_ -like 'process 104 * exited' }).Count -eq 0
+}
+Assert-Holds '8j: readiness refuses, without throwing, when a recorded process''s creation time can''t be read' {
+  $twoRecords = [pscustomobject]@{
+    RunId           = $runId
+    ServiceBusTopic = $null
+    Processes       = @($state.Processes[0], [pscustomobject]@{ ProcessId = 200; CreatedTicks = $t0.AddMinutes(1).Ticks; Name = 'dotnet.exe' })
+  }
+  $timelessRecorded = New-Process 200 1 $null 'dotnet.exe' 'dotnet.exe'
+  $readiness = Test-IsolatedEndpointOwned -RunId $runId -State $twoRecords -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
+    -ProcessTable @($appHost, $dcp, $server, $timelessRecorded) -ListenerProcessIds @(104)
+  -not $readiness.Owned -and $readiness.Reason -like '*200*creation times couldn''t be read*'
+}
 
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
