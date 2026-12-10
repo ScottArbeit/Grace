@@ -355,8 +355,9 @@ function Get-IsolatedDotnetRootSettings {
   suspended, assigns it to the job, then resumes it. Every process the AppHost or its descendants start joins the job
   when it's created, and stays in it after its parent exits, so a Grace.Server whose DCP parent has exited is still a
   member. The job allows no breakaway, sets no other limit, and has no name, so no other process can open it: only the
-  launcher's own handle reads it, and only while that launch runs. Closing the handle ends nothing. A later invocation
-  reads no job; it trusts the processes the launch recorded once the job showed them. These are the only Win32 calls.
+  launcher's own handle reads it, and only while that launch runs. Closing the handle ends nothing. Membership decides
+  only readiness: nothing is recorded, owned, or stopped because the job holds it, and a later invocation reads no job.
+  These are the only Win32 calls.
 #>
 $script:RunJobSource = @'
 using System;
@@ -458,29 +459,6 @@ function Get-IsolatedJobMembers {
   }
   if ($null -eq $ids) { return $null }
   return , [int[]] $ids
-}
-
-<#
-  Returns the processes a launch records once its Grace.Server is ready: those the run owns by its record and the
-  ancestry below it, and every process the launch's job holds, each once. A job member needs a readable creation time
-  to be recorded, and a shared build server is never recorded. With $JobMembers $null, only the owned ones.
-#>
-function Select-IsolatedRecordedProcesses {
-  param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable, [int[]] $JobMembers = $null)
-
-  $selected = [Collections.Generic.List[object]]::new()
-  $seen = [Collections.Generic.HashSet[int]]::new()
-  foreach ($process in (Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable)) {
-    if ($seen.Add([int] $process.ProcessId)) { $selected.Add($process) }
-  }
-  if ($null -ne $JobMembers) {
-    foreach ($process in @($ProcessTable)) {
-      if ($null -eq $process -or $JobMembers -notcontains [int] $process.ProcessId) { continue }
-      if ($null -eq (Get-OptionalCreationTicks $process) -or (Test-SharedBuildServerCommandLine -CommandLine $process.CommandLine)) { continue }
-      if ($seen.Add([int] $process.ProcessId)) { $selected.Add($process) }
-    }
-  }
-  return $selected.ToArray()
 }
 
 <#

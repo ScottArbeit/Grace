@@ -648,30 +648,23 @@ Assert-Holds '11h: each stack''s launch owns its own listener by its own job' {
     -ProcessTable $twoStacks -ListenerProcessIds @(204) -JobMembers @(202, 204)).Owned
 }
 
-# What the launch records once ready, and what a later look then owns by that record alone.
-$memberBuildServer = New-Process 130 103 2 'dotnet.exe' 'dotnet.exe MSBuild.dll /nodemode:1'
-$memberTimeless = New-Process 131 103 $null 'conhost.exe'
-$recordTable = @($appHost, $orphanedServer, $memberBuildServer, $memberTimeless, (New-Process 400 1 0 'LM Studio.exe'))
-Assert-Holds '11i: the record holds what the run owns and what its job holds, once each, without a build server or a timeless member' {
-  $recorded = @(Select-IsolatedRecordedProcesses -RunId $runId -State $state -ProcessTable $recordTable -JobMembers @(102, 104, 130, 131) | ForEach-Object { [int] $_.ProcessId })
-  (($recorded | Sort-Object) -join ',') -eq '102,104'
-}
-Assert-Holds '11i: with no job members read, the record holds only what the run owns, as before' {
-  $recorded = @(Select-IsolatedRecordedProcesses -RunId $runId -State $state -ProcessTable $recordTable -JobMembers $null | ForEach-Object { [int] $_.ProcessId })
-  ($recorded -join ',') -eq '102'
-}
+# Job membership grants readiness only: the record and Stop's reach stay what the run owns by its record and ancestry.
 $recordedState = [pscustomobject]@{
   RunId           = $runId
   ServiceBusTopic = $null
-  Processes       = @(Select-IsolatedRecordedProcesses -RunId $runId -State $state -ProcessTable $recordTable -JobMembers @(102, 104) | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
+  Processes       = @(Select-IsolatedOwnedProcesses -RunId $runId -State $state -ProcessTable $liveShape | ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
 }
-Assert-Holds '11j: a later look, with no job, owns the recorded Grace.Server by its record though its ancestry is lost' {
-  (Test-IsolatedEndpointOwned -RunId $runId -State $recordedState -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
-    -ProcessTable $liveShape -ListenerProcessIds @(104)).Owned
+Assert-Holds '11i: the record after a job-ready launch holds only the owned AppHost, not the orphaned job member' { (@($recordedState.Processes | ForEach-Object ProcessId) -join ',') -eq '102' }
+Assert-FailsClosed '11i: Stop doesn''t reach the orphaned Grace.Server, though the launch''s job held it' {
+  $stopped = [Collections.Generic.List[int]]::new()
+  $null = Stop-IsolatedDebugLocal -RunId $runId -State $recordedState -GetProcessTable { $liveShape }.GetNewClosure() `
+    -StopProcess { param($Process) $stopped.Add([int] $Process.ProcessId); 'killed' }.GetNewClosure() -ListContainers { , @() } -RemoveContainer { param($Name) } `
+    -Wait { param($Seconds) } -ExitWaitSeconds 0 -KillWaitSeconds 1
+  @($stopped) -contains 104
 }
-Assert-FailsClosed '11j: a later look refuses a process that took the recorded Grace.Server''s id' {
+Assert-FailsClosed '11j: a later look, with no job, doesn''t own the orphaned Grace.Server' {
   Test-IsolatedEndpointOwned -RunId $runId -State $recordedState -Address $address -AddressWrittenAtUtc $t0.AddMinutes(5) -LaunchedAtUtc $launchedAt `
-    -ProcessTable @($appHost, (New-Process 104 1 9 'notepad.exe')) -ListenerProcessIds @(104) | ForEach-Object Owned
+    -ProcessTable $liveShape -ListenerProcessIds @(104) | ForEach-Object Owned
 }
 Assert-Holds '11k: no job handle means no members: $null, never an empty list' { $null -eq (Get-IsolatedJobMembers -Job $null) }
 
@@ -704,7 +697,7 @@ Assert-Holds '11m: Start-IsolatedAppHost starts the AppHost suspended, assigns i
   $suspend -ge 0 -and $suspend -lt $create -and $create -lt $assign -and $assign -lt $resume -and $resume -lt $resumed -and
   ([regex]::Matches($text, '\.Kill\(\)')).Count -eq 1 -and $text -match 'if \(-not \$resumed\) \{ try \{ \$suspended\.Kill\(\) \}'
 }
-Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads it for readiness and the PAT check, records by it, and disposes it' {
+Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads it only for readiness and the PAT check, records nothing by it, and disposes it' {
   $commands = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
   $newJob = @($commands | Where-Object { $_.GetCommandName() -eq 'New-IsolatedRunJob' })
   $startHost = @($commands | Where-Object { $_.GetCommandName() -eq 'Start-IsolatedAppHost' })
@@ -716,8 +709,18 @@ Assert-Holds '11n: the launch creates one job, starts the AppHost in it, reads i
   @($readiness | Where-Object { $_.Extent.Text -ceq '& $readOwnedEndpoint $newState $launchedAtUtc $runJob' }).Count -eq 1 -and
   @($readiness | Where-Object { $_.Extent.Text -match '\$currentState .* \$runJob$' }).Count -eq 1 -and
   @($readiness | Where-Object { $_.Extent.Text -match '^& \$readOwnedEndpoint \$isolatedState ' -and $_.Extent.Text -notmatch 'runJob' }).Count -eq 1 -and
-  $startText -match 'Select-IsolatedRecordedProcesses -RunId \$isolatedRunId -State \$newState -ProcessTable \$recordTable -JobMembers \$recordMembers' -and
+  @($commands | Where-Object { $_.GetCommandName() -eq 'Get-IsolatedJobMembers' }).Count -eq 1 -and
+  $startText -notmatch 'Select-IsolatedRecordedProcesses|JobMembers \$recordMembers' -and
+  $startText -match '\$newState\.Processes = @\(Select-IsolatedOwnedProcesses -RunId \$isolatedRunId -State \$newState -ProcessTable \(Get-ProcessTable\) \|' -and
   $startText -match 'if \(\$null -ne \$runJob\) \{ \$runJob\.Dispose\(\) \}'
+}
+Assert-Holds '11p: the job grants nothing outside readiness: only Test-IsolatedEndpointOwned reads membership, and the only Kill in the job path is on the handle this start created' {
+  $moduleText = [IO.File]::ReadAllText($modulePath)
+  $readers = @($moduleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Body.Extent.Text -match '\$JobMembers' }, $true) | ForEach-Object Name)
+  $startHostText = Get-FunctionText 'Start-IsolatedAppHost'
+  ($readers -join ',') -eq 'Test-IsolatedEndpointOwned' -and $moduleText -notmatch 'Select-IsolatedRecordedProcesses' -and
+  $startHostText -match '\$suspended = \[Microsoft\.Win32\.SafeHandles\.SafeProcessHandle\]::Start\(\$start\)' -and
+  ([regex]::Matches($startHostText, '\.Kill\(\)')).Count -eq 1 -and $startHostText.Contains('if (-not $resumed) { try { $suspended.Kill() }')
 }
 Assert-Holds '11o: readiness reads the job after the listeners, and passes membership only when it has a job' {
   $block = @($startAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$readOwnedEndpoint' }, $true))[0].Right.Extent.Text

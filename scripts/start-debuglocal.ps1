@@ -967,12 +967,10 @@ if ($Isolated) {
         }
       }
 
-      # Recorded by id and creation time: what the run owns and what its job holds, read after the process table, so a
-      # later look owns this Grace.Server by the record even though its ancestry is lost.
+      # The record holds only what the run owns by its record and ancestry: job membership grants readiness, never
+      # anything a later Stop may end.
       $newState.GraceServerUri = $isolatedServerUri
-      $recordTable = @(Get-ProcessTable)
-      $recordMembers = Get-IsolatedJobMembers -Job $runJob
-      $newState.Processes = @(Select-IsolatedRecordedProcesses -RunId $isolatedRunId -State $newState -ProcessTable $recordTable -JobMembers $recordMembers |
+      $newState.Processes = @(Select-IsolatedOwnedProcesses -RunId $isolatedRunId -State $newState -ProcessTable (Get-ProcessTable) |
           ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
       Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $newState
       Write-Detail "Grace.Server is healthy at $isolatedServerUri; recorded $($newState.Processes.Count) process(es) of this stack." "Green"
