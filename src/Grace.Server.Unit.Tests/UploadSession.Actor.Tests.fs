@@ -836,7 +836,8 @@ type UploadSessionActorTests() =
     /// #1276, Reminder decision A: one cleanup Reminder per session, moved only by genuine progress. Each Start, first
     /// block confirmation, new reuse range and first finalize moves it once, to one hour after itself. A replayed or
     /// repeated confirmation, a read, an intent, discovery and replays move nothing, so a caller makes no Reminder write
-    /// for them. Expire moves nothing, and a closed session refuses progress, so it never reopens.
+    /// for them. Expire moves nothing, and a closed session refuses progress, so it never reopens. Every move names the
+    /// session's one derived cleanup Reminder id.
     [<Test>]
     member _.OnlyGenuineProgressMovesTheCleanupReminder() =
         // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
@@ -845,7 +846,8 @@ type UploadSessionActorTests() =
         let fileBytes = Text.Encoding.UTF8.GetBytes("a block an upload confirms and finalizes")
         let block = encodedBlock fileBytes
         let manifest = manifestFor fileBytes [| block |]
-        let moves = ResizeArray<string * Instant option>()
+        let moves = ResizeArray<string * (ReminderId * Instant) option>()
+        let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
 
         // Decides `command` now, records where it moves the Reminder, and returns the session with its events.
         let step name (session: UploadSessionDto, events: UploadSessionEvent list) command =
@@ -901,18 +903,18 @@ type UploadSessionActorTests() =
 
         Assert.That(
             moves |> Seq.toArray,
-            Is.EqualTo [| "start", Some(startedAt.Plus hour)
+            Is.EqualTo [| "start", Some(reminderId, startedAt.Plus hour)
                           "intent", None
-                          "first confirmation", Some(confirmedAt.Plus hour)
+                          "first confirmation", Some(reminderId, confirmedAt.Plus hour)
                           "replayed confirmation", None
                           "repeated confirmation", None
                           "read", None
                           "discovery", None
-                          "new reuse range", Some(claimedAt.Plus hour)
+                          "new reuse range", Some(reminderId, claimedAt.Plus hour)
                           "replayed claim", None
-                          "first finalize", Some(finalizedAt.Plus hour)
+                          "first finalize", Some(reminderId, finalizedAt.Plus hour)
                           "replayed finalize", None |],
-            "Each genuine progress moves the Reminder once, to one hour after itself; nothing else moves it."
+            "Each genuine progress moves the same Reminder once, to one hour after itself; nothing else moves it."
         )
 
         // Expire moves nothing, and the closed session refuses the progress that would.
@@ -921,7 +923,7 @@ type UploadSessionActorTests() =
         let openSession = step "intent" openSession (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
         clock.Advance(Duration.FromHours 2.0)
         let expired = step "expire" openSession (UploadSessionCommand.Expire "op-expire")
-        Assert.That(moves[2], Is.EqualTo(("expire", (None: Instant option))), "Expire moves nothing.")
+        Assert.That(moves[2], Is.EqualTo(("expire", (None: (ReminderId * Instant) option))), "Expire moves nothing.")
 
         let afterExpire =
             UploadSessionActor.decideCommand
@@ -931,6 +933,32 @@ type UploadSessionActorTests() =
                 { metadata "corr-late" with Timestamp = clock.Read() }
 
         Assert.That(Result.isError afterExpire, Is.True, "A closed session refuses progress, so nothing reopens it.")
+
+    /// #1276, Reminder decision A: a session's cleanup Reminder id is derived from its repository and UploadSessionId and
+    /// never stored. The same session always derives the same id; another session, or the same UploadSessionId in
+    /// another repository, derives another. It is a version 5 id, so it never equals a version 4 `ReminderId.NewGuid()`.
+    [<Test>]
+    member _.TheCleanupReminderIdIsDerivedFromTheSession() =
+        let otherSessionId = Guid.Parse("0b5f7e3a-9c1d-4e2f-8a6b-5c4d3e2f1276")
+        let otherRepositoryId = Guid.Parse("7c2e9a41-3b5d-4f60-a8e1-9d0c2b4f1276")
+        let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId sessionId, Is.EqualTo reminderId, "The same session derives the same id.")
+
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId otherSessionId, Is.Not.EqualTo reminderId, "Another session derives another id.")
+
+                Assert.That(
+                    UploadSessionActor.cleanupReminderId otherRepositoryId sessionId,
+                    Is.Not.EqualTo reminderId,
+                    "The same UploadSessionId in another repository derives another id."
+                )
+
+                Assert.That(reminderId, Is.Not.EqualTo sessionId, "The id is not the UploadSessionId itself.")
+                Assert.That(reminderId.Version, Is.EqualTo 5, "A version 5 id, never a version 4 NewGuid.")
+                Assert.That(ReminderId.NewGuid().Version, Is.EqualTo 4, "NewGuid mints version 4 ids."))
+        )
 
     /// Verifies that finalized Session Rejects Lifecycle Mutation.
     [<Test>]

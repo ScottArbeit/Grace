@@ -103,6 +103,9 @@ type UploadSessionProgressFixture() =
     /// Interfaces of any other grain the upload session called.
     member _.OtherGrainCalls = otherGrainCalls.ToArray()
 
+    /// Every write committed to the stored document so far.
+    member _.Writes = stored.Writes
+
     /// Starts one activation of the real grain over the stored document.
     member _.Activate() =
         task {
