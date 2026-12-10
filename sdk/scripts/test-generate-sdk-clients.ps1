@@ -207,6 +207,45 @@ Invoke-Case 'Freshness enumeration skips caches and build output but still lists
     Assert-True ($withExtra.ContainsKey('models/extra.py') -and $withExtra.ContainsKey('models/__pycache__.py') -and $withExtra.Count -eq 3) "Extra sources were not listed: $(@($withExtra.Keys) -join ', ')"
 }
 
+Invoke-Case 'Check rejects a case-only change to a recorded generator option in the report and passes the unchanged report' {
+    param($f)
+    # Check runs the real generator, so it runs against a temporary copy of the tracked SDK tree and projection.
+    $sourceRoot = (git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
+    $copyRoot = Join-Path $f.root 'repo'
+    foreach ($relative in @(git -C $sourceRoot ls-files -- sdk src/OpenAPI/Grace.OpenAPI.3.1.2.yaml)) {
+        $destination = Join-Path $copyRoot $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $sourceRoot $relative) -Destination $destination
+    }
+
+    git init --quiet $copyRoot
+    Assert-True ($LASTEXITCODE -eq 0) 'git init failed for the temporary copy.'
+
+    function Invoke-CopyCheck {
+        Push-Location $copyRoot
+        try {
+            $output = @(pwsh -NoProfile -File ./sdk/scripts/generate-sdk-clients.ps1 -Mode Check *>&1 | ForEach-Object { "$_" })
+            return [pscustomobject]@{ exitCode = $LASTEXITCODE; failures = @($output | Where-Object { $_ -like '`[FAIL`]*' }) }
+        }
+        finally {
+            Pop-Location
+        }
+    }
+
+    $unchanged = Invoke-CopyCheck
+    Assert-True ($unchanged.exitCode -eq 0 -and $unchanged.failures.Count -eq 0) "Check failed on the unchanged report: $($unchanged.failures -join ' | ')"
+
+    $reportPath = Join-Path $copyRoot 'sdk/generated/generator-report.json'
+    $report = [IO.File]::ReadAllText($reportPath)
+    $option = '"supportsES6=true,importFileExtension=.js,modelPropertyNaming=original"'
+    Assert-True (([regex]::Matches($report, [regex]::Escape($option))).Count -eq 1) 'The report fixture does not record the TypeScript generator option exactly once.'
+    [IO.File]::WriteAllText($reportPath, $report.Replace($option, $option.Replace('modelPropertyNaming', 'modelpropertynaming')))
+
+    $caseOnly = Invoke-CopyCheck
+    Assert-True ($caseOnly.exitCode -ne 0) 'Check passed a case-only change to the report.'
+    Assert-True ($caseOnly.failures.Count -eq 1 -and $caseOnly.failures[0] -match '^\[FAIL\] Stale sdk[\\/]generated[\\/]generator-report\.json\.$') "Check did not name only the report: $($caseOnly.failures -join ' | ')"
+}
+
 Write-Host "$script:Passed passed, $script:Failed failed."
 if ($script:Failed -gt 0) {
     exit 1

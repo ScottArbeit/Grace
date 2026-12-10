@@ -904,7 +904,7 @@ else {
         $expected = $file.text -replace "`r`n", "`n"
         $actualNormalized = $actual -replace "`r`n", "`n"
 
-        if ($actualNormalized -ne $expected) {
+        if ($actualNormalized -cne $expected) {
             $mismatches.Add("Stale $([IO.Path]::GetRelativePath($repoRoot, $file.path)).")
         }
     }
