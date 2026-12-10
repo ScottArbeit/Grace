@@ -1198,6 +1198,26 @@ function Format-IsolatedLeftoverBlocker {
 }
 
 <#
+  Returns what of a run's processes keeps a launch from starting fresh, from one launcher state and one process table,
+  with no reads of its own: the processes it owns, the ones carrying its marker unrecorded, the recorded ones whose
+  identity can't be verified, and the unresolved entries the state keeps, each id once. Kept entries pass through as the
+  state holds them: only a stop clears one. Nothing here makes a process owned or one a stop ends.
+#>
+function Select-IsolatedBlockingProcesses {
+  param([Parameter(Mandatory)][string] $RunId, $State, [Parameter(Mandatory)] $ProcessTable)
+
+  $owned = @(Select-IsolatedOwnedProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable)
+  $unrecorded = @(Select-IsolatedUnresolvedProcesses -RunId $RunId -ProcessTable $ProcessTable -OwnedProcessIds @($owned | ForEach-Object { [int] $_.ProcessId }))
+  $unverifiable = @(Select-IsolatedUnverifiableProcesses -RunId $RunId -State $State -ProcessTable $ProcessTable)
+  $kept = @(if ($null -ne $State -and $null -ne $State.PSObject.Properties['UnresolvedProcesses']) { $State.UnresolvedProcesses | Where-Object { $null -ne $_ } })
+
+  $blocking = [Collections.Generic.List[object]]::new()
+  $seen = [Collections.Generic.HashSet[int]]::new()
+  foreach ($process in @($owned) + @($unrecorded) + @($unverifiable) + @($kept)) { if ($seen.Add([int] $process.ProcessId)) { $blocking.Add($process) } }
+  return $blocking.ToArray()
+}
+
+<#
   Classifies a run for a launch from one launcher state, one process table, and the container names the caller listed,
   with no reads of its own. Owned processes come only from the launcher's record and the ancestry below it; the run's
   marker and the address file grant nothing. Kept unresolved entries pass through as the state holds them: only a stop

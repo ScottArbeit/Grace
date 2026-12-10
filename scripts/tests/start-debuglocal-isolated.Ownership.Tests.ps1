@@ -472,6 +472,68 @@ foreach ($snapshot in @($script:launchSnapshots)) {
   }.GetNewClosure()
 }
 
+# ----- 10. The live gate's running check, taken from Live.ps1's source and run only over fake inputs -----
+
+# Live.ps1 is parsed, never run. Its Get-RunningProcesses is lifted out with its two reads, the process table and the
+# launcher state, renamed to fakes; it runs only if no real read is left in it.
+$liveAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'), [ref] $null, [ref] $null)
+$runningDefinition = $liveAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-RunningProcesses' }, $true)
+$readNames = @{ 'Get-ProcessTable' = 'Get-FakeProcessTable'; 'Read-IsolatedLauncherState' = 'Read-FakeLauncherState' }
+$readCalls = @($runningDefinition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $readNames.ContainsKey([string] $n.GetCommandName()) }, $true) |
+    Sort-Object { $_.CommandElements[0].Extent.StartOffset } -Descending)
+$gateText = $runningDefinition.Extent.Text
+foreach ($call in $readCalls) {
+  $name = $call.CommandElements[0].Extent
+  $start = $name.StartOffset - $runningDefinition.Extent.StartOffset
+  $gateText = $gateText.Substring(0, $start) + $readNames[$call.GetCommandName()] + $gateText.Substring($start + ($name.EndOffset - $name.StartOffset))
+}
+$rewritten = [System.Management.Automation.Language.Parser]::ParseInput($gateText, [ref] $null, [ref] $null)
+$realReadsLeft = @($rewritten.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $readNames.ContainsKey([string] $n.GetCommandName()) }, $true)).Count
+if ($realReadsLeft -ne 0) { throw "Live.ps1's Get-RunningProcesses still makes $realReadsLeft real read(s) after the rewrite; it must not run." }
+
+# The gate's decision over one fake state and table: how many processes keep its preflight from launching, which is also
+# what its teardown check requires to be zero.
+function Get-GateRunningCount($GateState, $GateTable) {
+  $stack = [pscustomobject]@{ RunId = $runId; Paths = [pscustomobject]@{ LauncherState = 'fake-launcher-state.json' } }
+  & {
+    function Get-FakeProcessTable { $GateTable }
+    function Read-FakeLauncherState { param($Path) $GateState }
+    . ([scriptblock]::Create($gateText))
+    @(Get-RunningProcesses $stack).Count
+  }
+}
+
+function Find-LaunchSnapshot([string] $Label) { $script:launchSnapshots | Where-Object { $_.Label -eq $Label } | Select-Object -First 1 }
+$gateRows = [ordered]@{
+  '10a: a kept unresolved entry only'                          = @{ State = $keptOnly; Table = @($foreign); Blocks = $true }
+  '10b: an unverifiable recorded process only'                 = @{ State = $state; Table = @((New-Process 102 1 $null 'Grace.Aspire.AppHost.exe' 'Grace.Aspire.AppHost.exe'), $foreign); Blocks = $true }
+  '10c: the r9 case (8m) after its retry'                      = @{ State = (Find-LaunchSnapshot '8m').State; Table = (Find-LaunchSnapshot '8m').Table; Blocks = $true }
+  '10d: the r10 case (8n) after its third stop'                = @{ State = (Find-LaunchSnapshot '8n').State; Table = (Find-LaunchSnapshot '8n').Table; Blocks = $true }
+  '10e: an unverifiable server Stop left (8k) after its retry' = @{ State = (Find-LaunchSnapshot '8k').State; Table = (Find-LaunchSnapshot '8k').Table; Blocks = $true }
+  '10f: a marked process with no record (8e)'                  = @{ State = (Find-LaunchSnapshot '8e').State; Table = (Find-LaunchSnapshot '8e').Table; Blocks = $true }
+  '10g: the owned stack runs'                                  = @{ State = $state; Table = @($appHost, $dcp, $server, $foreign); Blocks = $true }
+  '10h: nothing of the run at all'                             = @{ State = $emptyState; Table = @($foreign); Blocks = $false }
+}
+foreach ($name in $gateRows.Keys) {
+  $row = $gateRows[$name]
+  $expected = if ($row.Blocks) { 'preflight refuses and the teardown check fails' } else { 'preflight allows and the teardown check passes' }
+  Assert-Holds "${name}: $expected" {
+    $count = Get-GateRunningCount $row.State $row.Table
+    if ($row.Blocks) { $count -gt 0 } else { $count -eq 0 }
+  }.GetNewClosure()
+}
+
+Assert-Holds '10s: Live.ps1''s preflight and its teardown check both use Get-RunningProcesses, which decides through the shared Select-IsolatedBlockingProcesses with one state read and one table read' {
+  $commands = @($runningDefinition.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() })
+  $shared = @($commands | Where-Object { $_ -eq 'Select-IsolatedBlockingProcesses' }).Count -eq 1
+  $oneEachRead = @($commands | Where-Object { $_ -eq 'Get-ProcessTable' }).Count -eq 1 -and @($commands | Where-Object { $_ -eq 'Read-IsolatedLauncherState' }).Count -eq 1
+  $lines = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'start-debuglocal-isolated.Live.ps1'))
+  $calls = @($liveAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-RunningProcesses' }, $true))
+  $preflight = @($calls | Where-Object { $at = $_.Extent.StartLineNumber; @($lines[($at - 1)..([Math]::Min($at + 2, $lines.Count - 1))] | Where-Object { $_ -match 'is already running' }).Count -gt 0 }).Count -eq 1
+  $teardown = @($calls | Where-Object { $lines[$_.Extent.StartLineNumber - 1] -match 'processes are gone' }).Count -eq 1
+  $shared -and $oneEachRead -and $preflight -and $teardown -and $calls.Count -eq 2
+}
+
 if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
 $red = @($script:results | Where-Object { -not $_.Green })
