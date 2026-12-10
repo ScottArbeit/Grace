@@ -762,7 +762,10 @@ module PhysicalDeletionActorChild =
         }
 
     /// A repository set to no recovery period through its own command, deleted with Force, undeleted, and deleted again,
-    /// so both deletions' reminders are past their recorded deadlines. The replaced deletion's reminder is delivered first,
+    /// so both deletions' reminders are past their recorded deadlines. Each guard gets its own delivery that only it
+    /// stops: the first deletion's reminder after the undelete (only the current-deletion check stops it, since that
+    /// deletion's record still names it), and, after the second delete, a reminder for the current deletion with another
+    /// ID, as a failed attempt's would have (only the recorded-ID check stops it). Then the replaced deletion's reminder,
     /// then the current one's. Returns what each delivery answered and what it changed.
     let private replacedDeletionAfterDeadlineAsync () =
         task {
@@ -777,11 +780,33 @@ module PhysicalDeletionActorChild =
                 | Some (_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(reminders.Stored[reminderId], deadline)
                 | _ -> None
 
+            let deliver reminder =
+                match reminder with
+                | Some (stored, _) -> deliverStoredAsync actor stored
+                | None -> Task.FromResult false
+
             let! firstDeleted = handleDeleteAsync actor true "first"
             let firstReminder = committedReminder ()
             let! undeleted = handleCommandAsync actor Repository.RepositoryCommand.Undelete "undelete"
+            let eventsAfterUndelete = state.DurableEvents.Count
+            let! undeletedAnsweredOk = deliver firstReminder
+
+            let undeletedErasedNothing =
+                state.ClearCount = 0
+                && state.DurableEvents.Count = eventsAfterUndelete
+
             let! secondDeleted = handleDeleteAsync actor true "second"
             let secondReminder = committedReminder ()
+            let eventsAfterSecondDelete = state.DurableEvents.Count
+
+            let! otherIdAnsweredOk =
+                match secondReminder with
+                | Some (second, deadline) -> deliver (Some({ second with ReminderId = Guid.NewGuid() }, deadline))
+                | None -> Task.FromResult false
+
+            let otherIdErasedNothing =
+                state.ClearCount = 0
+                && state.DurableEvents.Count = eventsAfterSecondDelete
 
             let distinct =
                 match firstReminder, secondReminder with
@@ -797,12 +822,6 @@ module PhysicalDeletionActorChild =
                     | None -> false)
 
             let eventsBefore = state.DurableEvents.Count
-
-            let deliver reminder =
-                match reminder with
-                | Some (stored, _) -> deliverStoredAsync actor stored
-                | None -> Task.FromResult false
-
             let! firstAnsweredOk = deliver firstReminder
             let firstErasedNothing = state.ClearCount = 0
             let firstEventsUnchanged = state.DurableEvents.Count = eventsBefore
@@ -810,6 +829,8 @@ module PhysicalDeletionActorChild =
 
             return
                 $"daysSet={daysSet} firstDeleted={firstDeleted} undeleted={undeleted} secondDeleted={secondDeleted} "
+                + $"undeletedAnsweredOk={undeletedAnsweredOk} undeletedErasedNothing={undeletedErasedNothing} "
+                + $"otherIdAnsweredOk={otherIdAnsweredOk} otherIdErasedNothing={otherIdErasedNothing} "
                 + $"armed={firstReminder.IsSome && secondReminder.IsSome} distinct={distinct} bothDue={bothDue} "
                 + $"firstAnsweredOk={firstAnsweredOk} firstErasedNothing={firstErasedNothing} firstEventsUnchanged={firstEventsUnchanged} "
                 + $"secondAnsweredOk={secondAnsweredOk} erasedOnce={state.ClearCount = 1} storageEmpty={state.DurableEvents.Count = 0}"
@@ -1299,6 +1320,22 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["firstDeleted"], Is.True, "The first delete with Force succeeds.")
             Assert.That(Boolean.Parse outcome["undeleted"], Is.True, "The undelete succeeds.")
             Assert.That(Boolean.Parse outcome["secondDeleted"], Is.True, "The second delete with Force succeeds.")
+            Assert.That(Boolean.Parse outcome["undeletedAnsweredOk"], Is.True, "After the undelete, the first deletion's reminder answers Ok.")
+
+            Assert.That(
+                Boolean.Parse outcome["undeletedErasedNothing"],
+                Is.True,
+                "After the undelete, the first deletion's reminder erases nothing and writes no event, though its deletion's record names it."
+            )
+
+            Assert.That(Boolean.Parse outcome["otherIdAnsweredOk"], Is.True, "A reminder for the current deletion with another ID answers Ok.")
+
+            Assert.That(
+                Boolean.Parse outcome["otherIdErasedNothing"],
+                Is.True,
+                "A reminder for the current deletion with another ID erases nothing and writes no event, though its deadline has passed."
+            )
+
             Assert.That(Boolean.Parse outcome["armed"], Is.True, "Each committed LogicalDeleted names a stored reminder.")
             Assert.That(Boolean.Parse outcome["distinct"], Is.True, "The two deletions recorded different reminders.")
             Assert.That(Boolean.Parse outcome["bothDue"], Is.True, "Both recorded deadlines have passed before the deliveries.")
