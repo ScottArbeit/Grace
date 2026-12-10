@@ -967,6 +967,28 @@ Assert-Holds '13c: a different ObjectNotFound error, such as a missing command, 
   (Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'Fake')))
 }
 Assert-Holds '13c: the no-match id in another category is Unknown' { Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ReadError' 'CmdletizationQuery_NotFound_LocalPort,Get-NetTCPConnection')) }
+$unsuffixed = 'CmdletizationQuery_NotFound,Get-NetTCPConnection'
+Assert-Holds '13c: the unsuffixed no-match id a two-filter query writes, with no rows and ObjectNotFound, is Free' {
+  $read = Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' $unsuffixed)
+  $read.State -ceq 'Free' -and @($read.ProcessIds).Count -eq 0
+}
+Assert-Holds '13c: the unsuffixed no-match id beside rows is Unknown' { Test-UnknownRead (Read-FakeListeners @(New-ListenerRow 104) @(New-ReadError 'ObjectNotFound' $unsuffixed)) }
+Assert-Holds '13c: the unsuffixed no-match id in another category is Unknown' { Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ReadError' $unsuffixed)) }
+Assert-Holds '13c: the unsuffixed no-match id for another command is Unknown' {
+  (Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound,Get-NetUDPEndpoint'))) -and
+  (Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' 'CmdletizationQuery_NotFound,Get-NetTCPConnectionX')))
+}
+Assert-Holds '13c: prefixed, extended, or differently cased variants of the unsuffixed id are Unknown' {
+  @(
+    "X$unsuffixed"
+    "$unsuffixed,Extra"
+    'CmdletizationQuery_NotFound_,Get-NetTCPConnection'
+    'CmdletizationQuery_NotFound_RemotePort,Get-NetTCPConnection'
+    'CmdletizationQuery_NotFoundX,Get-NetTCPConnection'
+    'cmdletizationquery_notfound,get-nettcpconnection'
+    "$unsuffixed "
+  ) | ForEach-Object { Test-UnknownRead (Read-FakeListeners @() @(New-ReadError 'ObjectNotFound' $_)) } | Where-Object { -not $_ } | Measure-Object | ForEach-Object { $_.Count -eq 0 }
+}
 Assert-Holds '13c: the no-match error beside another error is Unknown' { Test-UnknownRead (Read-FakeListeners @() @($noMatch, (New-ReadError 'ObjectNotFound' 'Fake'))) }
 
 # Every call site of the listener read, by source.

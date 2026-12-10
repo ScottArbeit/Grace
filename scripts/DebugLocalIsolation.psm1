@@ -660,14 +660,19 @@ function Read-IsolatedServerAddress {
 
 <#
   Reports whether an error is the one Get-NetTCPConnection writes when no listener matches its filters: an ObjectNotFound
-  error from its CDXML query, whose id names the filter that matched nothing. Any other error, ObjectNotFound or not,
-  isn't.
+  error from its CDXML query, whose id names the filter that matched nothing, or, for a query with more than one filter,
+  names none. Only these exact ids count; any other error, ObjectNotFound or not, isn't.
 #>
+$script:NoListenerErrorIds = @(
+  'CmdletizationQuery_NotFound_LocalPort,Get-NetTCPConnection'
+  'CmdletizationQuery_NotFound_State,Get-NetTCPConnection'
+  'CmdletizationQuery_NotFound,Get-NetTCPConnection'
+)
 function Test-IsolatedNoListenerError {
   param($ErrorRecord)
   return $ErrorRecord -is [Management.Automation.ErrorRecord] -and
     $ErrorRecord.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::ObjectNotFound -and
-    [regex]::IsMatch([string] $ErrorRecord.FullyQualifiedErrorId, '^CmdletizationQuery_NotFound_(LocalPort|State),Get-NetTCPConnection$')
+    $script:NoListenerErrorIds -ccontains [string] $ErrorRecord.FullyQualifiedErrorId
 }
 
 <#
