@@ -96,6 +96,7 @@ type AuthorizationSemanticsTests() =
                 "RepositoryReader"
                 "LibraryReader"
                 "LibraryWriter"
+                "DirectoryVersionWriter"
                 "BranchAdmin"
                 "BranchWriter"
                 "BranchReader"
