@@ -1,21 +1,20 @@
 <!-- markdownlint-disable-file MD041 -->
-Closes #
+<!-- Use Closes #123 only when merging into main completes the issue. Otherwise use Part of #123. -->
 
 ## What changed
 
-<!-- A few lines. The issue holds the goal and the why. -->
+<!-- State the slice this PR delivers. Link the issue and identify any checks left for later PRs. -->
 
 ## Evidence
 
-<!-- For each "Done when" item in the issue: the command, test, or demo you ran on this head, and its result.
-For each new or changed test, "red without the change, green with it". For user-visible changes, the demo output.
-Say that Fantomas and markdownlint ran on touched files. GitHub Validate covers the rest of the suite. -->
+<!-- For each check in this PR's scope, give the revision, command or demo, and result.
+Show that behavioral tests detect the intended failure. Include safe demo output and applicable lint results. -->
 
 ## Review
 
-<!-- Who reviewed, the findings you fixed (for a defect: the rule it broke and the other callers you checked), and the
-ones you declined and why. -->
+<!-- Reviewer, findings accepted or declined and why, repairs, and focused recheck results.
+For each defect, name the rule it broke and the other callers you checked. -->
 
 ## Not verified
 
-<!-- What wasn't checked and why, or "None". -->
+<!-- Separate pending checks from skipped, failed, or missing checks. Give the reason and next action, or "None". -->
