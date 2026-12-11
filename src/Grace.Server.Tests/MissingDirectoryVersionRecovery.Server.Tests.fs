@@ -343,6 +343,20 @@ module MissingDirectoryVersionRecoveryHelpers =
             return ids |> Set.ofSeq
         }
 
+    /// Waits for a whole test, including `withFirstSaveAsync`'s cleanup, then writes one line naming the checks it passed.
+    /// The line is written only when every assertion held; Validate's console otherwise lists only failed and skipped
+    /// tests. Like AspireTestHost's logProgress, it also writes to standard error, which the default console logger shows
+    /// for a passing test. Callers pass only fixed text, never names, identifiers or process output.
+    let writeReceiptAfter (testCase: string) (checks: string) (testRun: Task<unit>) =
+        task {
+            do! testRun
+            let receipt = $"Grace.Server.Tests progress: #1161 receipt {testCase}: {checks}"
+            TestContext.Progress.WriteLine(receipt)
+            TestContext.Progress.Flush()
+            Console.Error.WriteLine(receipt)
+            Console.Error.Flush()
+        }
+
 /// Issue 1161: a real CLI save against the hosted server recovers when the server is missing a DirectoryVersion the save
 /// reaches, and the branch never gets a Save whose tree is incomplete.
 type MissingDirectoryVersionRecoveryServerTests() =
@@ -384,6 +398,9 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 let! savesAfter = MissingDirectoryVersionRecoveryHelpers.saveCountAsync saved
                 Assert.That(savesAfter, Is.EqualTo(savesBefore + 1), "Recovery creates exactly one Save.")
             })
+        |> MissingDirectoryVersionRecoveryHelpers.writeReceiptAfter
+            "SaveRebuildsAnUnchangedDirectoryTheServerDoesNotHave"
+            "typed missing answer for the unknown parent; CLI save exited 0; rebuilt parent got a fresh id; surviving grandchild and unchanged sibling kept their ids; stored Save reaches the whole replacement tree; exactly one Save created; token restored"
 
     /// The server holds the unchanged `a`, but its grandchild `a/b` is gone. Every DirectoryVersion the next save sends
     /// passes the child check, so the live Reference handler is what refuses the incomplete tree. The CLI then rebuilds
@@ -482,3 +499,6 @@ type MissingDirectoryVersionRecoveryServerTests() =
                 let! savesAfter = MissingDirectoryVersionRecoveryHelpers.saveCountAsync saved
                 Assert.That(savesAfter, Is.EqualTo(savesBefore + 1), "Recovery creates exactly one Save.")
             })
+        |> MissingDirectoryVersionRecoveryHelpers.writeReceiptAfter
+            "SaveRebuildsAMissingGrandchildUnderAnUnchangedParent"
+            "Reference handler refused the incomplete tree with a typed missing answer and left the branch alone; CLI save exited 0; rebuilt grandchild and relinked parent got fresh ids; unchanged sibling kept its id; stored Save reaches the replacement tree and not the refused root; exactly one Save created; token restored"
