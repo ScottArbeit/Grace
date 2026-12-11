@@ -3772,6 +3772,8 @@ type BranchServer() =
                             let referencesStopwatch = Diagnostics.Stopwatch.StartNew()
                             let mutable liveReferenceCount = 0
                             let mutable maxLiveReferencesOnOneBranch = 0
+                            // Only the count of distinct root DirectoryVersions the live references name is emitted, never the ids.
+                            let liveRootDirectoryIds = HashSet<DirectoryVersionId>()
 
                             for repositoryBranch in repositoryBranches do
                                 let referencesParameters = Parameters.Branch.GetReferencesParameters()
@@ -3786,11 +3788,15 @@ type BranchServer() =
                                 do! BranchServerTestHelpers.assertOk referencesResponse
                                 let! references = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> referencesResponse
 
-                                let liveReferences =
+                                let liveReferenceDtos =
                                     references.ReturnValue
                                     |> Array.filter (fun reference -> reference.DeletedAt.IsNone)
-                                    |> Array.length
 
+                                for reference in liveReferenceDtos do
+                                    liveRootDirectoryIds.Add(reference.DirectoryId)
+                                    |> ignore
+
+                                let liveReferences = liveReferenceDtos.Length
                                 liveReferenceCount <- liveReferenceCount + liveReferences
                                 maxLiveReferencesOnOneBranch <- max maxLiveReferencesOnOneBranch liveReferences
 
@@ -3800,7 +3806,7 @@ type BranchServer() =
                                 "probe-references"
                                 referencesStopwatch.ElapsedMilliseconds
                                 liveReferenceCount
-                                $" calls={repositoryBranches.Length} maxPerBranch={maxLiveReferencesOnOneBranch}"
+                                $" calls={repositoryBranches.Length} maxPerBranch={maxLiveReferencesOnOneBranch} distinctRoots={liveRootDirectoryIds.Count}"
                         with
                         | _ -> emitTiming "probe-failed" 0 0 String.Empty
 
