@@ -11,6 +11,7 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Security.Cryptography
 open System.Text
 open System.Threading
@@ -172,42 +173,80 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
         root,
         child
 
-    /// Configures one disposable Product V1 repository and restores process-global configuration afterward.
-    let private withRepo action =
+    /// Reports a primary failure first and each follow-up after it, so a later failure never replaces the original one.
+    let private failWithFollowUps (primary: exn option) (followUps: string list) =
+        match primary, followUps with
+        | None, [] -> ()
+        | Some failure, [] -> ExceptionDispatchInfo.Capture(failure).Throw()
+        | _ ->
+            Assert.Multiple (fun () ->
+                match primary with
+                | None
+                | Some (:? ResultStateException) -> () // NUnit has already recorded its own assertion results.
+                | Some failure -> Assert.Fail(string failure)
+
+                for followUp in followUps do
+                    Assert.Fail(followUp))
+
+    /// Configures one disposable Product V1 repository. At teardown, repositoryInUse is asked once whether a test worker can
+    /// still use it; if so, configuration, SQLite pools and the repository stay in place and its reason is reported.
+    let private withRepoReleasedBy (repositoryInUse: unit -> string option) action =
         let root = Path.Combine(Path.GetTempPath(), $"grace-wdu-branch-dv-{Guid.NewGuid():N}")
         let originalDirectory = Environment.CurrentDirectory
         let originalParseResult = Services.parseResult
 
-        try
-            Directory.CreateDirectory(root) |> ignore
-            Environment.CurrentDirectory <- root
-            let configuration = GraceConfiguration()
-            configuration.OwnerId <- Guid.NewGuid()
-            configuration.OrganizationId <- Guid.NewGuid()
-            configuration.RepositoryId <- Guid.NewGuid()
-            configuration.BranchId <- Guid.NewGuid()
-            configuration.RootDirectory <- root
-            configuration.StandardizedRootDirectory <- Grace.Shared.Utilities.normalizeFilePath root
-            configuration.GraceDirectory <- Path.Combine(root, GraceConfigDirectory)
-            configuration.ObjectDirectory <- Path.Combine(configuration.GraceDirectory, GraceObjectsDirectory)
-            configuration.GraceStatusFile <- Path.Combine(configuration.GraceDirectory, GraceLocalStateDbFileName)
-            configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
-            configuration.ConfigurationDirectory <- configuration.GraceDirectory
+        let result, failure =
+            try
+                Directory.CreateDirectory(root) |> ignore
+                Environment.CurrentDirectory <- root
+                let configuration = GraceConfiguration()
+                configuration.OwnerId <- Guid.NewGuid()
+                configuration.OrganizationId <- Guid.NewGuid()
+                configuration.RepositoryId <- Guid.NewGuid()
+                configuration.BranchId <- Guid.NewGuid()
+                configuration.RootDirectory <- root
+                configuration.StandardizedRootDirectory <- Grace.Shared.Utilities.normalizeFilePath root
+                configuration.GraceDirectory <- Path.Combine(root, GraceConfigDirectory)
+                configuration.ObjectDirectory <- Path.Combine(configuration.GraceDirectory, GraceObjectsDirectory)
+                configuration.GraceStatusFile <- Path.Combine(configuration.GraceDirectory, GraceLocalStateDbFileName)
+                configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
+                configuration.ConfigurationDirectory <- configuration.GraceDirectory
 
-            Directory.CreateDirectory(configuration.ConfigurationDirectory)
-            |> ignore
+                Directory.CreateDirectory(configuration.ConfigurationDirectory)
+                |> ignore
 
-            saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, GraceConfigFileName)) configuration
-            resetConfiguration ()
-            Services.parseResult <- GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)
-            action root (Current())
-        finally
-            Services.clearShouldIgnoreCache ()
-            Services.parseResult <- originalParseResult
-            Environment.CurrentDirectory <- originalDirectory
-            resetConfiguration ()
-            SqliteConnection.ClearAllPools()
-            if Directory.Exists(root) then Directory.Delete(root, true)
+                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, GraceConfigFileName)) configuration
+                resetConfiguration ()
+                Services.parseResult <- GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)
+                Some(action root (Current())), None
+            with
+            | failure -> None, Some failure
+
+        // Teardown failures are reported after any failure from the test body instead of replacing it.
+        let teardownFailures =
+            try
+                // A worker still running may yet call Current(); leave this test's configuration in place for it.
+                match repositoryInUse () with
+                | Some reason -> [ reason ]
+                | None ->
+                    Services.clearShouldIgnoreCache ()
+                    Services.parseResult <- originalParseResult
+                    Environment.CurrentDirectory <- originalDirectory
+                    resetConfiguration ()
+                    SqliteConnection.ClearAllPools()
+                    if Directory.Exists(root) then Directory.Delete(root, true)
+                    []
+            with
+            | teardownFailure ->
+                [
+                    $"Repository teardown also failed: {teardownFailure}"
+                ]
+
+        failWithFollowUps failure teardownFailures
+        Option.get result
+
+    /// Configures one disposable Product V1 repository and restores process-global configuration afterward.
+    let private withRepo action = withRepoReleasedBy (fun () -> None) action
 
     /// Creates a fully prepared request for the target status and one-file manifest.
     let private request (configuration: GraceConfiguration) (targetStatus: GraceStatus) (targetRoot: LocalDirectoryVersion) (path: string) (bytes: byte array) =
@@ -1336,90 +1375,204 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             |> should equal false)
 
     /// Proves terminal replay waits for an active mutation and cannot return stale terminal facts after the lease advances.
+    /// The worker coordination waits (hook entry, hook release, the replay check and the worker joins) are bounded; setup
+    /// tasks and each run's inline start are not. A worker still running at a join bound fails the test, but it is not
+    /// isolated: it can still resume in this shared test host afterwards.
     [<Test>]
     let ``terminal replay serializes behind active DirectoryVersion mutation`` () =
-        withRepo (fun root configuration ->
-            let firstBytes = Encoding.UTF8.GetBytes("first selected hash version")
-            let secondBytes = Encoding.UTF8.GetBytes("second selected hash version")
-            let initialStatus, _ = status configuration (Guid.NewGuid()) None
-            let firstStatus, firstRoot = status configuration (Guid.NewGuid()) (Some("first.txt", firstBytes))
-            let secondStatus, secondRoot = status configuration (Guid.NewGuid()) (Some("second.txt", secondBytes))
+        let workersInUse: (unit -> string option) ref = ref (fun () -> None)
 
-            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
-            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+        withRepoReleasedBy
+            (fun () -> workersInUse.Value())
+            (fun root configuration ->
+                let firstBytes = Encoding.UTF8.GetBytes("first selected hash version")
+                let secondBytes = Encoding.UTF8.GetBytes("second selected hash version")
+                let initialStatus, _ = status configuration (Guid.NewGuid()) None
+                let firstStatus, firstRoot = status configuration (Guid.NewGuid()) (Some("first.txt", firstBytes))
+                let secondStatus, secondRoot = status configuration (Guid.NewGuid()) (Some("second.txt", secondBytes))
 
-            let firstRequest, firstManifest, firstMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
+                |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
-            WorkingDirectoryUpdate.BranchDirectoryVersion.run
-                firstRequest
-                initialStatus
-                firstStatus
-                firstMetadata
-                firstManifest
-                root
-                configuration.GraceStatusFile
-                CancellationToken.None
-                WorkingDirectoryUpdate.BranchDirectoryVersion.none
-            |> fun task -> task.GetAwaiter().GetResult()
-            |> function
-                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
-                | outcome -> Assert.Fail($"Expected first Updated, got {outcome}.")
+                let firstRequest, firstManifest, firstMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
 
-            let secondRequest, secondManifest, secondMetadata = request configuration secondStatus secondRoot "second.txt" secondBytes
-            use mutationBlocked = new ManualResetEventSlim(false)
-            use releaseMutation = new ManualResetEventSlim(false)
-
-            let injection =
-                { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
-                    BeforeAction =
-                        fun index ->
-                            if index = 1 then
-                                mutationBlocked.Set()
-                                releaseMutation.Wait()
-                }
-
-            let secondTask =
                 WorkingDirectoryUpdate.BranchDirectoryVersion.run
-                    secondRequest
+                    firstRequest
+                    initialStatus
                     firstStatus
-                    secondStatus
-                    secondMetadata
-                    secondManifest
-                    root
-                    configuration.GraceStatusFile
-                    CancellationToken.None
-                    injection
-
-            mutationBlocked.Wait(TimeSpan.FromSeconds(5.0))
-            |> should equal true
-
-            let replayRequest, replayManifest, replayMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
-
-            let replayTask =
-                WorkingDirectoryUpdate.BranchDirectoryVersion.run
-                    replayRequest
-                    firstStatus
-                    firstStatus
-                    replayMetadata
-                    replayManifest
+                    firstMetadata
+                    firstManifest
                     root
                     configuration.GraceStatusFile
                     CancellationToken.None
                     WorkingDirectoryUpdate.BranchDirectoryVersion.none
+                |> fun task -> task.GetAwaiter().GetResult()
+                |> function
+                    | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                    | outcome -> Assert.Fail($"Expected first Updated, got {outcome}.")
 
-            replayTask.Wait(200) |> should equal false
-            releaseMutation.Set()
+                let secondRequest, secondManifest, secondMetadata = request configuration secondStatus secondRoot "second.txt" secondBytes
+                // Not disposed: a worker that outlives its bounded join may still signal or wait on them.
+                let hookEntered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                let releaseMutation = new ManualResetEventSlim(false)
+                let bound = TimeSpan.FromSeconds(30.0)
+                let testThread = Environment.CurrentManagedThreadId
+                let replayTask: Task<WorkingDirectoryUpdateContracts.Outcome> ref = ref null
+                let replayCheck: exn option option ref = ref None
 
-            secondTask.GetAwaiter().GetResult()
-            |> function
-                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
-                | outcome -> Assert.Fail($"Expected second Updated, got {outcome}.")
+                // Starts the replay while the second worker holds the lease at action 1 and proves the replay waits for it.
+                let checkReplayWaits () =
+                    replayCheck.Value <-
+                        Some(
+                            try
+                                let replayRequest, replayManifest, replayMetadata = request configuration firstStatus firstRoot "first.txt" firstBytes
 
-            replayTask.GetAwaiter().GetResult()
-            |> function
-                | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ -> Assert.Fail("Replay returned Unchanged from stale terminal facts.")
-                | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
-                | outcome -> Assert.Fail($"Expected superseded replay Rejected, got {outcome}."))
+                                replayTask.Value <-
+                                    WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                                        replayRequest
+                                        firstStatus
+                                        firstStatus
+                                        replayMetadata
+                                        replayManifest
+                                        root
+                                        configuration.GraceStatusFile
+                                        CancellationToken.None
+                                        WorkingDirectoryUpdate.BranchDirectoryVersion.none
+
+                                replayTask.Value.Wait(200) |> should equal false
+                                None
+                            with
+                            | failure -> Some failure
+                        )
+
+                let injection =
+                    { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
+                        BeforeAction =
+                            fun index ->
+                                if index = 1 then
+                                    hookEntered.TrySetResult() |> ignore
+
+                                    // run reached action 1 without an incomplete await, so this is the test thread, the only
+                                    // thread that releases the hook: check the replay here instead of blocking.
+                                    if Environment.CurrentManagedThreadId = testThread then
+                                        checkReplayWaits ()
+                                    elif not (releaseMutation.Wait(bound)) then
+                                        invalidOp "The test never released the blocked DirectoryVersion mutation."
+                    }
+
+                // Starts inline, as before: everything up to run's first incomplete await, including the marker flush and
+                // object publication's configuration read, runs on this thread before any coordination timer starts.
+                let secondTask =
+                    WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                        secondRequest
+                        firstStatus
+                        secondStatus
+                        secondMetadata
+                        secondManifest
+                        root
+                        configuration.GraceStatusFile
+                        CancellationToken.None
+                        injection
+
+                // Teardown takes this snapshot once, at its own gate, and uses it for both its cleanup decision and its report.
+                workersInUse.Value <-
+                    fun () ->
+                        match [
+                                  "second", (secondTask :> Task)
+                                  "replay", (replayTask.Value :> Task)
+                              ]
+                              |> List.filter (fun (_, worker) -> not (isNull worker) && not worker.IsCompleted)
+                              |> List.map fst
+                            with
+                        | [] -> None
+                        | running ->
+                            let workers, pronoun =
+                                match running with
+                                | [ name ] -> $"The {name} DirectoryVersion worker was", "It"
+                                | names -> $"""The {String.Join(" and ", names)} DirectoryVersion workers were""", "They"
+
+                            Some(
+                                $"{workers} still running at teardown. {pronoun} can continue in this shared test host, so later tests may be "
+                                + $"affected; left '{root}', its SQLite pools and this test's Grace configuration in place."
+                            )
+
+                // Waits a bounded time for a worker to finish; a faulted worker has finished and reports its fault below.
+                let joined (worker: Task) =
+                    isNull worker
+                    || (try
+                            worker.Wait(bound)
+                        with
+                        | :? AggregateException -> true)
+
+                let failureInFlight =
+                    try
+                        if Option.isNone replayCheck.Value then
+                            match
+                                Task.WaitAny
+                                    (
+                                        [|
+                                            hookEntered.Task
+                                            secondTask :> Task
+                                        |],
+                                        bound
+                                    )
+                                with
+                            | 0 -> checkReplayWaits ()
+                            | 1 ->
+                                let outcome =
+                                    if secondTask.IsCompletedSuccessfully then
+                                        $" with {secondTask.Result}"
+                                    else
+                                        $" as {secondTask.Status}"
+
+                                Assert.Fail($"The second DirectoryVersion worker finished{outcome} before it reached action 1.")
+                            | _ -> Assert.Fail($"The second DirectoryVersion worker did not reach action 1 within {bound.TotalSeconds:N0} s.")
+
+                        replayCheck.Value |> Option.defaultValue None
+                    with
+                    | failure -> Some failure
+
+                // Join both workers before withRepo may clear SQLite pools or delete the repository; a missed join fails the test.
+                releaseMutation.Set()
+                let secondJoined = joined secondTask
+                let replayJoined = joined replayTask.Value
+
+                // Reads both workers before asserting anything, so one worker's failure cannot hide the other's fault.
+                let workerReport
+                    name
+                    (worker: Task<WorkingDirectoryUpdateContracts.Outcome>)
+                    (expected: WorkingDirectoryUpdateContracts.Outcome -> string option)
+                    =
+                    if isNull worker || not worker.IsCompleted then
+                        None
+                    elif worker.IsFaulted then
+                        Some $"The {name} DirectoryVersion worker faulted: {worker.Exception.GetBaseException()}"
+                    elif worker.IsCanceled then
+                        Some $"The {name} DirectoryVersion worker was canceled."
+                    else
+                        expected worker.Result
+
+                let workerReports =
+                    [
+                        workerReport "second" secondTask (function
+                            | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> None
+                            | outcome -> Some $"Expected second Updated, got {outcome}.")
+                        workerReport "replay" replayTask.Value (function
+                            | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ -> Some "Replay returned Unchanged from stale terminal facts."
+                            | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> None
+                            | outcome -> Some $"Expected superseded replay Rejected, got {outcome}.")
+                    ]
+                    |> List.choose id
+
+                let joinReports =
+                    if secondJoined && replayJoined then
+                        []
+                    else
+                        [
+                            $"A DirectoryVersion worker missed its {bound.TotalSeconds:N0} s join."
+                        ]
+
+                failWithFollowUps failureInFlight (joinReports @ workerReports))
 
     /// Proves cancellation while waiting on the real WDU lease is a non-mutating Rejected outcome with no marker evidence.
     [<Test>]

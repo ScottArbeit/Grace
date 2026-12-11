@@ -77,8 +77,32 @@ jobs:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Check OpenAPI generated SDK metadata proof
         run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
+      # The SDK checks below run on the pull request head commit rather than the merge commit; other events keep the
+      # event's ref. This is a read-only checkout under pull_request (not pull_request_target) with no credentials kept.
+      - name: Check out the SDK check commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          path: sdk-check
+          persist-credentials: false
       - name: Check generated SDK client harness freshness
+        working-directory: sdk-check
         run: pwsh -NoProfile -File ./sdk/scripts/generate-sdk-clients.ps1 -Mode Check
+      - name: Test the SDK generator's publication and freshness helpers
+        working-directory: sdk-check
+        run: pwsh -NoProfile -File ./sdk/scripts/test-generate-sdk-clients.ps1
+      - name: Test the TypeScript SDK package and its generated client wire check
+        working-directory: sdk-check/sdk/typescript/grace
+        run: |
+          npm ci
+          npm test
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Test the installed Python SDK wheel and its generated client wire check
+        working-directory: sdk-check
+        run: pwsh -NoProfile -File ./sdk/python/grace-sdk/scripts/test-installed-client.ps1
 
   full:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse

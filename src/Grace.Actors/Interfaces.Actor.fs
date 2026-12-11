@@ -288,6 +288,9 @@ module Interfaces =
         /// Returns the OrganizationId for the given OrganizationName.
         abstract member GetOrganizationId: correlationId: CorrelationId -> Task<OrganizationId option>
 
+        /// Forgets the OrganizationId for the given OrganizationName.
+        abstract member ClearOrganizationId: correlationId: CorrelationId -> Task
+
     /// Defines the operations for the Owner actor.
     [<Interface>]
     type IOwnerActor =
@@ -363,6 +366,10 @@ module Interfaces =
 
         /// Deletes the reminder from the database.
         abstract member Delete: correlationId: CorrelationId -> Task
+
+        /// Deletes the reminder only while it is still exactly `delivered`, checked and deleted in one turn, and reports
+        /// whether it deleted it. A reminder replaced under the same id after its delivery began stays stored.
+        abstract member DeleteIfUnchanged: delivered: ReminderDto -> correlationId: CorrelationId -> Task<bool>
 
         /// Returns true if the reminder exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>
@@ -962,6 +969,9 @@ module Interfaces =
 
         /// Returns the RepositoryId for the given RepositoryName.
         abstract member GetRepositoryId: correlationId: CorrelationId -> Task<RepositoryId option>
+
+        /// Forgets the RepositoryId for the given RepositoryName.
+        abstract member ClearRepositoryId: correlationId: CorrelationId -> Task
 
     /// Defines the operations for the PersonalAccessToken actor.
     [<Interface>]
