@@ -103,6 +103,17 @@ type NameResolutionAspireTests() =
             .GetProperty(name)
             .GetString()
 
+    /// Writes one line naming the checks a test passed. Each test calls it as its last statement, so it is written only
+    /// when every assertion before it held; Validate's console otherwise lists only failed and skipped tests. Like
+    /// AspireTestHost's logProgress, it also writes to standard error, which the default console logger shows for a
+    /// passing test. Callers pass only fixed text, never names, identifiers or process output.
+    let writeReceipt (testCase: string) (checks: string) =
+        let receipt = $"Grace.Server.Tests progress: #1176 receipt {testCase}: {checks}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
     /// Calls `POST /repository/get` with owner, organization and repository names, and checks that it answers with this
     /// scope's own repository.
     let assertRepositoryByNamesAsync (scope: NamedScope) =
@@ -261,6 +272,10 @@ type NameResolutionAspireTests() =
                     Some "grace connect did not exit after it was stopped, so its temporary directory was left in place."
 
             OwnedTestDirectory.finish bodyFailure cleanupProblem
+
+            writeReceipt
+                "grace connect by name"
+                "first owner's names resolved over HTTP; connect to second owner exited 0 with the second owner's OwnerId, OrganizationId and RepositoryId; temporary directory removed"
         }
 
     [<Test>]
@@ -271,6 +286,10 @@ type NameResolutionAspireTests() =
 
             do! assertRepositoryByNamesAsync first
             do! assertRepositoryByNamesAsync second
+
+            writeReceipt
+                "POST repository get by names"
+                "first owner answered with its own IDs, then second owner answered 200 with the second owner's OwnerId, OrganizationId and RepositoryId"
         }
 
 namespace Grace.Server.TestDiagnostics
