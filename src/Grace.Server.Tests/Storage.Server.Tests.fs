@@ -3255,6 +3255,7 @@ type StorageManifestUploadSessionRoutes() =
     /// so this test charges each index request again through its own Cosmos client, on scratch copies in the same
     /// partition (the same indexing policy):
     /// - A read is a point read of the stored item.
+    /// - A grain activation that finds no record is a point read of an id that does not exist in the record's partition.
     /// - An insert is a create of a copy of the item under a scratch id; the create's charge is counted.
     /// - A replacement is a create of the copy in its before shape, as setup, then a replace with its after shape,
     ///   matching the ETag that create returned; only the replace's charge is counted.
@@ -3265,12 +3266,16 @@ type StorageManifestUploadSessionRoutes() =
     ///
     /// Which writes are inserts and which are replacements follows grain storage. Its WriteStateAsync creates the item
     /// when the grain state has no ETag, which is the case until the first write of a record that did not exist, and
-    /// replaces it, matching the ETag, after that. In this test every record starts missing, so:
-    /// - Finalize: one manifest record create.
-    /// - Upkeep, per block: one block-window record create, with the block's chunk addresses and no windows, because no
-    ///   saved manifest has made its range active yet; then two replaces once Save opens the window. The first stores
-    ///   the window unposted; the second stores it posted after its posting is written.
-    /// - Upkeep, per distinct key chunk: one posting create, holding one reference.
+    /// replaces it, matching the ETag, after that. Each record grain reads its persistent state once when it activates,
+    /// and in this test every record starts missing, so each activation's read finds no item. So:
+    /// - Finalize: one manifest record activation read that finds no item, then one manifest record create.
+    /// - Upkeep, per block: one block-window record activation read that finds no item; one block-window record create,
+    ///   with the block's chunk addresses and no windows, because no saved manifest has made its range active yet; then
+    ///   two replaces once Save opens the window. The first stores the window unposted; the second stores it posted after
+    ///   its posting is written.
+    /// - Upkeep, per distinct key chunk: one posting activation read that finds no item, then one posting create, holding
+    ///   one reference.
+    /// With 256 blocks that is 1 activation miss awaited by Finalize and 512 during upkeep.
     /// The before and after shapes come from the stored item. The manifest record and posting creates use it as stored.
     /// The block-window create and the first replace's before shape use it with no windows; the first replace's after
     /// shape and the second's before shape use it with every window unposted; the second replace's after shape is the
@@ -3323,6 +3328,8 @@ type StorageManifestUploadSessionRoutes() =
     /// - Ordering: indexing finishes before Save, so each block-window record is written as one create and two replaces.
     ///   When Save comes first it is one create, with the window unposted, and one replace per block.
     /// - Fresh keys and successful operations: every record starts missing, and no write fails or retries.
+    /// - Each activation miss reads a new id in the record's partition, which by then holds the record, rather than the
+    ///   record's own id before it was written. Either read finds no item and returns no document.
     /// - The no-windows shape keeps the stored MetadataVersion, a later value than the real create wrote.
     /// - Each payload has a scratch id instead of the record's id and is compact JSON written by this test, so its bytes
     ///   can differ from what grain storage sent.
@@ -3473,6 +3480,15 @@ type StorageManifestUploadSessionRoutes() =
                         Nodes.JsonNode.Parse json
                 }
 
+            /// One grain activation that finds no record: a point read of an id that does not exist in the record's
+            /// partition. Its request charge, 0 stored bytes, and no item. Nothing is written, so nothing is deleted.
+            let missingChargeAsync (partitionKey: string) =
+                task {
+                    let missingId = $"activation-miss-{Guid.NewGuid():N}"
+                    let! charge = Measurement.DedupeIndexMeasurement.missingPointReadChargeAsync container partitionKey missingId
+                    return charge, 0L, (null: Nodes.JsonNode)
+                }
+
             /// The stored item in a partition, without Cosmos system properties, and its id. Setup; not charged.
             let storedItemAsync (partitionKey: string) =
                 task {
@@ -3602,13 +3618,17 @@ type StorageManifestUploadSessionRoutes() =
                     return charges.ToArray(), largest, items.ToArray()
                 }
 
-            // Finalize: the manifest grain's activation read and its one awaited write. The activation read is an upper
-            // bound: during Finalize the record does not exist yet, and a read of a missing item costs less.
-            let! manifestRead, manifestBytes, _ = measureAsync readChargeAsync [| manifestKey |]
+            // Every record starts missing, so each record grain's activation read finds no item.
+            let activationMisses = Measurement.DedupeIndexMeasurement.freshKeyActivationMisses blockWindowKeys.Length (Array.distinct postingKeys).Length
+
+            // Finalize: the manifest grain's activation read, which finds no record yet, and its one awaited write.
+            let! manifestMiss, manifestMissBytes, _ = measureAsync missingChargeAsync [| manifestKey |]
             let! manifestCreate, manifestCreateBytes, _ = measureAsync (createChargeAsync asStored) [| manifestKey |]
 
-            // Upkeep after Finalize returns. Each block-window record is created with no windows, replaced when Save opens
-            // its window, and replaced again once its posting is written. Each posting is created once.
+            // Upkeep after Finalize returns. Each block-window grain activates and finds no record, then its record is
+            // created with no windows, replaced when Save opens its window, and replaced again once its posting is
+            // written. Each posting grain activates and finds no record, then its posting is created once.
+            let! blockWindowMiss, blockWindowMissBytes, _ = measureAsync missingChargeAsync blockWindowKeys
             let! blockWindowCreate, blockWindowCreateBytes, _ = measureAsync (createChargeAsync indexedNoWindows) blockWindowKeys
             let blockWindowOpenBefore = ResizeArray<int64>()
             let blockWindowPostedBefore = ResizeArray<int64>()
@@ -3619,7 +3639,12 @@ type StorageManifestUploadSessionRoutes() =
             let! blockWindowPosted, blockWindowPostedBytes, _ =
                 measureAsync (replaceChargeAsync blockWindowPostedBefore windowsUnposted asStored) blockWindowKeys
 
+            let! postingMiss, postingMissBytes, _ = measureAsync missingChargeAsync postingKeys
             let! postingCreate, postingCreateBytes, _ = measureAsync (createChargeAsync asStored) postingKeys
+
+            Assert.That(manifestMiss.Length, Is.EqualTo activationMisses.Manifest, "One manifest record activation miss.")
+            Assert.That(blockWindowMiss.Length, Is.EqualTo activationMisses.BlockWindows, "One activation miss per block-window record.")
+            Assert.That(postingMiss.Length, Is.EqualTo activationMisses.Postings, "One activation miss per posting.")
 
             // Discovery: one posting read per distinct token, one block-window read per distinct block its postings name.
             let! postingRead, postingBytes, postings = measureAsync readChargeAsync postingKeys
@@ -3642,6 +3667,22 @@ type StorageManifestUploadSessionRoutes() =
 
             let total (charges: float array) multiplier = float multiplier * Array.sum charges
 
+            let upkeep =
+                [
+                    blockWindowMiss
+                    blockWindowCreate
+                    blockWindowOpen
+                    blockWindowPosted
+                    postingMiss
+                    postingCreate
+                ]
+
+            let upkeepRequests = upkeep |> List.sumBy Array.length
+
+            let upkeepCharge =
+                upkeep
+                |> List.sumBy (fun charges -> total charges 1)
+
             // Each distinct token comes from one block, so every posting must hold exactly one reference, read at
             // State.References. A posting that can't be read that way fails rather than counting as zero.
             let postingCheck =
@@ -3662,8 +3703,9 @@ type StorageManifestUploadSessionRoutes() =
                     ""
                     "| Operation | Requests | Total RU | Max RU per request | Largest item or payload (B) | Asserted thresholds | Proposed budget (print-only) | Verdict |"
                     "|---|---|---|---|---|---|---|---|"
-                    row "Finalize: manifest record activation read (awaited)" 1 manifestRead manifestBytes 10.0
+                    row "Finalize: manifest record activation read, no record yet (awaited)" 1 manifestMiss manifestMissBytes 10.0
                     row "Finalize: manifest record create (awaited)" 1 manifestCreate manifestCreateBytes 200.0
+                    row "Upkeep: block-window record activation read, no record yet" 1 blockWindowMiss blockWindowMissBytes 10.0
                     row "Upkeep: block-window record create, 1 per block (no windows yet)" 1 blockWindowCreate blockWindowCreateBytes 20.0
                     row
                         $"Upkeep: block-window record replace 1 of 2 per block, Save opens the window (no windows to unposted window; before payload up to {Seq.max blockWindowOpenBefore} B)"
@@ -3677,17 +3719,12 @@ type StorageManifestUploadSessionRoutes() =
                         blockWindowPosted
                         blockWindowPostedBytes
                         20.0
+                    row "Upkeep: posting activation read, no record yet" 1 postingMiss postingMissBytes 10.0
                     row "Upkeep: posting create, 1 per posting" 1 postingCreate postingCreateBytes 20.0
                     row "Discovery: posting point reads" 1 postingRead postingBytes 10.0
                     row "Discovery: block-window point reads" 1 blockWindowRead blockWindowBytes 10.0
-                    $"| Total: Finalize, awaited | 2 | {total manifestRead 1 + total manifestCreate 1:F2} | | | | | |"
-                    $"| Total: upkeep, after Finalize and Save return | {blockWindowCreate.Length
-                                                                         + blockWindowOpen.Length
-                                                                         + blockWindowPosted.Length
-                                                                         + postingCreate.Length} | {total blockWindowCreate 1
-                                                                                                    + total blockWindowOpen 1
-                                                                                                    + total blockWindowPosted 1
-                                                                                                    + total postingCreate 1:F2} | | | | | |"
+                    $"| Total: Finalize, awaited | 2 | {total manifestMiss 1 + total manifestCreate 1:F2} | | | | | |"
+                    $"| Total: upkeep, after Finalize and Save return | {upkeepRequests} | {upkeepCharge:F2} | | | | | |"
                     $"| Total: one discovery | {postingRead.Length + blockWindowRead.Length} | {total postingRead 1 + total blockWindowRead 1:F2} | | | | | |"
                     $"| Posting fan-out: references per posting | {postings.Length} postings | | | | 1 to {DedupeIndex.MaxPostingReferences} references at State.References; exactly 1 here | | {fanOutVerdict} |"
                     "MEASURE-TABLE-END"

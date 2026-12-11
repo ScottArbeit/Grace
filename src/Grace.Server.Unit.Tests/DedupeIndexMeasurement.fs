@@ -104,17 +104,33 @@ module DedupeIndexMeasurement =
     let pollUntilAsync (timeout: TimeSpan) (isDone: CancellationToken -> Task<bool>) =
         pollUntilWithinAsync TimeProvider.System (TimeProvider.System.GetTimestamp()) timeout isDone
 
+    /// The record grain activations a fresh-key Finalize and its upkeep make, each one point read that finds no item.
+    type ActivationMisses = { Manifest: int; BlockWindows: int; Postings: int }
+
+    /// The activation misses of one fresh-key Finalize and its upkeep, for `blockCount` new blocks whose chunks give
+    /// `postingCount` distinct protected tokens. Each record grain's persistent state is read once when the grain
+    /// activates, and every record starts missing: one read for the manifest record, awaited by Finalize, then one per
+    /// block-window record and one per posting during upkeep.
+    let freshKeyActivationMisses (blockCount: int) (postingCount: int) =
+        ArgumentOutOfRangeException.ThrowIfLessThan(blockCount, 1, nameof blockCount)
+        ArgumentOutOfRangeException.ThrowIfLessThan(postingCount, 1, nameof postingCount)
+        { Manifest = 1; BlockWindows = blockCount; Postings = postingCount }
+
     /// The Cosmos response header that carries a request's charge in request units.
     [<Literal>]
     let RequestChargeHeader = "x-ms-request-charge"
 
-    /// The request charge `headers` report, or an error when the endpoint sent no charge or one that is not a number.
-    /// The SDK's `Headers.RequestCharge` reads a missing charge as 0, which would pass for a free request.
+    /// The request charge `headers` report, or an error when the endpoint sent no charge, one that is not a number, or
+    /// one that is not a finite positive number. The SDK's `Headers.RequestCharge` reads a missing charge as 0, which
+    /// would pass for a free request. A charge of zero or less is placeholder data, not a measured charge, so it is
+    /// refused too: every request a measurement charges, a point read that finds no item included, costs request units.
     let requestChargeOf (headers: Headers) : Result<float, string> =
         match headers.TryGetValue RequestChargeHeader with
         | true, value ->
             match Double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture) with
-            | true, charge when Double.IsFinite charge && charge >= 0.0 -> Ok charge
+            | true, charge when Double.IsFinite charge && charge > 0.0 -> Ok charge
+            | true, charge when Double.IsFinite charge ->
+                Error $"The endpoint did not supply RU data: its {RequestChargeHeader} header was '{value}', placeholder data, not a positive charge."
             | _ -> Error $"The endpoint did not supply RU data: its {RequestChargeHeader} header was '{value}', not a charge."
         | false, _ -> Error $"The endpoint did not supply RU data: the response had no {RequestChargeHeader} header."
 

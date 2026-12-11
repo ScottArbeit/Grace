@@ -630,6 +630,54 @@ type DedupeIndexLocalRequestUnitsTests() =
         | Error message -> Assert.That(message, Does.Contain "did not supply RU data")
         | Ok charge -> Assert.Fail $"A response without a charge read as {charge} RU."
 
+    /// A charge of zero, a negative charge, or one that is not finite is placeholder data, not a measured charge, so it
+    /// is an error and never enters a measurement table.
+    [<TestCase("0")>]
+    [<TestCase("0.0")>]
+    [<TestCase("0.00")>]
+    [<TestCase("-0")>]
+    [<TestCase("-1.5")>]
+    [<TestCase("NaN")>]
+    [<TestCase("Infinity")>]
+    member _.AZeroOrNegativeRequestChargeIsPlaceholderData(value: string) =
+        let headers = Headers()
+        headers.Add(Measurement.DedupeIndexMeasurement.RequestChargeHeader, value)
+
+        match Measurement.DedupeIndexMeasurement.requestChargeOf headers with
+        | Error message ->
+            Assert.That(message, Does.Contain "did not supply RU data")
+            Assert.That(message, Does.Contain $"'{value}'")
+        | Ok charge -> Assert.Fail $"A placeholder charge '{value}' read as {charge} RU."
+
+    /// A fresh-key Finalize and its upkeep activate every record grain once, and every record starts missing, so each
+    /// activation's state read is one point read that finds no item: one for the manifest record, one per block-window
+    /// record, and one per posting. With 256 one-chunk blocks that is 512 upkeep misses.
+    [<Test>]
+    member _.AFreshKeyReplayChargesOneActivationMissPerRecordGrain() =
+        let blockCount = Parameters.Storage.MaxDiscoveryKeyChunkAddresses
+        let misses = Measurement.DedupeIndexMeasurement.freshKeyActivationMisses blockCount blockCount
+
+        Assert.That(misses.Manifest, Is.EqualTo 1)
+        Assert.That(misses.BlockWindows, Is.EqualTo blockCount)
+        Assert.That(misses.Postings, Is.EqualTo blockCount)
+        Assert.That(misses.BlockWindows + misses.Postings, Is.EqualTo 512)
+
+    /// A block whose chunks repeat still activates one posting per distinct token, and no block or posting is free.
+    [<Test>]
+    member _.FreshKeyActivationMissesFollowTheRecordCounts() =
+        let misses = Measurement.DedupeIndexMeasurement.freshKeyActivationMisses 3 5
+        Assert.That(misses, Is.EqualTo({ Manifest = 1; BlockWindows = 3; Postings = 5 }: Measurement.DedupeIndexMeasurement.ActivationMisses))
+
+        Assert.Throws<ArgumentOutOfRangeException> (fun () ->
+            Measurement.DedupeIndexMeasurement.freshKeyActivationMisses 0 1
+            |> ignore)
+        |> ignore
+
+        Assert.Throws<ArgumentOutOfRangeException> (fun () ->
+            Measurement.DedupeIndexMeasurement.freshKeyActivationMisses 1 0
+            |> ignore)
+        |> ignore
+
     /// The byte column counts the payload actually sent, with its scratch id, not the document as built.
     [<Test>]
     member _.TheByteColumnCountsThePayloadSent() =
