@@ -4958,10 +4958,11 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(File.ReadAllBytes(Path.Combine(library, copy)), Is.EqualTo(Text.UTF8Encoding(false).GetBytes("edited on B")), library)
         }
 
-    /// #1148, review of ace74f72: as above, and B's run stops after it has moved its edit to the conflict-copy name and
-    /// recorded the move, before A's delete applies (a SQLite trigger fails that delete's completion). An editor then
-    /// saves notes.txt again on B. That save is captured as its own edit and kept under its own receipt's name, not taken
-    /// for the moved edit, and both copies end with the folder notes.txt and both of B's versions.
+    /// #1148, review of ace74f72: as above, and B's run stops after A's delete applied and B moved its edit to the
+    /// conflict-copy name and recorded the move, before A's folder is published there (a SQLite trigger fails the
+    /// folder's preparation). An editor then saves notes.txt again on B. That save is captured as its own edit and kept
+    /// under its own receipt's name, not taken for the moved edit, and both copies end with the folder notes.txt and both
+    /// of B's versions.
     [<Test>]
     let ``a save at a replaced file's name after its edit moved away is kept too`` () =
         task {
@@ -4982,17 +4983,16 @@ module LibrarySynchronizationWindowsServerTests =
             Directory.CreateDirectory(pathA) |> ignore
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            Assert.That(
-                (liveItemNamed copyA repositoryId "notes.txt")
-                    .ItemKind,
-                Is.EqualTo(ItemKind.Directory)
-            )
+            let folder = liveItemNamed copyA repositoryId "notes.txt"
+            Assert.That(folder.ItemKind, Is.EqualTo(ItemKind.Directory))
 
             File.WriteAllText(pathB, "edited on B")
 
+            // Only the stored row of A's folder arriving carries its item id; its preparation comes after the move's
+            // record and before the folder is made.
             localSql
                 copyB
-                "CREATE TRIGGER fail_delete_completion BEFORE UPDATE OF applied_cursor ON library_repository_state BEGIN SELECT RAISE(ABORT,'delete completion interrupted'); END;"
+                $"CREATE TRIGGER fail_folder_preparation BEFORE UPDATE OF operation_json ON library_operations WHEN OLD.direction = 'remote' AND instr(OLD.operation_json, '{folder.ItemId}') > 0 BEGIN SELECT RAISE(ABORT,'folder preparation interrupted'); END;"
             |> ignore
 
             let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
@@ -5014,20 +5014,12 @@ module LibrarySynchronizationWindowsServerTests =
             let copy = conflictCopyName "notes.txt" edit.OperationId
             let movedTo: string = edit.SourcePath
 
-            // The edit moved and its move is recorded; A's delete hasn't applied, so the item is still live here.
+            // The edit moved and its move is recorded; A's folder isn't made yet, so nothing is at notes.txt.
             Assert.That(movedTo, Is.EqualTo("Library/" + copy))
-            Assert.That(Path.Exists(pathB), Is.False, "B's edit is still at notes.txt.")
+            Assert.That(Path.Exists(pathB), Is.False, "B's edit or A's folder is at notes.txt.")
             Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", copy)), Is.EqualTo("edited on B"))
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
-                 |> Array.find (fun item -> item.ItemId = original.ItemId))
-                    .Tombstone
-                    .IsNone,
-                Is.True
-            )
-
-            localSql copyB "DROP TRIGGER fail_delete_completion;"
+            localSql copyB "DROP TRIGGER fail_folder_preparation;"
             |> ignore
 
             File.WriteAllText(pathB, "saved again on B")

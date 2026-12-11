@@ -290,9 +290,34 @@ module internal LibraryConflictCopyMove =
                     | _ -> None
             | _ -> None
 
-    /// The first operation in capture order with a move step left, and that step.
+    /// Whether this copy holds durable proof that its entry is in the way of the other kind: a pending incoming change
+    /// of a live item, of the other kind, at exactly the entry's original path now (conflictCopyPlacement). Apply stores
+    /// that incoming row before it takes any move step, so the proof survives a restart. A receipt alone doesn't prove
+    /// it: the server keeps a stale edit of the same kind as a conflict copy too, and main's own handling covers that.
+    /// Nor does a delete, which says nothing about what takes the name next. Without the proof, no move or record.
+    let provenOppositeKind (parentPath: LibraryParentDto -> string option) (operations: Operation array) (operation: Operation) =
+        match conflictCopyPlacement parentPath operation with
+        | None -> false
+        | Some (source, _) ->
+            operations
+            |> Array.exists (fun incoming ->
+                match incoming.Work with
+                | OperationWork.Incoming (change, _, _, _) ->
+                    not incoming.Terminal
+                    && change.Item.Tombstone.IsNone
+                    && incoming.Kind <> operation.Kind
+                    && change.Item.Namespace
+                       |> Option.bind (fun ns ->
+                           parentPath ns.Parent
+                           |> Option.map (fun parent -> parent + "/" + ns.Name))
+                       |> Option.exists (pathsEqual source)
+                | _ -> false)
+
+    /// The first operation in capture order with a move step left, and that step. Only an operation whose entry is
+    /// proven in the way of the other kind (provenOppositeKind) gets a step.
     let nextStep (parentPath: LibraryParentDto -> string option) (observe: string -> Common.ItemKind option) (operations: Operation array) =
         operations
+        |> Array.filter (provenOppositeKind parentPath operations)
         |> Array.tryPick (stepFor parentPath observe)
 
     /// Replaces only SourcePath in a saved file's or folder's intent.
@@ -359,20 +384,19 @@ module internal LibraryConflictCopyMove =
         | Done
 
     /// Whether a pass still owes this operation a move or its record: a local save or folder, not terminal, not yet
-    /// recorded, whose conflict copy this copy can place (stepFor decides the same set).
-    let private owesMove (parentPath: LibraryParentDto -> string option) (operation: Operation) =
+    /// recorded, whose entry is proven in the way of the other kind (provenOppositeKind; nextStep decides the same set).
+    let private owesMove (parentPath: LibraryParentDto -> string option) (operations: Operation array) (operation: Operation) =
         operation.Direction = "local"
         && not operation.Terminal
         && not (moveRecorded operation)
-        && (conflictCopyPlacement parentPath operation)
-            .IsSome
+        && provenOppositeKind parentPath operations operation
 
     /// The repository-relative paths the next plan needs probed, in capture order without repeats: each owed
     /// operation's conflict-copy path and the path its entry is at now. Empty when nothing is owed, so a pass that owes
     /// nothing opens nothing on disk.
     let conflictCopyProbes (parentPath: LibraryParentDto -> string option) (operations: Operation array) =
         operations
-        |> Array.filter (owesMove parentPath)
+        |> Array.filter (owesMove parentPath operations)
         |> Array.collect (fun operation ->
             match conflictCopyPlacement parentPath operation with
             | Some (source, destination) -> [| destination; source |]

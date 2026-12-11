@@ -1346,11 +1346,13 @@ module internal LibrarySynchronization =
     let internal captureSaved configuration = captureSavedWith ignore configuration
 
     /// #1148: finishes every conflict-copy move this copy owes. A local create or save that came back as a conflict copy
-    /// while its own entry still sits at the original name moves to the receipt's exact name, never over anything, and
+    /// while its own entry still sits at the original name, where a stored incoming change brings the other kind
+    /// (LibraryConflictCopyMove.provenOppositeKind), moves to the receipt's exact name, never over anything, and
     /// the move is then recorded (LibraryLocalState.recordConflictCopyMove); a move an interruption left unrecorded is
     /// recorded. Each step comes from LibraryConflictCopyMove.planConflictCopyStep over what's on disk after the last,
     /// so a pass interrupted anywhere resumes from what's there. One working root is held for the pass, and nothing is
-    /// opened when no move is owed. Sync runs it at run start before capture and before each incoming change applies.
+    /// opened when no move is owed. Sync runs it at run start before capture, and in apply once the incoming change's row
+    /// is stored.
     let internal finishConflictCopyMovesWith record (configuration: GraceConfiguration) =
         let mutable root: LibraryFilesystem.ConflictCopyRoot option = None
 
@@ -1649,9 +1651,6 @@ module internal LibrarySynchronization =
         task {
             cancellationToken.ThrowIfCancellationRequested()
             do! checkCatalog configuration correlationId expected
-            // #1148: a move owed to a conflict copy happens before the change that needs its name, or a rename of a
-            // folder above it, applies.
-            finishConflictCopyMoves configuration
             captureSaved configuration |> ignore
             let items = readItems configuration.GraceStatusFile configuration.RepositoryId
 
@@ -1728,6 +1727,13 @@ module internal LibrarySynchronization =
 
             if existing.IsNone then
                 insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
+
+            // #1148: with this change's row stored, a move owed to a conflict copy happens before the change that needs
+            // its name applies. The stored row is what proves a file and a folder collide there
+            // (LibraryConflictCopyMove.provenOppositeKind), so a restart between the move and its record finds the
+            // proof at run start and records the move there, before capture.
+            finishConflictCopyMoves configuration
+            let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
 
             if operation.Accepted.IsSome
                && operation.Accepted <> Some change then

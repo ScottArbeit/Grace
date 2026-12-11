@@ -106,6 +106,30 @@ module LibraryConflictCopyMoveTests =
             Work = OperationWork.SavedFile({ SourcePath = path; Object = savedObject bytes; Base = sourceBase }, SavedFileProgress.Captured)
         }
 
+    /// The pending incoming change that brings `value` to its name, as apply stores it before any conflict-copy move:
+    /// the durable proof a move needs that the other kind arrives there (provenOppositeKind).
+    let private arriving (value: LibraryItemDto) ticks =
+        let path = $"Library/{value.Namespace.Value.Name}"
+
+        {
+            OperationId = Guid.NewGuid()
+            CreatedAtTicks = ticks
+            Work =
+                OperationWork.Incoming(
+                    change
+                        (Guid.NewGuid())
+                        (if value.ItemKind = ItemKind.Directory then
+                             ChangeKind.CreateDirectory
+                         else
+                             ChangeKind.CreateFile)
+                        value
+                        None,
+                    path,
+                    None,
+                    ApplicationProgress.AwaitingPreparation
+                )
+        }
+
     /// Gives a captured save its stored receipt: the server's accepted change of `value`.
     let private withReceipt changeKind (value: LibraryItemDto) (conflictWith: Guid option) (operation: Operation) =
         match operation.Work with
@@ -462,7 +486,13 @@ module LibraryConflictCopyMoveTests =
             ]
             |> Map.ofList
 
-        { Disk = disk; Operations = [| create |]; Original = "Library/Photos"; ConflictCopy = $"Library/{copy}"; Chain = [ create.OperationId ] }
+        {
+            Disk = disk
+            Operations = [| create; arriving photos 9L |]
+            Original = "Library/Photos"
+            ConflictCopy = $"Library/{copy}"
+            Chain = [ create.OperationId ]
+        }
 
     /// S2, folder first: A's folder Photos is accepted first; B's file Photos comes back as a conflict copy, and B saved it
     /// again before that create applied, so a second save chains on the create.
@@ -479,7 +509,7 @@ module LibraryConflictCopyMoveTests =
 
         {
             Disk = Map.ofList [ "Library/Photos", (fileKind, "b1") ]
-            Operations = [| create; again |]
+            Operations = [| create; again; arriving photos 9L |]
             Original = "Library/Photos"
             ConflictCopy = $"Library/{copy}"
             Chain =
@@ -508,7 +538,7 @@ module LibraryConflictCopyMoveTests =
 
         {
             Disk = Map.ofList [ "Library/notes.txt", (fileKind, "e2") ]
-            Operations = [| edit; again |]
+            Operations = [| edit; again; arriving folder 9L |]
             Original = "Library/notes.txt"
             ConflictCopy = $"Library/{copy}"
             Chain = [ edit.OperationId; again.OperationId ]
@@ -581,6 +611,81 @@ module LibraryConflictCopyMoveTests =
         Assert.That(fst restarted, Is.EqualTo(fst uninterrupted))
         Assert.That(snd restarted = snd uninterrupted, Is.True, "The same rows.")
         Assert.That(before @ after, Is.EqualTo effects, "Each durable effect happens once across the crash.")
+
+    /// Only a stored, pending, live item of the other kind arriving at the exact original path proves a move. Without it
+    /// (the same kind arriving, a delete alone, a change already applied, the other kind arriving elsewhere, or nothing)
+    /// a conflict-copy receipt leaves the entry and every SourcePath where main leaves them.
+    [<Test>]
+    let ``a conflict copy moves only for the other kind arriving at its name``
+        ([<Values("S1", "S2", "S3", "S4")>] name: string)
+        ([<Values("same kind", "delete", "applied", "elsewhere", "none")>] proof: string)
+        =
+        let start = scenario name
+
+        let local =
+            start.Operations
+            |> Array.filter (fun operation -> operation.Direction = "local")
+
+        let incoming =
+            start.Operations
+            |> Array.find (fun operation -> operation.Direction = "remote")
+
+        let value =
+            match incoming.Work with
+            | OperationWork.Incoming (change, _, _, _) -> change.Item
+            | other -> invalidOp $"{other}"
+
+        let replaced =
+            match proof with
+            | "same kind" ->
+                [|
+                    arriving
+                        { value with
+                            ItemKind =
+                                if value.ItemKind = ItemKind.Directory then
+                                    ItemKind.File
+                                else
+                                    ItemKind.Directory
+                        }
+                        9L
+                |]
+            | "delete" ->
+                [|
+                    arriving
+                        { value with
+                            Tombstone =
+                                Some
+                                    {
+                                        DeletedAt = getCurrentInstant ()
+                                        DeletedBy = "another copy"
+                                        DeleteCursor = "cursor-9"
+                                        LastNamespace = value.Namespace.Value
+                                        LastContentVersionId = None
+                                    }
+                        }
+                        9L
+                |]
+            | "applied" -> [| applied incoming |]
+            | "elsewhere" -> [| arriving (named "Other" value) 9L |]
+            | _ -> [||]
+
+        let operations = Array.append local replaced
+        let finished, effects = finishMoves None (start.Disk, operations)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(effects, Is.Empty, "Nothing moved or recorded.")
+                Assert.That(fst finished, Is.EqualTo start.Disk, "The entry stays at its name.")
+                Assert.That(snd finished = operations, Is.True, "Every SourcePath is unchanged.")
+                Assert.That(nextStep rootPath (observe start.Disk) operations, Is.EqualTo None)
+
+                Assert.That(
+                    local
+                    |> Array.exists (provenOppositeKind rootPath operations),
+                    Is.False,
+                    "No move is proven."
+                ))
+        )
 
     /// A crash between the move and its record: the next run start records the move from the stored receipt and doesn't
     /// move anything again.
@@ -750,6 +855,12 @@ module LibraryConflictCopyMoveTests =
 
         let albumsAt (path: string option) (parent: LibraryParentDto) = if parent.ItemId = Some albums.ItemId then path else rootPath parent
 
+        // A's folder Photos, arriving in Albums: what proves B's file is in the way of the other kind.
+        let arrives =
+            arriving
+                { item ItemKind.Directory "Photos" None with Namespace = Some { Parent = inAlbums; Name = "Photos"; NamespaceVersion = Guid.NewGuid() } }
+                9L
+
         let disk folder =
             Map.ofList [ folder, (folderKind, "")
                          $"{folder}/Photos", (fileKind, "b0") ]
@@ -770,19 +881,19 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(conflictCopyPlacement (albumsAt None) received, Is.EqualTo None, "Not resolvable here.")
 
                 Assert.That(
-                    nextStep (albumsAt (Some "Library/Renamed")) (observe (disk "Library/Renamed")) [| received |],
+                    nextStep (albumsAt (Some "Library/Renamed")) (observe (disk "Library/Renamed")) [| received; arrives |],
                     Is.EqualTo(Some(MoveStep.Move(received, "Library/Renamed/Photos", $"Library/Renamed/{copy}"))),
                     "Renamed."
                 )
 
                 Assert.That(
-                    nextStep (albumsAt (Some "Library/Renamed")) (observe (disk "Library/Albums")) [| received |],
+                    nextStep (albumsAt (Some "Library/Renamed")) (observe (disk "Library/Albums")) [| received; arrives |],
                     Is.EqualTo None,
                     "Nothing of its kind where the folder is now."
                 )
 
                 Assert.That(
-                    nextStep (albumsAt (Some "Library/Albums")) (observe (disk "Library/Albums")) [| received |],
+                    nextStep (albumsAt (Some "Library/Albums")) (observe (disk "Library/Albums")) [| received; arrives |],
                     Is.EqualTo(Some(MoveStep.Move(received, "Library/Albums/Photos", $"Library/Albums/{copy}")))
                 ))
         )
@@ -806,6 +917,12 @@ module LibraryConflictCopyMoveTests =
 
         let again = captured "Library/Drafts/notes.txt" "b1" (SavedBase.PendingCreate(create.OperationId, { Parent = inDrafts; Name = "notes.txt" })) 2L
 
+        // A's folder notes.txt, arriving in Drafts: what proves B's file is in the way of the other kind.
+        let arrives =
+            arriving
+                { item ItemKind.Directory "notes.txt" None with Namespace = Some { Parent = inDrafts; Name = "notes.txt"; NamespaceVersion = Guid.NewGuid() } }
+                9L
+
         let inFinal (parent: LibraryParentDto) =
             if parent.ItemId = Some drafts.ItemId then
                 Some "Library/Final"
@@ -820,8 +937,13 @@ module LibraryConflictCopyMoveTests =
             Map.ofList [ "Library/Final", (folderKind, "")
                          $"Library/Final/{copy}", (fileKind, "b1") ]
 
-        let finished, effects = finishMovesUnder inFinal None (renamed, [| create; again |])
-        let crashed, _ = finishMovesUnder inFinal (Some 1) (renamed, [| create; again |])
+        let finished, effects = finishMovesUnder inFinal None (renamed, [| create; again; arrives |])
+        let crashed, _ = finishMovesUnder inFinal (Some 1) (renamed, [| create; again; arrives |])
+
+        let local (operations: Operation array) =
+            operations
+            |> Array.filter (fun operation -> operation.Direction = "local")
+
         let resumed, resumedEffects = finishMovesUnder inFinal None crashed
 
         Assert.Multiple(
@@ -829,7 +951,7 @@ module LibraryConflictCopyMoveTests =
                 Assert.That(fst finished, Is.EqualTo expected)
 
                 Assert.That(
-                    snd finished
+                    local (snd finished)
                     |> Array.map (fun operation -> operation.SourcePath),
                     Is.EqualTo [| $"Library/Final/{copy}"
                                   $"Library/Final/{copy}" |]
@@ -842,7 +964,7 @@ module LibraryConflictCopyMoveTests =
                 )
 
                 Assert.That(fst crashed, Is.EqualTo expected, "Moved before the crash.")
-                Assert.That(snd crashed, Is.EqualTo [| create; again |], "Not recorded before the crash.")
+                Assert.That(snd crashed, Is.EqualTo [| create; again; arrives |], "Not recorded before the crash.")
                 Assert.That(resumedEffects, Is.EqualTo [ Recorded(create.OperationId, 2) ], "The next pass only records.")
                 Assert.That(resumed, Is.EqualTo finished))
         )
@@ -938,16 +1060,26 @@ module LibraryConflictCopyMoveTests =
     [<Test>]
     let ``moved is derived from SourcePath and the chain`` ([<Values("S2", "S4")>] name: string) =
         let start = scenario name
+
+        let local (operations: Operation array) =
+            operations
+            |> Array.filter (fun operation -> operation.Direction = "local")
+
         let crashed, _ = finishMoves (Some 1) (start.Disk, start.Operations)
         let recorded, _ = finishMoves None crashed
 
         Assert.Multiple(
             Action (fun () ->
-                for operation in snd crashed do
+                for operation in local (snd crashed) do
                     Assert.That(inMovedChain (snd crashed) operation, Is.False, "Moved on disk, not recorded.")
 
-                for operation in snd recorded do
-                    Assert.That(inMovedChain (snd recorded) operation, Is.True, "Recorded."))
+                for operation in local (snd recorded) do
+                    Assert.That(inMovedChain (snd recorded) operation, Is.True, "Recorded.")
+
+                for operation in
+                    snd recorded
+                    |> Array.filter (fun operation -> operation.Direction = "remote") do
+                    Assert.That(inMovedChain (snd recorded) operation, Is.False, "The arriving change doesn't move."))
         )
 
     /// S4 once the move is recorded and before A's delete applies on B: the edited item is still live at notes.txt, and
@@ -1077,7 +1209,7 @@ module LibraryConflictCopyMoveTests =
             second
             |> withReceipt ChangeKind.UpdateContent restored (Some folder.ItemId)
 
-        let (disk, operations), _ = finishMoves None (Map.ofList [ "Library/notes.txt", (fileKind, "e2") ], [| first; second |])
+        let (disk, operations), _ = finishMoves None (Map.ofList [ "Library/notes.txt", (fileKind, "e2") ], [| first; second; arriving folder 9L |])
 
         let ownApplied =
             operations
@@ -1915,7 +2047,9 @@ module LibraryConflictCopyMoveTests =
     /// What B's pending operations hold, in order: each one's id and SourcePath.
     let private pendingSources (configuration: Grace.Shared.Client.Configuration.GraceConfiguration) =
         LibraryLocalState.readOperations configuration.GraceStatusFile configuration.RepositoryId
-        |> Array.filter (fun operation -> not operation.Terminal)
+        |> Array.filter (fun operation ->
+            operation.Direction = "local"
+            && not operation.Terminal)
         |> Array.map (fun operation -> operation.OperationId, operation.SourcePath)
 
     /// B's chain, each operation at this path.
@@ -2139,7 +2273,9 @@ module LibraryConflictCopyMoveTests =
 
                 let added =
                     LibraryLocalState.readOperations configuration.GraceStatusFile configuration.RepositoryId
-                    |> Array.filter (fun operation -> not (start.Chain |> List.contains operation.OperationId))
+                    |> Array.filter (fun operation ->
+                        operation.Direction = "local"
+                        && not (start.Chain |> List.contains operation.OperationId))
 
                 Assert.That(added, Has.Length.EqualTo(1))
 
