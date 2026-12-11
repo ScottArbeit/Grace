@@ -115,6 +115,26 @@ module Application =
                 return raise (TimeoutException("Cosmos DB container did not become write-ready in time.", lastFailure))
         }
 
+    /// Picks the Azure Monitor connection string, or an empty string when Grace.Server sends nothing to Azure Monitor.
+    /// The off switch is read only from the process environment, so no configuration source, user secrets
+    /// included, can turn Azure Monitor back on.
+    let resolveAzureMonitorConnectionString (getEnvironmentVariable: string -> string) (configuration: IConfiguration) =
+        let isTruthy (value: string) =
+            not (String.IsNullOrWhiteSpace value)
+            && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("yes", StringComparison.OrdinalIgnoreCase))
+
+        if isTruthy (getEnvironmentVariable Constants.EnvironmentVariables.AzureMonitorDisabled) then
+            String.Empty
+        else
+            let connectionString = getEnvironmentVariable Constants.EnvironmentVariables.ApplicationInsightsConnectionString
+
+            if String.IsNullOrWhiteSpace connectionString then
+                configuration["Grace:ApplicationInsightsConnectionString"]
+            else
+                connectionString
+
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
         interface IHostedService with
@@ -2024,13 +2044,7 @@ module Application =
             | Ok _ -> ()
             | Error error -> invalidOp error
 
-            let azureMonitorConnectionString =
-                let connectionString = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.ApplicationInsightsConnectionString
-
-                if String.IsNullOrWhiteSpace connectionString then
-                    configuration["Grace:ApplicationInsightsConnectionString"]
-                else
-                    connectionString
+            let azureMonitorConnectionString = resolveAzureMonitorConnectionString Environment.GetEnvironmentVariable configuration
 
             ApplicationContext.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
 
@@ -2201,13 +2215,36 @@ module Application =
                 Func<IServiceProvider, Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>> (fun serviceProvider ->
                     let evaluator = serviceProvider.GetRequiredService<IGracePermissionEvaluator>()
 
+                    let libraryAuthorizationLog =
+                        serviceProvider
+                            .GetRequiredService<ILoggerFactory>()
+                            .CreateLogger("LibraryWriteAuthorization.Server")
+
+                    // The Library actor refuses any write that is not Allowed. A check that cannot run is refused with the
+                    // unavailable message, which the Library routes answer as a retryable 503.
                     Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>> (fun repositoryId authorization _ ->
-                        evaluator.CheckAsync(
-                            authorization.Principals |> Array.toList,
-                            authorization.EffectiveClaims |> Set.ofArray,
-                            Operation.LibraryWrite,
-                            Resource.Repository(authorization.OwnerId, authorization.OrganizationId, repositoryId)
-                        )))
+                        task {
+                            match!
+                                evaluator.CheckAsync
+                                    (
+                                        authorization.Principals |> Array.toList,
+                                        authorization.EffectiveClaims |> Set.ofArray,
+                                        Operation.LibraryWrite,
+                                        Resource.Repository(authorization.OwnerId, authorization.OrganizationId, repositoryId)
+                                    )
+                                with
+                            | Decided decision -> return decision
+                            | CouldNotEvaluate ex ->
+                                libraryAuthorizationLog.LogWarning(
+                                    ex,
+                                    "{CurrentInstant}: Node: {HostName}; RepositoryId: {RepositoryId}; Library write authorization could not be evaluated.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    repositoryId
+                                )
+
+                                return Denied PermissionEvaluation.UnavailableMessage
+                        }))
             )
             |> ignore
 
@@ -2449,15 +2486,22 @@ module Application =
                                 let principals = PrincipalMapper.getPrincipals context.User
                                 let claims = PrincipalMapper.getEffectiveClaims context.User
                                 let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
-                                let! permissionDecision = evaluator.CheckAsync(principals, claims, Operation.SystemAdmin, Resource.System)
-                                let finalDecision = MetricsAuthorization.decideAfterPermissionCheck includeReason permissionDecision
+                                let! permissionEvaluation = evaluator.CheckAsync(principals, claims, Operation.SystemAdmin, Resource.System)
 
-                                match finalDecision with
-                                | PassThrough -> return! next.Invoke(context)
-                                | RejectRequest (statusCode, message) ->
-                                    context.Response.StatusCode <- statusCode
-                                    do! context.Response.WriteAsync(message)
-                                | RequirePermissionCheck -> invalidOp "Metrics authorization produced an unexpected repeated permission check."
+                                match permissionEvaluation with
+                                | CouldNotEvaluate ex ->
+                                    AuthorizationMiddleware.logPermissionUnavailable context Operation.SystemAdmin "System" ex
+                                    context.Response.StatusCode <- StatusCodes.Status503ServiceUnavailable
+                                    do! context.Response.WriteAsync(PermissionEvaluation.UnavailableMessage)
+                                | Decided permissionDecision ->
+                                    let finalDecision = MetricsAuthorization.decideAfterPermissionCheck includeReason permissionDecision
+
+                                    match finalDecision with
+                                    | PassThrough -> return! next.Invoke(context)
+                                    | RejectRequest (statusCode, message) ->
+                                        context.Response.StatusCode <- statusCode
+                                        do! context.Response.WriteAsync(message)
+                                    | RequirePermissionCheck -> invalidOp "Metrics authorization produced an unexpected repeated permission check."
                             | RejectRequest (statusCode, message) ->
                                 context.Response.StatusCode <- statusCode
                                 do! context.Response.WriteAsync(message)

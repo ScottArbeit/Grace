@@ -10,13 +10,14 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Aspire.Hosting" Version="17.0.0" />
-    <PackageReference Include="Aspire.Hosting.AppHost" Version="17.0.0" />
-    <PackageReference Include="Aspire.Hosting.Azure.CosmosDB" Version="17.0.0" />
-    <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.0.0" />
-    <PackageReference Include="Aspire.Hosting.Azure.ServiceBus" Version="17.0.0" />
-    <PackageReference Include="Aspire.Hosting.Azure.Storage" Version="17.0.0" />
-    <PackageReference Include="Aspire.Hosting.Redis" Version="17.0.0" />
+    <PackageReference Include="Aspire.Hosting" Version="17.0.1" />
+    <PackageReference Include="Aspire.Hosting.AppHost" Version="17.0.1" />
+    <PackageReference Include="Aspire.Hosting.Azure.CosmosDB" Version="17.0.1" />
+    <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.0.1" />
+    <PackageReference Include="Aspire.Hosting.Azure.ServiceBus" Version="17.0.1" />
+    <PackageReference Include="Aspire.Hosting.Azure.Storage" Version="17.0.1" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    <PackageReference Include="Aspire.Hosting.Redis" Version="17.0.1" />
   </ItemGroup>
 
   <ItemGroup>

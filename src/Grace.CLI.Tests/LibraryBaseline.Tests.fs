@@ -2,13 +2,18 @@ namespace Grace.CLI.Tests
 
 open Grace.CLI.LibraryLocalState
 open Grace.CLI.Command
+open Grace.Shared
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Utilities
+open Grace.Types.Common
 open Grace.Types.Library
 open Microsoft.Data.Sqlite
 open NUnit.Framework
 open System
 open System.IO
+open System.Net
+open System.Net.Sockets
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 
@@ -669,6 +674,309 @@ module LibraryBaselineTests =
                     Assert.That((state fixture).Baseline.Value.Applied, Is.True)
                     Assert.That((state fixture).Catalog, Is.EqualTo(selected))
                     Assert.That(File.ReadAllBytes(target fixture), Is.EqualTo(box fixture.Bytes)))
+            )
+        }
+
+    /// Answers the one route a Library apply calls, the catalog read, from a loopback listener, so apply runs here
+    /// without a server. Every other route gets 404, which fails the apply.
+    let private withCatalogServer (catalog: unit -> LibraryCatalogDto) (action: unit -> Task) =
+        task {
+            use listener = new TcpListener(IPAddress.Loopback, 0)
+            listener.Start()
+            let serverUri = $"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}"
+            use cancellation = new CancellationTokenSource()
+
+            /// Reads bytes until the received ones end with `terminator`.
+            let readUntil (stream: NetworkStream) (terminator: string) =
+                let received = ResizeArray<byte>()
+                let ending = Encoding.ASCII.GetBytes(terminator)
+                let one = Array.zeroCreate<byte> 1
+
+                let ended () =
+                    received.Count >= ending.Length
+                    && Seq.forall (fun index -> received[received.Count - ending.Length + index] = ending[index]) (seq { 0 .. ending.Length - 1 })
+
+                while not (ended ()) && stream.Read(one, 0, 1) = 1 do
+                    received.Add one[0]
+
+                Encoding.ASCII.GetString(received.ToArray())
+
+            /// Reads one request's head and its whole body, sized or chunked, and returns its request line.
+            let readRequest (stream: NetworkStream) =
+                let head = readUntil stream "\r\n\r\n"
+                let lines = head.Split("\r\n")
+
+                let header (name: string) =
+                    lines
+                    |> Array.tryPick (fun line ->
+                        if line.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase) then
+                            Some(line.Substring(name.Length + 1).Trim())
+                        else
+                            None)
+
+                if header "Expect" = Some "100-continue" then
+                    let continuing = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n")
+                    stream.Write(continuing, 0, continuing.Length)
+
+                match header "Transfer-Encoding", header "Content-Length" with
+                | Some encoding, _ when encoding.Contains("chunked", StringComparison.OrdinalIgnoreCase) -> readUntil stream "0\r\n\r\n" |> ignore
+                | _, Some length ->
+                    let body = Array.zeroCreate<byte> (int length)
+                    let mutable read = 0
+
+                    while read < body.Length do
+                        read <- read + stream.Read(body, read, body.Length - read)
+                | _ -> ()
+
+                lines[0]
+
+            let serve =
+                Task.Run (fun () ->
+                    try
+                        while not cancellation.IsCancellationRequested do
+                            use client = listener.AcceptTcpClient()
+                            use stream = client.GetStream()
+                            let line = readRequest stream
+
+                            let status, body =
+                                if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
+                                    "200 OK", serialize (GraceReturnValue.Create (catalog ()) "library-apply-test")
+                                else
+                                    "404 Not Found", line
+
+                            let bytes = Encoding.UTF8.GetBytes(body)
+
+                            let head =
+                                Encoding.ASCII.GetBytes(
+                                    $"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n"
+                                )
+
+                            stream.Write(head, 0, head.Length)
+                            stream.Write(bytes, 0, bytes.Length)
+                    with
+                    | :? SocketException
+                    | :? ObjectDisposedException -> ())
+
+            let previous = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+            Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
+
+            try
+                do! action ()
+            finally
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, previous)
+                cancellation.Cancel()
+                listener.Stop()
+                serve.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
+        }
+
+    /// #1144: this copy saves a file, then pulls the file's delete and its folder's delete before the save reaches the
+    /// server. The file's delete keeps the save (#1143). The folder's delete now keeps the folder that holds it, completes,
+    /// and leaves no removal for Watch to echo, so the save's own submit can bring the folder and the file back. Capture
+    /// still finds the kept save by its path and doesn't capture it again. On main, Directory.Delete throws because the
+    /// folder isn't empty.
+    [<Test>]
+    let ``an incoming folder delete keeps a folder that holds a kept save`` () =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+
+            let file = fixture.Pages[0].Items[0]
+            let folder = fixture.Pages[1].Items[0]
+            let folderPath = Path.GetDirectoryName(target fixture)
+            File.WriteAllText(target fixture, "saved before the deletes arrived")
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            /// Builds the change another copy's delete of an item journals.
+            let deleted (item: LibraryItemDto) cursor =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = ChangeKind.Delete
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "another copy"
+                    LibraryCatalogVersion = fixture.Catalog.Value.Version
+                    Item =
+                        { item with
+                            LastChangeCursor = cursor
+                            Namespace = None
+                            Content = None
+                            ContentRevision = None
+                            Tombstone =
+                                Some
+                                    {
+                                        DeletedAt = getCurrentInstant ()
+                                        DeletedBy = "another copy"
+                                        DeleteCursor = cursor
+                                        LastNamespace = item.Namespace.Value
+                                        LastContentVersionId =
+                                            item.Content
+                                            |> Option.map (fun content -> content.ContentVersionId)
+                                    }
+                        }
+                    Conflict = None
+                }
+
+            let folderDelete = deleted folder "folder-delete-cursor"
+
+            do!
+                withCatalogServer
+                    (fun () -> fixture.Catalog.Value)
+                    (fun () ->
+                        task {
+                            do! LibrarySynchronization.applyChangeWith ignore configuration "file-delete" (state fixture) (deleted file "file-delete-cursor")
+                            do! LibrarySynchronization.applyChangeWith ignore configuration "folder-delete" (state fixture) folderDelete
+                        })
+
+            let applied =
+                operations fixture
+                |> Array.find (fun operation -> operation.OperationId = folderDelete.OperationId)
+
+            let localFolder =
+                readItems configuration.GraceStatusFile configuration.RepositoryId
+                |> Array.find (fun item -> item.ItemId = folder.ItemId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(applied.Terminal, Is.True, "The folder delete completes.")
+                    Assert.That(applied.EchoPending, Is.False, "A kept folder isn't a removal for Watch to echo.")
+                    Assert.That(localFolder.Tombstone.IsSome, Is.True, "The folder is deleted on this copy.")
+                    Assert.That(Directory.Exists(folderPath), Is.True, "The folder holding the kept save stays.")
+                    Assert.That(File.ReadAllText(target fixture), Is.EqualTo("saved before the deletes arrived"))
+
+                    Assert.That(
+                        operations fixture
+                        |> Array.filter (fun operation ->
+                            operation.Direction = "local"
+                            && not operation.Terminal)
+                        |> Array.length,
+                        Is.EqualTo(1),
+                        "The save is still pending, captured once."
+                    )
+
+                    Assert.That(LibrarySynchronization.captureSaved configuration, Is.False, "Capture finds the kept save by its path."))
+            )
+        }
+
+    /// #1144 review: this copy saves `one/two/selected.bin`, then pulls a rename of `one` to `moved` and the deletes of the
+    /// file, `two`, and `moved`, deepest first, before the save reaches the server. Every delete keeps the folders that
+    /// hold the save where they sit now, completes, and leaves no removal for Watch to echo. On 0c333d90, the delete of
+    /// `moved` threw "The directory is not empty.", because the save still named `one` and the kept path stopped at the
+    /// deleted `two`.
+    [<Test>]
+    let ``incoming folder deletes keep a save whose folder was renamed before they arrived`` () =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+
+            let file = fixture.Pages[0].Items[0]
+            let inner = fixture.Pages[1].Items[0]
+            let outer = fixture.Pages[2].Items[0]
+            let text = "saved before the folder was renamed"
+            File.WriteAllText(target fixture, text)
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+
+            /// Builds another copy's accepted change of an item at `cursor`.
+            let change kind cursor (item: LibraryItemDto) =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = kind
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "another copy"
+                    LibraryCatalogVersion = fixture.Catalog.Value.Version
+                    Item = { item with LastChangeCursor = cursor }
+                    Conflict = None
+                }
+
+            /// Builds the change another copy's delete of an item journals.
+            let deleted cursor (item: LibraryItemDto) =
+                change
+                    ChangeKind.Delete
+                    cursor
+                    { item with
+                        Namespace = None
+                        Content = None
+                        ContentRevision = None
+                        Tombstone =
+                            Some
+                                {
+                                    DeletedAt = getCurrentInstant ()
+                                    DeletedBy = "another copy"
+                                    DeleteCursor = cursor
+                                    LastNamespace = item.Namespace.Value
+                                    LastContentVersionId =
+                                        item.Content
+                                        |> Option.map (fun content -> content.ContentVersionId)
+                                }
+                    }
+
+            let renamed = { outer with Namespace = Some { outer.Namespace.Value with Name = "moved"; NamespaceVersion = Guid.NewGuid() } }
+            let movedFolder = Path.Combine(configuration.RootDirectory, "Library", "moved")
+            let movedFile = Path.Combine(movedFolder, "two", "selected.bin")
+
+            let deletes =
+                [
+                    deleted "file-delete" file
+                    deleted "inner-delete" inner
+                    deleted "outer-delete" renamed
+                ]
+
+            do!
+                withCatalogServer
+                    (fun () -> fixture.Catalog.Value)
+                    (fun () ->
+                        task {
+                            do!
+                                LibrarySynchronization.applyChangeWith
+                                    ignore
+                                    configuration
+                                    "outer-rename"
+                                    (state fixture)
+                                    (change ChangeKind.Rename "outer-rename" renamed)
+
+                            for delete in deletes do
+                                do! LibrarySynchronization.applyChangeWith ignore configuration "delete" (state fixture) delete
+                        })
+
+            let applied =
+                deletes
+                |> List.map (fun delete ->
+                    operations fixture
+                    |> Array.find (fun operation -> operation.OperationId = delete.OperationId))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        applied
+                        |> List.forall (fun operation -> operation.Terminal),
+                        Is.True,
+                        "Every delete completes."
+                    )
+
+                    Assert.That(
+                        applied
+                        |> List.exists (fun operation -> operation.EchoPending),
+                        Is.False,
+                        "No delete leaves an echo."
+                    )
+
+                    Assert.That(File.ReadAllText(movedFile), Is.EqualTo(text), "The save stays where the rename put it.")
+
+                    Assert.That(
+                        operations fixture
+                        |> Array.filter (fun operation ->
+                            operation.Direction = "local"
+                            && not operation.Terminal)
+                        |> Array.length,
+                        Is.EqualTo(1),
+                        "The save is still pending, captured once."
+                    )
+
+                    Assert.That(LibrarySynchronization.captureSaved configuration, Is.False, "Capture finds the kept folders and save."))
             )
         }
 

@@ -82,6 +82,7 @@ module Authorization =
         | RepositoryRead
         | LibraryRead
         | LibraryWrite
+        | DirectoryVersionWrite
         | BranchAdmin
         | BranchWrite
         | BranchRead
@@ -113,6 +114,7 @@ module Authorization =
                 nameof Operation.RepositoryRead
                 nameof Operation.LibraryRead
                 nameof Operation.LibraryWrite
+                nameof Operation.DirectoryVersionWrite
                 nameof Operation.BranchAdmin
                 nameof Operation.BranchWrite
                 nameof Operation.BranchRead

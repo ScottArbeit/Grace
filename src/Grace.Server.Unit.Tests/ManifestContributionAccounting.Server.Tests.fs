@@ -128,7 +128,8 @@ type ManifestContributionAccountingServerTests() =
                     Blake3Hash "b3-event",
                     referenceType,
                     ReferenceText "tracer",
-                    []
+                    [],
+                    System.Text.Json.Serialization.Skippable.Skip
                 )
             Metadata = EventMetadata.New "mca-tracer" "unit-test"
         }
@@ -1790,7 +1791,8 @@ type ManifestContributionAccountingServerTests() =
                             Blake3Hash "b3-current",
                             ReferenceType.Commit,
                             ReferenceText "created during reclaim",
-                            []
+                            [],
+                            None
                         )
 
                     return! (grain :> IReferenceActor).Handle command metadata
@@ -1982,7 +1984,8 @@ type ManifestContributionAccountingServerTests() =
                             Blake3Hash "b3-current",
                             ReferenceType.Save,
                             ReferenceText "hand-off",
-                            []
+                            [],
+                            System.Text.Json.Serialization.Skippable.Skip
                         )
                     Metadata = metadata
                 }

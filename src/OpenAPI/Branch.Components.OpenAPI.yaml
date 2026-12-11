@@ -169,9 +169,9 @@
     GetReferenceMaterializationBoundaryParameters:
       description: >-
         Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by
-        DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the latest Promotion and
-        otherwise falls back to the branch base. The inherited Sha256Hash field is accepted for client compatibility but
-        is not read.
+        DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest
+        Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The
+        inherited Sha256Hash field is accepted for client compatibility but is not read.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
@@ -772,7 +772,7 @@
         - ReferenceText
         - CorrelationId
     ReferenceReplayEventApiDto:
-      description: One eligible Reference event paired with its opaque durable branch-event cursor.
+      description: One eligible Reference paired with the opaque cursor of its creation.
       type: object
       additionalProperties: false
       properties:
@@ -784,7 +784,7 @@
           $ref: '#/CurrentBranchReferenceNotification'
       required: [EventCursor, Reference]
     ReferenceReplayApiDto:
-      description: Eligible Reference events and the exact closure of one immutable branch-event snapshot.
+      description: Eligible References created after the cursor, oldest first, and the cursor that closes the response.
       type: object
       additionalProperties: false
       properties:
@@ -1096,7 +1096,7 @@
     BranchContentsDirectoryVersionDetail:
       description: >-
         The DirectoryVersion inside a /branch/listContents item, as Grace serializes it. Grace omits a field that holds
-        its default value, so Size is absent when it is 0 and HashesValidated is absent when it is false.
+        its default value, so HashesValidated is absent when it is false. Size is always written, including 0.
       type: object
       properties:
         Class:
@@ -1127,8 +1127,10 @@
         Size:
           type: integer
           format: int64
-          default: 0
-          description: Size in bytes recorded on this directory version. Absent when it is 0.
+          minimum: -1
+          description: >-
+            Total size in bytes of this directory version's own files. Always written, including 0. -1 means the size
+            was not computed.
         CreatedAt:
           type: string
           format: date-time
@@ -1136,7 +1138,7 @@
           type: boolean
           default: false
           description: Whether Grace Server validated this directory version's hashes. Absent when it is false.
-      required: [Class, DirectoryVersionId, OwnerId, OrganizationId, RepositoryId, RelativePath, Sha256Hash, Blake3Hash, Directories, Files, CreatedAt]
+      required: [Class, DirectoryVersionId, OwnerId, OrganizationId, RepositoryId, RelativePath, Sha256Hash, Blake3Hash, Directories, Files, Size, CreatedAt]
     BranchContentsFileVersion:
       description: >-
         A file inside a /branch/listContents DirectoryVersion, as Grace serializes it. Grace omits a field that holds its

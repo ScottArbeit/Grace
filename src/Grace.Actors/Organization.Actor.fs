@@ -51,6 +51,26 @@ module Organization =
         /// instead of a cached answer from before this organization was deleted, undeleted or erased (#1162).
         member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedOrganizationIdEntry(this.GetPrimaryKey())
 
+        /// Erases this organization's stored record, after dropping this process's cached names for it and clearing the
+        /// OrganizationName actors that hold its ID, so neither can hand the erased ID back. Its created name (which the
+        /// storage lookup matches) and its current name are both released, under their name gates, so no by-name lookup
+        /// can publish the ID between the clears and the erase. If a clear fails, the record stays for a retry.
+        member private this.ReleaseNamesThenErase correlationId =
+            let ownerId = organizationDto.OwnerId
+            let names = namesReleasedByPhysicalDeletion (createdOrganizationName state.State) organizationDto.OrganizationName
+
+            releaseNamesThenErase
+                nameLookupGate
+                names
+                (organizationNameKey ownerId)
+                (fun organizationName ->
+                    task {
+                        memoryCache.RemoveOrganizationNameEntry ownerId organizationName
+                        let organizationNameActor = OrganizationName.CreateActorProxy ownerId organizationName correlationId
+                        do! organizationNameActor.ClearOrganizationId correlationId
+                    })
+                (fun () -> state.ClearStateAsync())
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
 
@@ -72,6 +92,9 @@ module Organization =
 
                     if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
                         this.ForgetCachedDeletedState()
+
+                    // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
+                    forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
 
                     // Update the Dto based on the current event.
                     organizationDto <-
@@ -204,7 +227,7 @@ module Organization =
 
                             return Ok()
                         else
-                            do! state.ClearStateAsync()
+                            do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId
                             this.ForgetCachedDeletedState()
 
                             log.LogInformation(
@@ -340,7 +363,7 @@ module Organization =
                                             | Error error -> return Error error
                                     | OrganizationCommand.DeletePhysical ->
                                         // Delete saved state for this actor.
-                                        do! state.ClearStateAsync()
+                                        do! this.ReleaseNamesThenErase metadata.CorrelationId
                                         this.ForgetCachedDeletedState()
 
                                         // Deactivate the actor after the PhysicalDeletion is processed.

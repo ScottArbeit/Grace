@@ -13,7 +13,16 @@ open NUnit.Framework
 open Orleans.Runtime
 open System
 open System.Collections.Generic
+open System.Diagnostics
+open System.IO
+open System.Reflection
+open System.Text
+open System.Threading
 open System.Threading.Tasks
+open Giraffe
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
+open Orleans.Storage
 
 /// Simulates durable Branch state with a bounded number of definite write failures.
 type private ScriptedBranchEventState(initialDurableEvents: seq<BranchEvent>, failedWrites: int, failedReads: int) =
@@ -318,7 +327,8 @@ type BranchActorReferenceRetryTests() =
             blake3Hash,
             ReferenceType.Commit,
             ReferenceText text,
-            List.empty
+            List.empty,
+            None
         )
 
     /// A Branch that owns the References the slot tests build.
@@ -372,45 +382,100 @@ type BranchActorReferenceRetryTests() =
         Assert.That(recovered.LatestCommit, Is.EqualTo(durableCommit))
         Assert.That(recovered.LatestReference, Is.EqualTo(durableCommit))
         Assert.That(recovered.ShouldRecomputeLatestReferences, Is.True)
-        Assert.That(shouldPublishBranchEvent (Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)), Is.False)
+        Assert.That(shouldPersistAndPublishBranchEvent (Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)), Is.False)
 
-    /// Verifies eligible Watch transitions persist in Branch order without duplicating Reference-owned publication.
+    /// #1114: a retry after an unknown outcome reads the Library catalog again, so it can carry a later anchor than the
+    /// Reference that the first attempt already wrote. It is still an exact retry, so nothing is written again and the
+    /// Reference keeps the anchor its first write stored.
     [<Test>]
-    member _.EligibleWatchTransitionsPersistWithoutBranchPublication() =
+    member _.RetryCarryingLaterLibraryAnchorIsExactRetryAndKeepsFirstAnchor() =
+        let laterAnchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 9L; CatalogVersion = Guid.Parse("b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2") }
+        let durableCommit = persistedCommit ()
+
+        let retry =
+            match referenceCommand (string referenceText) with
+            | ReferenceCommand.Create (a, b, c, d, e, f, g, h, i, j, k, _) -> ReferenceCommand.Create(a, b, c, d, e, f, g, h, i, j, k, Some laterAnchor)
+            | other -> failwith $"Unexpected fixture command {other}."
+
+        let disposition = classifyReferenceOperation retry (Some durableCommit)
+        let recovered, _ = reconcileReferenceProjection (branchProjection ReferenceDto.Default ReferenceDto.Default) durableCommit
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(disposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
+                Assert.That(shouldApplyReferenceEvent disposition, Is.False)
+                Assert.That(recovered.LatestCommit, Is.EqualTo(durableCommit)))
+        )
+
+    /// A Save, a Commit and a Checkpoint write only their Reference: the Branch neither persists nor publishes them.
+    [<Test>]
+    member _.ReferenceTransitionsWriteNoBranchEvent() =
         let durableCommit = persistedCommit ()
         let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
         let checkpointed = Checkpointed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
         let saved = Saved(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
 
         for branchEventType in [ committed; checkpointed; saved ] do
-            Assert.That(shouldPersistBranchEvent branchEventType, Is.True)
-            Assert.That(shouldPublishBranchEvent branchEventType, Is.False)
+            Assert.That(shouldPersistAndPublishBranchEvent branchEventType, Is.False)
 
-    /// Verifies an exact retry repairs a missing eligible replay event once without taking over Reference publication.
+    /// A Save sent again with the same ReferenceId is a matching retry: no Branch write, and replay returns it once
+    /// even when both the query and the Branch's latest Save slot hold it.
     [<Test>]
-    member _.MatchingRetryRepairsMissingWatchTransitionExactlyOnce() =
-        let durableCommit = persistedCommit ()
-        let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-        let persistedEvent = ({ Event = committed; Metadata = EventMetadata.New "persisted-commit" GraceSystemUser }: BranchEvent)
+    member _.MatchingRetryWritesNoBranchEventAndReplaysOnce() =
+        let durableSave = { persistedCommit () with ReferenceType = ReferenceType.Save; CreatedAt = later }
 
-        Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed Seq.empty, Is.True)
+        let saveCommand =
+            ReferenceCommand.Create(
+                referenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                branchId,
+                directoryVersionId,
+                sha256Hash,
+                blake3Hash,
+                ReferenceType.Save,
+                referenceText,
+                List.empty,
+                None
+            )
 
-        Assert.That(
-            shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed [ persistedEvent ],
-            Is.False,
-            "A retry after the Branch event was persisted must not append a duplicate."
-        )
+        let disposition = classifyReferenceOperation saveCommand (Some durableSave)
+        let saved = Saved(durableSave, directoryVersionId, sha256Hash, blake3Hash, referenceText)
 
-        Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.NewReference committed Seq.empty, Is.False)
-        Assert.That(shouldPublishBranchEvent committed, Is.False, "The repair must never duplicate Reference-owned publication.")
+        Assert.That(disposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
+        Assert.That(shouldApplyReferenceEvent disposition, Is.False)
+        Assert.That(shouldPersistAndPublishBranchEvent saved, Is.False)
 
-    /// A failed repair write reloads durable evidence, retries once, and remains exactly once after reactivation.
+        let cursor = Grace.Server.Branch.referenceEventCursor earlier
+
+        match
+            Grace.Server.Branch.replayReferenceEventsAfterCursor
+                repositoryId
+                branchId
+                repositoryId
+                branchId
+                cursor
+                [ durableSave, "durable-save" ]
+                [ durableSave ]
+            with
+        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
+        | Ok replay ->
+            Assert.That(
+                replay.Events
+                |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
+                Is.EqualTo([| referenceId |])
+            )
+
+            Assert.That(replay.ScannedThroughCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor later))
+
+    /// A failed Branch write reloads durable evidence, and the eventual write survives reactivation exactly once.
     [<Test>]
-    member _.MatchingRetryRepairRequiresDurableWriteAndSurvivesReactivation() =
+    member _.BranchWriteFailureReloadsDurableStateAndSurvivesReactivation() =
         task {
-            let durableCommit = persistedCommit ()
-            let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-            let branchEvent = ({ Event = committed; Metadata = EventMetadata.New "repair-write" GraceSystemUser }: BranchEvent)
+            let branchEvent =
+                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "rename-write" GraceSystemUser }: BranchEvent)
+
             let state = ScriptedBranchEventState(Seq.empty, 1, 0)
             let persistentState = state :> IPersistentState<List<BranchEvent>>
 
@@ -420,7 +485,6 @@ type BranchActorReferenceRetryTests() =
             | BranchEventPersistenceOutcome.FailedUnrecoverable _ -> Assert.Fail("The durable reload should succeed in this witness.")
 
             Assert.That(persistentState.State, Is.Empty, "Failed activation-only mutation must be replaced by durable state.")
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed persistentState.State, Is.True)
 
             match! persistBranchEventWithDurableRecovery persistentState branchEvent with
             | BranchEventPersistenceOutcome.Persisted -> ()
@@ -428,21 +492,18 @@ type BranchActorReferenceRetryTests() =
 
             Assert.That(state.WriteCount, Is.EqualTo(2))
             Assert.That(persistentState.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed persistentState.State, Is.False)
 
             let reactivated = state.CreateReactivatedState() :> IPersistentState<List<BranchEvent>>
             Assert.That(reactivated.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed reactivated.State, Is.False)
-            Assert.That(shouldPublishBranchEvent committed, Is.False)
         }
 
     /// A failed write plus failed durable reload is never admitted as success and requires actor deactivation.
     [<Test>]
-    member _.MatchingRetryRepairReloadFailureRequiresDeactivation() =
+    member _.BranchWriteReloadFailureRequiresDeactivation() =
         task {
-            let durableCommit = persistedCommit ()
-            let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-            let branchEvent = ({ Event = committed; Metadata = EventMetadata.New "repair-reload" GraceSystemUser }: BranchEvent)
+            let branchEvent =
+                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "rename-reload" GraceSystemUser }: BranchEvent)
+
             let state = ScriptedBranchEventState(Seq.empty, 1, 1) :> IPersistentState<List<BranchEvent>>
 
             match! persistBranchEventWithDurableRecovery state branchEvent with
@@ -453,13 +514,13 @@ type BranchActorReferenceRetryTests() =
             | outcome -> Assert.Fail($"Expected an unrecoverable persistence outcome, got {outcome}.")
         }
 
-    /// An unknown write outcome reloads the committed event and prevents an exact retry from appending it again.
+    /// An unknown write outcome reloads the committed event, so the activation matches durable state.
     [<Test>]
-    member _.MatchingRetryUnknownWriteOutcomeUsesReloadedDurableEvidence() =
+    member _.BranchUnknownWriteOutcomeUsesReloadedDurableEvidence() =
         task {
-            let durableCommit = persistedCommit ()
-            let committed = Committed(durableCommit, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-            let branchEvent = ({ Event = committed; Metadata = EventMetadata.New "repair-unknown" GraceSystemUser }: BranchEvent)
+            let branchEvent =
+                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "rename-unknown" GraceSystemUser }: BranchEvent)
+
             let scriptedState = UnknownOutcomeBranchEventState(Seq.empty)
             let state = scriptedState :> IPersistentState<List<BranchEvent>>
 
@@ -468,11 +529,9 @@ type BranchActorReferenceRetryTests() =
             | outcome -> Assert.Fail($"Expected a recovered unknown write outcome, got {outcome}.")
 
             Assert.That(state.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed state.State, Is.False)
 
             let reactivated = scriptedState.CreateReactivatedState() :> IPersistentState<List<BranchEvent>>
             Assert.That(reactivated.State, Has.Count.EqualTo(1))
-            Assert.That(shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry committed reactivated.State, Is.False)
         }
 
     /// Verifies a fresh-correlation retry against a completed projection is a projection no-op.
@@ -576,7 +635,8 @@ type BranchActorReferenceRetryTests() =
                     blake3Hash,
                     referenceType,
                     referenceText,
-                    List.empty
+                    List.empty,
+                    None
                 )
 
             Assert.That(
@@ -608,9 +668,11 @@ type BranchActorReferenceRetryTests() =
 
         Assert.That(initiallyEmptyProperties[nameof ReferenceId], Is.EqualTo($"{basedOnReferenceId}"))
 
-    /// Verifies historical Promotions remain reconstruction inputs after Assign and Promotion are both disabled.
+    /// The latest-by-type read never includes Promotion, whatever the permissions: the rebuild's paged Promotion lookup
+    /// alone finds the Promotion, so historical Promotions stay visible after Assign and Promotion are disabled
+    /// (BranchProjectionRebuildTests.RebuildFindsAPromotionAfterPromotionPermissionsAreDisabled).
     [<Test>]
-    member _.DisabledPromotionPermissionsStillReconstructHistoricalPromotion() =
+    member _.LatestByTypeReadLeavesPromotionToThePagedLookup() =
         let assignOnly = { BranchDto.Default with AssignEnabled = true }
         let promotionOnly = { BranchDto.Default with PromotionEnabled = true }
         let both = { assignOnly with PromotionEnabled = true }
@@ -624,9 +686,9 @@ type BranchActorReferenceRetryTests() =
                 bothDisabled
             ] do
             Assert.That(
-                projectionReconstructionReferenceTypes branch,
-                Does.Contain(ReferenceType.Promotion),
-                "Durable ordinary Promotions must remain visible to activation reconstruction after permissions change."
+                projectionReconstructionReferenceTypes [] branch,
+                Does.Not.Contain(ReferenceType.Promotion),
+                "The paged Promotion lookup, not the latest-by-type read, finds the Promotion."
             )
 
     /// Verifies an exact Rebase retry repairs both latest Reference and BasedOn projections.
@@ -655,7 +717,8 @@ type BranchActorReferenceRetryTests() =
                 rebaseReference.Blake3Hash,
                 ReferenceType.Rebase,
                 rebaseReference.ReferenceText,
-                rebaseReference.Links
+                rebaseReference.Links,
+                None
             )
 
         let retryDisposition = classifyReferenceOperation retryCommand (Some rebaseReference)
@@ -819,10 +882,20 @@ type BranchActorReferenceRetryTests() =
                     ]
             }
 
-        let candidates = orderPromotionCandidates [| staleQueryCopy |] None (Some currentPromotion)
+        let pages = Queue<ReferenceDto array>([ [| staleQueryCopy |] ])
 
-        Assert.That(candidates, Has.Length.EqualTo(1))
-        Assert.That(candidates[0], Is.EqualTo(currentPromotion))
+        let source: Grace.Actors.Services.ReferencePageSource =
+            { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
+
+        let search qualifies = Grace.Actors.Services.findNewestQualifyingReferenceWithAsync qualifies source
+        let noPromotionSet (_: PromotionSetId) = failwith "The durable Promotion belongs to no PromotionSet."
+
+        let rebuilt =
+            (findProjectablePromotionFromBranchReads search (fun () -> Task.FromResult(Some currentPromotion)) noPromotionSet)
+                .GetAwaiter()
+                .GetResult()
+
+        Assert.That(rebuilt, Is.EqualTo(Some currentPromotion))
 
     /// A Save just applied to the Branch stays its LatestSave while the latest-Reference query still returns an older
     /// Save, so a Branch read right after a save never moves LatestSave backward (#1180).
@@ -1130,7 +1203,7 @@ type BranchActorReferenceRetryTests() =
                 |> disable (EnabledCheckpoint false)
                 |> disable (EnabledCommit false)
 
-            let! projected, reads = projectWith branch None branch (projectionReconstructionReferenceTypes branch) [] []
+            let! projected, reads = projectWith branch None branch (projectionReconstructionReferenceTypes [] branch) [] []
 
             Assert.Multiple (fun () ->
                 Assert.That(projected.LatestSave, Is.EqualTo(ReferenceDto.Default), "LatestSave still names an expired Save after Saves were disabled.")
@@ -1158,8 +1231,9 @@ type BranchActorReferenceRetryTests() =
                 ))
         }
 
-    /// Disabling a type never erases a Save, Checkpoint, or Commit that still exists, and a disabled type whose slot is
-    /// empty is still left out of recomputation (#1190).
+    /// Disabling a type never erases a Save, Checkpoint, or Commit that still exists (#1190). A disabled type whose slot
+    /// is empty is read only when the Branch's durable history once enabled it; a type the history never enabled is
+    /// left out of recomputation.
     [<Test>]
     member _.DisabledTypesKeepLiveSlotsAndSkipEmptyOnes() =
         task {
@@ -1180,13 +1254,30 @@ type BranchActorReferenceRetryTests() =
                     disabledWithLiveSlots
                     None
                     disabledWithLiveSlots
-                    (projectionReconstructionReferenceTypes disabledWithLiveSlots)
+                    (projectionReconstructionReferenceTypes [] disabledWithLiveSlots)
                     []
                     [ liveSave; liveCheckpoint; liveCommit ]
 
-            let emptyDisabledTypes = projectionReconstructionReferenceTypes owningBranch
+            let emptyDisabledTypes = projectionReconstructionReferenceTypes [] owningBranch
+
+            let historyEvent branchEventType = ({ Event = branchEventType; Metadata = EventMetadata.New "enabled-then-disabled" GraceSystemUser }: BranchEvent)
+
+            let enabledThenDisabled =
+                [
+                    historyEvent (EnabledSave true)
+                    historyEvent (EnabledCheckpoint true)
+                    historyEvent (EnabledCommit true)
+                    historyEvent (EnabledSave false)
+                    historyEvent (EnabledCheckpoint false)
+                    historyEvent (EnabledCommit false)
+                ]
+
+            let onceEnabledTypes = projectionReconstructionReferenceTypes enabledThenDisabled owningBranch
 
             Assert.Multiple (fun () ->
+                Assert.That(onceEnabledTypes, Does.Contain(ReferenceType.Save))
+                Assert.That(onceEnabledTypes, Does.Contain(ReferenceType.Checkpoint))
+                Assert.That(onceEnabledTypes, Does.Contain(ReferenceType.Commit))
                 Assert.That(projected.LatestSave, Is.EqualTo(liveSave))
                 Assert.That(projected.LatestCheckpoint, Is.EqualTo(liveCheckpoint))
                 Assert.That(projected.LatestCommit, Is.EqualTo(liveCommit))
@@ -1195,97 +1286,391 @@ type BranchActorReferenceRetryTests() =
                 Assert.That(emptyDisabledTypes, Does.Not.Contain(ReferenceType.Commit)))
         }
 
-/// Proves Connect boundary selection follows durable branch-event order instead of Reference timestamps.
+/// Proves Connect and missing-cursor boundaries are read from References, ordered by their creation time.
 [<Parallelizable(ParallelScope.All)>]
 type ReferenceMaterializationBoundarySelectionTests() =
     let repositoryId = Guid.Parse("11111111-8020-4000-8000-111111111111")
     let branchId = Guid.Parse("22222222-8020-4000-8000-222222222222")
+    let otherBranchId = Guid.Parse("99999999-8020-4000-8000-999999999999")
 
-    let candidate position referenceId directoryId referenceType establishesBranchBase : Grace.Server.Branch.ReferenceMaterializationBoundaryCandidate =
-        {
-            EventPosition = position
+    /// Builds a live Reference on the test branch created at the given second, with a distinct root.
+    let reference seconds referenceType =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
             RepositoryId = repositoryId
             BranchId = branchId
-            Reference =
-                { ReferenceDto.Default with
-                    ReferenceId = referenceId
-                    RepositoryId = repositoryId
-                    BranchId = branchId
-                    DirectoryId = directoryId
-                    Sha256Hash = Sha256Hash $"sha-{position}"
-                    Blake3Hash = Blake3Hash $"blake3-{position}"
-                    ReferenceType = referenceType
-                    CreatedAt = Instant.FromUnixTimeSeconds(100L - position)
-                }
-            EstablishesBranchBase = establishesBranchBase
-            EligibleForWatchReplay =
-                not establishesBranchBase
-                && (referenceType = ReferenceType.Save
-                    || referenceType = ReferenceType.Commit
-                    || referenceType = ReferenceType.Checkpoint)
+            DirectoryId = Guid.NewGuid()
+            Sha256Hash = Sha256Hash $"sha-{seconds}"
+            Blake3Hash = Blake3Hash $"blake3-{seconds}"
+            ReferenceType = referenceType
+            CreatedAt = Instant.FromUnixTimeSeconds(seconds)
         }
 
-    /// A later event wins even when its wall-clock timestamp is older.
+    /// The cursor that names a Reference's creation time.
+    let cursorOf (referenceDto: ReferenceDto) = Grace.Server.Branch.referenceEventCursor referenceDto.CreatedAt
+
+    let select parameters selected latestPromotion newestRebase =
+        Grace.Server.Branch.trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase
+
+    /// Serves newest-first Promotion pages the way the paged Promotion query does, counting each page read.
+    let promotionPages (pageReads: int ref) (pages: ReferenceDto array list) : Grace.Actors.Services.ReferencePageSource =
+        let remaining = Queue<ReferenceDto array>(pages)
+
+        {
+            HasMoreResults = fun () -> remaining.Count > 0
+            ReadNextAsync =
+                fun () ->
+                    pageReads.Value <- pageReads.Value + 1
+                    Task.FromResult(remaining.Dequeue())
+        }
+
+    /// Splits newest-first Promotions into pages of the size the paged Promotion query reads.
+    let inPromotionPages (newestFirst: ReferenceDto array) =
+        newestFirst
+        |> Array.chunkBySize Grace.Actors.Services.promotionPageSize
+        |> Array.toList
+
+    /// Runs the explicit Promotion selector over newest-first pages, counting page reads and PromotionSet reads.
+    let selectPromotionType (newestFirst: ReferenceDto array) (outcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option) =
+        task {
+            let pageReads = ref 0
+            let promotionSetReads = ref 0
+
+            let readPromotionSetOutcome promotionSetId =
+                promotionSetReads.Value <- promotionSetReads.Value + 1
+                Task.FromResult(outcome promotionSetId)
+
+            let! latest = Grace.Actors.Branch.findLatestProjectablePromotionIn readPromotionSetOutcome (promotionPages pageReads (inPromotionPages newestFirst))
+
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+
+            return select parameters (latest |> Option.toArray) ReferenceDto.Default None, pageReads.Value, promotionSetReads.Value
+        }
+
+    /// A PromotionSet's step Promotions, newest first, created one second apart after the given second. Every step links
+    /// to the set; only the newest, the last step, names the set as terminal.
+    let promotionSetSteps (promotionSetId: PromotionSetId) (afterSecond: int64) (count: int) =
+        [|
+            for step in count .. -1 .. 1 do
+                let links =
+                    if step = count then
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                            ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ]
+                    else
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ]
+
+                { reference (afterSecond + int64 step) ReferenceType.Promotion with Links = links }
+        |]
+
+    /// Resolves a missing cursor with the given root matches, Branch slots and latest Reference.
+    let resolve (root: ReferenceDto) rootMatches slots latestReference =
+        let parameters = ResolveReferenceEventBoundaryParameters()
+        parameters.DirectoryVersionId <- root.DirectoryId
+        parameters.Sha256Hash <- root.Sha256Hash
+        parameters.Blake3Hash <- root.Blake3Hash
+        Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters rootMatches slots latestReference
+
+    /// The newest Reference of the requested type wins, and its creation time is the cursor.
     [<Test>]
-    member _.ReferenceTypeSelectionUsesEventPosition() =
+    member _.ReferenceTypeSelectionUsesNewestCreatedAt() =
         let parameters = GetReferenceMaterializationBoundaryParameters()
         parameters.ReferenceType <- "Save"
-        let olderId = Guid.Parse("33333333-8020-4000-8000-333333333333")
-        let laterId = Guid.Parse("44444444-8020-4000-8000-444444444444")
-        let laterRoot = Guid.Parse("55555555-8020-4000-8000-555555555555")
+        let older = reference 100L ReferenceType.Save
+        let newer = reference 200L ReferenceType.Save
 
-        let result =
-            Grace.Server.Branch.trySelectReferenceMaterializationBoundary
+        let result = select parameters [ newer; older ] ReferenceDto.Default None
+
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(newer.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf newer))
+
+    /// A PromotionSet wrote its intermediate step's Promotion and its terminal step's Promotion, then failed before it
+    /// recorded Applied. Neither step is offered for materialization: the explicit Promotion selector falls back
+    /// to the older ordinary Promotion, and selecting either step by ID or by root finds no boundary. Once a set has
+    /// succeeded and recorded its terminal output, that output is selected.
+    [<Test>]
+    member _.UnfinishedPromotionSetStepsAreNeverMaterialized() =
+        task {
+            let promotionSetId = Guid.Parse("77777777-8020-4000-8000-777777777777")
+            let ordinary = reference 100L ReferenceType.Promotion
+
+            let intermediate =
+                { reference 200L ReferenceType.Promotion with
+                    Links =
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ]
+                }
+
+            let terminal =
+                { reference 300L ReferenceType.Promotion with
+                    Links =
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                            ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ]
+                }
+
+            let failedSet (_: PromotionSetId) = Task.FromResult(Grace.Types.PromotionSet.PromotionSetStatus.Failed, None)
+
+            let succeededSet (_: PromotionSetId) = Task.FromResult(Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminal.ReferenceId)
+
+            let materialize readPromotionSetOutcome (parameters: GetReferenceMaterializationBoundaryParameters) candidates =
+                task {
+                    let! kept =
+                        if parameters.ReferenceType = "Promotion" then
+                            task {
+                                let! latest =
+                                    Grace.Actors.Branch.findLatestProjectablePromotionIn readPromotionSetOutcome (promotionPages (ref 0) [ candidates ])
+
+                                return latest |> Option.toArray
+                            }
+                        else
+                            Grace.Server.Branch.keepMaterializableSelection readPromotionSetOutcome candidates
+
+                    return select parameters kept ReferenceDto.Default None
+                }
+
+            let byType () =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.ReferenceType <- "Promotion"
                 parameters
+
+            let byId (referenceDto: ReferenceDto) =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.ReferenceId <- string referenceDto.ReferenceId
+                parameters
+
+            let byRoot (referenceDto: ReferenceDto) =
+                let parameters = GetReferenceMaterializationBoundaryParameters()
+                parameters.DirectoryVersionId <- referenceDto.DirectoryId
+                parameters
+
+            let newestFirst = [| terminal; intermediate; ordinary |]
+
+            let! typed = materialize failedSet (byType ()) newestFirst
+            let! intermediateById = materialize failedSet (byId intermediate) [| intermediate |]
+            let! terminalById = materialize failedSet (byId terminal) [| terminal |]
+            let! intermediateByRoot = materialize failedSet (byRoot intermediate) [| intermediate |]
+            let! terminalByRoot = materialize failedSet (byRoot terminal) [| terminal |]
+            let! succeeded = materialize succeededSet (byType ()) newestFirst
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        typed
+                        |> Option.map (fun boundary -> boundary.DirectoryId),
+                        Is.EqualTo(Some ordinary.DirectoryId)
+                    )
+
+                    Assert.That(intermediateById, Is.EqualTo(None))
+                    Assert.That(terminalById, Is.EqualTo(None))
+                    Assert.That(intermediateByRoot, Is.EqualTo(None))
+                    Assert.That(terminalByRoot, Is.EqualTo(None))
+
+                    Assert.That(
+                        succeeded
+                        |> Option.map (fun boundary -> boundary.DirectoryId),
+                        Is.EqualTo(Some terminal.DirectoryId)
+                    ))
+            )
+        }
+
+    /// A PromotionSet wrote 500 step Promotions and then failed. Its steps fill more than the first page, so the explicit
+    /// Promotion selector keeps paging until it reaches the older ordinary Promotion, reading the failed set once, for its
+    /// terminal-linked step.
+    [<Test>]
+    member _.FailedLargePromotionSetDoesNotHideAnOlderOrdinaryPromotion() =
+        task {
+            let failedSetId = Guid.Parse("77777777-8020-4000-8000-777777777701")
+            let ordinary = reference 100L ReferenceType.Promotion
+            let newestFirst = Array.append (promotionSetSteps failedSetId 100L 500) [| ordinary |]
+
+            let! boundary, pageReads, promotionSetReads = selectPromotionType newestFirst (fun _ -> Grace.Types.PromotionSet.PromotionSetStatus.Failed, None)
+
+            Assert.That(newestFirst.Length, Is.GreaterThan(Grace.Actors.Services.promotionPageSize), "The failed set's steps fill the first page.")
+
+            Assert.That(
+                boundary
+                |> Option.map (fun boundary -> boundary.DirectoryId),
+                Is.EqualTo(Some ordinary.DirectoryId)
+            )
+
+            Assert.That(boundary.Value.EventCursor, Is.EqualTo(cursorOf ordinary))
+            Assert.That(pageReads, Is.EqualTo(6), "501 Promotions at 100 per page: the ordinary Promotion is on page 6.")
+            Assert.That(promotionSetReads, Is.EqualTo(1), "Only the terminal-linked step needs its PromotionSet read.")
+        }
+
+    /// On a branch with only ordinary Promotions, the explicit Promotion selector reads one page and no PromotionSet, however
+    /// many pages the branch's Promotion history fills.
+    [<Test>]
+    member _.OrdinaryPromotionSelectionReadsOnePageAndNoPromotionSet() =
+        task {
+            let newestFirst =
                 [|
-                    candidate 2L olderId (Guid.NewGuid()) ReferenceType.Save false
-                    candidate 7L laterId laterRoot ReferenceType.Save false
+                    for count in 0L .. 249L -> reference (250L - count) ReferenceType.Promotion
                 |]
 
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.DirectoryId, Is.EqualTo(laterRoot))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:7"))
+            let! boundary, pageReads, promotionSetReads = selectPromotionType newestFirst (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
 
-    /// Cross-root selectors cannot receive a cursor for an unrelated branch event.
+            Assert.That(
+                boundary
+                |> Option.map (fun boundary -> boundary.DirectoryId),
+                Is.EqualTo(Some newestFirst[0].DirectoryId)
+            )
+
+            Assert.That(pageReads, Is.EqualTo(1))
+            Assert.That(promotionSetReads, Is.EqualTo(0))
+        }
+
+    /// A PromotionSet succeeded and recorded its terminal step. The explicit Promotion selector offers that step after one
+    /// page and one PromotionSet read, and never an intermediate step.
+    [<Test>]
+    member _.SucceededTerminalPromotionSelectionReadsOnePageAndOnePromotionSet() =
+        task {
+            let succeededSetId = Guid.Parse("77777777-8020-4000-8000-777777777702")
+            let steps = promotionSetSteps succeededSetId 150L 5
+            let terminal = steps[0]
+
+            let ordinaryHistory =
+                [|
+                    for count in 0L .. 149L -> reference (150L - count) ReferenceType.Promotion
+                |]
+
+            let! boundary, pageReads, promotionSetReads =
+                selectPromotionType (Array.append steps ordinaryHistory) (fun _ ->
+                    Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminal.ReferenceId)
+
+            Assert.That(
+                boundary
+                |> Option.map (fun boundary -> boundary.DirectoryId),
+                Is.EqualTo(Some terminal.DirectoryId)
+            )
+
+            Assert.That(pageReads, Is.EqualTo(1))
+            Assert.That(promotionSetReads, Is.EqualTo(1))
+        }
+
+    /// A root that no live Reference on this branch carries has no boundary.
     [<Test>]
     member _.UnknownDirectorySelectionHasNoBoundary() =
         let parameters = GetReferenceMaterializationBoundaryParameters()
         parameters.DirectoryVersionId <- Guid.Parse("66666666-8020-4000-8000-666666666666")
 
-        let result =
-            Grace.Server.Branch.trySelectReferenceMaterializationBoundary
-                parameters
-                [|
-                    candidate 3L (Guid.NewGuid()) (Guid.Parse("77777777-8020-4000-8000-777777777777")) ReferenceType.Commit false
-                |]
+        let result = select parameters [ reference 100L ReferenceType.Commit ] ReferenceDto.Default None
 
         Assert.That(result, Is.EqualTo(None))
 
-    /// Default selection prefers the latest promotion, then the branch base recorded by Created or Rebased.
+    /// Selection by root takes the newest live Reference with that root; a deleted one can't supply a boundary.
     [<Test>]
-    member _.DefaultSelectionUsesPromotionThenBranchBase() =
+    member _.DirectorySelectionUsesNewestLiveReferenceWithRoot() =
+        let older = reference 100L ReferenceType.Save
+        let newer = { reference 200L ReferenceType.Commit with DirectoryId = older.DirectoryId }
+        let deletedNewest = { reference 300L ReferenceType.Save with DirectoryId = older.DirectoryId; DeletedAt = Some(Instant.FromUnixTimeSeconds 400L) }
         let parameters = GetReferenceMaterializationBoundaryParameters()
-        let branchBase = candidate 0L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Commit true
-        let promotion = candidate 5L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Promotion false
-        let laterSave = candidate 7L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Save false
+        parameters.DirectoryVersionId <- older.DirectoryId
 
-        let promoted = Grace.Server.Branch.trySelectReferenceMaterializationBoundary parameters [| branchBase; promotion; laterSave |]
-        let basedOnly = Grace.Server.Branch.trySelectReferenceMaterializationBoundary parameters [| branchBase |]
+        let result = select parameters [ deletedNewest; older; newer ] ReferenceDto.Default None
 
-        Assert.That(promoted.Value.DirectoryId, Is.EqualTo(promotion.Reference.DirectoryId))
-        Assert.That(promoted.Value.EventCursor, Is.EqualTo("branch-event-v1:5"))
-        Assert.That(basedOnly.Value.DirectoryId, Is.EqualTo(branchBase.Reference.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf newer))
+
+    /// The default boundary is the later of the branch's latest Promotion and its newest Rebase, with its own cursor. On
+    /// equal creation times the Promotion wins. With only one of them, that one; with neither, none.
+    [<Test>]
+    member _.DefaultSelectionUsesTheLaterOfPromotionAndRebase() =
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        let olderPromotion = reference 100L ReferenceType.Promotion
+        let rebase = reference 200L ReferenceType.Rebase
+        let newerPromotion = reference 300L ReferenceType.Promotion
+        let tiedPromotion = reference 200L ReferenceType.Promotion
+
+        let selected latestPromotion newestRebase =
+            select parameters [] latestPromotion newestRebase
+            |> Option.map (fun boundary -> boundary.DirectoryId, boundary.EventCursor)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(selected olderPromotion (Some rebase), Is.EqualTo(Some(rebase.DirectoryId, cursorOf rebase)), "A newer Rebase wins.")
+
+                Assert.That(
+                    selected newerPromotion (Some rebase),
+                    Is.EqualTo(Some(newerPromotion.DirectoryId, cursorOf newerPromotion)),
+                    "A newer Promotion wins."
+                )
+
+                Assert.That(
+                    selected tiedPromotion (Some rebase),
+                    Is.EqualTo(Some(tiedPromotion.DirectoryId, cursorOf tiedPromotion)),
+                    "A tie goes to the Promotion."
+                )
+
+                Assert.That(selected olderPromotion None, Is.EqualTo(Some(olderPromotion.DirectoryId, cursorOf olderPromotion)), "Only a Promotion.")
+                Assert.That(selected ReferenceDto.Default (Some rebase), Is.EqualTo(Some(rebase.DirectoryId, cursorOf rebase)), "Only a Rebase.")
+                Assert.That(selected ReferenceDto.Default None, Is.EqualTo(None), "Neither."))
+        )
+
+    /// The explicit selectors ignore the default's Promotion and Rebase inputs: a Promotion type selection keeps the
+    /// selected Promotion even when a newer Rebase is supplied.
+    [<Test>]
+    member _.ExplicitSelectionIgnoresTheDefaultPrecedence() =
+        let promotion = reference 100L ReferenceType.Promotion
+        let rebase = reference 200L ReferenceType.Rebase
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        parameters.ReferenceType <- "Promotion"
+
+        let result = select parameters [ promotion ] promotion (Some rebase)
+
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(promotion.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf promotion))
+
+    /// A Reference on this branch selected by ID supplies its own root and cursor.
+    [<Test>]
+    member _.ReferenceIdOnThisBranchSuppliesItsOwnCursor() =
+        let save = reference 100L ReferenceType.Save
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        parameters.ReferenceId <- $"{save.ReferenceId}"
+
+        let result = select parameters [ save ] ReferenceDto.Default None
+
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(save.DirectoryId))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf save))
+
+    /// A Reference on another branch is accepted only as the base this branch's newest Rebase names, and the Rebase
+    /// supplies the cursor.
+    [<Test>]
+    member _.ReferenceIdOnAnotherBranchNeedsTheNewestRebaseToNameIt() =
+        let parentPromotion = { reference 100L ReferenceType.Promotion with BranchId = otherBranchId }
+        let parameters = GetReferenceMaterializationBoundaryParameters()
+        parameters.ReferenceId <- $"{parentPromotion.ReferenceId}"
+
+        let rebaseOnto basedOn =
+            { reference 200L ReferenceType.Rebase with DirectoryId = parentPromotion.DirectoryId; Links = [ ReferenceLinkType.BasedOn basedOn ] }
+
+        let named = rebaseOnto parentPromotion.ReferenceId
+        let accepted = select parameters [ parentPromotion ] ReferenceDto.Default (Some named)
+        let otherBase = select parameters [ parentPromotion ] ReferenceDto.Default (Some(rebaseOnto (Guid.NewGuid())))
+        let noRebase = select parameters [ parentPromotion ] ReferenceDto.Default None
+
+        Assert.That(accepted.Value.DirectoryId, Is.EqualTo(parentPromotion.DirectoryId))
+        Assert.That(accepted.Value.BranchId, Is.EqualTo(branchId))
+        Assert.That(accepted.Value.EventCursor, Is.EqualTo(cursorOf named))
+        Assert.That(otherBase, Is.EqualTo(None))
+        Assert.That(noRebase, Is.EqualTo(None))
 
     /// A stale Reference cache cannot override the durable DirectoryVersion hashes in the Connect materialization boundary.
     [<Test>]
     member _.MaterializationBoundaryUsesCanonicalDurableDirectoryVersionHashes() =
-        let selected = candidate 8L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Promotion false
+        let selected = reference 800L ReferenceType.Promotion
 
-        let staleBoundary = Grace.Server.Branch.trySelectReferenceMaterializationBoundary (GetReferenceMaterializationBoundaryParameters()) [| selected |]
+        let staleBoundary = select (GetReferenceMaterializationBoundaryParameters()) [] selected None
 
         let canonicalDirectoryVersion =
             DirectoryVersion.CreateWithHashes
-                selected.Reference.DirectoryId
+                selected.DirectoryId
                 (Guid.Parse("33333333-8020-4000-8000-333333333333"))
                 (Guid.Parse("44444444-8020-4000-8000-444444444444"))
                 repositoryId
@@ -1303,19 +1688,19 @@ type ReferenceMaterializationBoundarySelectionTests() =
         Assert.That(result.IsSome, Is.True)
         Assert.That(staleBoundary.Value.Sha256Hash, Is.Not.EqualTo(canonicalDirectoryVersion.Sha256Hash))
         Assert.That(staleBoundary.Value.Blake3Hash, Is.Not.EqualTo(canonicalDirectoryVersion.Blake3Hash))
-        Assert.That(result.Value.RepositoryId, Is.EqualTo(selected.RepositoryId))
-        Assert.That(result.Value.BranchId, Is.EqualTo(selected.BranchId))
+        Assert.That(result.Value.RepositoryId, Is.EqualTo(repositoryId))
+        Assert.That(result.Value.BranchId, Is.EqualTo(branchId))
         Assert.That(result.Value.DirectoryId, Is.EqualTo(canonicalDirectoryVersion.DirectoryVersionId))
         Assert.That(result.Value.Sha256Hash, Is.EqualTo(canonicalDirectoryVersion.Sha256Hash))
         Assert.That(result.Value.Blake3Hash, Is.EqualTo(canonicalDirectoryVersion.Blake3Hash))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:8"))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf selected))
 
     /// A boundary cannot be returned when the durable DirectoryVersion violates the selected root contract.
     [<Test>]
     member _.MaterializationBoundaryRejectsInvalidDurableDirectoryVersion() =
-        let selected = candidate 9L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Promotion false
+        let selected = reference 900L ReferenceType.Promotion
 
-        let selectedBoundary = Grace.Server.Branch.trySelectReferenceMaterializationBoundary (GetReferenceMaterializationBoundaryParameters()) [| selected |]
+        let selectedBoundary = select (GetReferenceMaterializationBoundaryParameters()) [] selected None
 
         let invalidCases =
             [|
@@ -1330,7 +1715,7 @@ type ReferenceMaterializationBoundarySelectionTests() =
         for caseName, invalidate in invalidCases do
             let directoryVersion =
                 DirectoryVersion.CreateWithHashes
-                    selected.Reference.DirectoryId
+                    selected.DirectoryId
                     (Guid.Parse("33333333-8020-4000-8000-333333333333"))
                     (Guid.Parse("44444444-8020-4000-8000-444444444444"))
                     repositoryId
@@ -1349,251 +1734,266 @@ type ReferenceMaterializationBoundarySelectionTests() =
 
             Assert.That(result, Is.EqualTo(None), caseName)
 
-    /// The latest exact eligible local root tuple wins even when an earlier eligible event has the same immutable root.
+
+    /// The newest eligible Reference with exactly the local root supplies the cursor.
     [<Test>]
-    member _.MissingCursorResolutionUsesLatestExactEligibleRootTuple() =
-        let matching = candidate 3L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Save false
-        let laterDuplicate = { matching with EventPosition = 4L; Reference = { matching.Reference with ReferenceId = Guid.NewGuid() } }
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- matching.Reference.DirectoryId
-        parameters.Sha256Hash <- matching.Reference.Sha256Hash
-        parameters.Blake3Hash <- matching.Reference.Blake3Hash
+    member _.MissingCursorResolutionUsesNewestExactEligibleRoot() =
+        let matching = reference 300L ReferenceType.Save
+        let laterDuplicate = { matching with ReferenceId = Guid.NewGuid(); CreatedAt = Instant.FromUnixTimeSeconds 400L }
+        let latest = reference 500L ReferenceType.Save
 
-        let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 6 [| matching; laterDuplicate |]
+        let result = resolve matching [ matching; laterDuplicate ] [] latest
 
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.DirectoryId, Is.EqualTo(matching.Reference.DirectoryId))
-        Assert.That(result.Value.Sha256Hash, Is.EqualTo(matching.Reference.Sha256Hash))
-        Assert.That(result.Value.Blake3Hash, Is.EqualTo(matching.Reference.Blake3Hash))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:4"))
+        Assert.That(result.Value.DirectoryId, Is.EqualTo(matching.DirectoryId))
+        Assert.That(result.Value.Sha256Hash, Is.EqualTo(matching.Sha256Hash))
+        Assert.That(result.Value.Blake3Hash, Is.EqualTo(matching.Blake3Hash))
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf laterDuplicate))
 
-    /// Exact roots carried only by ineligible or branch-base events establish the immutable snapshot tail.
+    /// A Branch slot matches the local root when the query hasn't caught up on it yet.
     [<Test>]
-    member _.MissingCursorResolutionBaselinesExactIneligibleAndParentBaseRoots() =
+    member _.MissingCursorResolutionMatchesABranchSlotTheQueryMissed() =
+        let justSaved = reference 300L ReferenceType.Save
+        let result = resolve justSaved [] [ justSaved ] justSaved
+        Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf justSaved))
+
+    /// An exact root carried only by an ineligible Reference, a deleted one, or one on another branch, and an unmatched
+    /// root, all take the Branch's latest Reference: the client is treated as caught up.
+    [<Test>]
+    member _.MissingCursorResolutionUsesLatestReferenceWithoutAnExactEligibleMatch() =
+        let latest = reference 900L ReferenceType.Save
+
         let cases =
-            [|
-                ReferenceType.Tag, false
-                ReferenceType.Promotion, false
-                ReferenceType.External, false
-                ReferenceType.Commit, true
-                ReferenceType.Rebase, true
-            |]
+            [
+                "Tag", reference 200L ReferenceType.Tag
+                "Promotion", reference 200L ReferenceType.Promotion
+                "Rebase", reference 200L ReferenceType.Rebase
+                "deleted Save", { reference 200L ReferenceType.Save with DeletedAt = Some(Instant.FromUnixTimeSeconds 300L) }
+                "Save on another branch", { reference 200L ReferenceType.Save with BranchId = otherBranchId }
+            ]
 
-        for referenceType, establishesBranchBase in cases do
-            let ineligible = candidate 2L (Guid.NewGuid()) (Guid.NewGuid()) referenceType establishesBranchBase
-            let parameters = ResolveReferenceEventBoundaryParameters()
-            parameters.DirectoryVersionId <- ineligible.Reference.DirectoryId
-            parameters.Sha256Hash <- ineligible.Reference.Sha256Hash
-            parameters.Blake3Hash <- ineligible.Reference.Blake3Hash
+        for caseName, root in cases do
+            let result = resolve root [ root ] [] latest
+            Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf latest), caseName)
 
-            let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 6 [| ineligible |]
+        let unmatched = resolve (reference 700L ReferenceType.Save) [] [] latest
+        Assert.That(unmatched.Value.EventCursor, Is.EqualTo(cursorOf latest))
 
-            Assert.That(result.IsSome, Is.True)
-            Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:5"), $"{referenceType}, base={establishesBranchBase}")
-
-    /// An unmatched local root is preserved while the same immutable snapshot tail becomes its conservative boundary.
+    /// A branch with no Reference at all can't invent a cursor.
     [<Test>]
-    member _.MissingCursorResolutionUsesConservativeSnapshotBaseline() =
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- Guid.Parse("88888888-8040-4000-8000-888888888888")
-        parameters.Sha256Hash <- Sha256Hash "local-unmatched-sha"
-        parameters.Blake3Hash <- Blake3Hash "local-unmatched-blake3"
+    member _.MissingCursorResolutionWithoutAnyReferenceIsUnresolved() =
+        let root = reference 200L ReferenceType.Save
+        Assert.That(resolve root [ root ] [] ReferenceDto.Default, Is.EqualTo(None))
 
-        let result =
-            Grace.Server.Branch.tryResolveReferenceEventBoundary
-                repositoryId
-                branchId
-                parameters
-                6
-                [|
-                    candidate 3L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Save false
-                |]
-
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.DirectoryId, Is.EqualTo(parameters.DirectoryVersionId))
-        Assert.That(result.Value.Sha256Hash, Is.EqualTo(parameters.Sha256Hash))
-        Assert.That(result.Value.Blake3Hash, Is.EqualTo(parameters.Blake3Hash))
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:5"))
-
-    /// Empty branch history cannot invent an opaque cursor for an otherwise complete local root tuple.
-    [<Test>]
-    member _.MissingCursorResolutionLeavesEmptyHistoryUnresolved() =
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- Guid.NewGuid()
-        parameters.Sha256Hash <- Sha256Hash "empty-history-sha"
-        parameters.Blake3Hash <- Blake3Hash "empty-history-blake3"
-
-        let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 0 Array.empty
-
-        Assert.That(result, Is.EqualTo(None))
-
-    /// A matching tuple from another branch cannot authorize recovery in the requested branch.
-    [<Test>]
-    member _.MissingCursorResolutionRejectsCrossBranchMatch() =
-        let otherBranchId = Guid.Parse("99999999-8040-4000-8000-999999999999")
-        let localRoot = candidate 2L (Guid.NewGuid()) (Guid.NewGuid()) ReferenceType.Commit false
-
-        let crossBranch = { localRoot with BranchId = otherBranchId; Reference = { localRoot.Reference with BranchId = otherBranchId } }
-
-        let parameters = ResolveReferenceEventBoundaryParameters()
-        parameters.DirectoryVersionId <- localRoot.Reference.DirectoryId
-        parameters.Sha256Hash <- localRoot.Reference.Sha256Hash
-        parameters.Blake3Hash <- localRoot.Reference.Blake3Hash
-
-        let result = Grace.Server.Branch.tryResolveReferenceEventBoundary repositoryId branchId parameters 6 [| crossBranch |]
-
-        Assert.That(result.IsSome, Is.True)
-        Assert.That(result.Value.EventCursor, Is.EqualTo("branch-event-v1:5"))
-
-/// Proves Watch replay is closed by one immutable branch-event snapshot and server-owned cursor interpretation.
+/// Proves Watch replay reads References from a query that may lag, merged with the Branch's latest slots.
 [<Parallelizable(ParallelScope.All)>]
 type ReferenceEventReplayTests() =
     let repositoryId = Guid.Parse("11111111-8030-4000-8000-111111111111")
     let branchId = Guid.Parse("22222222-8030-4000-8000-222222222222")
+    let start = Instant.FromUtc(2026, 12, 4, 10, 0)
 
-    /// Builds a durable Branch event with deterministic Reference and root identity.
-    let referenceEvent position referenceType =
-        let referenceId = Guid.Parse($"{position + 10:D8}-8030-4000-8000-222222222222")
-        let directoryId = Guid.Parse($"{position + 20:D8}-8030-4000-8000-222222222222")
+    /// Builds a Reference on the test branch created `milliseconds` after the start of the test history.
+    let referenceAt (milliseconds: int64) referenceType =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
+            OwnerId = Guid.Parse("33333333-8030-4000-8000-333333333333")
+            OrganizationId = Guid.Parse("44444444-8030-4000-8000-444444444444")
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = Guid.NewGuid()
+            Sha256Hash = Sha256Hash $"sha-{milliseconds}"
+            Blake3Hash = Blake3Hash $"blake3-{milliseconds}"
+            ReferenceType = referenceType
+            ReferenceText = ReferenceText $"reference-{milliseconds}"
+            CreatedAt = start.Plus(Duration.FromMilliseconds milliseconds)
+        }
 
-        let reference =
-            { ReferenceDto.Default with
-                ReferenceId = referenceId
-                OwnerId = Guid.Parse("33333333-8030-4000-8000-333333333333")
-                OrganizationId = Guid.Parse("44444444-8030-4000-8000-444444444444")
-                RepositoryId = repositoryId
-                BranchId = branchId
-                DirectoryId = directoryId
-                Sha256Hash = Sha256Hash $"sha-{position}"
-                Blake3Hash = Blake3Hash $"blake3-{position}"
-                ReferenceType = referenceType
-                ReferenceText = ReferenceText $"reference-{position}"
-            }
+    let cursorAt (milliseconds: int64) = Grace.Server.Branch.referenceEventCursor (start.Plus(Duration.FromMilliseconds milliseconds))
 
-        let event =
-            match referenceType with
-            | ReferenceType.Commit -> BranchEventType.Committed(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | ReferenceType.Checkpoint ->
-                BranchEventType.Checkpointed(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | ReferenceType.Save -> BranchEventType.Saved(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | ReferenceType.Tag -> BranchEventType.Tagged(reference, directoryId, reference.Sha256Hash, reference.Blake3Hash, reference.ReferenceText)
-            | _ -> invalidArg (nameof referenceType) "Unsupported replay test Reference type."
+    /// The CorrelationId the query reads from a Reference's Created event metadata.
+    let createdCorrelationId (referenceDto: ReferenceDto) = $"created-{referenceDto.ReferenceId}"
 
-        ({ Event = event; Metadata = EventMetadata.New $"correlation-{position}" GraceSystemUser }: BranchEvent)
+    /// Pairs each queried Reference with its Created event's CorrelationId, as the replay query returns it.
+    let asQueried (references: ReferenceDto seq) =
+        references
+        |> Seq.map (fun referenceDto -> referenceDto, createdCorrelationId referenceDto)
 
-    /// Eligible events preserve durable order and exact positions while ineligible events still close the scanned range.
-    [<Test>]
-    member _.EligibleEventsRemainOrderedAcrossIneligibleEvents() =
-        let events =
-            [|
-                referenceEvent 0 ReferenceType.Tag
-                referenceEvent 1 ReferenceType.Save
-                referenceEvent 2 ReferenceType.Commit
-                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "correlation-3" GraceSystemUser }: BranchEvent)
-                referenceEvent 4 ReferenceType.Checkpoint
-            |]
+    let replay cursor (queried: ReferenceDto seq) slots =
+        Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId cursor (asQueried queried) slots
 
-        let result = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId "branch-event-v1:0" events
-
+    let replayedIds result =
         match result with
-        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
-        | Ok replay ->
-            Assert.That(
-                replay.Events
-                |> Array.map (fun replayEvent -> replayEvent.EventCursor)
-                |> String.concat "|",
-                Is.EqualTo("branch-event-v1:1|branch-event-v1:2|branch-event-v1:4")
-            )
+        | Ok (replay: ReferenceReplayDto) ->
+            replay.Events
+            |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId)
+        | Error failure ->
+            Assert.Fail($"Expected replay success, got {failure}.")
+            Array.empty
 
-            Assert.That(
-                replay.Events
-                |> Array.map (fun replayEvent -> string replayEvent.Reference.ReferenceType)
-                |> String.concat "|",
-                Is.EqualTo("ReferenceType.Save|ReferenceType.Commit|ReferenceType.Checkpoint")
-            )
-
-            Assert.That(replay.ScannedThroughCursor, Is.EqualTo("branch-event-v1:4"))
-
-    /// A publication-failed Reference retry appends its absent replay transition once at the durable Branch order boundary.
+    /// Each replayed Reference carries the CorrelationId of the request that created it, read from its Created event's
+    /// metadata in the same query rows; a Reference only a Branch slot supplies has none.
     [<Test>]
-    member _.MatchingRetryRepairReplaysExactlyOnceInDurableOrder() =
-        let events =
-            ResizeArray<BranchEvent>(
-                [
-                    referenceEvent 0 ReferenceType.Tag
-                    referenceEvent 1 ReferenceType.Commit
-                ]
-            )
+    member _.ReplayedReferencesCarryTheirCreatedCorrelationId() =
+        let save = referenceAt 1200L ReferenceType.Save
+        let commit = referenceAt 1400L ReferenceType.Commit
+        let slotOnlyCheckpoint = referenceAt 1600L ReferenceType.Checkpoint
 
-        let repaired = referenceEvent 2 ReferenceType.Save
-
-        if shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry repaired.Event events then
-            events.Add repaired
-
-        if shouldRepairMatchingRetryBranchEvent ReferenceOperationDisposition.MatchingRetry repaired.Event events then
-            events.Add repaired
-
-        match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId "branch-event-v1:0" events with
-        | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
-        | Ok replay ->
-            Assert.That(replay.Events, Has.Length.EqualTo(2))
-
+        match replay (cursorAt 1000L) [ commit; save ] [ save; slotOnlyCheckpoint ] with
+        | Ok replayed ->
             Assert.That(
-                replay.Events
-                |> Array.map (fun replayEvent -> $"{replayEvent.EventCursor}:{replayEvent.Reference.ReferenceType}")
-                |> String.concat "|",
-                Is.EqualTo("branch-event-v1:1:ReferenceType.Commit|branch-event-v1:2:ReferenceType.Save")
+                replayed.Events
+                |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId, replayEvent.Reference.CorrelationId),
+                Is.EqualTo(
+                    [|
+                        save.ReferenceId, createdCorrelationId save
+                        commit.ReferenceId, createdCorrelationId commit
+                        slotOnlyCheckpoint.ReferenceId, String.Empty
+                    |]
+                )
             )
-
-            Assert.That(replay.ScannedThroughCursor, Is.EqualTo("branch-event-v1:2"))
-
-    /// An empty eligible interval advances only to the exact end of the immutable scanned snapshot.
-    [<Test>]
-    member _.EmptyEligibleIntervalReturnsScannedThroughClosure() =
-        let events =
-            [|
-                referenceEvent 0 ReferenceType.Save
-                referenceEvent 1 ReferenceType.Tag
-                ({ Event = BranchEventType.NameSet(BranchName "renamed"); Metadata = EventMetadata.New "correlation-2" GraceSystemUser }: BranchEvent)
-            |]
-
-        match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId "branch-event-v1:0" events with
         | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
-        | Ok replay ->
-            Assert.That(replay.Events, Is.Empty)
-            Assert.That(replay.ScannedThroughCursor, Is.EqualTo("branch-event-v1:2"))
 
-    /// Cursor syntax, version, future position, and scope are rejected without a partial replay response.
-    [<TestCase("not-a-cursor", ReferenceReplayCursorFailure.Malformed)>]
-    [<TestCase("branch-event-v2:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
-    [<TestCase("branch-event-v1:9", ReferenceReplayCursorFailure.Future)>]
-    member _.InvalidCursorIsTyped(cursor, expectedFailure: int) =
+    /// Eligible References created after the cursor replay oldest first; ineligible types and older ones don't.
+    [<Test>]
+    member _.EligibleReferencesReplayInCreationOrderAfterTheCursor() =
+        let beforeCursor = referenceAt 100L ReferenceType.Save
+        let tag = referenceAt 1100L ReferenceType.Tag
+        let save = referenceAt 1200L ReferenceType.Save
+        let promotion = referenceAt 1300L ReferenceType.Promotion
+        let commit = referenceAt 1400L ReferenceType.Commit
+        let checkpoint = referenceAt 2500L ReferenceType.Checkpoint
+
         let result =
-            Grace.Server.Branch.replayReferenceEventsAfterCursor
-                repositoryId
-                branchId
-                repositoryId
-                branchId
-                cursor
+            replay
+                (cursorAt 1000L)
+                [
+                    checkpoint
+                    promotion
+                    commit
+                    tag
+                    save
+                    beforeCursor
+                ]
+                []
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
                 [|
-                    referenceEvent 0 ReferenceType.Save
+                    save.ReferenceId
+                    commit.ReferenceId
+                    checkpoint.ReferenceId
                 |]
+            )
+        )
 
         match result with
+        | Ok replay ->
+            Assert.That(replay.Events[0].EventCursor, Is.EqualTo(cursorAt 1200L))
+            Assert.That(replay.Events[0].Reference.DirectoryId, Is.EqualTo(save.DirectoryId))
+            Assert.That(replay.Events[0].Reference.ReferenceType, Is.EqualTo(ReferenceType.Save))
+            Assert.That(replay.ScannedThroughCursor, Is.EqualTo(cursorAt 2500L))
+        | Error _ -> ()
+
+    /// A logically deleted Reference between the cursor and the newest one is left out, and the later ones still replay,
+    /// even when a Branch slot still holds a copy from before the deletion.
+    [<Test>]
+    member _.LogicallyDeletedReferenceBetweenCursorAndNewestIsLeftOut() =
+        let first = referenceAt 1000L ReferenceType.Save
+        let deleted = referenceAt 2000L ReferenceType.Commit
+        let deletedAsQueried = { deleted with DeletedAt = Some(start.Plus(Duration.FromSeconds 5L)) }
+        let newest = referenceAt 3000L ReferenceType.Save
+
+        let result = replay (cursorAt 0L) [ first; deletedAsQueried; newest ] [ newest; deleted ]
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
+                [|
+                    first.ReferenceId
+                    newest.ReferenceId
+                |]
+            )
+        )
+
+    /// A Branch slot supplies the newest Reference when the query hasn't caught up on it yet.
+    [<Test>]
+    member _.BranchSlotFillsALaggingQuery() =
+        let older = referenceAt 1000L ReferenceType.Save
+        let newest = referenceAt 2000L ReferenceType.Save
+
+        let result = replay (cursorAt 0L) [ older ] [ newest ]
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
+                [|
+                    older.ReferenceId
+                    newest.ReferenceId
+                |]
+            )
+        )
+
+    /// Nothing after the cursor keeps the input cursor, so a client's cursor never moves back; a cursor newer than every
+    /// Reference is valid and returns nothing.
+    [<Test>]
+    member _.EmptyIntervalKeepsTheInputCursor() =
+        let save = referenceAt 1000L ReferenceType.Save
+
+        for cursor in [ cursorAt 1000L; cursorAt 999_000L ] do
+            match replay cursor [ save ] [ save ] with
+            | Ok replay ->
+                Assert.That(replay.Events, Is.Empty)
+                Assert.That(replay.ScannedThroughCursor, Is.EqualTo(cursor))
+            | Error failure -> Assert.Fail($"Expected replay success, got {failure}.")
+
+    /// Stored timestamps drop trailing zeros, so string order inside one second differs from time order: `…:00Z` sorts
+    /// after `…:00.1Z`. Replay sorts on the parsed time, and the query's lower bound covers the cursor's whole second.
+    [<Test>]
+    member _.SameSecondReferencesSortOnParsedTime() =
+        let onTheSecond = referenceAt 60_000L ReferenceType.Save
+        let tenthAfter = referenceAt 60_100L ReferenceType.Commit
+        let onTheSecondText = NodaTime.Text.InstantPattern.ExtendedIso.Format onTheSecond.CreatedAt
+        let tenthAfterText = NodaTime.Text.InstantPattern.ExtendedIso.Format tenthAfter.CreatedAt
+
+        Assert.That(String.CompareOrdinal(onTheSecondText, tenthAfterText), Is.GreaterThan(0), "String order inverts time order here.")
+
+        let result = replay (cursorAt 59_000L) [ tenthAfter; onTheSecond ] []
+
+        Assert.That(
+            replayedIds result,
+            Is.EqualTo(
+                [|
+                    onTheSecond.ReferenceId
+                    tenthAfter.ReferenceId
+                |]
+            )
+        )
+
+        let lowerBound = Grace.Server.Branch.referenceReplayQueryLowerBound tenthAfter.CreatedAt
+        Assert.That(String.CompareOrdinal(onTheSecondText, lowerBound), Is.GreaterThanOrEqualTo(0))
+        Assert.That(String.CompareOrdinal(tenthAfterText, lowerBound), Is.GreaterThanOrEqualTo(0))
+
+    /// Cursor syntax and version are rejected without a partial replay; Branch-event-list cursors aren't translated.
+    [<TestCase("not-a-cursor", ReferenceReplayCursorFailure.Malformed)>]
+    [<TestCase("reference-v1:not-a-time", ReferenceReplayCursorFailure.Malformed)>]
+    [<TestCase("reference-v2:2026-12-04T10:00:00Z", ReferenceReplayCursorFailure.UnsupportedVersion)>]
+    [<TestCase("branch-event-v1:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
+    [<TestCase("branch-event-v2:0", ReferenceReplayCursorFailure.UnsupportedVersion)>]
+    member _.InvalidCursorIsTyped(cursor, expectedFailure: int) =
+        match replay cursor [ referenceAt 1000L ReferenceType.Save ] [] with
         | Ok _ -> Assert.Fail("Expected cursor rejection.")
         | Error failure -> Assert.That(failure, Is.EqualTo(enum<ReferenceReplayCursorFailure> expectedFailure))
 
     /// Cursor scope is validated separately from its opaque position token.
     [<Test>]
     member _.CrossScopeCursorIsTyped() =
-        let events =
-            [|
-                referenceEvent 0 ReferenceType.Save
-            |]
+        let save = [ referenceAt 1000L ReferenceType.Save ]
 
-        let crossRepository = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId (Guid.NewGuid()) branchId "branch-event-v1:0" events
+        let crossRepository =
+            Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId (Guid.NewGuid()) branchId (cursorAt 0L) (asQueried save) []
 
-        let crossBranch = Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId (Guid.NewGuid()) "branch-event-v1:0" events
+        let crossBranch =
+            Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId (Guid.NewGuid()) (cursorAt 0L) (asQueried save) []
 
         match crossRepository with
         | Ok _ -> Assert.Fail("Expected repository-scoped cursor rejection.")
@@ -1602,3 +2002,2955 @@ type ReferenceEventReplayTests() =
         match crossBranch with
         | Ok _ -> Assert.Fail("Expected branch-scoped cursor rejection.")
         | Error failure -> Assert.That(failure, Is.EqualTo(ReferenceReplayCursorFailure.BranchMismatch))
+
+    /// For any serial history, any lagging prefix the query returns, and replays at any point, a client that applies
+    /// what replay returns ends on the newest eligible root and its cursor never moves back. The Branch's latest slots
+    /// are current, as they are in the activation that created the References (see the #1197 witness).
+    [<Test>]
+    member _.ReplayAtAnyPointWithALaggingQueryEndsOnTheNewestRoot() =
+        let kinds =
+            [|
+                ReferenceType.Save
+                ReferenceType.Commit
+                ReferenceType.Checkpoint
+                ReferenceType.Promotion
+                ReferenceType.Tag
+            |]
+
+        let eligible referenceType =
+            referenceType = ReferenceType.Save
+            || referenceType = ReferenceType.Commit
+            || referenceType = ReferenceType.Checkpoint
+
+        let parseCursor cursor =
+            match Grace.Server.Branch.tryParseReferenceEventCursor cursor with
+            | Ok instant -> instant
+            | Error failure -> failwith $"Replay returned an unparseable cursor {cursor}: {failure}"
+
+        let property (kindCodes: byte list) (replayPoints: (byte * byte) list) (finalLag: byte) =
+            // Serial creation: 350 ms apart, so some References share a second and some timestamps end in whole seconds.
+            let history =
+                kindCodes
+                |> List.mapi (fun index code -> referenceAt (int64 index * 350L) kinds[int code % kinds.Length])
+                |> List.toArray
+
+            let slotsAfter count =
+                history
+                |> Array.truncate count
+                |> Array.filter (fun referenceDto -> eligible referenceDto.ReferenceType)
+                |> Array.groupBy (fun referenceDto -> referenceDto.ReferenceType)
+                |> Array.map (fun (_, references) ->
+                    references
+                    |> Array.maxBy (fun referenceDto -> referenceDto.CreatedAt))
+
+            let mutable cursor = cursorAt -1000L
+            let mutable applied: ReferenceDto list = []
+            let mutable ok = true
+
+            let replayAt created lag =
+                let queried =
+                    history
+                    |> Array.truncate (created - (lag % (created + 1)))
+
+                match replay cursor queried (slotsAfter created) with
+                | Error _ -> ok <- false
+                | Ok result ->
+                    if parseCursor result.ScannedThroughCursor < parseCursor cursor then ok <- false
+
+                    for replayEvent in result.Events do
+                        let referenceDto =
+                            history
+                            |> Array.find (fun candidate -> candidate.ReferenceId = replayEvent.Reference.ReferenceId)
+
+                        match applied with
+                        | last :: _ when referenceDto.CreatedAt <= last.CreatedAt -> ok <- false
+                        | _ -> ()
+
+                        applied <- referenceDto :: applied
+
+                    cursor <- result.ScannedThroughCursor
+
+            replayPoints
+            |> List.map (fun (point, lag) -> int point % (history.Length + 1), int lag)
+            |> List.sortBy fst
+            |> List.iter (fun (created, lag) -> replayAt created lag)
+
+            replayAt history.Length (int finalLag)
+
+            let newestEligible =
+                history
+                |> Array.filter (fun referenceDto -> eligible referenceDto.ReferenceType)
+                |> Array.tryLast
+
+            let endsOnNewest =
+                match newestEligible, applied with
+                | None, [] -> true
+                | Some newest, last :: _ -> last.ReferenceId = newest.ReferenceId
+                | _ -> false
+
+            ok && endsOnNewest
+
+        FsCheck.Check.One(FsCheck.Config.QuickThrowOnFailure.WithMaxTest(1000), property)
+
+/// Wraps Library test storage so a proof can fail every write of one record type, as a crash or a lost storage call
+/// would at that step of a Library turn, and can count the storage reads and writes a call makes.
+type private FailingLibraryStorage(inner: IGrainStorage) =
+    member val FailWritesOf: string option = None with get, set
+
+    /// Every storage read and write since the log was last cleared, as "read <record type>" or "write <record type>".
+    member val Calls = List<string>()
+
+    interface IGrainStorage with
+        member this.ReadStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) =
+            this.Calls.Add $"read {grainType}"
+            inner.ReadStateAsync(grainType, grainId, state)
+
+        member this.WriteStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) =
+            this.Calls.Add $"write {grainType}"
+
+            if this.FailWritesOf = Some grainType then
+                Task.FromException(InvalidOperationException($"Simulated {grainType} write failure."))
+            else
+                inner.WriteStateAsync(grainType, grainId, state)
+
+        member _.ClearStateAsync<'T>(grainType, grainId, state: Orleans.IGrainState<'T>) = inner.ClearStateAsync(grainType, grainId, state)
+
+/// A Branch grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedBranchActor =
+    inherit Grace.Actors.Interfaces.IBranchActor
+    inherit Orleans.IGrainBase
+
+/// One page of Cosmos query results.
+type CosmosQueryPage<'T>(items: 'T array) =
+    inherit Microsoft.Azure.Cosmos.FeedResponse<'T>()
+    override _.ContinuationToken = null
+    override _.Count = items.Length
+    override _.IndexMetrics = String.Empty
+    override _.GetEnumerator() = (items :> seq<'T>).GetEnumerator()
+    override _.Headers = Microsoft.Azure.Cosmos.Headers()
+    override _.Resource = items :> seq<'T>
+    override _.StatusCode = Net.HttpStatusCode.OK
+    override _.Diagnostics = null
+
+/// A Cosmos query that returns its results in one page.
+type CosmosQueryPages<'T>(items: 'T array) =
+    inherit Microsoft.Azure.Cosmos.FeedIterator<'T>()
+    let mutable served = false
+    override _.HasMoreResults = not served
+
+    override _.ReadNextAsync(_cancellationToken) =
+        served <- true
+        Task.FromResult(CosmosQueryPage<'T>(items) :> Microsoft.Azure.Cosmos.FeedResponse<'T>)
+
+/// The results a query-only Cosmos container returns, and the query text it received.
+type CosmosQueryResults() =
+    /// The items every query returns.
+    static member val Items: obj array = Array.empty with get, set
+
+    /// The text of each query received, in order.
+    static member val Queries = List<string>()
+
+    /// Answers one query with the stored items.
+    static member Query<'T>(query: Microsoft.Azure.Cosmos.QueryDefinition) : Microsoft.Azure.Cosmos.FeedIterator<'T> =
+        CosmosQueryResults.Queries.Add query.QueryText
+        new CosmosQueryPages<'T>(CosmosQueryResults.Items |> Array.map unbox<'T>) :> Microsoft.Azure.Cosmos.FeedIterator<'T>
+
+/// Builds a Cosmos container that answers item queries by QueryDefinition from CosmosQueryResults, so a server route that
+/// queries stored grain state directly can run in process. Every other Container member throws NotSupportedException.
+/// Container has dozens of abstract members, so the subclass is generated rather than written out.
+module CosmosQueryContainer =
+    open System.Reflection.Emit
+
+    /// Replaces a method's own generic parameters in a type with the override's.
+    let rec private substitute (overrideParameters: Type array) (parameterType: Type) : Type =
+        if parameterType.IsGenericMethodParameter then
+            overrideParameters[parameterType.GenericParameterPosition]
+        elif parameterType.IsArray then
+            (substitute overrideParameters (parameterType.GetElementType()))
+                .MakeArrayType()
+        elif parameterType.IsGenericType then
+            parameterType
+                .GetGenericTypeDefinition()
+                .MakeGenericType(
+                    parameterType.GetGenericArguments()
+                    |> Array.map (substitute overrideParameters)
+                )
+        else
+            parameterType
+
+    let private containerType =
+        lazy
+            (let container = typeof<Microsoft.Azure.Cosmos.Container>
+             let name = AssemblyName("Grace.Server.Unit.Tests.CosmosQueryContainer")
+             let assembly = AssemblyBuilder.DefineDynamicAssembly(name, AssemblyBuilderAccess.Run)
+
+             let typeBuilder =
+                 assembly
+                     .DefineDynamicModule(name.Name)
+                     .DefineType("QueryOnlyContainer", TypeAttributes.Public ||| TypeAttributes.Sealed, container)
+
+             let baseConstructor = container.GetConstructor(BindingFlags.Instance ||| BindingFlags.NonPublic, null, Type.EmptyTypes, null)
+             let constructor = typeBuilder.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, Type.EmptyTypes)
+             let constructorIl = constructor.GetILGenerator()
+             constructorIl.Emit(OpCodes.Ldarg_0)
+             constructorIl.Emit(OpCodes.Call, baseConstructor)
+             constructorIl.Emit(OpCodes.Ret)
+
+             let notSupported = typeof<NotSupportedException>.GetConstructor ([| typeof<string> |])
+             let query = typeof<CosmosQueryResults>.GetMethod ("Query")
+
+             for abstractMethod in
+                 container.GetMethods(BindingFlags.Instance ||| BindingFlags.Public)
+                 |> Array.filter (fun methodInfo -> methodInfo.IsAbstract) do
+                 let methodBuilder =
+                     typeBuilder.DefineMethod(
+                         abstractMethod.Name,
+                         MethodAttributes.Public
+                         ||| MethodAttributes.Virtual
+                         ||| MethodAttributes.HideBySig,
+                         abstractMethod.CallingConvention
+                     )
+
+                 let overrideParameters =
+                     if abstractMethod.IsGenericMethodDefinition then
+                         methodBuilder.DefineGenericParameters(
+                             abstractMethod.GetGenericArguments()
+                             |> Array.map (fun parameter -> parameter.Name)
+                         )
+                         |> Array.map (fun parameter -> parameter :> Type)
+                     else
+                         Array.empty
+
+                 let parameters = abstractMethod.GetParameters()
+                 methodBuilder.SetReturnType(substitute overrideParameters abstractMethod.ReturnType)
+
+                 methodBuilder.SetParameters(
+                     parameters
+                     |> Array.map (fun parameter -> substitute overrideParameters parameter.ParameterType)
+                 )
+
+                 let il = methodBuilder.GetILGenerator()
+
+                 if abstractMethod.Name = "GetItemQueryIterator"
+                    && parameters[0].ParameterType = typeof<Microsoft.Azure.Cosmos.QueryDefinition> then
+                     il.Emit(OpCodes.Ldarg_1)
+                     il.Emit(OpCodes.Call, query.MakeGenericMethod(overrideParameters))
+                     il.Emit(OpCodes.Ret)
+                 else
+                     il.Emit(OpCodes.Ldstr, $"The query-only Cosmos container doesn't support {abstractMethod.Name}.")
+                     il.Emit(OpCodes.Newobj, notSupported)
+                     il.Emit(OpCodes.Throw)
+
+                 typeBuilder.DefineMethodOverride(methodBuilder, abstractMethod)
+
+             typeBuilder.CreateType())
+
+    /// Creates a container whose item queries return CosmosQueryResults.Items.
+    let create () = Activator.CreateInstance(containerType.Value) :?> Microsoft.Azure.Cosmos.Container
+
+/// #1114 proof of the Library anchor's read and restart behavior. The anchor names only committed Library state, comes
+/// back unchanged from durable state after either actor restarts, and adds no new way for Reference creation to fail.
+[<NonParallelizable>]
+type ReferenceLibraryAnchorProofTests() =
+
+    // Server and Library code read Azure settings once per process; Local mode needs none, as other server unit tests use.
+    do Environment.SetEnvironmentVariable(Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment, "Local")
+
+    let repositoryId = Guid.Parse("c3d0a1b4-5e6f-4a7b-8c9d-0e1f2a3b4c5d")
+    let ownerId = Guid.Parse("d4e1b2c5-6f70-4b8c-9dae-1f2a3b4c5d6e")
+    let organizationId = Guid.Parse("e5f2c3d6-7081-4c9d-aebf-2a3b4c5d6e7f")
+    let branchId = Guid.Parse("f6031d4e-8192-4dae-bfc0-3b4c5d6e7f80")
+    let referenceId = Guid.Parse("07142e5f-92a3-4ebf-80d1-4c5d6e7f8091")
+    let directoryVersionId = Guid.Parse("18253f60-a3b4-4fc0-91e2-5d6e7f8091a2")
+    let sha256Hash = Sha256Hash "anchor-proof-sha256"
+    let blake3Hash = Blake3Hash "anchor-proof-blake3"
+    let timestamp = Instant.FromUtc(2026, 12, 6, 9, 0)
+    let controlType = "Grace.Library.Control.v2"
+    let changeType = "Grace.Library.Change.v2"
+
+    /// The anchor a Created event stores when its creation path read the Library catalog.
+    let anchoredWith (anchor: Grace.Types.Library.LibraryAnchor) = System.Text.Json.Serialization.Include anchor
+
+    let authorization: Grace.Types.Library.LibraryWriteAuthorization =
+        { OwnerId = Guid.Empty; OrganizationId = Guid.Empty; Principals = Array.empty; EffectiveClaims = Array.empty }
+
+    /// The catalog a repository has after its one Library, "Library", was added.
+    let catalog: Grace.Types.Library.LibraryCatalogDto =
+        {
+            RepositoryId = repositoryId
+            Version = Guid.Parse("29364071-b4c5-4fd1-a2f3-6e7f8091a2b3")
+            Libraries = [| "Library" |]
+            CreatedAt = timestamp
+            CreatedBy = "user:test"
+            PreviousVersion = None
+        }
+
+    /// Durable Library state with that catalog and no accepted change yet.
+    let seededStorage () =
+        let storage = LibraryMemoryTestStorage()
+
+        storage.Store(
+            controlType,
+            repositoryId.ToString("D"),
+            ({ SchemaVersion = 1; Catalog = catalog; CommittedCursor = 0L; Pending = None; ItemRecordCount = 0; SlotRecordCount = 0 }: Grace.Types.Library.LibraryControlDocument)
+        )
+
+        FailingLibraryStorage(storage), storage
+
+    /// Activates a fresh RepositoryLibraryActor over durable storage, as Orleans does for a first call or after a restart.
+    let activate (storage: IGrainStorage) =
+        task {
+            let services = ServiceCollection()
+
+            for storageName in
+                [|
+                    Grace.Actors.LibraryRecords.ControlStorageName
+                    Grace.Actors.LibraryRecords.ChangesStorageName
+                    Grace.Actors.LibraryRecords.CurrentStorageName
+                    Grace.Actors.LibraryRecords.ReceiptsStorageName
+                    Grace.Actors.LibraryRecords.BaselinesStorageName
+                |] do
+                services.AddKeyedSingleton<IGrainStorage>(storageName, storage)
+                |> ignore
+
+            let provider = services.BuildServiceProvider()
+
+            let authorize =
+                Func<RepositoryId, Grace.Types.Library.LibraryWriteAuthorization, CancellationToken, Task<Grace.Types.Authorization.PermissionCheckResult>>
+                    (fun _ _ _ -> Task.FromResult(Grace.Types.Authorization.Allowed "test"))
+
+            let actor = Grace.Actors.RepositoryLibraryActor(provider, null, authorize, Array.create 32 7uy)
+            let context = DispatchProxy.Create<IGrainContext, LibraryTestGrainContextProxy>()
+
+            (context :?> LibraryTestGrainContextProxy).GrainId <- GrainId.Create(
+                GrainType.Create("Grace.RepositoryLibraryActor"),
+                GrainIdKeyExtensions.CreateGuidKey(repositoryId)
+            )
+
+            typeof<Orleans.Grain>
+                .GetProperty(
+                    "GrainContext",
+                    BindingFlags.Instance
+                    ||| BindingFlags.Public
+                    ||| BindingFlags.NonPublic
+                )
+                .SetValue(actor, context)
+
+            do! actor.OnActivateAsync(CancellationToken.None)
+            return actor :> Grace.Actors.Interfaces.IRepositoryLibraryActor
+        }
+
+    /// Creates one folder at the Library root: one Library change.
+    let createFolder (name: string) =
+        Grace.Types.Library.LibraryChangeCommand.CreateDirectory(
+            Guid.NewGuid(),
+            $"create-{name}",
+            { Kind = "root"; LibraryPath = Some "Library"; ItemId = None },
+            name
+        )
+
+    /// Reads the durable control record back.
+    let durableControl (storage: LibraryMemoryTestStorage) =
+        storage
+            .TryGet<Grace.Types.Library.LibraryControlDocument>(
+                controlType,
+                repositoryId.ToString("D")
+            )
+            .Value
+
+    /// Runs a call that must fail, and returns its exception.
+    let failureOf (call: unit -> Task<'T>) =
+        task {
+            try
+                let! value = call ()
+                return failwith $"Expected the call to fail, but it returned {value}."
+            with
+            | ex -> return ex
+        }
+
+    /// Runs a Save request through the real Branch command pipeline, with the given Library read standing in for the
+    /// catalog read. Returns the status, the response body, and whether a Branch command was built.
+    let saveThroughPipeline (readLibrary: string seq -> Task<string option * Grace.Types.Library.LibraryAnchor>) =
+        task {
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            use activity = (new Activity("anchor-failure-proof")).Start()
+
+            try
+                use services =
+                    ServiceCollection()
+                        .AddGiraffe()
+                        .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                        .BuildServiceProvider()
+
+                let parameters = CreateReferenceParameters()
+                parameters.OwnerId <- string ownerId
+                parameters.OrganizationId <- string organizationId
+                parameters.RepositoryId <- string repositoryId
+                parameters.BranchId <- string branchId
+                parameters.ReferenceId <- referenceId
+                parameters.DirectoryVersionId <- directoryVersionId
+                parameters.Message <- "anchored save"
+                parameters.CorrelationId <- "anchor-failure-proof"
+
+                let context = DefaultHttpContext()
+                context.RequestServices <- services
+                context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-failure-proof"
+                context.Items[ "Command" ] <- "Save"
+
+                context.Items[ nameof GraceIds ] <-
+                    { GraceIds.Default with
+                        OwnerId = ownerId
+                        OwnerIdString = string ownerId
+                        OrganizationId = organizationId
+                        OrganizationIdString = string organizationId
+                        RepositoryId = repositoryId
+                        RepositoryIdString = string repositoryId
+                        BranchId = branchId
+                        BranchIdString = string branchId
+                        HasOwner = true
+                        HasOrganization = true
+                        HasRepository = true
+                        HasBranch = true
+                    }
+
+                context.Request.ContentType <- "application/json"
+                context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+                use response = new MemoryStream()
+                context.Response.Body <- response
+
+                let root =
+                    DirectoryVersion.CreateWithHashes
+                        directoryVersionId
+                        ownerId
+                        organizationId
+                        repositoryId
+                        RootDirectoryPath
+                        sha256Hash
+                        blake3Hash
+                        (List<DirectoryVersionId>())
+                        (List<FileVersion>())
+                        0L
+
+                let mutable built = false
+
+                let command (_: CreateReferenceParameters) =
+                    task {
+                        let! branchCommand =
+                            Grace.Server.Branch.libraryCheckedReferenceCommand
+                                context
+                                readLibrary
+                                BranchCommand.Save
+                                referenceId
+                                root
+                                [ "."; "Library/notes.txt" ]
+                                (ReferenceText "anchored save")
+                                "anchor-failure-proof"
+
+                        built <- true
+                        return branchCommand
+                    }
+                    |> ValueTask<BranchCommand>
+
+                let! _ = Grace.Server.Branch.processCommand context (fun (_: CreateReferenceParameters) -> [||]) command
+                return context.Response.StatusCode, Encoding.UTF8.GetString(response.ToArray()), built
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+        }
+
+    /// (a) A Library change whose turn stopped after its decision was saved isn't committed. While it can't be finished,
+    /// the anchored read fails rather than naming it; once it is finished, the read names it, and only then.
+    [<Test>]
+    member _.AnchorNamesASavedLibraryChangeOnlyAfterItIsCommitted() =
+        task {
+            let storage, memory = seededStorage ()
+            let! actor = activate storage
+
+            storage.FailWritesOf <- Some changeType
+            let! submitFailure = failureOf (fun () -> actor.Submit (createFolder "photos") "user:test" authorization "corr-crash-after-reserve")
+            let saved = durableControl memory
+
+            let! readFailure = failureOf (fun () -> actor.GetAnchoredCatalog "anchor-while-unfinished")
+            let stillSaved = durableControl memory
+
+            storage.FailWritesOf <- None
+            let! anchored = actor.GetAnchoredCatalog "anchor-after-finish"
+            let committed = durableControl memory
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(submitFailure.Message, Does.Contain("Simulated Grace.Library.Change.v2 write failure."))
+                    Assert.That(saved.Pending.IsSome, Is.True, "The decision was saved before the journal write failed.")
+                    Assert.That(saved.CommittedCursor, Is.EqualTo(0L))
+
+                    Assert.That(
+                        readFailure.Message,
+                        Does.Contain("Simulated Grace.Library.Change.v2 write failure."),
+                        "The read never names the unfinished change."
+                    )
+
+                    Assert.That(stillSaved.CommittedCursor, Is.EqualTo(0L))
+                    Assert.That(committed.Pending.IsNone, Is.True)
+                    Assert.That(committed.CommittedCursor, Is.EqualTo(1L))
+                    Assert.That(anchored.Anchor, Is.EqualTo({ CommittedCursor = 1L; CatalogVersion = catalog.Version }: Grace.Types.Library.LibraryAnchor)))
+            )
+        }
+
+    /// (a) A Library change that fails before its decision is saved, or is rejected, never moves the anchor, even in the
+    /// activation that decided it.
+    [<Test>]
+    member _.AnchorIgnoresLibraryChangesThatNeverCommitted() =
+        task {
+            let storage, memory = seededStorage ()
+            let! actor = activate storage
+
+            storage.FailWritesOf <- Some controlType
+            let! reserveFailure = failureOf (fun () -> actor.Submit (createFolder "photos") "user:test" authorization "corr-reserve-fails")
+            storage.FailWritesOf <- None
+
+            let missingItem = Guid.NewGuid()
+
+            let deleteMissing =
+                Grace.Types.Library.LibraryChangeCommand.Delete(
+                    Guid.NewGuid(),
+                    "delete-missing",
+                    missingItem,
+                    { ItemId = missingItem; ExpectedNamespaceVersion = Guid.NewGuid() },
+                    None
+                )
+
+            let! rejected = actor.Submit deleteMissing "user:test" authorization "corr-rejected"
+            let! anchored = actor.GetAnchoredCatalog "anchor-after-failures"
+
+            let outcome =
+                match rejected with
+                | Ok receipt -> receipt.Outcome
+                | Error reason -> reason
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(reserveFailure.Message, Does.Contain("Simulated Grace.Library.Control.v2 write failure."))
+                    Assert.That(outcome, Is.EqualTo(Grace.Types.Library.OutcomeKind.Rejected), $"{rejected}")
+
+                    Assert.That(
+                        durableControl memory,
+                        Is.EqualTo(
+                            ({ SchemaVersion = 1; Catalog = catalog; CommittedCursor = 0L; Pending = None; ItemRecordCount = 0; SlotRecordCount = 0 }: Grace.Types.Library.LibraryControlDocument)
+                        )
+                    )
+
+                    Assert.That(anchored.Anchor, Is.EqualTo({ CommittedCursor = 0L; CatalogVersion = catalog.Version }: Grace.Types.Library.LibraryAnchor)))
+            )
+        }
+
+    /// (b) After the Library actor restarts, a fresh activation reads the same committed cursor and catalog version from
+    /// durable state, not a reset cursor or an empty catalog version.
+    [<Test>]
+    member _.AnchorAfterLibraryRestartIsTheDurableCommittedState() =
+        task {
+            let storage, _ = seededStorage ()
+            let! first = activate storage
+            let! created = first.Submit (createFolder "photos") "user:test" authorization "corr-before-restart"
+
+            let! added = first.ChangeCatalog true catalog.Version "Second" (Guid.NewGuid()) "add-second" "user:test" authorization true "corr-add-second"
+
+            let! beforeRestart = first.GetAnchoredCatalog "anchor-before-restart"
+            let! restarted = activate storage
+            let! afterRestart = restarted.GetAnchoredCatalog "anchor-after-restart"
+
+            let addedVersion =
+                match added with
+                | Ok result -> result.LibraryCatalog.Version
+                | Error reason -> failwith $"Adding a Library failed: {reason}"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(created |> Result.isOk, Is.True, $"{created}")
+                    Assert.That(beforeRestart.Anchor, Is.EqualTo({ CommittedCursor = 1L; CatalogVersion = addedVersion }: Grace.Types.Library.LibraryAnchor))
+                    Assert.That(afterRestart.Anchor, Is.EqualTo(beforeRestart.Anchor))
+                    Assert.That(afterRestart.Anchor.CommittedCursor, Is.Not.EqualTo(0L))
+                    Assert.That(afterRestart.Anchor.CatalogVersion, Is.Not.EqualTo(Guid.Empty)))
+            )
+        }
+
+    /// (c) A Reference that reactivates loads its stored Created event with the anchor it was created with, and a retry
+    /// that read a later anchor is still an exact retry, so the first anchor is the one kept. The anchor stays internal:
+    /// the replayed Reference and the stored Branch event that embeds it carry no anchor. Each replay folds the stored
+    /// events the way the actor's activation does, after the JSON round trip that grain storage takes.
+    [<Test>]
+    member _.ReferenceAndBranchRestartKeepTheFirstRecordedAnchor() =
+        let first: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 3L; CatalogVersion = Guid.Parse("3a475182-c5d6-4fe2-b304-7f8091a2b3c4") }
+        let later: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 5L; CatalogVersion = Guid.Parse("4b586293-d6e7-4f03-8415-8091a2b3c4d5") }
+
+        let created: ReferenceEvent =
+            {
+                Event =
+                    ReferenceEventType.Created(
+                        referenceId,
+                        ownerId,
+                        organizationId,
+                        repositoryId,
+                        branchId,
+                        directoryVersionId,
+                        sha256Hash,
+                        blake3Hash,
+                        ReferenceType.Save,
+                        ReferenceText "anchored save",
+                        [],
+                        anchoredWith first
+                    )
+                Metadata = EventMetadata.New "anchor-reference-created" "user:test"
+            }
+
+        let storedReferenceJson = Grace.Shared.Utilities.serialize (List<ReferenceEvent>([ created ]))
+        let storedReferenceEvents = Grace.Shared.Utilities.deserialize<List<ReferenceEvent>> storedReferenceJson
+
+        let storedAnchor =
+            match storedReferenceEvents[0].Event with
+            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+            | other -> failwith $"Expected a Created event, got {other}."
+
+        let replayedReference =
+            storedReferenceEvents
+            |> Seq.fold (fun referenceDto referenceEvent -> ReferenceDto.UpdateDto referenceEvent referenceDto) ReferenceDto.Default
+
+        let retry =
+            ReferenceCommand.Create(
+                referenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                branchId,
+                directoryVersionId,
+                sha256Hash,
+                blake3Hash,
+                ReferenceType.Save,
+                ReferenceText "anchored save",
+                [],
+                Some later
+            )
+
+        let saved: BranchEvent =
+            {
+                Event = Saved(replayedReference, directoryVersionId, sha256Hash, blake3Hash, ReferenceText "anchored save")
+                Metadata = EventMetadata.New "anchor-branch-saved" GraceSystemUser
+            }
+
+        let storedBranchJson = Grace.Shared.Utilities.serialize (List<BranchEvent>([ saved ]))
+        let storedBranchEvents = Grace.Shared.Utilities.deserialize<List<BranchEvent>> storedBranchJson
+
+        let replayedBranch =
+            storedBranchEvents
+            |> Seq.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(storedAnchor, Is.EqualTo(anchoredWith first))
+                Assert.That(storedReferenceJson, Does.Contain("\"CommittedCursor\": 3"))
+                Assert.That(classifyReferenceOperation retry (Some replayedReference), Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
+                Assert.That(Grace.Shared.Utilities.serialize replayedReference, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                Assert.That(storedBranchJson, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                Assert.That(replayedBranch.LatestSave.ReferenceId, Is.EqualTo(referenceId))
+                Assert.That(replayedBranch.LatestReference.ReferenceId, Is.EqualTo(referenceId)))
+        )
+
+    /// The Reference actor stores a Create command's anchor on the Created event it writes, and a command from a path
+    /// that never read the catalog stores a Created event with none, which writes no anchor field at all.
+    [<Test>]
+    member _.CreateCommandStoresItsAnchorOnTheCreatedEventOnly() =
+        let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 6L; CatalogVersion = catalog.Version }
+
+        let command libraryAnchor =
+            ReferenceCommand.Create(
+                referenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                branchId,
+                directoryVersionId,
+                sha256Hash,
+                blake3Hash,
+                ReferenceType.Save,
+                ReferenceText "anchored save",
+                [],
+                libraryAnchor
+            )
+
+        let anchorOf eventType =
+            match eventType with
+            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+            | other -> failwith $"Expected a Created event, got {other}."
+
+        let anchored = Grace.Actors.Reference.createdEventFor (command (Some anchor))
+        let unanchored = Grace.Actors.Reference.createdEventFor (command None)
+
+        let storedUnanchored =
+            Grace.Shared.Utilities.serialize ({ Event = unanchored; Metadata = EventMetadata.New "anchor-unanchored" "user:test" }: ReferenceEvent)
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(anchorOf anchored, Is.EqualTo(anchoredWith anchor))
+
+                Assert.That(
+                    anchorOf unanchored,
+                    Is.EqualTo(
+                        System.Text.Json.Serialization.Skippable<Grace.Types.Library.LibraryAnchor>
+                            .Skip
+                    )
+                )
+
+                Assert.That(storedUnanchored, Does.Not.Contain("LibraryAnchor").IgnoreCase))
+        )
+
+    /// (d) A catalog read that fails fails the Save exactly as before: the request answers 500 with the read's own
+    /// error, and no Branch command is built, so no Reference is written.
+    [<Test>]
+    member _.FailedCatalogReadFailsTheSaveBeforeAnyReferenceWrite() =
+        task {
+            let! status, body, built =
+                saveThroughPipeline (fun _ ->
+                    Task.FromException<string option * Grace.Types.Library.LibraryAnchor>(InvalidOperationException("Library catalog is not initialized.")))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(status, Is.EqualTo(StatusCodes.Status500InternalServerError), body)
+                    Assert.That(body, Does.Contain("Library catalog is not initialized."))
+                    Assert.That(built, Is.False, "No Branch command, so no Reference."))
+            )
+        }
+
+    /// (d) A root holding a Library-owned path is rejected exactly as before: 400 with the same policy message, and the
+    /// Branch command is never sent, so no Reference is written.
+    [<Test>]
+    member _.LibraryOwnedPathRejectsTheSaveWithTheSameErrorAndNoReference() =
+        task {
+            let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 2L; CatalogVersion = catalog.Version }
+            let! status, body, built = saveThroughPipeline (fun _ -> Task.FromResult((Some "Library/notes.txt", anchor)))
+            let error = Grace.Shared.Utilities.deserialize<GraceError> body
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(status, Is.EqualTo(StatusCodes.Status400BadRequest), body)
+
+                    Assert.That(
+                        error.Error,
+                        Is.EqualTo("Path 'Library/notes.txt' belongs to the current Library policy and cannot be referenced as version-controlled content.")
+                    )
+
+                    Assert.That(built, Is.True, "The command is built, as on main, but the rejection stops it before the Branch actor."))
+            )
+        }
+
+    /// (iii) The `/branch/getReference` body, written by the result writer that route uses, has exactly the Reference
+    /// fields it had before anchors, even for a Reference whose Created event recorded an anchor.
+    [<Test>]
+    member _.GetReferenceBodyCarriesNoLibraryAnchor() =
+        task {
+            let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 9L; CatalogVersion = catalog.Version }
+
+            let created: ReferenceEvent =
+                {
+                    Event =
+                        ReferenceEventType.Created(
+                            referenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            branchId,
+                            directoryVersionId,
+                            sha256Hash,
+                            blake3Hash,
+                            ReferenceType.Save,
+                            ReferenceText "anchored save",
+                            [],
+                            anchoredWith anchor
+                        )
+                    Metadata = EventMetadata.New "anchor-get-reference" "user:test"
+                }
+
+            let referenceDto = ReferenceDto.UpdateDto created ReferenceDto.Default
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            use activity = (new Activity("anchor-get-reference")).Start()
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-get-reference"
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let! _ = Grace.Server.Services.result200Ok (GraceReturnValue.Create referenceDto "anchor-get-reference") context
+            let body = Encoding.UTF8.GetString(response.ToArray())
+            use json = System.Text.Json.JsonDocument.Parse(body)
+
+            let returnedFields =
+                json
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .EnumerateObject()
+                |> Seq.map (fun property -> property.Name)
+                |> Seq.toList
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK))
+
+                    Assert.That(
+                        returnedFields,
+                        Is.EqualTo(
+                            [
+                                "Class"
+                                "ReferenceId"
+                                "OwnerId"
+                                "OrganizationId"
+                                "RepositoryId"
+                                "BranchId"
+                                "DirectoryId"
+                                "Sha256Hash"
+                                "Blake3Hash"
+                                "ReferenceType"
+                                "ReferenceText"
+                                "Links"
+                                "CreatedBy"
+                                "CreatedAt"
+                                "UpdatedAt"
+                                "DeletedAt"
+                                "DeleteReason"
+                            ]
+                        )
+                    )
+
+                    Assert.That(body, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                    Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
+            )
+        }
+
+    /// (iv) The anchored read is the catalog read a save already made, not an extra one. Through the server's Library
+    /// read, it replaces the one GetCatalog call with one GetAnchoredCatalog call and makes no other Library call. On an
+    /// active Library grain with no pending decision, it costs exactly one control-record read and no write, the same
+    /// as GetCatalog. Activation reads are outside this claim: the log is cleared after activation. So is the repair a
+    /// saved pending decision triggers, which (a) proves. The server's Library read goes through the process-wide grain
+    /// factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnchoredReadReplacesTheOneCatalogReadWithNoOtherLibraryCallOrWrite() =
+        task {
+            let calls = List<string>()
+
+            let anchoredCatalog: Grace.Types.Library.LibraryAnchoredCatalogDto =
+                { Catalog = catalog; Anchor = { CommittedCursor = 4L; CatalogVersion = catalog.Version } }
+
+            let library =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryLibraryActor> (fun methodInfo _ ->
+                    calls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "GetCatalog" -> box (Task.FromResult catalog)
+                    | "GetAnchoredCatalog" -> box (Task.FromResult anchoredCatalog)
+                    | name -> failwith $"Unexpected Library call {name}.")
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryLibraryActor> then
+                        box library
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let paths =
+                [
+                    "."
+                    "src/app.fs"
+                    "Library/notes.txt"
+                ]
+
+            let observed = ref None
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let! mainPath = Grace.Server.Services.tryFindLibraryPath repositoryId "count-main-read" paths
+                        let mainCalls = List.ofSeq calls
+                        calls.Clear()
+                        let! anchoredPath, anchoredAnchor = Grace.Server.Services.tryFindLibraryPathAndAnchor repositoryId "count-anchored-read" paths
+                        observed.Value <- Some(mainPath, mainCalls, anchoredPath, anchoredAnchor, List.ofSeq calls)
+                    }
+                    :> Task)
+
+            let mainPath, mainCalls, anchoredPath, anchoredAnchor, anchoredCalls = observed.Value.Value
+
+            let storage, memory = seededStorage ()
+            let! actor = activate storage
+            let controlBefore = durableControl memory
+
+            storage.Calls.Clear()
+            let! _ = actor.GetCatalog "count-catalog-io"
+            let catalogIo = List.ofSeq storage.Calls
+
+            storage.Calls.Clear()
+            let! anchored = actor.GetAnchoredCatalog "count-anchored-io"
+            let anchoredIo = List.ofSeq storage.Calls
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(List.toArray mainCalls, Is.EqualTo([| "GetCatalog" |]))
+                    Assert.That(List.toArray anchoredCalls, Is.EqualTo([| "GetAnchoredCatalog" |]))
+                    Assert.That(anchoredPath, Is.EqualTo(mainPath))
+                    Assert.That(anchoredPath, Is.EqualTo(Some "Library/notes.txt"))
+                    Assert.That(anchoredAnchor, Is.EqualTo(anchoredCatalog.Anchor))
+                    Assert.That(List.toArray anchoredIo, Is.EqualTo([| $"read {controlType}" |]), "Exactly one control-record read and no write.")
+                    Assert.That(List.toArray catalogIo, Is.EqualTo([| $"read {controlType}" |]), "GetCatalog costs the same.")
+                    Assert.That(durableControl memory, Is.EqualTo(controlBefore))
+                    Assert.That(anchored.Anchor, Is.EqualTo({ CommittedCursor = 0L; CatalogVersion = catalog.Version }: Grace.Types.Library.LibraryAnchor)))
+            )
+        }
+
+    /// (c) through the real caller, the Reference actor's handler. A Save's Create command stores a Created event that
+    /// carries the command's anchor, in the grain document grain storage writes. Its reply is then treated as lost: a
+    /// fresh activation over that stored document receives the retry, which read a later anchor, and stores nothing,
+    /// so the Reference keeps its first anchor. A Create from a path that never read the catalog stores no anchor field.
+    /// Reference creation resolves its root through the process-wide grain factory, so this runs in the grain test
+    /// process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReferenceActorStoresTheCreateAnchorAndARestartedRetryKeepsIt() =
+        task {
+            let first: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 3L; CatalogVersion = catalog.Version }
+            let later: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 5L; CatalogVersion = Guid.Parse("4b586293-d6e7-4f03-8415-8091a2b3c4d5") }
+
+            let root =
+                DirectoryVersion.CreateWithHashes
+                    directoryVersionId
+                    ownerId
+                    organizationId
+                    repositoryId
+                    RootDirectoryPath
+                    sha256Hash
+                    blake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<FileVersion>())
+                    0L
+
+            let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
+
+            let directoryVersion =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo arguments ->
+                    let rootDto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult rootDto)
+                    | "PinAsReferenceRoot" ->
+                        let pinned: GraceResult<Grace.Types.DirectoryVersion.DirectoryVersionDto> =
+                            Ok(GraceReturnValue.Create rootDto (unbox<CorrelationId> arguments[2]))
+
+                        box (Task.FromResult pinned)
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns directoryGrainId directoryVersion)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let exactRelationships =
+                ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                    failwith $"Unexpected exact relationship call {methodInfo.Name}.")
+
+            let referenceDocument () =
+                StoredGrainDocument<List<ReferenceEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<ReferenceEvent>> (unbox<string> document)),
+                    (fun () -> List<ReferenceEvent>())
+                )
+
+            /// Starts one activation of the real Reference grain over a stored document, as Orleans does after a restart.
+            let activateReference (document: StoredGrainDocument<List<ReferenceEvent>>) =
+                let grain = Grace.Actors.Reference.ReferenceActor(document.Activate(), exactRelationships)
+
+                ActorTestHarness.attachGrain
+                    grain
+                    (GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceId)))
+                    factory
+                    ignore
+
+                (grain.OnActivateAsync CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                grain :> Grace.Actors.Interfaces.IReferenceActor
+
+            let create libraryAnchor =
+                ReferenceCommand.Create(
+                    referenceId,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    branchId,
+                    directoryVersionId,
+                    sha256Hash,
+                    blake3Hash,
+                    ReferenceType.Save,
+                    ReferenceText "anchored save",
+                    [],
+                    libraryAnchor
+                )
+
+            /// The stored document's events, read back as Cosmos grain storage loads them.
+            let storedAnchors (document: StoredGrainDocument<List<ReferenceEvent>>) =
+                ActorTestHarness.fromCosmosGrainDocument<List<ReferenceEvent>> (unbox<string> document.Document.Value)
+                |> Seq.map (fun referenceEvent ->
+                    match referenceEvent.Event with
+                    | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> box libraryAnchor
+                    | other -> box other)
+                |> Seq.toList
+
+            let anchoredDocument = referenceDocument ()
+            let unanchoredDocument = referenceDocument ()
+            let observed = ref None
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let! created = (activateReference anchoredDocument).Handle (create (Some first)) (EventMetadata.New "anchor-create" "user:test")
+                        let afterCreate = storedAnchors anchoredDocument
+
+                        let! retried = (activateReference anchoredDocument).Handle (create (Some later)) (EventMetadata.New "anchor-create-retry" "user:test")
+
+                        let afterRetry = storedAnchors anchoredDocument
+                        let! unanchored = (activateReference unanchoredDocument).Handle (create None) (EventMetadata.New "anchor-create-unanchored" "user:test")
+                        observed.Value <- Some(created, afterCreate, retried, afterRetry, unanchored)
+                    }
+                    :> Task)
+
+            let created, afterCreate, retried, afterRetry, unanchored = observed.Value.Value
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(created |> Result.isOk, Is.True, $"{created}")
+                    Assert.That(List.toArray afterCreate, Is.EqualTo([| box (anchoredWith first) |]), "The stored Created event carries the command's anchor.")
+                    Assert.That(retried |> Result.isOk, Is.True, $"{retried}")
+                    Assert.That(List.toArray afterRetry, Is.EqualTo([| box (anchoredWith first) |]), "The retry stored nothing; the first anchor stays.")
+                    Assert.That(anchoredDocument.Writes, Is.EqualTo(1))
+                    Assert.That(unanchored |> Result.isOk, Is.True, $"{unanchored}")
+
+                    Assert.That(
+                        storedAnchors unanchoredDocument,
+                        Is.EqualTo(
+                            [
+                                box
+                                    System.Text.Json.Serialization.Skippable<Grace.Types.Library.LibraryAnchor>
+                                        .Skip
+                            ]
+                        )
+                    )
+
+                    Assert.That(unbox<string> unanchoredDocument.Document.Value, Does.Not.Contain("LibraryAnchor").IgnoreCase))
+            )
+        }
+
+    /// (iv) end to end: the Save handler itself, from its validations through the Branch command it sends, reads the
+    /// Library once. A Save request goes through the real Branch.Save handler with the real Library grain over durable
+    /// storage. Across the whole request, the Library receives exactly one call, GetAnchoredCatalog, and its storage
+    /// sees exactly one control-record read and no write. The Branch command the handler sends carries the anchor from
+    /// that one read. Activation reads are outside this claim: the logs are cleared after the Library grain activates.
+    /// The handler reaches grains through the process-wide grain factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SaveHandlerReadsTheLibraryOnceAndSendsThatAnchor() =
+        task {
+            let storage, memory = seededStorage ()
+            let! realLibrary = activate storage
+            let controlBefore = durableControl memory
+            let libraryCalls = List<string>()
+
+            /// The real Library grain, with each call it receives logged by name.
+            let library =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryLibraryActor> (fun methodInfo arguments ->
+                    libraryCalls.Add methodInfo.Name
+
+                    try
+                        methodInfo.Invoke(realLibrary, arguments)
+                    with
+                    | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException)
+
+            let root =
+                DirectoryVersion.CreateWithHashes
+                    directoryVersionId
+                    ownerId
+                    organizationId
+                    repositoryId
+                    RootDirectoryPath
+                    sha256Hash
+                    blake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<FileVersion>())
+                    0L
+
+            let directoryVersion =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
+                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let sentCommands = List<BranchCommand>()
+
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo arguments ->
+                    match methodInfo.Name with
+                    | "Exists" -> box (Task.FromResult true)
+                    | "Get" -> box (Task.FromResult { BranchDto.Default with RepositoryId = repositoryId; BranchId = branchId; SaveEnabled = true })
+                    | "Handle" ->
+                        sentCommands.Add(arguments[0] :?> BranchCommand)
+                        box (Task.FromResult(Ok(GraceReturnValue.Create "saved" "anchor-save-handler"): GraceResult<string>))
+                    | name -> failwith $"Unexpected Branch call {name}.")
+
+            let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)
+            let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
+            let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryLibraryActor> then
+                        box library
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns directoryGrainId directoryVersion)
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> branchTurns branchGrainId branch)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            use activity = (new Activity("anchor-save-handler")).Start()
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let parameters = CreateReferenceParameters()
+            parameters.BranchId <- string branchId
+            parameters.ReferenceId <- referenceId
+            parameters.DirectoryVersionId <- directoryVersionId
+            parameters.Message <- "anchored save"
+            parameters.CorrelationId <- "anchor-save-handler"
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-save-handler"
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            storage.Calls.Clear()
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let! _ = Grace.Server.Branch.Save (fun context -> Task.FromResult(Some context)) context
+                            ()
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+
+            let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 0L; CatalogVersion = catalog.Version }
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(200), Encoding.UTF8.GetString(response.ToArray()))
+                    Assert.That(String.Join(" | ", libraryCalls), Is.EqualTo("GetAnchoredCatalog"), "The Save handler makes exactly one Library call.")
+
+                    Assert.That(
+                        String.Join(" | ", storage.Calls),
+                        Is.EqualTo($"read {controlType}"),
+                        "Across the Save handler, the Library reads its control record once and writes nothing."
+                    )
+
+                    Assert.That(
+                        sentCommands.ToArray(),
+                        Is.EqualTo(
+                            [|
+                                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, ReferenceText "anchored save", Some anchor)
+                            |]
+                        ),
+                        "The Branch command carries the anchor from that one read."
+                    )
+
+                    Assert.That(durableControl memory, Is.EqualTo(controlBefore)))
+            )
+        }
+
+    /// The hosted anchor test reads saved References through /branch/getReferences. This runs that route's real handler
+    /// and query in process, over stored Reference state whose Created event carries a LibraryAnchor, and decodes the
+    /// body the way the hosted test does: as Grace's ReferenceDto list. The body carries no anchor. The route queries
+    /// stored grain state directly, so a query-only Cosmos container stands in for storage. The route reaches the Branch
+    /// grain through the process-wide grain factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReferenceListRouteBodyDecodesAsReferencesWithNoLibraryAnchor() =
+        task {
+            let anchor: Grace.Types.Library.LibraryAnchor = { CommittedCursor = 6L; CatalogVersion = catalog.Version }
+
+            let created: ReferenceEvent =
+                {
+                    Event =
+                        ReferenceEventType.Created(
+                            referenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            branchId,
+                            directoryVersionId,
+                            sha256Hash,
+                            blake3Hash,
+                            ReferenceType.Save,
+                            ReferenceText "anchored save",
+                            [],
+                            anchoredWith anchor
+                        )
+                    Metadata = EventMetadata.New "anchor-reference-list" "user:test"
+                }
+
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult { BranchDto.Default with RepositoryId = repositoryId; BranchId = branchId })
+                    | name -> failwith $"Unexpected Branch call {name}.")
+
+            let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> branchTurns branchGrainId branch)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "anchor-reference-list"
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            let parameters = GetReferencesParameters()
+            parameters.BranchId <- string branchId
+            parameters.CorrelationId <- "anchor-reference-list"
+            let route = Grace.Server.Branch.GetReferences
+
+            let decode body =
+                (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceDto array>> body)
+                    .ReturnValue
+
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            CosmosQueryResults.Queries.Clear()
+
+            CosmosQueryResults.Items <-
+                [|
+                    box (Grace.Actors.Services.ReferenceEventValue(State = [| created |]))
+                |]
+
+            use activity = (new Activity("anchor-reference-list")).Start()
+
+            try
+                // Storage settings are process-wide, so they change only while this test holds the actor context.
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+                            try
+                                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                                Grace.Actors.Context.setCosmosContainer (CosmosQueryContainer.create ())
+                                let! _ = route (fun context -> Task.FromResult(Some context)) context
+                                ()
+                            finally
+                                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                                Grace.Actors.Context.setCosmosContainer previousContainer
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+                CosmosQueryResults.Items <- Array.empty
+
+            let body = Encoding.UTF8.GetString(response.ToArray())
+
+            let references, decodeError =
+                try
+                    decode body, String.Empty
+                with
+                | ex -> Array.empty, $"{ex.GetType().FullName}: {ex.Message}"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(200), body)
+                    Assert.That(CosmosQueryResults.Queries.Count, Is.EqualTo(1), "The route queried stored Reference state once.")
+                    Assert.That(decodeError, Is.Empty, $"The route body decodes as GraceReturnValue<ReferenceDto array>. Body: {body}")
+
+                    Assert.That(
+                        references
+                        |> Array.map (fun reference ->
+                            reference.ReferenceId, reference.BranchId, reference.DirectoryId, reference.ReferenceType, string reference.ReferenceText),
+                        Is.EqualTo(
+                            [|
+                                referenceId, branchId, directoryVersionId, ReferenceType.Save, "anchored save"
+                            |]
+                        ),
+                        "The decoded list holds the stored Reference."
+                    )
+
+                    Assert.That(body, Does.Not.Contain("LibraryAnchor").IgnoreCase)
+                    Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
+            )
+        }
+
+/// Stored Reference rows for the Reference queries, served by a recording Cosmos container that Grace.Actors reads for
+/// the length of one grain test.
+module RecordedReferenceStorage =
+
+    /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
+    /// options the Cosmos client uses. Its Created event is recorded at the Reference's CreatedAt.
+    let storedRow (referenceDto: ReferenceDto) =
+        let created: ReferenceEvent =
+            {
+                Event =
+                    ReferenceEventType.Created(
+                        referenceDto.ReferenceId,
+                        referenceDto.OwnerId,
+                        referenceDto.OrganizationId,
+                        referenceDto.RepositoryId,
+                        referenceDto.BranchId,
+                        referenceDto.DirectoryId,
+                        referenceDto.Sha256Hash,
+                        referenceDto.Blake3Hash,
+                        referenceDto.ReferenceType,
+                        referenceDto.ReferenceText,
+                        referenceDto.Links,
+                        System.Text.Json.Serialization.Skippable.Skip
+                    )
+                Metadata =
+                    {
+                        Timestamp = referenceDto.CreatedAt
+                        CorrelationId = "recorded-reference-storage"
+                        Principal = "recorded-reference-storage"
+                        ClientType = None
+                        Properties = Dictionary<string, string>()
+                    }
+            }
+
+        let json = System.Text.Json.JsonSerializer.Serialize({| State = [| created |] |}, JsonSerializerOptions)
+        System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
+
+    /// The Reference types a query asks for, in parameter order: its @referenceType, or its @referenceType0, 1, and so on.
+    let queriedTypes (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition) =
+        queryDefinition.GetQueryParameters()
+        |> Seq.choose (fun struct (name, value) ->
+            if name.StartsWith("@referenceType", StringComparison.Ordinal) then
+                Some $"{value}"
+            else
+                None)
+        |> Seq.toArray
+
+    /// Answers a Reference query with the stored References of its types, newest first, in pages of the query's
+    /// MaxItemCount (100 when it sets none). Every stored Reference is on the queried branch. This evaluates no query text.
+    let answer
+        (references: ReferenceDto array)
+        (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
+        (options: Microsoft.Azure.Cosmos.QueryRequestOptions)
+        =
+        let referenceTypes = queriedTypes queryDefinition
+
+        let pageSize =
+            if not (isNull options)
+               && options.MaxItemCount.HasValue
+               && options.MaxItemCount.Value > 0 then
+                options.MaxItemCount.Value
+            else
+                100
+
+        let rows =
+            references
+            |> Array.filter (fun referenceDto ->
+                referenceTypes
+                |> Array.contains (Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType))
+            |> Array.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
+            |> Array.map (fun referenceDto -> box (storedRow referenceDto))
+
+        if rows.Length = 0 then
+            [ Array.empty<obj> ]
+        else
+            rows |> Array.chunkBySize pageSize |> Array.toList
+
+    /// Runs body while Grace.Actors reads Cosmos through a recording container over the stored References, then restores
+    /// the process's storage settings. Returns body's result and the container.
+    let withStoredReferences (references: ReferenceDto array) (body: unit -> Task<'T>) =
+        task {
+            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer references)
+            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+            try
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+                let! result = body ()
+                return result, container
+            finally
+                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                Grace.Actors.Context.setCosmosContainer previousContainer
+        }
+
+    /// One recorded Reference query: the Reference types it asked for, joined by "+" in parameter order, the page size
+    /// it was opened with (0 when it set none), and how many pages were read from it.
+    type QueryRead = { ReferenceType: string; PageSize: int; Pages: int }
+
+    /// The recorded Reference queries, in the order they were opened.
+    let queriesRead (container: Grace.Server.Unit.Tests.RecordingReferenceContainer) =
+        Array.zip3 container.Received container.ReceivedOptions container.PagesRead
+        |> Array.map (fun (queryDefinition, options, pages) ->
+            let referenceType = String.Join("+", queriedTypes queryDefinition)
+
+            let pageSize =
+                if
+                    not (isNull options)
+                    && options.MaxItemCount.HasValue
+                then
+                    options.MaxItemCount.Value
+                else
+                    0
+
+            { ReferenceType = referenceType; PageSize = pageSize; Pages = pages })
+
+/// Proves the Watch replay query's rows carry the CorrelationId of the request that created each Reference.
+type ReferenceReplayQueryProjectionTests() =
+
+    /// A stored Reference row projects to its Reference and its Created event's CorrelationId, with no further read.
+    [<Test>]
+    member _.ReplayRowsProjectTheCreatedCorrelationId() =
+        task {
+            let save =
+                { ReferenceDto.Default with
+                    ReferenceId = Guid.NewGuid()
+                    RepositoryId = Guid.NewGuid()
+                    BranchId = Guid.NewGuid()
+                    DirectoryId = Guid.NewGuid()
+                    Sha256Hash = Sha256Hash "replay-row-sha256"
+                    Blake3Hash = Blake3Hash "replay-row-blake3"
+                    ReferenceType = ReferenceType.Save
+                    CreatedAt = Instant.FromUtc(2026, 12, 7, 12, 0, 0)
+                }
+
+            let row = RecordedReferenceStorage.storedRow save
+            let created = row.State[0]
+            row.State[ 0 ] <- { created with Metadata = { created.Metadata with CorrelationId = "save-request" } }
+
+            let! referenceDto, createdCorrelationId = Grace.Actors.Services.projectReferenceWithCreatedCorrelationId row.State
+
+            Assert.That(referenceDto.ReferenceId, Is.EqualTo(save.ReferenceId))
+            Assert.That(createdCorrelationId, Is.EqualTo("save-request"))
+        }
+
+/// A PromotionSet grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedPromotionSetActor =
+    inherit Grace.Actors.Interfaces.IPromotionSetActor
+    inherit Orleans.IGrainBase
+
+/// Drives the real Branch grain's Get after reactivation: its durable history is Created alone, so Get rebuilds the
+/// projection from Reference queries, which read stored rows through a recording Cosmos container.
+[<NonParallelizable>]
+type BranchProjectionRebuildTests() =
+    let repositoryId = Guid.Parse("11111111-1197-4000-8000-0000000000b2")
+    let ownerId = Guid.Parse("22222222-1197-4000-8000-0000000000b2")
+    let organizationId = Guid.Parse("33333333-1197-4000-8000-0000000000b2")
+    let branchId = Guid.Parse("44444444-1197-4000-8000-0000000000b2")
+    let start = Instant.FromUtc(2026, 12, 7, 12, 0, 0)
+    let correlationId = "branch-projection-rebuild-1197"
+
+    /// A Promotion on this branch created the given number of seconds after the start, with its own root.
+    let promotion (seconds: int64) links =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = Guid.NewGuid()
+            Sha256Hash = Sha256Hash $"rebuild-sha256-{seconds}"
+            Blake3Hash = Blake3Hash $"rebuild-blake3-{seconds}"
+            ReferenceType = ReferenceType.Promotion
+            ReferenceText = ReferenceText $"promotion {seconds}"
+            Links = links
+            CreatedAt = start.Plus(Duration.FromSeconds seconds)
+        }
+
+    /// A PromotionSet's step Promotions created one second apart after the given second; when terminal, the newest step
+    /// names the set as terminal.
+    let promotionSetSteps (promotionSetId: PromotionSetId) (afterSecond: int64) (count: int) terminal =
+        [|
+            for step in 1..count do
+                let links =
+                    if terminal && step = count then
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                            ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ]
+                    else
+                        [
+                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ]
+
+                promotion (afterSecond + int64 step) links
+        |]
+
+    /// The permissions a new repository's main branch gets.
+    let mainPermissions =
+        [|
+            ReferenceType.Promotion
+            ReferenceType.Tag
+            ReferenceType.External
+        |]
+
+    /// The main branch's stored Created event: no base, and the given permissions.
+    let createdEvent (permissions: ReferenceType array) =
+        let metadata = EventMetadata.New "branch-projection-rebuild-created" GraceSystemUser
+        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
+
+        ({
+             Event =
+                 BranchEventType.Created(
+                     branchId,
+                     BranchName InitialBranchName,
+                     DefaultParentBranchId,
+                     ReferenceId.Empty,
+                     ownerId,
+                     organizationId,
+                     repositoryId,
+                     permissions
+                 )
+             Metadata = metadata
+         }: BranchEvent)
+
+    /// Activates the real Branch grain over a stored history of Created with the given permissions, then the given
+    /// non-Reference Branch events, and calls Get once, with the stored References behind the Reference queries.
+    /// PromotionSet grains answer with the given outcome and count their calls.
+    let getAfterReactivationWith
+        (permissions: ReferenceType array)
+        (laterEvents: BranchEventType list)
+        (references: ReferenceDto array)
+        (promotionSetOutcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetDto * ReferenceId option)
+        =
+        task {
+            let branchDocument =
+                StoredGrainDocument<List<BranchEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+                    (fun () -> List<BranchEvent>())
+                )
+
+            let storedEvents =
+                createdEvent permissions
+                :: (laterEvents
+                    |> List.map (fun eventType ->
+                        ({ Event = eventType; Metadata = EventMetadata.New "branch-projection-rebuild-later" GraceSystemUser }: BranchEvent)))
+
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>(storedEvents))))
+            let promotionSetCalls = ref 0
+
+            let promotionSetGrain (promotionSetId: PromotionSetId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IPromotionSetActor> (fun methodInfo _ ->
+                    let dto, terminalReferenceId = promotionSetOutcome promotionSetId
+                    promotionSetCalls.Value <- promotionSetCalls.Value + 1
+
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult dto)
+                    | "GetEvents" ->
+                        let events =
+                            match terminalReferenceId with
+                            | Some referenceId ->
+                                [
+                                    ({
+                                         Event = Grace.Types.PromotionSet.PromotionSetEventType.Applied referenceId
+                                         Metadata = EventMetadata.New correlationId GraceSystemUser
+                                     }: Grace.Types.PromotionSet.PromotionSetEvent)
+                                ]
+                            | None -> []
+
+                        box (Task.FromResult(List<Grace.Types.PromotionSet.PromotionSetEvent>(events) :> IReadOnlyList<_>))
+                    | name -> failwith $"Unexpected PromotionSet call {name}.")
+
+            let promotionSetTurns = SimulatedGrainTurns("promotionset", TimeSpan.FromSeconds 30.0)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IPromotionSetActor> then
+                        let promotionSetId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("promotionset"), GrainIdKeyExtensions.CreateGuidKey(promotionSetId))
+                        box (ActorTestHarness.turnGated<IGatedPromotionSetActor> promotionSetTurns grainId (promotionSetGrain promotionSetId))
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let! (outcome: Result<BranchDto, exn>), container =
+                RecordedReferenceStorage.withStoredReferences references (fun () ->
+                    task {
+                        let observed = ref (Error(exn "Branch.Get did not run."))
+
+                        do!
+                            ActorTestHarness.withActorContext factory (fun () ->
+                                task {
+                                    let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                                    ActorTestHarness.attachGrain
+                                        grain
+                                        (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                                        factory
+                                        ignore
+
+                                    do! grain.OnActivateAsync CancellationToken.None
+
+                                    try
+                                        let! branchDto =
+                                            (grain :> Grace.Actors.Interfaces.IBranchActor)
+                                                .Get correlationId
+
+                                        observed.Value <- Ok branchDto
+                                    with
+                                    | ex -> observed.Value <- Error ex
+                                }
+                                :> Task)
+
+                        return observed.Value
+                    })
+
+            return outcome, RecordedReferenceStorage.queriesRead container, promotionSetCalls.Value, branchDocument.Writes
+        }
+
+    /// getAfterReactivationWith for a main branch with a new repository's permissions.
+    let getAfterReactivation references promotionSetOutcome = getAfterReactivationWith mainPermissions [] references promotionSetOutcome
+
+    /// The Promotion queries a rebuild opened: exactly one, the paged Promotion query.
+    let onlyThePagedPromotionQuery pages : RecordedReferenceStorage.QueryRead array =
+        [|
+            { ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = pages }
+        |]
+
+    let promotionQueries (queries: RecordedReferenceStorage.QueryRead array) =
+        queries
+        |> Array.filter (fun query -> query.ReferenceType = "Promotion")
+
+
+    /// The initial ordinary Promotion, then a PromotionSet that wrote 500 step Promotions and failed before it wrote a
+    /// terminal. Get after reactivation pages past every step to the initial Promotion, reading no PromotionSet: no step
+    /// is terminal-linked. Without the paged rebuild, the 500 newest steps hide the initial Promotion, the projection has
+    /// no base, and Get refuses to return it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildAfterAFailedLargePromotionSetFindsTheOlderOrdinaryPromotion() =
+        task {
+            let initial = promotion 0L []
+            let steps = promotionSetSteps (Guid.Parse("77777777-1197-4000-8000-0000000000b2")) 0L 500 false
+
+            let! outcome, queries, promotionSetCalls, writes =
+                getAfterReactivation (Array.append [| initial |] steps) (fun _ -> failwith "No step names its PromotionSet as terminal.")
+
+            match outcome with
+            | Ok branchDto ->
+                Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(initial.ReferenceId), $"Queries read: {queries}")
+                Assert.That(branchDto.BasedOn.ReferenceId, Is.EqualTo(initial.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
+
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 6), $"501 Promotions at 100 per page: %A{queries}")
+            Assert.That(promotionSetCalls, Is.EqualTo(0))
+            Assert.That(writes, Is.EqualTo(0), "Get writes no Branch history.")
+        }
+
+    /// A branch whose 250 Promotions are all ordinary. Get after reactivation finds the newest in one page of the paged
+    /// Promotion query and reads no PromotionSet; nothing reads the rest of the history.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildOnAnOrdinaryBranchReadsOnePromotionPage() =
+        task {
+            let promotions =
+                [|
+                    for second in 1L .. 250L -> promotion second []
+                |]
+
+            let newest = promotions[promotions.Length - 1]
+
+            let! outcome, queries, promotionSetCalls, _ = getAfterReactivation promotions (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(newest.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}.")
+
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"Exactly one Promotion query, one page: %A{queries}")
+
+            Assert.That(queries |> Array.map (fun query -> query.Pages), Has.All.EqualTo(1), $"Every rebuild query reads one page: %A{queries}")
+
+            Assert.That(promotionSetCalls, Is.EqualTo(0))
+        }
+
+    /// A main branch whose permissions are all off, with auto-rebase disabled and empty Commit, Checkpoint and Save slots,
+    /// still has historical Promotions. Its latest-by-type read has no type to read, so it opens no query; Get after
+    /// reactivation finds the newest Promotion through the paged Promotion query, which runs whatever the permissions.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildFindsAPromotionAfterPromotionPermissionsAreDisabled() =
+        task {
+            let promotions =
+                [|
+                    for second in 1L .. 3L -> promotion second []
+                |]
+
+            let! outcome, queries, _, _ =
+                getAfterReactivationWith
+                    [||]
+                    [
+                        BranchEventType.EnabledAutoRebase false
+                    ]
+                    promotions
+                    (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto ->
+                Assert.That(branchDto.AutoRebaseEnabled, Is.False)
+                Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(promotions[2].ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}. Queries read: %A{queries}")
+
+            Assert.That(queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"One Promotion query and no latest-by-type query: %A{queries}")
+        }
+
+    /// A main branch promoted, saved, committed, and checkpointed, then had those types disabled. Its stored events don't
+    /// seed the slots, so Get after reactivation reads the once-enabled types and keeps the live Reference a warm
+    /// activation still names: one query for all three types together, plus the paged Promotion query.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildKeepsLiveTypedReferencesAfterTheirTypesAreDisabled() =
+        task {
+            let typed referenceType seconds =
+                { promotion seconds [] with ReferenceType = referenceType; ReferenceText = ReferenceText $"{referenceType} {seconds}" }
+
+            let basePromotion = promotion 0L []
+            let save = typed ReferenceType.Save 1L
+            let commit = typed ReferenceType.Commit 2L
+            let checkpoint = typed ReferenceType.Checkpoint 3L
+
+            let! outcome, queries, _, _ =
+                getAfterReactivationWith
+                    [|
+                        ReferenceType.Promotion
+                        ReferenceType.Save
+                        ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                    |]
+                    [
+                        BranchEventType.EnabledSave false
+                        BranchEventType.EnabledCommit false
+                        BranchEventType.EnabledCheckpoint false
+                        BranchEventType.EnabledAutoRebase false
+                    ]
+                    [|
+                        basePromotion
+                        save
+                        commit
+                        checkpoint
+                    |]
+                    (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto ->
+                Assert.Multiple (fun () ->
+                    Assert.That(
+                        branchDto.SaveEnabled
+                        || branchDto.CommitEnabled
+                        || branchDto.CheckpointEnabled,
+                        Is.False
+                    )
+
+                    Assert.That(branchDto.LatestSave.ReferenceId, Is.EqualTo(save.ReferenceId), "LatestSave lost its live Save.")
+                    Assert.That(branchDto.LatestCommit.ReferenceId, Is.EqualTo(commit.ReferenceId), "LatestCommit lost its live Commit.")
+                    Assert.That(branchDto.LatestCheckpoint.ReferenceId, Is.EqualTo(checkpoint.ReferenceId), "LatestCheckpoint lost its live Checkpoint."))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}. Queries read: %A{queries}")
+
+            let typedQueries =
+                queries
+                |> Array.filter (fun query -> query.ReferenceType <> "Promotion")
+                |> Array.map (fun query -> query.ReferenceType, query.Pages)
+
+            Assert.That(typedQueries, Is.EqualTo([| "Commit+Checkpoint+Save", 1 |]), $"At most one extra query, for all three types: %A{queries}")
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
+            Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
+        }
+
+    /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
+    /// Promotions. Get after reactivation projects the terminal step, reading the set once (Get and GetEvents).
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildProjectsASucceededTerminalPromotion() =
+        task {
+            let promotionSetId = Guid.Parse("77777777-1197-4000-8000-0000000000b3")
+
+            let ordinary =
+                [|
+                    for second in 1L .. 150L -> promotion second []
+                |]
+
+            let steps = promotionSetSteps promotionSetId 150L 5 true
+            let terminal = steps[steps.Length - 1]
+
+            let succeeded =
+                { Grace.Types.PromotionSet.PromotionSetDto.Default with
+                    PromotionSetId = promotionSetId
+                    Status = Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
+                }
+
+            let! outcome, queries, promotionSetCalls, _ = getAfterReactivation (Array.append ordinary steps) (fun _ -> succeeded, Some terminal.ReferenceId)
+
+            match outcome with
+            | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
+
+            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
+            Assert.That(promotionSetCalls, Is.EqualTo(2), "One PromotionSet read: Get and GetEvents.")
+        }
+
+/// #1191 through the real connect boundary route. A new repository's main branch keeps only Created in its durable
+/// Branch stream, because the Reference actor records the initial Promotion. Default Connect selects that Promotion only
+/// when the Branch's latest Promotion is the one Repository creation recorded, the same Branch read shows nothing
+/// replayable, and its durable root is empty. The route reaches the Branch and
+/// DirectoryVersion grains through the process-wide grain factory, so these run in the grain test process.
+[<NonParallelizable>]
+type FreshRepositoryDefaultConnectTests() =
+    let repositoryId = Guid.Parse("11111111-1191-4000-8000-0000000000f1")
+    let ownerId = Guid.Parse("22222222-1191-4000-8000-0000000000f1")
+    let organizationId = Guid.Parse("33333333-1191-4000-8000-0000000000f1")
+    let branchId = Grace.Actors.Repository.buildInitialWorkflowId "branch" repositoryId
+    let emptyRootId = Grace.Actors.Repository.buildInitialWorkflowId "directory-version" repositoryId
+    let laterRootId = Guid.Parse("55555555-1191-4000-8000-0000000000f1")
+    let savedRootId = Guid.Parse("66666666-1191-4000-8000-0000000000f1")
+    let noOrderedBoundary = "The selected root has no ordered Reference event boundary in this branch."
+    let start = Instant.FromUtc(2026, 12, 7, 12, 0, 0)
+
+    /// A durable root DirectoryVersion with the given files.
+    let root directoryVersionId (sha256Hash: string) (blake3Hash: string) (files: FileVersion list) =
+        DirectoryVersion.CreateWithHashes
+            directoryVersionId
+            ownerId
+            organizationId
+            repositoryId
+            RootDirectoryPath
+            (Sha256Hash sha256Hash)
+            (Blake3Hash blake3Hash)
+            (List<DirectoryVersionId>())
+            (List<FileVersion>(files))
+            0L
+
+    let oneFile (name: string) =
+        [
+            FileVersion.CreateWithHashes (RelativePath name) (Sha256Hash $"{name}-sha256") (Blake3Hash $"{name}-blake3") String.Empty false 1L
+        ]
+
+    let emptyRoot = root emptyRootId "empty-root-sha256" "empty-root-blake3" []
+    let laterRoot = root laterRootId "later-root-sha256" "later-root-blake3" (oneFile "later.txt")
+    let savedRoot = root savedRootId "saved-root-sha256" "saved-root-blake3" (oneFile "saved.txt")
+
+    /// A Reference on this branch, created the given number of seconds after the start, whose root and hashes are the
+    /// given DirectoryVersion's.
+    let reference referenceId referenceType (directoryVersion: DirectoryVersion) (seconds: int64) =
+        { ReferenceDto.Default with
+            ReferenceId = referenceId
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = directoryVersion.DirectoryVersionId
+            Sha256Hash = directoryVersion.Sha256Hash
+            Blake3Hash = directoryVersion.Blake3Hash
+            ReferenceType = referenceType
+            CreatedAt = start.Plus(Duration.FromSeconds seconds)
+        }
+
+    let initialPromotion = reference (Grace.Actors.Repository.buildInitialWorkflowId "promotion-reference" repositoryId) ReferenceType.Promotion emptyRoot 0L
+
+    let save = reference (Guid.Parse("99999999-1191-4000-8000-0000000000f1")) ReferenceType.Save savedRoot 1L
+    let laterPromotion = reference (Guid.Parse("44444444-1191-4000-8000-0000000000f1")) ReferenceType.Promotion laterRoot 2L
+
+    let created =
+        BranchEventType.Created(
+            branchId,
+            BranchName InitialBranchName,
+            DefaultParentBranchId,
+            ReferenceId.Empty,
+            ownerId,
+            organizationId,
+            repositoryId,
+            [|
+                ReferenceType.Promotion
+                ReferenceType.Tag
+                ReferenceType.External
+            |]
+        )
+
+    let promoted (referenceDto: ReferenceDto) =
+        BranchEventType.Promoted(referenceDto, referenceDto.DirectoryId, referenceDto.Sha256Hash, referenceDto.Blake3Hash, referenceDto.ReferenceText)
+
+    let saved (referenceDto: ReferenceDto) =
+        BranchEventType.Saved(referenceDto, referenceDto.DirectoryId, referenceDto.Sha256Hash, referenceDto.Blake3Hash, referenceDto.ReferenceText)
+
+    let branchEvent eventType =
+        let metadata = EventMetadata.New "fresh-connect-1191" GraceSystemUser
+
+        // Branch.Actor.ApplyEvent records the BasedOn Reference on Created before the event is applied or persisted.
+        match eventType with
+        | BranchEventType.Created _ -> metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
+        | _ -> ()
+
+        ({ Event = eventType; Metadata = metadata }: BranchEvent)
+
+    /// The Branch projection after every emitted event is applied in grain order.
+    let projection (emitted: BranchEventType list) =
+        emitted
+        |> List.fold (fun dto eventType -> BranchDto.UpdateDto (branchEvent eventType) dto) BranchDto.Default
+
+    let defaultParameters () = GetReferenceMaterializationBoundaryParameters()
+
+    /// Runs the real GetReferenceMaterializationBoundary handler over these Branch and DirectoryVersion grains and returns
+    /// the status, the body, and how many times the route read the Branch. Reading the Branch's events fails the test.
+    let runRoute (parameters: GetReferenceMaterializationBoundaryParameters) (branchGet: unit -> Task<BranchDto>) (roots: DirectoryVersion list) =
+        task {
+            let branchGets = ref 0
+
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        branchGets.Value <- branchGets.Value + 1
+                        box (branchGet ())
+                    | name -> failwith $"Unexpected Branch call {name}.")
+
+            let directoryVersion (directoryVersionId: DirectoryVersionId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        let dto =
+                            match roots
+                                  |> List.tryFind (fun root -> root.DirectoryVersionId = directoryVersionId)
+                                with
+                            | Some root -> { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+                            | None -> Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
+
+                        box (Task.FromResult dto)
+                    | name -> failwith $"Unexpected DirectoryVersion call {name}.")
+
+            let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
+            let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> branchTurns branchGrainId branch)
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                        let directoryVersionId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns grainId (directoryVersion directoryVersionId))
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- "fresh-connect-1191"
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            parameters.BranchId <- string branchId
+            parameters.CorrelationId <- "fresh-connect-1191"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            use activity = (new Activity("fresh-connect-1191")).Start()
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let! _ = Grace.Server.Branch.GetReferenceMaterializationBoundary (fun context -> Task.FromResult(Some context)) context
+                            ()
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+
+            return context.Response.StatusCode, Encoding.UTF8.GetString(response.ToArray()), branchGets.Value
+        }
+
+    let decodeBoundary body =
+        (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceMaterializationBoundaryDto>> body)
+            .ReturnValue
+
+    let parentBranchId = Guid.Parse("88888888-1191-4000-8000-0000000000f1")
+
+    /// A Promotion on the parent branch, which a Rebase on this branch can name as its base.
+    let parentPromotion (referenceId: ReferenceId) (directoryVersion: DirectoryVersion) (seconds: int64) =
+        { reference referenceId ReferenceType.Promotion directoryVersion seconds with BranchId = parentBranchId }
+
+    let parentPromotion1 = parentPromotion (Guid.Parse("88888888-1191-4000-8000-0000000000a1")) savedRoot 1L
+    let parentPromotion2 = parentPromotion (Guid.Parse("88888888-1191-4000-8000-0000000000a2")) emptyRoot 3L
+
+    /// A Rebase on this branch onto the given base, created the given number of seconds after the start. Like the Branch
+    /// actor's Rebase, it carries its base's root and names its base.
+    let rebaseOnto (target: ReferenceDto) (seconds: int64) =
+        { reference (Guid.NewGuid()) ReferenceType.Rebase emptyRoot seconds with
+            DirectoryId = target.DirectoryId
+            Sha256Hash = target.Sha256Hash
+            Blake3Hash = target.Blake3Hash
+            Links =
+                [
+                    ReferenceLinkType.BasedOn target.ReferenceId
+                ]
+        }
+
+    /// A Rebased transition, carrying its base the way Branch.Actor.ApplyEvent records it before applying the event.
+    let rebased (target: ReferenceDto) =
+        let branchEvent = branchEvent (BranchEventType.Rebased target.ReferenceId)
+        branchEvent.Metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize target
+        branchEvent
+
+    /// The Branch projection after these Branch events are applied in grain order.
+    let applied (events: BranchEvent list) =
+        events
+        |> List.fold (fun dto event -> BranchDto.UpdateDto event dto) BranchDto.Default
+
+    /// Rebuilds a reactivated Branch the way Get does: from its durable Created-only state, the newest Reference of each
+    /// reconstructed type, and the newest projectable Promotion. A Rebase's base is read by its ID.
+    let rebuilt (events: BranchEvent list) (newest: ReferenceDto list) (latestPromotion: ReferenceDto) (bases: ReferenceDto list) =
+        let durable = applied events
+        let referenceTypes = Grace.Actors.Branch.projectionReconstructionReferenceTypes events durable
+
+        let queried =
+            newest
+            |> List.filter (fun referenceDto ->
+                referenceTypes
+                |> Array.contains referenceDto.ReferenceType)
+            |> List.map (fun referenceDto -> referenceDto.ReferenceType, referenceDto)
+            |> readOnlyDict
+
+        let readReference (referenceId: ReferenceId) =
+            bases
+            |> List.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
+            |> Option.defaultValue ReferenceDto.Default
+            |> Task.FromResult
+
+        (Grace.Actors.Branch.projectLatestReferences durable durable referenceTypes queried (Some latestPromotion) readReference)
+            .GetAwaiter()
+            .GetResult()
+
+    /// Default Connect through the real route after real Branch transitions: the Branch projection the transitions
+    /// leave, over stored References. Default Connect reads the Branch once and opens one Rebase query, then offers the
+    /// later of the latest Promotion and the newest Rebase, with its own cursor; on a tie the Promotion wins. Each case
+    /// also records whether the Branch's own fields (BasedOn naming LatestPromotion) would have claimed no Rebase is newer;
+    /// the rebase onto the Branch's own latest Promotion and the rebuild without auto-rebase show they can claim that
+    /// wrongly, so the Rebase query always runs.
+    [<TestCase("promote-then-rebase")>]
+    [<TestCase("rebase-then-promote")>]
+    [<TestCase("rebase-onto-parents-newer-promotion")>]
+    [<TestCase("rebase-with-no-own-promotion")>]
+    [<TestCase("initial-empty-base")>]
+    [<TestCase("reactivation-rebuild")>]
+    [<TestCase("reactivation-rebuild-without-auto-rebase")>]
+    [<TestCase("undelete")>]
+    [<TestCase("equal-created-at-rebase-applied-last")>]
+    [<TestCase("equal-created-at-promotion-applied-last")>]
+    [<TestCase("rebase-onto-own-latest-promotion")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DefaultConnectOffersTheLaterOfPromotionAndRebase(transition: string) =
+        task {
+            let createdEvent = branchEvent created
+            let promotedEvent referenceDto = branchEvent (promoted referenceDto)
+
+            // The projection the transition leaves, the stored References, the expected boundary Reference, and whether
+            // BasedOn names LatestPromotion.
+            let projectionAfter, stored, (expected: ReferenceDto), basedOnNamesLatestPromotion =
+                match transition with
+                | "promote-then-rebase" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    false
+                | "rebase-then-promote" ->
+                    let rebase = rebaseOnto parentPromotion1 1L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              rebased parentPromotion1
+                              promotedEvent laterPromotion ],
+                    [
+                        initialPromotion
+                        rebase
+                        laterPromotion
+                    ],
+                    laterPromotion,
+                    true
+                | "rebase-onto-parents-newer-promotion" ->
+                    let olderRebase = rebaseOnto parentPromotion1 1L
+                    let newerRebase = rebaseOnto parentPromotion2 4L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              rebased parentPromotion1
+                              promotedEvent laterPromotion
+                              rebased parentPromotion2 ],
+                    [
+                        initialPromotion
+                        olderRebase
+                        laterPromotion
+                        newerRebase
+                    ],
+                    newerRebase,
+                    false
+                | "rebase-with-no-own-promotion" ->
+                    let rebase = rebaseOnto parentPromotion1 1L
+
+                    applied [ createdEvent
+                              rebased parentPromotion1 ],
+                    [ rebase ],
+                    rebase,
+                    false
+                | "initial-empty-base" ->
+                    applied [ createdEvent
+                              promotedEvent initialPromotion ],
+                    [ initialPromotion ],
+                    initialPromotion,
+                    true
+                | "reactivation-rebuild" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    rebuilt [ createdEvent ] [ laterPromotion; rebase ] laterPromotion [ parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    false
+                | "reactivation-rebuild-without-auto-rebase" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    rebuilt
+                        [
+                            createdEvent
+                            branchEvent (BranchEventType.EnabledAutoRebase false)
+                        ]
+                        [ laterPromotion; rebase ]
+                        laterPromotion
+                        [ parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    true
+                | "undelete" ->
+                    let rebase = rebaseOnto parentPromotion1 3L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased parentPromotion1
+                              branchEvent (BranchEventType.LogicalDeleted(false, "test", false, None))
+                              branchEvent BranchEventType.Undeleted ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    false
+                | "equal-created-at-rebase-applied-last" ->
+                    let rebase = rebaseOnto parentPromotion1 2L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased parentPromotion1 ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    laterPromotion,
+                    false
+                | "equal-created-at-promotion-applied-last" ->
+                    let rebase = rebaseOnto parentPromotion1 2L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              rebased parentPromotion1
+                              promotedEvent laterPromotion ],
+                    [
+                        initialPromotion
+                        rebase
+                        laterPromotion
+                    ],
+                    laterPromotion,
+                    true
+                | "rebase-onto-own-latest-promotion" ->
+                    let rebase = rebaseOnto laterPromotion 3L
+
+                    applied [ createdEvent
+                              promotedEvent initialPromotion
+                              promotedEvent laterPromotion
+                              rebased laterPromotion ],
+                    [
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    ],
+                    rebase,
+                    true
+                | other -> failwith $"Unknown transition {other}."
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences (List.toArray stored) (fun () ->
+                    runRoute (defaultParameters ()) (fun () -> Task.FromResult projectionAfter) [ emptyRoot; laterRoot; savedRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+
+            TestContext.Out.WriteLine(
+                $"{transition}: BasedOn names LatestPromotion = {projectionAfter.BasedOn.ReferenceId = projectionAfter.LatestPromotion.ReferenceId
+                                                                 && projectionAfter.LatestPromotion.ReferenceId
+                                                                    <> ReferenceId.Empty}; offered {expected.ReferenceType}; queries %A{queries}"
+            )
+
+            Assert.That(status, Is.EqualTo(200), body)
+            let boundary = decodeBoundary body
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        projectionAfter.LatestPromotion.ReferenceId
+                        <> ReferenceId.Empty
+                        && projectionAfter.BasedOn.ReferenceId = projectionAfter.LatestPromotion.ReferenceId,
+                        Is.EqualTo(basedOnNamesLatestPromotion),
+                        "Whether BasedOn names LatestPromotion after this transition."
+                    )
+
+                    Assert.That(boundary.DirectoryId, Is.EqualTo(expected.DirectoryId), $"{transition} offers the {expected.ReferenceType}.")
+                    Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor expected.CreatedAt))
+                    Assert.That(branchGets, Is.EqualTo(1))
+
+                    Assert.That(
+                        queries,
+                        Is.EqualTo(
+                            [|
+                                ({ ReferenceType = "Rebase"; PageSize = 0; Pages = 1 }: RecordedReferenceStorage.QueryRead)
+                            |]
+                        ),
+                        "Default Connect opens exactly one Rebase query and no other query."
+                    ))
+            )
+        }
+
+    /// The original HTTP 500 symptom through the full default Connect path. The real main Branch grain reactivates over a
+    /// Created-only history, behind the initial Promotion and 500 newer steps of a PromotionSet that failed before
+    /// writing a terminal. The route's Branch read runs the grain's Get, which rebuilds the projection with the paged
+    /// Promotion query, so Connect offers the initial Promotion instead of failing on a Branch with no base.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DefaultConnectReachesTheReactivatedBranchBehindAFailedLargePromotionSet() =
+        task {
+            let failedSetId = Guid.Parse("77777777-1191-4000-8000-0000000000f3")
+
+            let steps =
+                [|
+                    for step in 1..500 ->
+                        { reference (Guid.NewGuid()) ReferenceType.Promotion laterRoot (int64 step) with
+                            Links =
+                                [
+                                    ReferenceLinkType.IncludedInPromotionSet failedSetId
+                                ]
+                        }
+                |]
+
+            let branchDocument =
+                StoredGrainDocument<List<BranchEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+                    (fun () -> List<BranchEvent>())
+                )
+
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ branchEvent created ]))))
+
+            let reactivatedFactory =
+                ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"The reactivated Branch makes no {grainInterface.Name} call here.")
+
+            /// Reactivates the real Branch grain over its stored Created-only history and runs its Get.
+            let reactivatedGet () =
+                task {
+                    let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                    ActorTestHarness.attachGrain
+                        grain
+                        (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                        reactivatedFactory
+                        ignore
+
+                    do! grain.OnActivateAsync CancellationToken.None
+
+                    return!
+                        (grain :> Grace.Actors.Interfaces.IBranchActor)
+                            .Get "fresh-connect-1191"
+                }
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences (Array.append [| initialPromotion |] steps) (fun () ->
+                    runRoute (defaultParameters ()) reactivatedGet [ emptyRoot; laterRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+
+            Assert.That(status, Is.EqualTo(200), $"{body} Queries: %A{queries}")
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
+            Assert.That(branchGets, Is.EqualTo(1))
+            Assert.That(branchDocument.Writes, Is.EqualTo(0), "Neither the rebuild nor Connect writes Branch history.")
+
+            Assert.That(
+                queries
+                |> Array.filter (fun query -> query.ReferenceType = "Promotion"),
+                Is.EqualTo(
+                    [|
+                        ({ ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = 6 }: RecordedReferenceStorage.QueryRead)
+                    |]
+                ),
+                $"One paged Promotion query: %A{queries}"
+            )
+
+            Assert.That(
+                queries
+                |> Array.filter (fun query -> query.ReferenceType = "Rebase")
+                |> Array.length,
+                Is.EqualTo(2),
+                $"The rebuild's latest-Rebase read and default Connect's Rebase query: %A{queries}"
+            )
+        }
+
+    /// The explicit Promotion selector is unchanged by the default's precedence: with a Rebase newer than every
+    /// Promotion, it still offers the newest Promotion, reads no Branch and opens no Rebase query.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExplicitPromotionSelectionIgnoresANewerRebase() =
+        task {
+            let rebase = rebaseOnto parentPromotion1 3L
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+
+            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences
+                    [|
+                        initialPromotion
+                        laterPromotion
+                        rebase
+                    |]
+                    (fun () -> runRoute parameters noBranchRead [ emptyRoot; laterRoot; savedRoot ])
+
+            Assert.That(status, Is.EqualTo(200), body)
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
+            Assert.That(branchGets, Is.EqualTo(0))
+
+            Assert.That(
+                RecordedReferenceStorage.queriesRead container
+                |> Array.map (fun query -> query.ReferenceType),
+                Is.EqualTo([| "Promotion" |])
+            )
+        }
+
+    /// A new repository's main branch: Repository creation records the initial Promotion on its Reference, and the
+    /// Branch's Promotion slot names it. Default Connect gets the empty root with that Promotion's creation cursor from
+    /// one Branch read and no Branch history, and replay accepts the cursor with nothing to send.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FreshRepositoryDefaultConnectRouteSelectsTheInitialPromotion() =
+        task {
+            let live =
+                projection [ created
+                             promoted initialPromotion ]
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) (fun () -> Task.FromResult live) [ emptyRoot ]
+
+            Assert.That(BranchDto.IsValidPublicProjection live, Is.True, "The live Branch can return its projection.")
+            Assert.That(status, Is.EqualTo(200), body)
+            Assert.That(branchGets, Is.EqualTo(1))
+
+            let boundary = decodeBoundary body
+            Assert.That(boundary.RepositoryId, Is.EqualTo(repositoryId))
+            Assert.That(boundary.BranchId, Is.EqualTo(branchId))
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.Sha256Hash, Is.EqualTo(emptyRoot.Sha256Hash))
+            Assert.That(boundary.Blake3Hash, Is.EqualTo(emptyRoot.Blake3Hash))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
+
+            match Grace.Server.Branch.replayReferenceEventsAfterCursor repositoryId branchId repositoryId branchId boundary.EventCursor [] [] with
+            | Ok replay ->
+                Assert.That(replay.Events, Is.Empty)
+                Assert.That(replay.ScannedThroughCursor, Is.EqualTo(boundary.EventCursor))
+            | Error failure -> Assert.Fail($"The fresh-connect cursor was rejected: {failure}.")
+        }
+
+    /// A Save and then a later Promotion land before Connect reads the Branch. Default Connect takes the later Promotion
+    /// with its own creation cursor, so Watch never replays the older Save over the root the client materialized.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DefaultConnectAfterASaveAndALaterPromotionNeverReplaysTheSave() =
+        task {
+            let atGet =
+                projection [ created
+                             promoted initialPromotion
+                             saved save
+                             promoted laterPromotion ]
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) (fun () -> Task.FromResult atGet) [ emptyRoot; laterRoot; savedRoot ]
+
+            Assert.That(status, Is.EqualTo(200), body)
+            Assert.That(branchGets, Is.EqualTo(1))
+
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
+
+            match
+                Grace.Server.Branch.replayReferenceEventsAfterCursor
+                    repositoryId
+                    branchId
+                    repositoryId
+                    branchId
+                    boundary.EventCursor
+                    [ save, "connect-save" ]
+                    [ atGet.LatestSave ]
+                with
+            | Ok replay -> Assert.That(replay.Events, Is.Empty)
+            | Error failure -> Assert.Fail($"The later Promotion's cursor was rejected: {failure}.")
+        }
+
+    /// The explicit Promotion selector through the real route, over stored rows: the initial Promotion, then 500 steps of
+    /// a PromotionSet that failed before writing a terminal. The route opens one Promotion query, newest first, in
+    /// 100-row pages from the repository's partition, with no TOP; it reads all six pages to reach the initial Promotion
+    /// and offers it, without reading the Branch.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExplicitPromotionRoutePagesOneBoundedPartitionQuery() =
+        task {
+            let failedSetId = Guid.Parse("77777777-1191-4000-8000-0000000000f2")
+
+            let steps =
+                [|
+                    for step in 1..500 ->
+                        { reference (Guid.NewGuid()) ReferenceType.Promotion laterRoot (int64 step) with
+                            Links =
+                                [
+                                    ReferenceLinkType.IncludedInPromotionSet failedSetId
+                                ]
+                        }
+                |]
+
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+
+            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences (Array.append [| initialPromotion |] steps) (fun () ->
+                    runRoute parameters noBranchRead [ emptyRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+
+            Assert.That(status, Is.EqualTo(200), body)
+            Assert.That(branchGets, Is.EqualTo(0))
+            let boundary = decodeBoundary body
+            Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
+            Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
+
+            Assert.That(
+                queries,
+                Is.EqualTo(
+                    [|
+                        ({ ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = 6 }: RecordedReferenceStorage.QueryRead)
+                    |]
+                )
+            )
+
+            Assert.That(container.Received[0].QueryText, Does.Not.Match(@"\bTOP\b"), "The paged Promotion query never caps its rows.")
+
+            Assert.That(
+                container.ReceivedOptions[0].PartitionKey,
+                Is.EqualTo(Nullable(Microsoft.Azure.Cosmos.PartitionKey(string repositoryId))),
+                "The paged Promotion query reads one partition."
+            )
+        }
+
+    /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.
+    /// The route answers "no boundary", not a server error.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.IncompleteBranchProjectionGivesNoBoundary() =
+        task {
+            let incomplete = projection [ created ]
+
+            let refuse () =
+                Task.FromException<BranchDto>(InvalidOperationException($"Branch '{branchId}' cannot be returned with incomplete or mismatched References."))
+
+            let! status, body, branchGets = runRoute (defaultParameters ()) refuse [ emptyRoot ]
+
+            Assert.That(BranchDto.IsValidPublicProjection incomplete, Is.False, "Branch.Get refuses this projection.")
+            Assert.That(status, Is.EqualTo(400), body)
+            Assert.That(body, Does.Contain(noOrderedBoundary))
+            Assert.That(branchGets, Is.EqualTo(1))
+        }
+
+/// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedReferenceActor =
+    inherit Grace.Actors.Interfaces.IReferenceActor
+    inherit Orleans.IGrainBase
+
+/// Drives the real Branch grain through its normal command entry point with an exact Save retry.
+[<NonParallelizable>]
+type BranchExactSaveRetryTests() =
+    let repositoryId = Guid.Parse("11111111-1197-4000-8000-0000000000a1")
+    let ownerId = Guid.Parse("22222222-1197-4000-8000-0000000000a1")
+    let organizationId = Guid.Parse("33333333-1197-4000-8000-0000000000a1")
+    let branchId = Guid.Parse("44444444-1197-4000-8000-0000000000a1")
+    let saveReferenceId = Guid.Parse("55555555-1197-4000-8000-0000000000a1")
+    let directoryVersionId = Guid.Parse("66666666-1197-4000-8000-0000000000a1")
+    let sha256Hash = Sha256Hash "exact-retry-sha256"
+    let blake3Hash = Blake3Hash "exact-retry-blake3"
+    let correlationId = "exact-save-retry-1197"
+
+    /// The Promotion the branch is based on, created before the Save.
+    let basedOn =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.Parse("77777777-1197-4000-8000-0000000000a1")
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = Guid.Parse("88888888-1197-4000-8000-0000000000a1")
+            Sha256Hash = Sha256Hash "based-on-sha256"
+            Blake3Hash = Blake3Hash "based-on-blake3"
+            ReferenceType = ReferenceType.Promotion
+            CreatedAt = Instant.FromUtc(2026, 12, 7, 12, 0, 0)
+        }
+
+    /// The Branch's stored Created event, which names its base the way Branch.Actor.ApplyEvent records it.
+    let createdEvent () =
+        let metadata = EventMetadata.New "exact-save-retry-created" GraceSystemUser
+        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
+
+        ({
+             Event =
+                 BranchEventType.Created(
+                     branchId,
+                     BranchName "exact-retry",
+                     DefaultParentBranchId,
+                     basedOn.ReferenceId,
+                     ownerId,
+                     organizationId,
+                     repositoryId,
+                     [| ReferenceType.Save |]
+                 )
+             Metadata = metadata
+         }: BranchEvent)
+
+    let save () = BranchCommand.Save(saveReferenceId, directoryVersionId, sha256Hash, blake3Hash, ReferenceText "exact retry", None)
+
+    /// Two identical Save requests reach the real Branch grain's Handle with the same ReferenceId and correlation. Both
+    /// succeed, the Branch's stored history isn't written or changed, and replay from the Branch's base returns the
+    /// Save exactly once, from the query and the Branch's Save slot together.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExactSaveRetryThroughHandleWritesNoBranchHistoryAndReplaysOnce() =
+        task {
+            let branchDocument =
+                StoredGrainDocument<List<BranchEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+                    (fun () -> List<BranchEvent>())
+                )
+
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ createdEvent () ]))))
+            let storedBefore = unbox<string> branchDocument.Document.Value
+
+            // Reference Created publication needs Service Bus, which the grain test process doesn't have, so a recording
+            // Reference grain stands in. It stores the first Create and answers a repeated Create with what it stored.
+            let references = Dictionary<ReferenceId, ReferenceDto>()
+            references[basedOn.ReferenceId] <- basedOn
+
+            let referenceGrain (referenceId: ReferenceId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo arguments ->
+                    match methodInfo.Name with
+                    | "Exists" -> box (Task.FromResult(references.ContainsKey referenceId))
+                    | "Get" ->
+                        match references.TryGetValue referenceId with
+                        | true, referenceDto -> box (Task.FromResult referenceDto)
+                        | _ -> box (Task.FromResult ReferenceDto.Default)
+                    | "Handle" ->
+                        match arguments[0] :?> ReferenceCommand with
+                        | ReferenceCommand.Create (createdId,
+                                                   createdOwnerId,
+                                                   createdOrganizationId,
+                                                   createdRepositoryId,
+                                                   createdBranchId,
+                                                   directoryId,
+                                                   createdSha256Hash,
+                                                   createdBlake3Hash,
+                                                   referenceType,
+                                                   referenceText,
+                                                   links,
+                                                   _) ->
+                            if not (references.ContainsKey createdId) then
+                                references[createdId] <- { ReferenceDto.Default with
+                                                             ReferenceId = createdId
+                                                             OwnerId = createdOwnerId
+                                                             OrganizationId = createdOrganizationId
+                                                             RepositoryId = createdRepositoryId
+                                                             BranchId = createdBranchId
+                                                             DirectoryId = directoryId
+                                                             Sha256Hash = createdSha256Hash
+                                                             Blake3Hash = createdBlake3Hash
+                                                             ReferenceType = referenceType
+                                                             ReferenceText = referenceText
+                                                             Links = links
+                                                             CreatedAt = basedOn.CreatedAt.Plus(Duration.FromSeconds 1L)
+                                                             UpdatedAt = Some(basedOn.CreatedAt.Plus(Duration.FromSeconds 1L))
+                                                         }
+
+                            box (Task.FromResult(Ok(GraceReturnValue.Create references[createdId] correlationId): GraceResult<ReferenceDto>))
+                        | other -> failwith $"Unexpected Reference command {other}."
+                    | name -> failwith $"Unexpected Reference call {name}.")
+
+            let referenceTurns = SimulatedGrainTurns("referenceactor", TimeSpan.FromSeconds 30.0)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                        let referenceId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+                        box (ActorTestHarness.turnGated<IGatedReferenceActor> referenceTurns grainId (referenceGrain referenceId))
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            /// Starts one activation of the real Branch grain over its stored document, as Orleans does.
+            let activateBranch () =
+                let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))) factory ignore
+
+                (grain.OnActivateAsync CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                grain :> Grace.Actors.Interfaces.IBranchActor
+
+            let observed = ref None
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let branch = activateBranch ()
+                        let! first = branch.Handle (save ()) (EventMetadata.New correlationId "user:test")
+                        let! retry = branch.Handle (save ()) (EventMetadata.New correlationId "user:test")
+                        let! afterRetry = branch.Get correlationId
+                        observed.Value <- Some(first, retry, afterRetry)
+                    }
+                    :> Task)
+
+            let first, retry, afterRetry = observed.Value.Value
+
+            let replay =
+                Grace.Server.Branch.replayReferenceEventsAfterCursor
+                    repositoryId
+                    branchId
+                    repositoryId
+                    branchId
+                    (Grace.Server.Branch.referenceEventCursor basedOn.CreatedAt)
+                    [
+                        references[saveReferenceId], "retried-save"
+                    ]
+                    [
+                        afterRetry.LatestSave
+                        afterRetry.LatestCommit
+                        afterRetry.LatestCheckpoint
+                    ]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(first |> Result.isOk, Is.True, $"{first}")
+                    Assert.That(retry |> Result.isOk, Is.True, $"{retry}")
+
+                    // Both results name the Save's Reference and its Branch, and no Branch event, since neither wrote one.
+                    for result in [ first; retry ] do
+                        match result with
+                        | Ok returnValue ->
+                            Assert.That(
+                                returnValue.Properties
+                                |> Seq.map (fun property -> $"{property.Key}={property.Value}")
+                                |> Seq.sort
+                                |> Seq.toArray,
+                                Is.EqualTo(
+                                    [|
+                                        $"{nameof BranchId}={branchId}"
+                                        $"{nameof BranchName}=exact-retry"
+                                        $"{nameof ParentBranchId}={DefaultParentBranchId}"
+                                        $"{nameof ReferenceId}={saveReferenceId}"
+                                        $"{nameof RepositoryId}={repositoryId}"
+                                    |]
+                                )
+                            )
+                        | Error _ -> ()
+
+                    Assert.That(branchDocument.Writes, Is.EqualTo(0), "Neither Save writes the Branch's stored history.")
+                    Assert.That(unbox<string> branchDocument.Document.Value, Is.EqualTo(storedBefore))
+                    Assert.That(afterRetry.LatestSave.ReferenceId, Is.EqualTo(saveReferenceId))
+
+                    match replay with
+                    | Ok replayed ->
+                        Assert.That(
+                            replayed.Events
+                            |> Array.map (fun replayEvent -> replayEvent.Reference.ReferenceId),
+                            Is.EqualTo([| saveReferenceId |])
+                        )
+                    | Error failure -> Assert.Fail($"Expected replay success, got {failure}."))
+            )
+        }
+
+/// Covers the `/branch/getReference` route: an authorized request answers the documented `GraceReturnValue` holding one
+/// completed `ReferenceDto` that the SDK decodes.
+[<NonParallelizable>]
+type BranchGetReferenceRouteTests() =
+    let ownerId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000001")
+    let organizationId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000002")
+    let repositoryId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000003")
+    let branchId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000004")
+    let referenceId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000005")
+    let directoryVersionId = Guid.Parse("a1b2c3d4-1261-4000-8000-000000000006")
+    let correlationId = "get-reference-route"
+
+    /// Runs the real `GetReference` handler over a Reference grain that returns one stored Reference. The route reaches
+    /// the Branch and Reference grains through the process-wide grain factory, so this runs in the grain test process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.GetReferenceRouteBodyDecodesAsTheRequestedReference() =
+        task {
+            let stored =
+                { ReferenceDto.Default with
+                    ReferenceId = referenceId
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    DirectoryId = directoryVersionId
+                    Sha256Hash = Sha256Hash "get-reference-sha256"
+                    Blake3Hash = Blake3Hash "get-reference-blake3"
+                    ReferenceType = ReferenceType.Commit
+                    ReferenceText = ReferenceText "get reference"
+                    CreatedAt = Instant.FromUtc(2026, 12, 6, 12, 0)
+                }
+
+            let referenceCalls = List<string>()
+
+            let reference =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo _ ->
+                    referenceCalls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult stored)
+                    | name -> failwith $"Unexpected Reference call {name}.")
+
+            let branch =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ -> failwith $"Unexpected Branch call {methodInfo.Name}.")
+
+            let turns = SimulatedGrainTurns("get-reference", TimeSpan.FromSeconds 30.0)
+            let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
+            let referenceGrainId = GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                        box (ActorTestHarness.turnGated<IGatedBranchActor> turns branchGrainId branch)
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                        box (ActorTestHarness.turnGated<IGatedReferenceActor> turns referenceGrainId reference)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    BranchId = branchId
+                    BranchIdString = string branchId
+                    HasOwner = true
+                    HasOrganization = true
+                    HasRepository = true
+                    HasBranch = true
+                }
+
+            let parameters = GetReferenceParameters()
+            parameters.BranchId <- string branchId
+            parameters.ReferenceId <- string referenceId
+            parameters.CorrelationId <- correlationId
+
+            context.Request.Method <- "POST"
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            use response = new MemoryStream()
+            context.Response.Body <- response
+
+            let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+            use activity = (new Activity(correlationId)).Start()
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            let! _ = Grace.Server.Branch.GetReference (fun context -> Task.FromResult(Some context)) context
+                            ()
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLoggerFactory
+
+            let body = Encoding.UTF8.GetString(response.ToArray())
+
+            // The SDK's `Branch.GetReference` reads a success body as `GraceReturnValue<ReferenceDto>` with these options.
+            let decoded, decodeError =
+                try
+                    Some(System.Text.Json.JsonSerializer.Deserialize<GraceReturnValue<ReferenceDto>>(body, Grace.Shared.Constants.JsonSerializerOptions)),
+                    String.Empty
+                with
+                | ex -> None, $"{ex.GetType().FullName}: {ex.Message}"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK), body)
+                    Assert.That(decodeError, Is.Empty, $"The body decodes as GraceReturnValue<ReferenceDto>. Body: {body}")
+                    Assert.That(List.toArray (List.ofSeq referenceCalls), Is.EqualTo([| "Get" |]), "The route makes one Reference actor call.")
+
+                    match decoded with
+                    | Some returnValue ->
+                        let returned = returnValue.ReturnValue
+
+                        Assert.That(
+                            (returned.ReferenceId,
+                             returned.OwnerId,
+                             returned.OrganizationId,
+                             returned.RepositoryId,
+                             returned.BranchId,
+                             returned.DirectoryId,
+                             returned.ReferenceType,
+                             string returned.ReferenceText,
+                             returned.CreatedAt),
+                            Is.EqualTo(
+                                (referenceId,
+                                 ownerId,
+                                 organizationId,
+                                 repositoryId,
+                                 branchId,
+                                 directoryVersionId,
+                                 ReferenceType.Commit,
+                                 "get reference",
+                                 stored.CreatedAt)
+                            ),
+                            $"The ReturnValue is the requested Reference. Body: {body}"
+                        )
+                    | None -> ())
+            )
+        }

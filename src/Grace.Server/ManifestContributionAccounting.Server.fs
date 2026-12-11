@@ -233,7 +233,7 @@ module ManifestContributionAccounting =
     let handleReferenceCreatedWith (dependencies: ManifestContributionAccountingDependencies) cancellationToken (referenceEvent: ReferenceEvent) =
         task {
             match referenceEvent.Event with
-            | ReferenceEventType.Created (eventReferenceId, _, _, eventRepositoryId, _, _, _, _, _, _, _) ->
+            | ReferenceEventType.Created (eventReferenceId, _, _, eventRepositoryId, _, _, _, _, _, _, _, _) ->
                 let correlationId = referenceEvent.Metadata.CorrelationId
                 let! currentReference = dependencies.GetReference eventRepositoryId eventReferenceId correlationId
 

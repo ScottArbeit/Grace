@@ -87,7 +87,7 @@ module Reference =
     let internal createReferenceCreatedServiceBusMessage (referenceEvent: ReferenceEvent) =
         let referenceId =
             match referenceEvent.Event with
-            | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _) -> referenceId
+            | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) -> referenceId
             | eventType -> invalidArg (nameof referenceEvent) $"Reference Created publication does not accept {getDiscriminatedUnionCaseName eventType} events."
 
         let graceEvent = GraceEvent.ReferenceEvent referenceEvent
@@ -350,10 +350,12 @@ module Reference =
         else
             Ok()
 
-    /// Builds command matches reference data needed by the Reference actor.
+    /// Reports whether a Create command is an exact retry of the durable Reference under the same identity. The Library
+    /// anchor is left out: a retry re-reads the Library catalog and may carry a later anchor, and the Reference keeps
+    /// the anchor from the write that created it.
     let internal createCommandMatchesReference (referenceDto: ReferenceDto) command =
         match command with
-        | Create (referenceId, ownerId, organizationId, repositoryId, branchId, directoryId, sha256Hash, blake3Hash, referenceType, referenceText, links) ->
+        | Create (referenceId, ownerId, organizationId, repositoryId, branchId, directoryId, sha256Hash, blake3Hash, referenceType, referenceText, links, _) ->
             referenceDto.UpdatedAt.IsSome
             && referenceDto.ReferenceId = referenceId
             && referenceDto.OwnerId = ownerId
@@ -367,6 +369,38 @@ module Reference =
             && referenceDto.ReferenceText = referenceText
             && (referenceDto.Links |> Seq.toArray) = (links |> Seq.toArray)
         | _ -> false
+
+    /// Builds the Created event that a validated Create command stores. The command's Library anchor, present when its
+    /// creation path read the Library catalog, is stored on the event as internal metadata; no public route returns it.
+    let internal createdEventFor command =
+        match command with
+        | Create (referenceId,
+                  ownerId,
+                  organizationId,
+                  repositoryId,
+                  branchId,
+                  directoryId,
+                  sha256Hash,
+                  blake3Hash,
+                  referenceType,
+                  referenceText,
+                  links,
+                  libraryAnchor) ->
+            Created(
+                referenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                branchId,
+                directoryId,
+                sha256Hash,
+                blake3Hash,
+                referenceType,
+                referenceText,
+                links,
+                System.Text.Json.Serialization.Skippable.ofOption libraryAnchor
+            )
+        | other -> invalidArg (nameof command) $"Only a Create command builds a Created event, not {getDiscriminatedUnionCaseName other}."
 
     /// Derives the versioned stable reminder identity for one Reference's automatic physical deletion.
     let internal automaticPhysicalDeletionReminderId (repositoryId: RepositoryId) (referenceId: ReferenceId) =
@@ -926,17 +960,7 @@ module Reference =
                                 return Error(GraceError.Create (getErrorMessage ReferenceError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
-                            | Create (referenceId,
-                                      ownerId,
-                                      organizationId,
-                                      repositoryId,
-                                      branchId,
-                                      directoryId,
-                                      sha256Hash,
-                                      blake3Hash,
-                                      referenceType,
-                                      referenceText,
-                                      links) ->
+                            | Create _ ->
                                 match referenceDto.UpdatedAt with
                                 | Some _ when createCommandMatchesReference referenceDto command -> return Ok command
                                 | Some _ -> return Error(GraceError.Create (getErrorMessage ReferenceError.ReferenceAlreadyExists) metadata.CorrelationId)
@@ -973,7 +997,8 @@ module Reference =
                                 referenceDto.Blake3Hash,
                                 referenceDto.ReferenceType,
                                 referenceDto.ReferenceText,
-                                referenceDto.Links
+                                referenceDto.Links,
+                                System.Text.Json.Serialization.Skippable.Skip
                             )
                         )
 
@@ -1048,35 +1073,9 @@ module Reference =
                             let! (referenceEventTypeResult: Result<ReferenceEventType, GraceError>) =
                                 task {
                                     match command with
-                                    | Create (referenceId,
-                                              ownerId,
-                                              organizationId,
-                                              repositoryId,
-                                              branchId,
-                                              directoryId,
-                                              sha256Hash,
-                                              blake3Hash,
-                                              referenceType,
-                                              referenceText,
-                                              links) ->
+                                    | Create (referenceId, _, _, repositoryId, _, directoryId, sha256Hash, blake3Hash, _, _, _, _) ->
                                         match! pinAndValidateRootDirectoryVersion referenceId repositoryId directoryId sha256Hash blake3Hash with
-                                        | Ok () ->
-                                            return
-                                                Ok(
-                                                    Created(
-                                                        referenceId,
-                                                        ownerId,
-                                                        organizationId,
-                                                        repositoryId,
-                                                        branchId,
-                                                        directoryId,
-                                                        sha256Hash,
-                                                        blake3Hash,
-                                                        referenceType,
-                                                        referenceText,
-                                                        links
-                                                    )
-                                                )
+                                        | Ok () -> return Ok(createdEventFor command)
                                         | Error graceError -> return Error graceError
                                     | AddLink link -> return Ok(LinkAdded link)
                                     | RemoveLink link -> return Ok(LinkRemoved link)

@@ -190,6 +190,7 @@ ClientBin/
 *.pfx
 *.publishsettings
 node_modules/
+sdk/typescript/grace/dist/
 .DS_Store
 *.bak
 

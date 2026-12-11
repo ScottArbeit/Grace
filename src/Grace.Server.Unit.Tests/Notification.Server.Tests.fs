@@ -26,7 +26,7 @@ type NotificationServerTests() =
         { new IGracePermissionEvaluator with
             member _.CheckAsync(_, _, operation, resource) =
                 observed.Add(operation, resource)
-                Task.FromResult decision
+                Task.FromResult(Decided decision)
         }
 
     /// Creates a branch dto with stable identity for subscription authorization tests.
@@ -226,7 +226,7 @@ type NotificationServerTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(allowed, Is.True)
+                    Assert.That(allowed, Is.EqualTo SubscriptionPermission.Permitted)
                     Assert.That(observed, Has.Count.EqualTo(1))
 
                     let operation, resource = observed[0]
@@ -250,7 +250,7 @@ type NotificationServerTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(allowed, Is.False)
+                    Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Has.Count.EqualTo(1))
                     let operation, _ = observed[0]
                     Assert.That(operation, Is.EqualTo(Operation.LibraryRead)))
@@ -272,7 +272,7 @@ type NotificationServerTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(allowed, Is.False)
+                    Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Is.Empty))
             )
         }
@@ -392,7 +392,7 @@ type NotificationServerTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(allowed, Is.True)
+                    Assert.That(allowed, Is.EqualTo SubscriptionPermission.Permitted)
                     Assert.That(observed, Has.Count.EqualTo(1))
 
                     let operation, resource = observed[0]
@@ -426,7 +426,7 @@ type NotificationServerTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(allowed, Is.False)
+                    Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Has.Count.EqualTo(1)))
             )
         }
@@ -456,7 +456,7 @@ type NotificationServerTests() =
 
             Assert.Multiple(
                 Action (fun () ->
-                    Assert.That(allowed, Is.False)
+                    Assert.That(allowed, Is.EqualTo SubscriptionPermission.Refused)
                     Assert.That(observed, Has.Count.EqualTo(0)))
             )
         }
@@ -963,3 +963,47 @@ type NotificationServerTests() =
                 Assert.That(methodNames, Does.Contain("NotifyOnCommit"))
                 Assert.That(methodNames, Does.Contain("NotifyCurrentBranchReference")))
         )
+
+    /// A subscription check that cannot run is reported as unavailable, not refused, so the hub answers with a
+    /// retryable message instead of a permission error.
+    [<Test>]
+    member _.SubscriptionChecksThatCannotRunAreUnavailableNotRefused() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let organizationId = Guid.NewGuid()
+            let repositoryId = Guid.NewGuid()
+            let branchId = Guid.NewGuid()
+            let failure = TimeoutException "assignment lookup timed out"
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckAsync(_, _, _, _) = Task.FromResult(CouldNotEvaluate failure)
+                }
+
+            let principal =
+                ClaimsPrincipal(
+                    ClaimsIdentity(
+                        [|
+                            Claim(PrincipalMapper.GraceUserIdClaim, "watch-user")
+                        |],
+                        "test"
+                    )
+                )
+
+            let repositoryDto =
+                { Grace.Types.Repository.RepositoryDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+
+            let! library = canRegisterLibraryContentSubscription evaluator principal repositoryId repositoryDto
+
+            let! branch =
+                canRegisterCurrentBranchSubscription evaluator principal repositoryId branchId (subscriptionBranch ownerId organizationId repositoryId branchId)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(library, Is.EqualTo(SubscriptionPermission.PermissionUnavailable failure))
+                    Assert.That(branch, Is.EqualTo(SubscriptionPermission.PermissionUnavailable failure))
+                    Assert.That(subscriptionPermissionUnavailableMessage, Does.Contain(PermissionEvaluation.UnavailableMessage))
+                    Assert.That(subscriptionPermissionUnavailableMessage, Does.Not.Contain("requires"))
+                    Assert.That(subscriptionPermissionUnavailableMessage, Does.Not.Contain(failure.Message)))
+            )
+        }

@@ -4,6 +4,7 @@ open Grace.Shared.Parameters.Library
 open Grace.Types.Library
 open NodaTime
 open System
+open System.Collections.Generic
 open System.Globalization
 open System.IO
 open System.Text
@@ -50,6 +51,11 @@ module Library =
             RegexOptions.IgnoreCase
             ||| RegexOptions.CultureInvariant
         )
+
+    /// Returns true when Windows would open a name Grace generates as a device. Windows also ignores spaces before the
+    /// extension, so "Con .txt" is the console. Only names Grace makes itself are held to this; names people chose are
+    /// validated by isDeviceName alone.
+    let private opensAsDevice (segment: string) = isDeviceName ((segment.Split('.')[0]).TrimEnd(' '))
 
     /// Normalizes one repository-relative path and rejects every unsupported Product V1 input.
     let normalizeRepositoryRelativePath (path: string) =
@@ -108,11 +114,70 @@ module Library =
     /// Applies case-insensitive portable equality to two normalized paths.
     let pathsEqual left right = String.Equals(left, right, StringComparison.OrdinalIgnoreCase)
 
+    /// The uppercase mappings of Grace's Library name identity rule, read once per process from the pinned table.
+    let private nameIdentityMappings =
+        lazy
+            (let mappings = Dictionary<int, int>(LibraryNameIdentityTable.MappingCount)
+
+             for pair in LibraryNameIdentityTable.Mappings.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) do
+                 let separator = pair.IndexOf(':')
+
+                 mappings.Add(
+                     Int32.Parse(pair.AsSpan(0, separator), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                     Int32.Parse(pair.AsSpan(separator + 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
+                 )
+
+             if mappings.Count
+                <> LibraryNameIdentityTable.MappingCount then
+                 invalidOp "The Library name identity table is incomplete."
+
+             mappings)
+
+    /// Returns the identity of one normalized Library name or root path under Grace's name identity rule: each code
+    /// point replaced by its uppercase from the pinned table, or kept when the table has none. Two names are the same
+    /// Library name exactly when their identities are ordinally equal. The rule never consults the host's ICU, culture,
+    /// or comparers, so every server agrees on it. Code points the table doesn't know, including ones newer than its
+    /// Unicode version, stand for themselves.
+    let nameIdentity (name: string) =
+        let mappings = nameIdentityMappings.Value
+        let builder = Grace.Shared.Utilities.stringBuilderPool.Get()
+
+        try
+            use mutable enumerator = name.EnumerateRunes().GetEnumerator()
+
+            while enumerator.MoveNext() do
+                let rune =
+                    match mappings.TryGetValue enumerator.Current.Value with
+                    | true, upper -> Rune upper
+                    | false, _ -> enumerator.Current
+
+                if rune.IsBmp then
+                    builder.Append(char rune.Value) |> ignore
+                else
+                    builder.Append(rune.ToString()) |> ignore
+
+            builder.ToString()
+        finally
+            Grace.Shared.Utilities.stringBuilderPool.Return(builder)
+
+    /// Returns true when two normalized Library names or root paths are the same name under Grace's name identity rule.
+    let sameNameIdentity left right = String.Equals(nameIdentity left, nameIdentity right, StringComparison.Ordinal)
+
     /// Returns true when either root owns the other root's exact path or descendants.
     let librariesOverlap left right =
         pathsEqual left right
         || left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase)
         || right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase)
+
+    /// Returns true when either root is the other root, or holds it, under Grace's name identity rule. Slot keys and root
+    /// lookup use that rule, so two roots the rule calls one path would share one slot namespace.
+    let librariesOverlapByNameIdentity left right =
+        let left = nameIdentity left
+        let right = nameIdentity right
+
+        String.Equals(left, right, StringComparison.Ordinal)
+        || left.StartsWith(right + "/", StringComparison.Ordinal)
+        || right.StartsWith(left + "/", StringComparison.Ordinal)
 
     /// Returns true when one normalized repository-relative path belongs to the exact root policy.
     let configurationOwnsPath (configuration: LibraryCatalogDto) (path: string) =
@@ -158,32 +223,75 @@ module Library =
     /// Names the sibling where Grace keeps a second version of a Library file: the server's conflict copy of a stale
     /// save, and the client's copy of a save it found where an incoming change was going. One rule, so people see one
     /// name for "Grace kept both". Attempt 0 is the first choice; later attempts add a number when that name is taken.
-    let conflictName (name: string) (operationId: Guid) attempt =
+    /// `parentPath` is the repository-relative path of the folder the copy goes in. When the copy's full path would pass
+    /// MaximumPathBytes, the stem is shortened, on a UTF-8 character boundary, until it fits; the .conflict-<operation>
+    /// suffix and the extension stay (#1126). When the folder's path alone leaves no room for them, the name is the one
+    /// the segment limit alone allows, whose full path is over the limit: the server refuses to place it as too long, and
+    /// the client keeps that copy where it is and reports the refusal in status.
+    let conflictName (parentPath: string) (name: string) (operationId: Guid) attempt =
         let baseSuffix = ($".conflict-{operationId:N}")[0..18]
         let suffix = if attempt = 0 then baseSuffix else $"{baseSuffix}.{attempt}"
         let originalExtension = Path.GetExtension name
+        let bytes (value: string) = Encoding.UTF8.GetByteCount value
 
-        let withStem stem extension =
-            let maximumStemBytes =
-                MaximumSegmentBytes
-                - Encoding.UTF8.GetByteCount(suffix + extension)
+        /// Names the copy from a stem and an extension within a byte budget for the whole name, cutting the stem on a
+        /// UTF-8 character boundary, and again while what's left spells a Windows device name. None when the suffix and
+        /// the extension alone don't fit.
+        let withStem budget (stem: string) extension =
+            let maximumStemBytes = budget - bytes (suffix + extension)
 
-            utf8Prefix maximumStemBytes stem
-            + suffix
-            + extension
+            let rec avoidingDevices (kept: string) =
+                let candidate = kept + suffix + extension
 
-        // Without the extension, the whole name is the stem. That form starts with the original name, or with more of it
-        // than any device name holds, so it is portable whenever the original name is.
-        let wholeNameStem = withStem name String.Empty
+                if kept.Length > 0 && opensAsDevice candidate then
+                    avoidingDevices (utf8Prefix (bytes kept - 1) kept)
+                else
+                    candidate
 
-        if Encoding.UTF8.GetByteCount(suffix + originalExtension) < MaximumSegmentBytes then
-            // A long extension can leave room for only a few bytes of the stem, and those can spell a Windows device
-            // name: "Console." and a 232-byte extension would become "Con.conflict-…". Drop the extension instead.
-            let keptExtension = withStem (Path.GetFileNameWithoutExtension name) originalExtension
+            if maximumStemBytes < 0 then
+                None
+            else
+                Some(avoidingDevices (utf8Prefix maximumStemBytes stem))
 
-            if isDeviceName keptExtension then wholeNameStem else keptExtension
+        // The segment limit chooses the name's form. A long extension can leave room for only a few bytes of the stem,
+        // and those can spell a Windows device name: "Console." and a 232-byte extension would become "Con.conflict-…".
+        // Then, as when the extension alone is too long, the extension is dropped and the whole name is the stem. A name
+        // that is a device name only because of spaces before its extension, such as "CON .txt", keeps its extension:
+        // withStem shortens its stem until it isn't one.
+        let keepsExtension =
+            bytes (suffix + originalExtension) < MaximumSegmentBytes
+            && not (
+                isDeviceName (
+                    utf8Prefix
+                        (MaximumSegmentBytes
+                         - bytes (suffix + originalExtension))
+                        (Path.GetFileNameWithoutExtension name)
+                    + suffix
+                    + originalExtension
+                )
+            )
+
+        let stem, extension =
+            if keepsExtension then
+                Path.GetFileNameWithoutExtension name, originalExtension
+            else
+                name, String.Empty
+
+        let segmentName =
+            (withStem MaximumSegmentBytes stem extension)
+                .Value
+
+        let pathBudget =
+            MaximumPathBytes
+            - bytes (parentPath.Normalize(NormalizationForm.FormC))
+            - 1
+
+        // The path limit shortens the stem of that same form.
+        if bytes segmentName <= pathBudget then
+            segmentName
         else
-            wholeNameStem
+            withStem pathBudget stem extension
+            |> Option.defaultValue segmentName
 
     /// Normalizes and sorts one complete root set while enforcing uniqueness, overlap, and count bounds.
     let normalizeLibraries (libraries: string array) =
@@ -219,10 +327,10 @@ module Library =
             normalizeRepositoryRelativePath libraryPath
             |> Result.mapError (fun _ -> CatalogRejectionReason.UnsupportedPath)
             |> Result.bind (fun normalizedRoot ->
-                if
-                    current.Libraries
-                    |> Array.exists (librariesOverlap normalizedRoot)
-                then
+                if current.Libraries
+                   |> Array.exists (fun configured ->
+                       librariesOverlap normalizedRoot configured
+                       || librariesOverlapByNameIdentity normalizedRoot configured) then
                     Error CatalogRejectionReason.LibraryOverlap
                 else
                     normalizeLibraries (Array.append current.Libraries [| normalizedRoot |])
@@ -237,6 +345,38 @@ module Library =
                             PreviousVersion = Some current.Version
                         }))
 
+    /// Returns the stored catalog entry that removing one normalized root spelling removes, or None when no entry
+    /// matches. Removal and its emptiness check both use it, so the check looks under the entry that is removed.
+    let libraryToRemove (current: LibraryCatalogDto) normalizedRoot =
+        current.Libraries
+        |> Array.tryFind (fun configured -> pathsEqual configured normalizedRoot)
+
+    /// Removes one stored catalog entry, matched exactly, at one exact catalog version. Finishing a saved removal uses
+    /// it with the entry the deciding turn checked, so no host's comparison picks the entry again.
+    let removeLibraryEntry expectedVersion newVersion (storedEntry: string) createdAt createdBy (current: LibraryCatalogDto) =
+        if expectedVersion <> current.Version then
+            Error OutcomeKind.StalePolicy
+        elif
+            not
+                (
+                    current.Libraries
+                    |> Array.exists (fun configured -> String.Equals(configured, storedEntry, StringComparison.Ordinal))
+                )
+        then
+            Error CatalogRejectionReason.UnsupportedPath
+        else
+            Ok
+                {
+                    RepositoryId = current.RepositoryId
+                    Version = newVersion
+                    Libraries =
+                        current.Libraries
+                        |> Array.filter (fun configured -> not (String.Equals(configured, storedEntry, StringComparison.Ordinal)))
+                    CreatedAt = createdAt
+                    CreatedBy = createdBy
+                    PreviousVersion = Some current.Version
+                }
+
     /// Applies one exact-version root removal after the caller has proven the Library namespace empty.
     let removeLibrary expectedVersion newVersion libraryPath createdAt createdBy (current: LibraryCatalogDto) =
         if expectedVersion <> current.Version then
@@ -245,22 +385,9 @@ module Library =
             normalizeRepositoryRelativePath libraryPath
             |> Result.mapError (fun _ -> CatalogRejectionReason.UnsupportedPath)
             |> Result.bind (fun normalizedRoot ->
-                let retained =
-                    current.Libraries
-                    |> Array.filter (fun configured -> not (pathsEqual configured normalizedRoot))
-
-                if retained.Length = current.Libraries.Length then
-                    Error CatalogRejectionReason.UnsupportedPath
-                else
-                    Ok
-                        {
-                            RepositoryId = current.RepositoryId
-                            Version = newVersion
-                            Libraries = retained
-                            CreatedAt = createdAt
-                            CreatedBy = createdBy
-                            PreviousVersion = Some current.Version
-                        })
+                match libraryToRemove current normalizedRoot with
+                | None -> Error CatalogRejectionReason.UnsupportedPath
+                | Some removed -> removeLibraryEntry expectedVersion newVersion removed createdAt createdBy current)
 
     /// Checks the exact lowercase 64-character hexadecimal hash contract.
     let isLowercaseHash (value: string) =

@@ -170,3 +170,13 @@ module Services =
                 let! catalog = actor.GetCatalog correlationId
                 return Grace.Shared.Validation.Library.tryFindOwnedPath catalog relativePaths
         }
+
+    /// Reads the repository's current Library catalog once for a new Reference. Returns the first of the paths the
+    /// catalog owns, and the Library anchor (committed cursor and catalog version) from that same read, so the
+    /// Reference records the Library state it was created against at no extra read.
+    let tryFindLibraryPathAndAnchor (repositoryId: RepositoryId) correlationId (relativePaths: string seq) =
+        task {
+            let actor = ActorProxy.RepositoryLibrary.CreateActorProxy repositoryId correlationId
+            let! anchoredCatalog = actor.GetAnchoredCatalog correlationId
+            return Grace.Shared.Validation.Library.tryFindOwnedPath anchoredCatalog.Catalog relativePaths, anchoredCatalog.Anchor
+        }

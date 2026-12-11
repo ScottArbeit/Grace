@@ -1456,6 +1456,216 @@ type RepositoryContentCounterActorTests() =
             Assert.That(stored.PendingRemovals, Is.EqualTo(pendingBefore))
         }
 
+    /// Applies one Library tracked add through the counter's own handler and returns its decision.
+    member private _.TrackedAdd (persist: RepositoryContentCounterDto -> Task) (counter: RepositoryContentCounterDto) operationId =
+        task {
+            let! result = RepositoryContentCounterActor.handleTrackedAdd persist None counter (add operationId) (metadata $"corr-{operationId}")
+            return expectDecision result
+        }
+
+    /// Confirms one Library tracked add through the counter's own handler.
+    member private _.CompleteTracked (persist: RepositoryContentCounterDto -> Task) (counter: RepositoryContentCounterDto) operationId =
+        task {
+            let! result = RepositoryContentCounterActor.completeTrackedAdd persist None counter operationId (metadata $"corr-complete-{operationId}")
+            expectDecision result |> ignore
+        }
+
+    /// #1159: a Library tracked add counts one Library holder, together with the count, in the one snapshot write the
+    /// tracked add already makes.
+    [<Test>]
+    member this.LibraryTrackedAddCountsOneLibraryHolderInItsOwnSnapshotWrite() =
+        task {
+            let saved = decideOn RepositoryContentCounterDto.Default (add "op-save-a")
+            Assert.That(saved.LibraryHolderCount, Is.EqualTo(Some 0L), "A Save add is not a Library holder.")
+            let mutable writes = Array.empty<RepositoryContentCounterDto>
+
+            let persist snapshot =
+                writes <- Array.append writes [| snapshot |]
+                Task.CompletedTask
+
+            let! decision = this.TrackedAdd persist saved "op-library-a"
+
+            Assert.That(decision.WasIdempotentReplay, Is.False)
+            Assert.That(writes, Has.Length.EqualTo(1), "The Library add writes one snapshot, as before.")
+            Assert.That(writes[0], Is.EqualTo(decision.Counter))
+            Assert.That(writes[0].Count, Is.EqualTo(2L))
+            Assert.That(writes[0].LibraryHolderCount, Is.EqualTo(Some 1L), "The subtotal rides in the count's own write.")
+            Assert.That(writes[0].PendingTrackedAdd.Value.OperationId, Is.EqualTo("op-library-a"))
+        }
+
+    /// #1159: a retried Library tracked add replays and is not counted again, whether it is retried while it is still
+    /// pending or after its caller confirmed it. The snapshot writes across add, retry, confirmation, and a direct retry
+    /// after confirmation are exactly main's: 1, 0, 1, and 1.
+    [<Test>]
+    member this.RetriedLibraryTrackedAddIsNotCountedTwice() =
+        task {
+            let mutable stored = decideOn RepositoryContentCounterDto.Default (add "op-save-a")
+            let mutable writes = 0
+
+            let persist snapshot =
+                stored <- snapshot
+                writes <- writes + 1
+                Task.CompletedTask
+
+            let! _ = this.TrackedAdd persist stored "op-library-a"
+            let afterAdd = stored
+            Assert.That(writes, Is.EqualTo(1), "The add writes once.")
+
+            let! pendingRetry = this.TrackedAdd persist stored "op-library-a"
+            Assert.That(pendingRetry.WasIdempotentReplay, Is.True)
+            Assert.That(stored, Is.EqualTo(afterAdd), "A retry while the add is pending changes nothing.")
+            Assert.That(writes, Is.EqualTo(1), "A retry while the add is pending writes nothing.")
+
+            do! this.CompleteTracked persist stored "op-library-a"
+            Assert.That(writes, Is.EqualTo(2), "The confirmation writes once.")
+            let afterConfirmation = stored
+
+            let! confirmedRetry = this.TrackedAdd persist stored "op-library-a"
+            Assert.That(confirmedRetry.WasIdempotentReplay, Is.True)
+            // Predates #1159 and is out of its scope: a direct retry after confirmation reinstates `PendingTrackedAdd` and
+            // writes it. Production never does this; the Library writes its receipt first and skips the add on retry.
+            Assert.That(writes, Is.EqualTo(3), "A direct retry after confirmation writes once, as on main.")
+            Assert.That(stored.Count, Is.EqualTo(afterConfirmation.Count), "The retry adds nothing to the count.")
+            Assert.That(stored.Count, Is.EqualTo(2L))
+
+            Assert.That(stored.LibraryHolderCount, Is.EqualTo(afterConfirmation.LibraryHolderCount), "The retry adds nothing to the Library holders.")
+
+            Assert.That(stored.LibraryHolderCount, Is.EqualTo(Some 1L))
+        }
+
+    /// #1159: Save adds, Library tracked adds, their replays, and a removal interleaved on one counter keep the count and
+    /// the Library subtotal exact, and only a newly applied Library add moves the subtotal.
+    [<Test>]
+    member this.InterleavedSaveAndLibraryAddsKeepTheCountAndTheLibrarySubtotal() =
+        task {
+            let mutable stored = RepositoryContentCounterDto.Default
+
+            let persist snapshot =
+                stored <- snapshot
+                Task.CompletedTask
+
+            let save operationId =
+                task {
+                    let! result =
+                        RepositoryContentCounterActor.handleWithRecentResult
+                            unavailableRedis
+                            persist
+                            None
+                            stored
+                            (add operationId)
+                            (metadata $"corr-{operationId}")
+                            CancellationToken.None
+
+                    expectDecision result |> ignore
+                }
+
+            let library operationId =
+                task {
+                    let! _ = this.TrackedAdd persist stored operationId
+                    ()
+                }
+
+            let expect (count: int64) (libraryHolders: int64) (step: string) =
+                Assert.That(stored.Count, Is.EqualTo(count), $"Count after {step}.")
+                Assert.That(stored.LibraryHolderCount, Is.EqualTo(Some libraryHolders), $"Library holders after {step}.")
+
+            do! save "op-save-a"
+            expect 1L 0L "the first Save add"
+            do! library "op-library-a"
+            expect 2L 1L "a Library add"
+            do! save "op-save-b"
+            expect 3L 1L "a Save add while the Library add is pending"
+            do! library "op-library-a"
+            expect 3L 1L "a Library retry after a Save add"
+            do! this.CompleteTracked persist stored "op-library-a"
+            expect 3L 1L "the Library confirmation"
+            do! save "op-save-b"
+            expect 3L 1L "a Save retry"
+            do! library "op-library-b"
+            expect 4L 2L "a second Library add"
+            do! save "op-save-c"
+            expect 5L 2L "a Save add after it"
+
+            let! removal =
+                RepositoryContentCounterActor.handleTrackedRemoval
+                    unavailableRedis
+                    persist
+                    None
+                    stored
+                    (remove "op-remove-save-a")
+                    (metadata "corr-remove")
+                    CancellationToken.None
+
+            match removal with
+            | Ok (RepositoryContentCounterRemoval.Removed decision) -> Assert.That(decision.WasIdempotentReplay, Is.False)
+            | other -> Assert.Fail($"Expected the removal to apply, got {other}.")
+
+            expect 4L 2L "a DirectoryVersion removal"
+        }
+
+    /// The stored `LibraryHolderCount` of one counter, as its Cosmos grain document writes it.
+    static member StoredLibraryHolderCount(counter: RepositoryContentCounterDto) =
+        let document = JsonNode.Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter))
+        let state = document[ "State" ].AsObject()
+
+        let mutable value: JsonNode = null
+
+        if not (state.TryGetPropertyValue("LibraryHolderCount", &value)) then "<absent>"
+        elif isNull value then "null"
+        else value.ToJsonString()
+
+    /// #1159: the subtotal is written as a plain number, and an unknown one as JSON null.
+    [<Test>]
+    member this.LibraryHolderCountIsWrittenAsANumberAndUnknownAsNull() =
+        task {
+            let! decision = this.TrackedAdd (fun _ -> Task.CompletedTask) (this.StoredCounter()) "op-library-a"
+            Assert.That(RepositoryContentCounterActorTests.StoredLibraryHolderCount decision.Counter, Is.EqualTo("1"))
+            Assert.That(RepositoryContentCounterActorTests.StoredLibraryHolderCount RepositoryContentCounterDto.Default, Is.EqualTo("0"))
+
+            Assert.That(RepositoryContentCounterActorTests.StoredLibraryHolderCount { decision.Counter with LibraryHolderCount = None }, Is.EqualTo("null"))
+        }
+
+    /// #1159: a counter document stored before `LibraryHolderCount` existed reads it as unknown, never as zero. A later
+    /// Library add still counts in `Count` but leaves the subtotal unknown, and the document it writes keeps it unknown.
+    [<Test>]
+    member this.CounterStoredBeforeLibraryHolderCountReadsUnknownAndStaysUnknown() =
+        task {
+            let stored = this.StoredCounter()
+
+            let document =
+                JsonNode
+                    .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
+                    .AsObject()
+
+            Assert.That(
+                document["State"]
+                    .AsObject()
+                    .Remove "LibraryHolderCount",
+                Is.True
+            )
+
+            let loaded =
+                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString()))
+                    .Counter
+
+            Assert.That(loaded.LibraryHolderCount, Is.EqualTo(None))
+            Assert.That(loaded, Is.EqualTo({ stored with LibraryHolderCount = None }), "Only the missing field reads as unknown.")
+
+            let! decision = this.TrackedAdd (fun _ -> Task.CompletedTask) loaded "op-library-a"
+            Assert.That(decision.Counter.Count, Is.EqualTo(stored.Count + 1L))
+            Assert.That(decision.Counter.LibraryHolderCount, Is.EqualTo(None), "An unknown subtotal never becomes a partial count.")
+
+            Assert.That(RepositoryContentCounterActorTests.StoredLibraryHolderCount decision.Counter, Is.EqualTo("null"))
+
+            let reloaded =
+                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (
+                    ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState decision.Counter)
+                ))
+                    .Counter
+
+            Assert.That(reloaded, Is.EqualTo(decision.Counter))
+        }
+
     /// Builds a grain factory for counter tests whose only other grain is an accepting storage meter.
     member private _.CounterGrainFactory() =
         ActorTestHarness.grainFactory (fun grainInterface _ ->
@@ -1483,11 +1693,14 @@ type RepositoryContentCounterActorTests() =
 
         document
 
-    /// The counter record's fields other than `PendingRemovals`, each of which a stored document must still carry.
+    /// The counter record's fields other than `PendingRemovals` and `LibraryHolderCount`, each of which a stored
+    /// document must still carry. A missing `LibraryHolderCount` reads as unknown; its own tests cover that.
     static member OtherRequiredCounterFields =
         Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(typeof<RepositoryContentCounterDto>)
         |> Array.map (fun field -> field.Name)
-        |> Array.filter (fun name -> name <> "PendingRemovals")
+        |> Array.filter (fun name ->
+            name <> "PendingRemovals"
+            && name <> "LibraryHolderCount")
 
     /// Review P1: through Orleans' Cosmos grain document, `GrainStateEntity<T>`, and the Cosmos serializer with Grace's
     /// production JSON options, the counter's stored document is byte for byte what a grain holding the bare counter
@@ -1577,6 +1790,170 @@ type RepositoryContentCounterActorTests() =
             ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
             |> ignore)
         |> ignore
+
+    /// #1159: through the real grain and its Cosmos grain document, each new Library add makes exactly one storage
+    /// write, the same one that carries its count, and a retry makes none. A new counter counts its Library holders; a
+    /// counter stored before `LibraryHolderCount` existed keeps it unknown across the add and a fresh activation.
+    [<TestCase("new")>]
+    [<TestCase("stored-before-field")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.LibraryAddThroughTheGrainWritesOneSnapshotCarryingItsHolder(counterShape: string) =
+        task {
+            let storedDocument = ActorTestHarness.counterDocument ()
+            let stored = this.StoredCounter()
+
+            if counterShape = "stored-before-field" then
+                let document =
+                    JsonNode
+                        .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
+                        .AsObject()
+
+                document["State"]
+                    .AsObject()
+                    .Remove "LibraryHolderCount"
+                |> ignore
+
+                storedDocument.Document <- Some(box (document.ToJsonString()))
+
+            let expectedHolders count = if counterShape = "new" then Some count else None
+            let countBefore = if counterShape = "new" then 0L else stored.Count
+            let factory = this.CounterGrainFactory()
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            let activate () = ActorTestHarness.activateCounter storedDocument unavailableRedis key factory
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let libraryAdd operationId =
+                            task {
+                                match! (activate ()).AddTrackedReference
+                                           operationId
+                                           repositoryId
+                                           storagePoolId
+                                           manifestAddress
+                                           2765L
+                                           (metadata $"corr-{operationId}")
+                                    with
+                                | Ok returnValue -> return returnValue.ReturnValue
+                                | Error error -> return failwith $"The Library add failed: {error.Error}"
+                            }
+
+                        let! first = libraryAdd "op-library-a"
+                        Assert.That(first.WasIdempotentReplay, Is.False)
+                        Assert.That(storedDocument.Writes, Is.EqualTo(1), "One Library add, one storage write.")
+
+                        let! afterFirst = (activate ()).Get "corr-after-first"
+                        Assert.That(afterFirst.Count, Is.EqualTo(countBefore + 1L))
+                        Assert.That(afterFirst.LibraryHolderCount, Is.EqualTo(expectedHolders 1L))
+
+                        let! retry = libraryAdd "op-library-a"
+                        Assert.That(retry.WasIdempotentReplay, Is.True)
+                        Assert.That(storedDocument.Writes, Is.EqualTo(1), "A retry writes nothing.")
+
+                        let! _ = (activate ()).CompleteTrackedReference "op-library-a" (metadata "corr-complete-a")
+                        let writesBeforeSecond = storedDocument.Writes
+                        let! _ = libraryAdd "op-library-b"
+                        Assert.That(storedDocument.Writes, Is.EqualTo(writesBeforeSecond + 1), "The second Library add also writes once.")
+
+                        let! final = (activate ()).Get "corr-final"
+                        Assert.That(final.Count, Is.EqualTo(countBefore + 2L))
+                        Assert.That(final.LibraryHolderCount, Is.EqualTo(expectedHolders 2L))
+                    }
+                    :> Task)
+        }
+
+    /// #1159: pins the counter grain's own I/O for each step of a Library add, through the real grain on one activation:
+    /// storage writes, storage reloads, storage meter calls, and Redis calls. It names no #1159 field, so the same test
+    /// runs unchanged on main. The direct retry after confirmation writes once; that predates #1159 and is out of scope.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LibraryAddStepsKeepTheCounterGrainIO() =
+        task {
+            let storedDocument = ActorTestHarness.counterDocument ()
+            let mutable reloads = 0
+            storedDocument.BeforeRead <- fun () -> reloads <- reloads + 1
+            let mutable meterCalls = 0
+            let mutable redisCalls = 0
+
+            let meter =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> (fun methodInfo _ ->
+                    meterCalls <- meterCalls + 1
+
+                    match methodInfo.Name with
+                    | "NotifyPendingChange" -> box Task.CompletedTask
+                    | name -> failwith $"Unexpected storage meter call {name}.")
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> then
+                        box meter
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let countingRedis =
+                { new Grace.Actors.IRepositoryCounterRecentResult with
+                    member _.TryGetAsync(_, _, _, _, _) =
+                        redisCalls <- redisCalls + 1
+                        Task.FromResult(None)
+
+                    member _.TrySetAsync(_, _, _, _, _) =
+                        redisCalls <- redisCalls + 1
+                        Task.FromResult false
+                }
+
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let counter = ActorTestHarness.activateCounter storedDocument countingRedis key factory
+                        let measured = ResizeArray<string * int * int * int * int>()
+
+                        let step name (call: unit -> Task<bool>) =
+                            task {
+                                let writes, reads, meter, redis = storedDocument.Writes, reloads, meterCalls, redisCalls
+                                let! succeeded = call ()
+                                Assert.That(succeeded, Is.True, $"{name} failed.")
+
+                                measured.Add(name, storedDocument.Writes - writes, reloads - reads, meterCalls - meter, redisCalls - redis)
+                            }
+
+                        let libraryAdd () =
+                            task {
+                                let! result =
+                                    counter.AddTrackedReference "op-library-a" repositoryId storagePoolId manifestAddress 2765L (metadata "corr-library-add")
+
+                                return Result.isOk result
+                            }
+
+                        let confirm () =
+                            task {
+                                let! result = counter.CompleteTrackedReference "op-library-a" (metadata "corr-library-confirm")
+                                return Result.isOk result
+                            }
+
+                        do! step "new Library add" libraryAdd
+                        do! step "retry while pending" libraryAdd
+                        do! step "confirmation" confirm
+                        do! step "receipt path acknowledgement" confirm
+                        do! step "direct retry after confirmation" libraryAdd
+
+                        // (step, writes, reloads, meter calls, Redis calls). The new add crosses 0 to 1, so it hints the meter.
+                        Assert.That(
+                            measured |> Seq.toList,
+                            Is.EqualTo(
+                                [
+                                    "new Library add", 1, 0, 1, 0
+                                    "retry while pending", 0, 0, 0, 0
+                                    "confirmation", 1, 0, 0, 0
+                                    "receipt path acknowledgement", 0, 0, 0, 0
+                                    "direct retry after confirmation", 1, 0, 0, 0
+                                ]
+                            )
+                        )
+                    }
+                    :> Task)
+        }
 
     /// Review P1: a counter document stored before `PendingRemovals` existed, read through the Cosmos grain document,
     /// replays its last change in the real grain, then keeps a new pending removal across fresh activations until the

@@ -204,23 +204,23 @@ type BranchDtoHashTests() =
         let commands =
             [
                 BranchCommand.Assign(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Commit(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Checkpoint(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.Tag(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
-                BranchCommand.CreateExternal(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText)
+                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Commit(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Checkpoint(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.Tag(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
+                BranchCommand.CreateExternal(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None)
             ]
 
         for command in commands do
             match command with
             | BranchCommand.Assign (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Promote (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Commit (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Checkpoint (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Save (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.Tag (commandReferenceId, directoryId, sha, blake3, text)
-            | BranchCommand.CreateExternal (commandReferenceId, directoryId, sha, blake3, text) ->
+            | BranchCommand.Promote (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Commit (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Checkpoint (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Save (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.Tag (commandReferenceId, directoryId, sha, blake3, text, _)
+            | BranchCommand.CreateExternal (commandReferenceId, directoryId, sha, blake3, text, _) ->
                 Assert.That(commandReferenceId, Is.EqualTo(referenceId))
                 Assert.That(directoryId, Is.EqualTo(directoryVersionId))
                 Assert.That(sha, Is.EqualTo(sha256Hash))
@@ -308,3 +308,139 @@ type BranchDtoHashTests() =
         Assert.That(saved.LatestSave.Sha256Hash, Is.EqualTo(sha256Hash))
         Assert.That(saved.LatestSave.Blake3Hash, Is.EqualTo(blake3Hash))
         Assert.That(saved.LatestCommit.Blake3Hash, Is.EqualTo(blake3Hash))
+
+    /// #1198: each Reference-creating Branch command keeps its Branch event case, built here with the real constructors
+    /// and named by literal, and each event still round-trips as a `BranchEvent` through Grace's serializer.
+    [<Test>]
+    member _.ReferenceCreatingCommandsKeepTheirBranchEventCases() =
+        let basedOn = Guid.Parse("44444444-aaaa-4444-8888-444444444444")
+        let promotion = referenceDto ReferenceType.Promotion
+
+        let pairs: (BranchCommand * string * BranchEventType * string) list =
+            [
+                BranchCommand.Assign(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Assign",
+                BranchEventType.Assigned(promotion, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Assigned"
+                BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Promote",
+                BranchEventType.Promoted(promotion, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Promoted"
+                BranchCommand.Commit(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Commit",
+                BranchEventType.Committed(referenceDto ReferenceType.Commit, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Committed"
+                BranchCommand.Checkpoint(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Checkpoint",
+                BranchEventType.Checkpointed(referenceDto ReferenceType.Checkpoint, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Checkpointed"
+                BranchCommand.Save(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Save",
+                BranchEventType.Saved(referenceDto ReferenceType.Save, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Saved"
+                BranchCommand.Tag(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "Tag",
+                BranchEventType.Tagged(referenceDto ReferenceType.Tag, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "Tagged"
+                BranchCommand.CreateExternal(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, None),
+                "CreateExternal",
+                BranchEventType.ExternalCreated(referenceDto ReferenceType.External, directoryVersionId, sha256Hash, blake3Hash, referenceText),
+                "ExternalCreated"
+                BranchCommand.Rebase(referenceId, basedOn), "Rebase", BranchEventType.Rebased basedOn, "Rebased"
+            ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                for command, commandName, event, eventName in pairs do
+                    Assert.That(Utilities.getDiscriminatedUnionCaseName command, Is.EqualTo(commandName))
+                    Assert.That(Utilities.getDiscriminatedUnionCaseName event, Is.EqualTo(eventName))
+
+                    let roundTripped = Utilities.deserialize<BranchEvent> (Utilities.serialize ({ Event = event; Metadata = metadata }: BranchEvent))
+
+                    let carried =
+                        match roundTripped.Event with
+                        | BranchEventType.Assigned (reference, _, _, _, _) -> Some("Assigned", reference.ReferenceId)
+                        | BranchEventType.Promoted (reference, _, _, _, _) -> Some("Promoted", reference.ReferenceId)
+                        | BranchEventType.Committed (reference, _, _, _, _) -> Some("Committed", reference.ReferenceId)
+                        | BranchEventType.Checkpointed (reference, _, _, _, _) -> Some("Checkpointed", reference.ReferenceId)
+                        | BranchEventType.Saved (reference, _, _, _, _) -> Some("Saved", reference.ReferenceId)
+                        | BranchEventType.Tagged (reference, _, _, _, _) -> Some("Tagged", reference.ReferenceId)
+                        | BranchEventType.ExternalCreated (reference, _, _, _, _) -> Some("ExternalCreated", reference.ReferenceId)
+                        | BranchEventType.Rebased rebasedOn -> Some("Rebased", rebasedOn)
+                        | _ -> None
+
+                    let expectedId = if eventName = "Rebased" then basedOn else referenceId
+                    Assert.That(carried, Is.EqualTo(Some(eventName, expectedId)), $"{eventName} after a serializer round trip"))
+        )
+
+    /// #1198: each Reference-creating Branch event, applied to the in-memory projection, sets exactly the slots it sets
+    /// today. Assign and Promote move BasedOn, LatestReference and LatestPromotion; Commit, Checkpoint and Save move
+    /// LatestReference and their own slot; Tag and CreateExternal move no slot. Those seven mark the Branch for recompute.
+    /// Rebase moves only BasedOn, to the based-on Reference recorded on the event, and leaves the recompute flag alone.
+    [<Test>]
+    member _.ReferenceCreatingEventsUpdateTheProjectionAndMarkRecomputeAsToday() =
+        let reference (n: int) referenceType = { referenceDto referenceType with ReferenceId = Guid.Parse($"11980000-aaaa-4444-8888-0000000000{n:D2}") }
+
+        let current =
+            { BranchDto.Default with
+                BranchId = branchId
+                BasedOn = reference 1 ReferenceType.Rebase
+                LatestReference = reference 6 ReferenceType.Tag
+                LatestPromotion = reference 3 ReferenceType.Promotion
+                LatestCommit = reference 4 ReferenceType.Commit
+                LatestCheckpoint = reference 5 ReferenceType.Checkpoint
+                LatestSave = reference 2 ReferenceType.Save
+                ShouldRecomputeLatestReferences = false
+            }
+
+        // A Commit and then a Rebase before the next Get: the Rebase finds a recompute already pending.
+        let pending = { current with ShouldRecomputeLatestReferences = true }
+        let applied = { current with UpdatedAt = Some timestamp }
+        let assigned = reference 11 ReferenceType.Promotion
+        let promoted = reference 12 ReferenceType.Promotion
+        let committed = reference 13 ReferenceType.Commit
+        let checkpointed = reference 14 ReferenceType.Checkpoint
+        let saved = reference 15 ReferenceType.Save
+        let tagged = reference 16 ReferenceType.Tag
+        let external = reference 17 ReferenceType.External
+        let rebasedOnto = reference 18 ReferenceType.Promotion
+
+        let cases: (string * BranchEvent * BranchDto) list =
+            [
+                "Assigned",
+                branchEvent (BranchEventType.Assigned(assigned, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with BasedOn = assigned; LatestReference = assigned; LatestPromotion = assigned; ShouldRecomputeLatestReferences = true }
+                "Promoted",
+                branchEvent (BranchEventType.Promoted(promoted, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with BasedOn = promoted; LatestReference = promoted; LatestPromotion = promoted; ShouldRecomputeLatestReferences = true }
+                "Committed",
+                branchEvent (BranchEventType.Committed(committed, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with LatestReference = committed; LatestCommit = committed; ShouldRecomputeLatestReferences = true }
+                "Checkpointed",
+                branchEvent (BranchEventType.Checkpointed(checkpointed, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with LatestReference = checkpointed; LatestCheckpoint = checkpointed; ShouldRecomputeLatestReferences = true }
+                "Saved",
+                branchEvent (BranchEventType.Saved(saved, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with LatestReference = saved; LatestSave = saved; ShouldRecomputeLatestReferences = true }
+                "Tagged",
+                branchEvent (BranchEventType.Tagged(tagged, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with ShouldRecomputeLatestReferences = true }
+                "ExternalCreated",
+                branchEvent (BranchEventType.ExternalCreated(external, directoryVersionId, sha256Hash, blake3Hash, referenceText)),
+                { applied with ShouldRecomputeLatestReferences = true }
+                "Rebased", branchEventWithBasedOn (BranchEventType.Rebased rebasedOnto.ReferenceId) rebasedOnto, { applied with BasedOn = rebasedOnto }
+            ]
+
+        let rebasedEvent = branchEventWithBasedOn (BranchEventType.Rebased rebasedOnto.ReferenceId) rebasedOnto
+
+        Assert.Multiple(
+            Action (fun () ->
+                for name, event, expected in cases do
+                    Assert.That(BranchDto.UpdateDto event current, Is.EqualTo(expected), name)
+
+                Assert.That(
+                    BranchDto.UpdateDto rebasedEvent pending,
+                    Is.EqualTo({ pending with BasedOn = rebasedOnto; UpdatedAt = Some timestamp }),
+                    "Rebased with a recompute pending"
+                ))
+        )

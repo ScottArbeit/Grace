@@ -38,7 +38,8 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            LibraryAnchor: Library.LibraryAnchor option
         | AddLink of link: ReferenceLinkType
         | RemoveLink of link: ReferenceLinkType
         | DeleteLogical of force: bool * DeleteReason: DeleteReason
@@ -62,7 +63,10 @@ module Reference =
             Blake3Hash: Blake3Hash *
             ReferenceType: ReferenceType *
             ReferenceText: ReferenceText *
-            Links: ReferenceLinkType seq
+            Links: ReferenceLinkType seq *
+            /// Internal metadata: the Library state the Reference was created against, when its creation path read the
+            /// Library catalog. Skippable so Created events stored before anchors existed still load, as Skip.
+            LibraryAnchor: System.Text.Json.Serialization.Skippable<Library.LibraryAnchor>
         | LinkAdded of link: ReferenceLinkType
         | LinkRemoved of link: ReferenceLinkType
         | LogicalDeleted of force: bool * DeleteReason: DeleteReason
@@ -139,7 +143,8 @@ module Reference =
                            blake3Hash,
                            referenceType,
                            referenceText,
-                           links) ->
+                           links,
+                           _) ->
                     if String.IsNullOrWhiteSpace(string sha256Hash) then
                         invalidArg (nameof Sha256Hash) "Reference Created events must include the root DirectoryVersion Sha256Hash."
 
@@ -184,7 +189,7 @@ module Reference =
 
             { newReferenceDto with UpdatedAt = Some referenceEvent.Metadata.Timestamp }
 
-    /// Couples one materialized branch root to the opaque server event position represented by that root.
+    /// Couples one materialized branch root to the opaque cursor of the Reference that supplies it.
     [<CLIMutable; GenerateSerializer>]
     type ReferenceMaterializationBoundaryDto =
         {
@@ -207,11 +212,11 @@ module Reference =
                 EventCursor = String.Empty
             }
 
-    /// Classifies why a Watch replay cursor cannot name a valid interval in the requested branch event stream.
+    /// Classifies why a Watch replay cursor cannot name a valid interval in the requested branch's References. A cursor
+    /// newer than every Reference is valid: it replays nothing.
     type ReferenceReplayCursorFailure =
         | Malformed = 0
         | UnsupportedVersion = 1
-        | Future = 2
         | RepositoryMismatch = 3
         | BranchMismatch = 4
 
@@ -261,7 +266,7 @@ module Reference =
             | ReferenceType.External
             | ReferenceType.Rebase -> false
 
-    /// Carries one eligible Reference event together with its opaque durable branch-event cursor.
+    /// Carries one eligible Reference together with its opaque cursor, which names the Reference's creation time.
     [<CLIMutable; GenerateSerializer>]
     type ReferenceReplayEventDto =
         {
@@ -272,7 +277,7 @@ module Reference =
         /// Represents an initialized replay event for serializers and generated clients.
         static member Default = { EventCursor = String.Empty; Reference = CurrentBranchReferenceNotification.Default }
 
-    /// Closes one immutable branch-event replay interval for a Watch client.
+    /// Closes one Watch replay interval: the eligible References created after the client's cursor, oldest first.
     [<CLIMutable; GenerateSerializer>]
     type ReferenceReplayDto =
         {

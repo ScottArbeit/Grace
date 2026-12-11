@@ -685,3 +685,171 @@ type Repository() =
             //Console.WriteLine($"{content}");
             Assert.That(content, Does.Contain("visibility"))
         }
+
+    // #1191: fresh-repository `grace connect` through its real default path.
+
+    /// Creates a real PAT for one fresh-connect assertion.
+    member private _.CreateConnectTokenAsync() =
+        task {
+            let parameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
+            parameters.TokenName <- $"fresh-connect-{Guid.NewGuid():N}"
+            parameters.CorrelationId <- generateCorrelationId ()
+            let! response = Client.PostAsync("/authenticate/token/create", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            return
+                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> body)
+                    .ReturnValue
+                    .Token
+        }
+
+    /// Creates one repository through the public route and returns it with its default branch.
+    member private _.CreateFreshRepositoryForConnectAsync() =
+        task {
+            let! repositoryId = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repositoryId
+            let branchParameters = Parameters.Branch.GetBranchParameters()
+            branchParameters.OwnerId <- ownerId
+            branchParameters.OrganizationId <- organizationId
+            branchParameters.RepositoryId <- repositoryId
+            branchParameters.BranchName <- Constants.InitialBranchName
+            branchParameters.CorrelationId <- generateCorrelationId ()
+            let! branchResponse = Client.PostAsync("/branch/get", createJsonContent branchParameters)
+            let! branchBody = branchResponse.Content.ReadAsStringAsync()
+            Assert.That(branchResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), branchBody)
+
+            let branch =
+                (deserialize<GraceReturnValue<Branch.BranchDto>> branchBody)
+                    .ReturnValue
+
+            return repositoryId, branch
+        }
+
+    /// #1191: the exact boundary request `grace connect` sends with no selector (Connect.CLI.fs:467-486, UseDefault).
+    [<Test; NonParallelizable>]
+    member this.FreshRepositoryDefaultConnectBoundaryResolves() =
+        task {
+            let! repositoryId, branch = this.CreateFreshRepositoryForConnectAsync()
+            let! token = this.CreateConnectTokenAsync()
+            let root = Path.Combine(Path.GetTempPath(), $"grace-1191-sdk-{Guid.NewGuid():N}")
+            let previousDirectory = Environment.CurrentDirectory
+
+            try
+                let configurationDirectory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
+                let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+                configuration.ServerUri <- graceServerBaseAddress
+                Grace.Shared.Client.Configuration.saveConfigFile (Path.Combine(configurationDirectory.FullName, Constants.GraceConfigFileName)) configuration
+                Environment.CurrentDirectory <- root
+                Grace.Shared.Client.Configuration.resetConfiguration ()
+                Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some token })
+
+                let parameters =
+                    Parameters.Branch.GetReferenceMaterializationBoundaryParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = $"{branch.BranchId}",
+                        BranchName = branch.BranchName,
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                match! Grace.SDK.Branch.GetReferenceMaterializationBoundary parameters with
+                | Error error -> Assert.Fail($"Fresh default connect boundary failed: {error.Error}")
+                | Ok returnValue ->
+                    let boundary = returnValue.ReturnValue
+                    Assert.That(boundary.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+                    Assert.That(boundary.BranchId, Is.EqualTo(branch.BranchId))
+                    Assert.That(boundary.DirectoryId, Is.EqualTo(branch.LatestPromotion.DirectoryId))
+                    Assert.That(String.IsNullOrWhiteSpace boundary.EventCursor, Is.False)
+            finally
+                Grace.SDK.Auth.clearTokenProvider ()
+                Environment.CurrentDirectory <- previousDirectory
+                Grace.Shared.Client.Configuration.resetConfiguration ()
+
+                try
+                    Directory.Delete(root, true)
+                with
+                | _ -> ()
+        }
+
+    /// #1191: real `grace connect` with no selector on a new repository succeeds and leaves only `.grace` in the working copy.
+    [<Test; NonParallelizable>]
+    member this.FreshRepositoryGraceConnectLeavesEmptyWorkingCopy() =
+        task {
+            let! repositoryId, _ = this.CreateFreshRepositoryForConnectAsync()
+            let! token = this.CreateConnectTokenAsync()
+            let workingCopy = Path.Combine(Path.GetTempPath(), $"grace-1191-connect-{Guid.NewGuid():N}")
+            Directory.CreateDirectory(workingCopy) |> ignore
+
+            try
+                let cliAssembly =
+                    Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
+
+                let startInfo = ProcessStartInfo("dotnet")
+                startInfo.WorkingDirectory <- workingCopy
+                startInfo.RedirectStandardOutput <- true
+                startInfo.RedirectStandardError <- true
+                startInfo.UseShellExecute <- false
+
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceToken
+                ] <- token
+
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceServerUri
+                ] <- graceServerBaseAddress
+
+                for argument in
+                    [
+                        cliAssembly
+                        "connect"
+                        "--owner-id"
+                        ownerId
+                        "--organization-id"
+                        organizationId
+                        "--repository-id"
+                        repositoryId
+                        "--server-address"
+                        graceServerBaseAddress
+                    ] do
+                    startInfo.ArgumentList.Add(argument)
+
+                use cliProcess = new Process(StartInfo = startInfo)
+                Assert.That(cliProcess.Start(), Is.True)
+                let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
+                let standardError = cliProcess.StandardError.ReadToEndAsync()
+                use timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(2.0))
+                do! cliProcess.WaitForExitAsync(timeout.Token)
+                let! output = standardOutput
+                let! _ = standardError
+
+                Assert.That(cliProcess.ExitCode, Is.Zero, "grace connect exited unsuccessfully.")
+
+                let entries =
+                    Directory.EnumerateFileSystemEntries(workingCopy)
+                    |> Seq.map Path.GetFileName
+                    |> Seq.toArray
+
+                Assert.That((entries = [| Constants.GraceConfigDirectory |]), Is.True, "Expected the working copy to contain only .grace.")
+
+                // #1197 receipt: fixed text only. Neither output stream, the paths, the IDs, nor the server address is
+                // printed; stdout is only checked for the CLI's known success line.
+                let wroteConfiguration = "Wrote new Grace configuration file."
+
+                Common.writeProgressReceipt
+                    "real CLI connect: dotnet <grace.dll> connect --owner-id <owner-id> --organization-id <organization-id> --repository-id <repository-id> --server-address <server-address>"
+
+                if
+                    output.Split([| '\r'; '\n' |])
+                    |> Array.exists (fun line -> String.Equals(line, wroteConfiguration, StringComparison.Ordinal))
+                then
+                    Common.writeProgressReceipt "real CLI connect stdout: Wrote new Grace configuration file."
+
+                Common.writeProgressReceipt $"real CLI connect: exit code {cliProcess.ExitCode}; working copy holds [.grace]"
+            finally
+                try
+                    Directory.Delete(workingCopy, true)
+                with
+                | _ -> ()
+        }
