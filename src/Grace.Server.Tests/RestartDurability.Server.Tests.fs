@@ -749,6 +749,7 @@ module internal PhysicalDeletionRestartScenarios =
             member _.Create reminder correlationId = inner.Create reminder correlationId
             member _.GetOrAdd reminder correlationId = inner.GetOrAdd reminder correlationId
             member _.Delete correlationId = inner.Delete correlationId
+            member _.DeleteIfUnchanged delivered correlationId = inner.DeleteIfUnchanged delivered correlationId
             member _.Exists correlationId = inner.Exists correlationId
             member _.Get correlationId = inner.Get correlationId
 

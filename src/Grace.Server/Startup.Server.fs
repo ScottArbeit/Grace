@@ -115,6 +115,26 @@ module Application =
                 return raise (TimeoutException("Cosmos DB container did not become write-ready in time.", lastFailure))
         }
 
+    /// Picks the Azure Monitor connection string, or an empty string when Grace.Server sends nothing to Azure Monitor.
+    /// The off switch is read only from the process environment, so no configuration source, user secrets
+    /// included, can turn Azure Monitor back on.
+    let resolveAzureMonitorConnectionString (getEnvironmentVariable: string -> string) (configuration: IConfiguration) =
+        let isTruthy (value: string) =
+            not (String.IsNullOrWhiteSpace value)
+            && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("yes", StringComparison.OrdinalIgnoreCase))
+
+        if isTruthy (getEnvironmentVariable Constants.EnvironmentVariables.AzureMonitorDisabled) then
+            String.Empty
+        else
+            let connectionString = getEnvironmentVariable Constants.EnvironmentVariables.ApplicationInsightsConnectionString
+
+            if String.IsNullOrWhiteSpace connectionString then
+                configuration["Grace:ApplicationInsightsConnectionString"]
+            else
+                connectionString
+
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
         interface IHostedService with
@@ -2034,13 +2054,7 @@ module Application =
             | Ok _ -> ()
             | Error error -> invalidOp error
 
-            let azureMonitorConnectionString =
-                let connectionString = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.ApplicationInsightsConnectionString
-
-                if String.IsNullOrWhiteSpace connectionString then
-                    configuration["Grace:ApplicationInsightsConnectionString"]
-                else
-                    connectionString
+            let azureMonitorConnectionString = resolveAzureMonitorConnectionString Environment.GetEnvironmentVariable configuration
 
             ApplicationContext.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
 

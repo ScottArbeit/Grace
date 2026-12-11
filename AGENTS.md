@@ -9,3 +9,5 @@ Markdown docs (edit existing docs only when your change makes them wrong).
   boundary, public contract, or product rule not decided by the request.
 - Format touched F# files from `./src` with `dotnet tool run fantomas <files>`, build in Release before `--no-build`
   tests, and follow existing code, types, and contract tests.
+- Never hand-edit generated SDK client files or add Markdown anywhere under `sdk/`; fix the OpenAPI inputs, generator
+  settings, or copy step, then run `pwsh ./sdk/scripts/generate-sdk-clients.ps1 -Mode Generate`.
