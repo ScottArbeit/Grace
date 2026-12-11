@@ -228,6 +228,11 @@ module Constants =
         [<Literal>]
         let ApplicationInsightsConnectionString = "grace__applicationinsightsconnectionstring"
 
+        /// The environment variable that, when true, stops Grace.Server from sending telemetry to Azure Monitor.
+        /// Grace.Server reads it only from its process environment.
+        [<Literal>]
+        let AzureMonitorDisabled = "grace__azure_monitor__disabled"
+
         /// The environment variable that contains the Azure Cosmos DB Connection String.
         [<Literal>]
         let AzureCosmosDBConnectionString = "grace__azurecosmosdb__connectionstring"
