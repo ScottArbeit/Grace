@@ -4954,3 +4954,220 @@ type BranchGetReferenceRouteTests() =
                     | None -> ())
             )
         }
+
+/// Drives the real Branch grain's logical delete through its Reference cascade. The branch lists its References through
+/// a recording Cosmos container, and each Reference grain answers the cascade's DeleteLogical as scripted.
+[<NonParallelizable>]
+type BranchDeleteReferenceCascadeTests() =
+    let repositoryId = Guid.Parse("11111111-1158-4000-8000-0000000000c1")
+    let ownerId = Guid.Parse("22222222-1158-4000-8000-0000000000c1")
+    let organizationId = Guid.Parse("33333333-1158-4000-8000-0000000000c1")
+    let branchId = Guid.Parse("44444444-1158-4000-8000-0000000000c1")
+    let parentBranchId = Guid.Parse("55555555-1158-4000-8000-0000000000c1")
+    let start = Instant.FromUtc(2026, 12, 11, 12, 0, 0)
+
+    /// A Save on this branch created the given number of seconds after the start, with its own root.
+    let save (seconds: int64) =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = branchId
+            DirectoryId = Guid.NewGuid()
+            Sha256Hash = Sha256Hash $"cascade-sha256-{seconds}"
+            Blake3Hash = Blake3Hash $"cascade-blake3-{seconds}"
+            ReferenceType = ReferenceType.Save
+            ReferenceText = ReferenceText $"save {seconds}"
+            CreatedAt = start.Plus(Duration.FromSeconds seconds)
+        }
+
+    /// The branch's stored Created event.
+    let createdEvent () =
+        let metadata = EventMetadata.New "branch-delete-cascade-created" GraceSystemUser
+        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize ReferenceDto.Default
+
+        ({
+             Event =
+                 BranchEventType.Created(
+                     branchId,
+                     BranchName "feature",
+                     parentBranchId,
+                     ReferenceId.Empty,
+                     ownerId,
+                     organizationId,
+                     repositoryId,
+                     [| ReferenceType.Save |]
+                 )
+             Metadata = metadata
+         }: BranchEvent)
+
+    /// Answers the Reference list with the branch's References, newest first, and every other query, such as the
+    /// child-branch query, with nothing.
+    let answer (references: ReferenceDto array) (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition) _ =
+        let isReferenceQuery =
+            queryDefinition.GetQueryParameters()
+            |> Seq.exists (fun struct (name, value) ->
+                name = "@grainType"
+                && $"{value}" = Grace.Actors.Constants.StateName.Reference)
+
+        if isReferenceQuery then
+            [
+                references
+                |> Array.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
+                |> Array.map (fun referenceDto -> box (RecordedReferenceStorage.storedRow referenceDto))
+            ]
+        else
+            [ Array.empty<obj> ]
+
+    /// The Branch grain's DeleteLogical, as the delete route sends it, on a fresh activation over the stored history.
+    let deleteBranch (branchDocument: StoredGrainDocument<List<BranchEvent>>) factory (correlationId: CorrelationId) =
+        task {
+            let observed = ref (Error(GraceError.Create "Branch DeleteLogical did not run." correlationId))
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                        ActorTestHarness.attachGrain
+                            grain
+                            (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                            factory
+                            ignore
+
+                        do! grain.OnActivateAsync CancellationToken.None
+
+                        let metadata = EventMetadata.New correlationId "user:test"
+                        metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- "1.00"
+
+                        let! result =
+                            (grain :> Grace.Actors.Interfaces.IBranchActor)
+                                .Handle
+                                (BranchCommand.DeleteLogical(false, "test delete", false, None))
+                                metadata
+
+                        observed.Value <- result
+                    }
+                    :> Task)
+
+            return observed.Value
+        }
+
+    /// A branch delete whose Reference cascade fails for one Reference reports the failure and records nothing, so the
+    /// branch, and with it the retry, stays. Once that Reference's delete succeeds, a retried branch delete completes.
+    /// Before the fix, the branch reported success and scheduled its own physical deletion with the Reference retained.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ABranchDeleteFailsWhileAReferenceDeleteFailsAndARetryCompletesIt() =
+        task {
+            let failing = save 1L
+            let deleting = save 2L
+            let referenceFails = ref true
+            let gate = obj ()
+            let deleteCalls = List<ReferenceId>()
+            let reminders = List<Grace.Types.Reminder.ReminderDto>()
+
+            let referenceGrain (referenceId: ReferenceId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo arguments ->
+                    match methodInfo.Name, arguments[0] with
+                    | "Handle", (:? ReferenceCommand as command) ->
+                        match command with
+                        | ReferenceCommand.DeleteLogical _ ->
+                            let metadata = unbox<EventMetadata> arguments[1]
+                            lock gate (fun () -> deleteCalls.Add referenceId)
+
+                            let result: GraceResult<ReferenceDto> =
+                                if referenceId = failing.ReferenceId
+                                   && referenceFails.Value then
+                                    Error(GraceError.Create "The Reference's storage write failed." metadata.CorrelationId)
+                                else
+                                    Ok(GraceReturnValue.Create { ReferenceDto.Default with ReferenceId = referenceId } metadata.CorrelationId)
+
+                            box (Task.FromResult result)
+                        | other -> failwith $"Unexpected Reference command {other}."
+                    | name, _ -> failwith $"Unexpected Reference call {name}.")
+
+            let reminderGrain =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReminderActor> (fun methodInfo arguments ->
+                    match methodInfo.Name with
+                    | "Create" ->
+                        lock gate (fun () -> reminders.Add(unbox<Grace.Types.Reminder.ReminderDto> arguments[0]))
+                        box Task.CompletedTask
+                    | name -> failwith $"Unexpected Reminder call {name}.")
+
+            let referenceTurns = SimulatedGrainTurns("reference", TimeSpan.FromSeconds 30.0)
+            let reminderTurns = SimulatedGrainTurns("reminder", TimeSpan.FromSeconds 30.0)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                        let referenceId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+                        box (ActorTestHarness.turnGated<IGatedReferenceActor> referenceTurns grainId (referenceGrain referenceId))
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
+                        let grainId = GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(unbox<Guid> key))
+                        box (ActorTestHarness.turnGated<IGatedReminderActor> reminderTurns grainId reminderGrain)
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let branchDocument =
+                StoredGrainDocument<List<BranchEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+                    (fun () -> List<BranchEvent>())
+                )
+
+            branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ createdEvent () ]))))
+            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer [| failing; deleting |])
+            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+            try
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+
+                let! failed = deleteBranch branchDocument factory "branch-delete-cascade-first"
+                let firstDeleteCalls = lock gate (fun () -> deleteCalls.ToArray())
+                let firstReminders = lock gate (fun () -> reminders.ToArray())
+                let firstWrites = branchDocument.Writes
+
+                referenceFails.Value <- false
+                let! retried = deleteBranch branchDocument factory "branch-delete-cascade-retry"
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(failed |> Result.isError, Is.True, $"The first delete answered {failed}.")
+
+                        match failed with
+                        | Error graceError ->
+                            Assert.That(graceError.Properties.ContainsKey("IsRetryable"), Is.True, $"{graceError}")
+                            Assert.That($"{graceError}", Does.Contain($"{failing.ReferenceId}"))
+                        | Ok _ -> ()
+
+                        Assert.That(
+                            firstDeleteCalls,
+                            Is.EquivalentTo(
+                                [|
+                                    failing.ReferenceId
+                                    deleting.ReferenceId
+                                |]
+                            )
+                        )
+
+                        Assert.That(firstReminders, Is.Empty, "A failed cascade schedules no branch physical deletion.")
+                        Assert.That(firstWrites, Is.EqualTo(0), "A failed cascade records no logical delete.")
+
+                        Assert.That(retried |> Result.isOk, Is.True, $"The retry answered {retried}.")
+                        Assert.That(branchDocument.Writes, Is.EqualTo(1), "The retry records the logical delete once.")
+
+                        Assert.That(
+                            reminders
+                            |> Seq.map (fun reminder -> reminder.ReminderType)
+                            |> Seq.toArray,
+                            Is.EqualTo([| ReminderTypes.PhysicalDeletion |])
+                        ))
+                )
+            finally
+                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                Grace.Actors.Context.setCosmosContainer previousContainer
+        }

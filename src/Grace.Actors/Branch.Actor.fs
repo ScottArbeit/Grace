@@ -1450,6 +1450,7 @@ module Branch =
 
                                             // Delete the references for this branch.
                                             let! references = getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue metadata.CorrelationId
+                                            let failedReferenceIds = System.Collections.Concurrent.ConcurrentBag<ReferenceId>()
 
                                             do!
                                                 Parallel.ForEachAsync(
@@ -1487,36 +1488,51 @@ module Branch =
                                                                         error
                                                                     )
 
+                                                                    failedReferenceIds.Add reference.ReferenceId
                                                             }
                                                             :> Task
                                                         ))
                                                 )
 
-                                            let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
-                                                {
-                                                    RepositoryId = branchDto.RepositoryId
-                                                    BranchId = branchDto.BranchId
-                                                    BranchName = branchDto.BranchName
-                                                    ParentBranchId = branchDto.ParentBranchId
-                                                    DeleteReason = deleteReason
-                                                    CorrelationId = metadata.CorrelationId
-                                                }
+                                            // A Reference whose delete failed keeps its tree. Recording the branch as deleted
+                                            // would leave nothing to retry it, so the branch delete fails and can be retried.
+                                            if not failedReferenceIds.IsEmpty then
+                                                return
+                                                    Error(
+                                                        (GraceError.Create
+                                                            (BranchError.getErrorMessage BranchError.FailedWhileApplyingEvent)
+                                                            metadata.CorrelationId)
+                                                            .enhance(nameof RepositoryId, branchDto.RepositoryId)
+                                                            .enhance(nameof BranchId, branchDto.BranchId)
+                                                            .enhance("FailedReferenceIds", String.Join(",", failedReferenceIds))
+                                                            .enhance ("IsRetryable", "true")
+                                                    )
+                                            else
+                                                let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
+                                                    {
+                                                        RepositoryId = branchDto.RepositoryId
+                                                        BranchId = branchDto.BranchId
+                                                        BranchName = branchDto.BranchName
+                                                        ParentBranchId = branchDto.ParentBranchId
+                                                        DeleteReason = deleteReason
+                                                        CorrelationId = metadata.CorrelationId
+                                                    }
 
-                                            do!
-                                                (this :> IGraceReminderWithGuidKey)
-                                                    .ScheduleReminderAsync
-                                                    ReminderTypes.PhysicalDeletion
-                                                    (Duration.FromDays(float logicalDeleteDays))
-                                                    (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
-                                                    metadata.CorrelationId
+                                                do!
+                                                    (this :> IGraceReminderWithGuidKey)
+                                                        .ScheduleReminderAsync
+                                                        ReminderTypes.PhysicalDeletion
+                                                        (Duration.FromDays(float logicalDeleteDays))
+                                                        (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
+                                                        metadata.CorrelationId
 
-                                            // Add child branch results to metadata for output
-                                            if childBranchResults.Count > 0 then
-                                                metadata.Properties[ "ChildBranchResults" ] <-
-                                                    childBranchResults.ToArray()
-                                                    |> String.concat Environment.NewLine
+                                                // Add child branch results to metadata for output
+                                                if childBranchResults.Count > 0 then
+                                                    metadata.Properties[ "ChildBranchResults" ] <-
+                                                        childBranchResults.ToArray()
+                                                        |> String.concat Environment.NewLine
 
-                                            return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
+                                                return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
                                     | DeletePhysical ->
                                         // Delete the state from storage, and deactivate the actor.
                                         do! state.ClearStateAsync()
