@@ -73,16 +73,16 @@
 	</ItemGroup>
 	<ItemGroup>
 		<PackageReference Include="Ben.Demystifier" Version="0.4.1" />
-		<PackageReference Include="Microsoft.Data.Sqlite.Core" Version="11.0.0" />
+		<PackageReference Include="Microsoft.Data.Sqlite.Core" Version="11.0.1" />
 		<PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
 		<PackageReference Include="MessagePack" Version="3.1.12" />
 		<PackageReference Include="MessagePack.Annotations" Version="3.1.12" />
 		<PackageReference Include="MessagePack.FSharpExtensions" Version="4.0.0" />
-		<PackageReference Include="MessagePack.NodaTime" Version="3.5.12" />
-		<PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.0" />
-		<PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="11.0.0" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Configuration" Version="11.0.0" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
+		<PackageReference Include="MessagePack.NodaTime" Version="3.5.14" />
+		<PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.1" />
+		<PackageReference Include="Microsoft.AspNetCore.SignalR.Protocols.Json" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Configuration" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.1" />
 		<PackageReference Include="Microsoft.Identity.Client" Version="4.93.0" />
 		<PackageReference Include="Microsoft.Identity.Client.Extensions.Msal" Version="4.93.0" />
 		<PackageReference Include="NodaTime" Version="3.3.7" />
@@ -95,7 +95,7 @@
 		<PackageReference Include="Polly" Version="8.9.1" />
 		<PackageReference Include="Spectre.Console" Version="0.57.2" />
 		<PackageReference Include="Spectre.Console.Json" Version="0.57.2" />
-		<PackageReference Include="System.CommandLine" Version="3.0.0" />
+		<PackageReference Include="System.CommandLine" Version="3.0.1" />
 		<PackageReference Include="System.Reactive" Version="7.0.0" />
 	</ItemGroup>
 	<ItemGroup>
@@ -104,7 +104,7 @@
 		<ProjectReference Include="..\Grace.Types\Grace.Types.fsproj" />
 	</ItemGroup>
   <ItemGroup>
-    <PackageReference Update="FSharp.Core" Version="11.0.101" />
+    <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Grace.CLI.Tests" />

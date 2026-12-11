@@ -367,6 +367,10 @@ module Interfaces =
         /// Deletes the reminder from the database.
         abstract member Delete: correlationId: CorrelationId -> Task
 
+        /// Deletes the reminder only while it is still exactly `delivered`, checked and deleted in one turn, and reports
+        /// whether it deleted it. A reminder replaced under the same id after its delivery began stays stored.
+        abstract member DeleteIfUnchanged: delivered: ReminderDto -> correlationId: CorrelationId -> Task<bool>
+
         /// Returns true if the reminder exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>
 

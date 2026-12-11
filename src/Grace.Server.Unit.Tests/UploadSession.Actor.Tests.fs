@@ -625,6 +625,95 @@ type UploadSessionActorTests() =
             "Only the first Finalized counts as progress."
         )
 
+    /// #1276, "A slow upload can finish": an upload that keeps making genuine progress runs for hours. Each block's
+    /// first confirmation, under an hour after the progress before it, moves the deadline to one hour after itself, so
+    /// the session is never due along the way, not even at the hours its start alone would have given it, and it
+    /// finalizes four hours after it started.
+    [<Test>]
+    member _.ALongUploadThatKeepsProgressingStaysOpenAndFinishes() =
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
+        let tick = Duration.FromTicks 1L
+        let clock = UploadSessionInactivityClock(timestamp)
+        let startedAt = clock.Read()
+
+        let parts =
+            [|
+                "first"
+                "second"
+                "third"
+                "fourth"
+            |]
+            |> Array.map (fun part -> Text.Encoding.UTF8.GetBytes($"a long upload's {part} part"))
+
+        let fileBytes = Array.concat parts
+        let blocks = parts |> Array.map encodedBlock
+        let manifest = manifestFor fileBytes blocks
+
+        let isDue (session: UploadSessionDto, events: UploadSessionEvent list) (at: Instant) =
+            UploadSessionActor.isDueForInactivityExpiry session (UploadSessionActor.inactivityDeadline events) at
+
+        // Between the progress at `previous` and the progress at `next`, the session is not due one tick before `next`,
+        // nor at any hour after the start that falls in between.
+        let assertOpenUntil recorded (previous: Instant) (next: Instant) =
+            Assert.That(isDue recorded (next.Minus tick), Is.False, $"One tick before the progress at {next}, the session is not due.")
+            let mutable boundary = startedAt.Plus hour
+
+            while boundary <= next do
+                if boundary > previous then
+                    Assert.That(isDue recorded boundary, Is.False, $"At {boundary}, a whole hour after the start, the session is not due.")
+
+                boundary <- boundary.Plus hour
+
+        let mutable recorded = recordAt (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes)) startedAt
+        let mutable offset = 0L
+
+        for index in 0 .. blocks.Length - 1 do
+            recorded <- recordAt recorded (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock $"op-intent-{index}" blocks[index] offset)) startedAt
+            offset <- offset + int64 parts[index].Length
+
+        let mutable previous = startedAt
+
+        for index in 0 .. blocks.Length - 1 do
+            clock.Advance(Duration.FromMinutes 50L)
+            let confirmedAt = clock.Read()
+            assertOpenUntil recorded previous confirmedAt
+
+            recorded <-
+                recordAt
+                    recorded
+                    (UploadSessionCommand.ConfirmBlockUploaded(confirm $"op-confirm-{index}" blocks[index].Address blocks[index].Payload))
+                    confirmedAt
+
+            Assert.That(
+                UploadSessionActor.inactivityDeadline (snd recorded),
+                Is.EqualTo(Some(confirmedAt.Plus hour)),
+                $"Block {index}'s first confirmation moves the deadline to one hour after itself."
+            )
+
+            previous <- confirmedAt
+
+        clock.Advance(Duration.FromMinutes 40L)
+        let finalizedAt = clock.Read()
+        Assert.That(finalizedAt, Is.EqualTo(startedAt.Plus(Duration.FromHours 4.0)), "The upload finalizes four hours after it started.")
+        assertOpenUntil recorded previous finalizedAt
+        let finalized = recordAt recorded (finalize "op-finalize" manifest (blocks |> Array.map payloadFor)) finalizedAt
+
+        Assert.That(
+            snd finalized
+            |> List.exists (fun recordedEvent ->
+                match recordedEvent.Event with
+                | UploadSessionEventType.Finalized ("op-finalize", finalizedManifest) -> finalizedManifest.ManifestAddress = manifest.ManifestAddress
+                | _ -> false),
+            Is.True,
+            "The long upload records Finalized for its manifest."
+        )
+
+        Assert.That((fst finalized).CompletedAt, Is.EqualTo(Some finalizedAt), "It completes at the finalize.")
+        Assert.That((fst finalized).FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress), "It finalizes its manifest.")
+        // A finalize decision also schedules its cleanup retention, so the finished session waits only for that.
+        Assert.That((fst finalized).LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending), "The finished session is closed.")
+
     /// #1276: an inactivity check reads the clock once and asks whether an open, started session has passed its
     /// deadline. Before the deadline nothing is due, so nothing is recorded. At and after it the session is due once:
     /// after the existing Expire transition is recorded, every later check is a no-op. A session that never started, or
