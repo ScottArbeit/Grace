@@ -72,31 +72,54 @@ export interface GetContentBlockDownloadUriParameters {
      * @type {string}
      * @memberof GetContentBlockDownloadUriParameters
      */
-    AuthorizedScope?: string;
+    ReferenceId: string;
     /**
-     * StoragePool-wide CAS scope identifier. Public clients treat this as server-provided placement evidence and must not use it to select storage accounts, containers, buckets, prefixes, or write authority directly.
+     *
      * @type {string}
      * @memberof GetContentBlockDownloadUriParameters
      */
-    StoragePoolId?: string;
+    AuthorizedScope: string;
+    /**
+     * Lowercase 64-character SHA-256 version hash persisted on version DTOs.
+     * @type {string}
+     * @memberof GetContentBlockDownloadUriParameters
+     */
+    Sha256Hash?: string;
+    /**
+     * Lowercase 64-character BLAKE3 version hash persisted on new version graph DTOs.
+     * @type {string}
+     * @memberof GetContentBlockDownloadUriParameters
+     */
+    Blake3Hash?: string;
+    /**
+     * StoragePool-wide CAS scope identifier. Public clients treat this as server-provided placement evidence and must not use it to select storage accounts, containers, buckets, prefixes, or write authorization directly.
+     * @type {string}
+     * @memberof GetContentBlockDownloadUriParameters
+     */
+    StoragePoolId: string;
     /**
      * Lowercase 64-character BLAKE3-derived ContentBlock address.
      * @type {string}
      * @memberof GetContentBlockDownloadUriParameters
      */
-    ContentBlockAddress?: string;
+    ContentBlockAddress: string;
     /**
      * Lowercase 64-character BLAKE3-derived FileManifest address.
      * @type {string}
      * @memberof GetContentBlockDownloadUriParameters
      */
-    ManifestAddress?: string;
+    ManifestAddress: string;
 }
 
 /**
  * Check if a given object implements the GetContentBlockDownloadUriParameters interface.
  */
 export function instanceOfGetContentBlockDownloadUriParameters(value: object): value is GetContentBlockDownloadUriParameters {
+    if (!('ReferenceId' in value) || value['ReferenceId'] === undefined) return false;
+    if (!('AuthorizedScope' in value) || value['AuthorizedScope'] === undefined) return false;
+    if (!('StoragePoolId' in value) || value['StoragePoolId'] === undefined) return false;
+    if (!('ContentBlockAddress' in value) || value['ContentBlockAddress'] === undefined) return false;
+    if (!('ManifestAddress' in value) || value['ManifestAddress'] === undefined) return false;
     return true;
 }
 
@@ -118,10 +141,13 @@ export function GetContentBlockDownloadUriParametersFromJSONTyped(json: any, ign
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
-        'AuthorizedScope': json['AuthorizedScope'] == null ? undefined : json['AuthorizedScope'],
-        'StoragePoolId': json['StoragePoolId'] == null ? undefined : json['StoragePoolId'],
-        'ContentBlockAddress': json['ContentBlockAddress'] == null ? undefined : json['ContentBlockAddress'],
-        'ManifestAddress': json['ManifestAddress'] == null ? undefined : json['ManifestAddress'],
+        'ReferenceId': json['ReferenceId'],
+        'AuthorizedScope': json['AuthorizedScope'],
+        'Sha256Hash': json['Sha256Hash'] == null ? undefined : json['Sha256Hash'],
+        'Blake3Hash': json['Blake3Hash'] == null ? undefined : json['Blake3Hash'],
+        'StoragePoolId': json['StoragePoolId'],
+        'ContentBlockAddress': json['ContentBlockAddress'],
+        'ManifestAddress': json['ManifestAddress'],
     };
 }
 
@@ -144,7 +170,10 @@ export function GetContentBlockDownloadUriParametersToJSONTyped(value?: GetConte
         'OrganizationName': value['OrganizationName'],
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
+        'ReferenceId': value['ReferenceId'],
         'AuthorizedScope': value['AuthorizedScope'],
+        'Sha256Hash': value['Sha256Hash'],
+        'Blake3Hash': value['Blake3Hash'],
         'StoragePoolId': value['StoragePoolId'],
         'ContentBlockAddress': value['ContentBlockAddress'],
         'ManifestAddress': value['ManifestAddress'],

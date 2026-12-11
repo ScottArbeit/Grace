@@ -13,14 +13,6 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { FileVersion } from './FileVersion.js';
-import {
-    FileVersionFromJSON,
-    FileVersionFromJSONTyped,
-    FileVersionToJSON,
-    FileVersionToJSONTyped,
-} from './FileVersion.js';
-
 /**
  *
  * @export
@@ -77,16 +69,36 @@ export interface GetDownloadUriParameters {
     RepositoryName?: string;
     /**
      *
-     * @type {FileVersion}
+     * @type {string}
      * @memberof GetDownloadUriParameters
      */
-    FileVersion?: FileVersion;
+    ReferenceId: string;
+    /**
+     *
+     * @type {string}
+     * @memberof GetDownloadUriParameters
+     */
+    RelativePath: string;
+    /**
+     * Lowercase 64-character SHA-256 version hash persisted on version DTOs.
+     * @type {string}
+     * @memberof GetDownloadUriParameters
+     */
+    Sha256Hash?: string;
+    /**
+     * Lowercase 64-character BLAKE3 version hash persisted on new version graph DTOs.
+     * @type {string}
+     * @memberof GetDownloadUriParameters
+     */
+    Blake3Hash?: string;
 }
 
 /**
  * Check if a given object implements the GetDownloadUriParameters interface.
  */
 export function instanceOfGetDownloadUriParameters(value: object): value is GetDownloadUriParameters {
+    if (!('ReferenceId' in value) || value['ReferenceId'] === undefined) return false;
+    if (!('RelativePath' in value) || value['RelativePath'] === undefined) return false;
     return true;
 }
 
@@ -108,7 +120,10 @@ export function GetDownloadUriParametersFromJSONTyped(json: any, ignoreDiscrimin
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
-        'FileVersion': json['FileVersion'] == null ? undefined : FileVersionFromJSON(json['FileVersion']),
+        'ReferenceId': json['ReferenceId'],
+        'RelativePath': json['RelativePath'],
+        'Sha256Hash': json['Sha256Hash'] == null ? undefined : json['Sha256Hash'],
+        'Blake3Hash': json['Blake3Hash'] == null ? undefined : json['Blake3Hash'],
     };
 }
 
@@ -131,6 +146,9 @@ export function GetDownloadUriParametersToJSONTyped(value?: GetDownloadUriParame
         'OrganizationName': value['OrganizationName'],
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
-        'FileVersion': FileVersionToJSON(value['FileVersion']),
+        'ReferenceId': value['ReferenceId'],
+        'RelativePath': value['RelativePath'],
+        'Sha256Hash': value['Sha256Hash'],
+        'Blake3Hash': value['Blake3Hash'],
     };
 }

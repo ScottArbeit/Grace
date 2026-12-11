@@ -260,6 +260,8 @@ from grace_sdk._generated.openapi.models.repository_storage_usage_return_value i
 from grace_sdk._generated.openapi.models.repository_storage_usage_scope import RepositoryStorageUsageScope
 from grace_sdk._generated.openapi.models.repository_visibility import RepositoryVisibility
 from grace_sdk._generated.openapi.models.resolve_reference_event_boundary_parameters import ResolveReferenceEventBoundaryParameters
+from grace_sdk._generated.openapi.models.resource_ownership import ResourceOwnership
+from grace_sdk._generated.openapi.models.resource_visibility import ResourceVisibility
 from grace_sdk._generated.openapi.models.save_directory_versions_parameters import SaveDirectoryVersionsParameters
 from grace_sdk._generated.openapi.models.scoped_outbound_url import ScopedOutboundUrl
 from grace_sdk._generated.openapi.models.search_visibility import SearchVisibility

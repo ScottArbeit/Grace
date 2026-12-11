@@ -287,6 +287,8 @@ __all__ = [
     "RepositoryStorageUsageScope",
     "RepositoryVisibility",
     "ResolveReferenceEventBoundaryParameters",
+    "ResourceOwnership",
+    "ResourceVisibility",
     "SaveDirectoryVersionsParameters",
     "ScopedOutboundUrl",
     "SearchVisibility",
@@ -627,6 +629,8 @@ from grace_sdk._generated.openapi.models.repository_storage_usage_return_value i
 from grace_sdk._generated.openapi.models.repository_storage_usage_scope import RepositoryStorageUsageScope as RepositoryStorageUsageScope
 from grace_sdk._generated.openapi.models.repository_visibility import RepositoryVisibility as RepositoryVisibility
 from grace_sdk._generated.openapi.models.resolve_reference_event_boundary_parameters import ResolveReferenceEventBoundaryParameters as ResolveReferenceEventBoundaryParameters
+from grace_sdk._generated.openapi.models.resource_ownership import ResourceOwnership as ResourceOwnership
+from grace_sdk._generated.openapi.models.resource_visibility import ResourceVisibility as ResourceVisibility
 from grace_sdk._generated.openapi.models.save_directory_versions_parameters import SaveDirectoryVersionsParameters as SaveDirectoryVersionsParameters
 from grace_sdk._generated.openapi.models.scoped_outbound_url import ScopedOutboundUrl as ScopedOutboundUrl
 from grace_sdk._generated.openapi.models.search_visibility import SearchVisibility as SearchVisibility

@@ -246,6 +246,8 @@ export * from './RepositoryStorageUsageReturnValue.js';
 export * from './RepositoryStorageUsageScope.js';
 export * from './RepositoryVisibility.js';
 export * from './ResolveReferenceEventBoundaryParameters.js';
+export * from './ResourceOwnership.js';
+export * from './ResourceVisibility.js';
 export * from './SaveDirectoryVersionsParameters.js';
 export * from './ScopedOutboundUrl.js';
 export * from './SearchVisibility.js';
