@@ -31,6 +31,35 @@ $TypeScriptGeneratorOptions = @(
 $TypeScriptGeneratedClientRelativePath = 'sdk/typescript/grace/src/internal/generated/openapi'
 $TypeScriptGeneratedSourceEntries = @('apis', 'models', 'runtime.ts', 'index.ts')
 
+# The Python client is generated as the grace_sdk._generated.openapi subpackage, so its absolute imports resolve inside
+# the existing grace-sdk package. Its third-party runtime dependencies are declared in that package's pyproject.toml.
+$PythonGeneratorOptions = @(
+    '-g', 'python',
+    '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
+    '--additional-properties', 'packageName=grace_sdk._generated.openapi'
+)
+$PythonGeneratedClientRelativePath = 'sdk/python/grace-sdk/src/grace_sdk/_generated/openapi'
+$PythonGeneratedSourceEntries = @('api', 'models', '__init__.py', 'api_client.py', 'api_response.py', 'configuration.py', 'exceptions.py', 'rest.py')
+
+# The Python generator reads a copy of the projection with these rewrites; the checked-in projection is unchanged.
+# Each rewrite must match at least once, so one that is no longer needed fails generation instead of lingering.
+$PythonProjectionTransforms = @(
+    [ordered]@{
+        # 7.22.0's Python generator throws on a property whose whole schema is the 3.1 `type: 'null'`. An empty schema
+        # generates an Any field that still accepts the null Grace sends.
+        name = 'null-only-property-to-empty-schema'
+        pattern = "(?m)^(?<indent> +)(?<name>[A-Za-z0-9_]+):\n\k<indent>  type: 'null'\n"
+        replacement = '${indent}${name}: {}' + "`n"
+    },
+    [ordered]@{
+        # The Python generator types a uuid-format enum as UUID but checks the enum against strings, so no value can
+        # pass. Without the format, the field is a string and the enum check works.
+        name = 'drop-uuid-format-from-enums'
+        pattern = "(?m)^(?<indent> +)format: uuid\n(?=\k<indent>enum:\n)"
+        replacement = ''
+    }
+)
+
 # The Rust reqwest client is copied into the private `openapi` module of grace-sdk: src/lib.rs becomes mod.rs and
 # `crate::` paths are rewritten to `crate::openapi::`. The null type mapping turns 3.1 `type: 'null'` properties into
 # `()`, which serde reads and writes as JSON null, instead of a nonexistent Null model. The crate's Cargo.toml and
@@ -265,6 +294,71 @@ function Invoke-TypeScriptClientGeneration {
             }
 
             # Normalize to LF, no trailing whitespace and one final newline so the client passes git diff --check.
+            $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
+            $files[$relative] = $text.TrimEnd("`n") + "`n"
+        }
+    }
+
+    return , $files
+}
+
+# Generates the Python client outside the checkout from a transformed copy of the projection and returns the required
+# source files, keyed by their path relative to the generated client directory.
+function Invoke-PythonClientGeneration {
+    param(
+        [string] $ProjectionPath,
+        [string] $StagingDirectory
+    )
+
+    $projectionText = ([IO.File]::ReadAllText($ProjectionPath)) -replace "`r`n", "`n"
+    foreach ($transform in $PythonProjectionTransforms) {
+        $matchCount = [regex]::Matches($projectionText, $transform.pattern).Count
+        if ($matchCount -eq 0) {
+            throw "Python projection transform $($transform.name) matched nothing; remove it or update it."
+        }
+
+        $projectionText = [regex]::Replace($projectionText, $transform.pattern, $transform.replacement)
+    }
+
+    $pythonProjection = Join-Path $StagingDirectory 'python-projection.yaml'
+    Write-Utf8NoBomLfFile $pythonProjection $projectionText
+
+    $java = Get-JavaCommand
+    $jar = Get-OpenApiGeneratorJar
+    $rawOutput = Join-Path $StagingDirectory 'python'
+    $generatorArguments = @('-jar', $jar, 'generate', '-i', $pythonProjection, '-o', $rawOutput) + $PythonGeneratorOptions
+
+    Write-Host "Generating Python client with OpenAPI Generator $OpenApiGeneratorVersion."
+    $output = & $java @generatorArguments 2>&1
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        $output | ForEach-Object { Write-Host $_ }
+        throw "OpenAPI Generator failed for python with exit code $exitCode."
+    }
+
+    $output | Where-Object { $_ -match '\b(WARN|ERROR)\b' } | ForEach-Object { Write-Host "  $_" }
+
+    $packageOutput = Join-Path $rawOutput 'grace_sdk/_generated/openapi'
+    $files = [System.Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $PythonGeneratedSourceEntries) {
+        $entryPath = Join-Path $packageOutput $entry
+        if (-not (Test-Path -LiteralPath $entryPath)) {
+            throw "OpenAPI Generator did not produce $entry for python."
+        }
+
+        $entryFiles = if (Test-Path -LiteralPath $entryPath -PathType Leaf) {
+            @(Get-Item -LiteralPath $entryPath)
+        }
+        else {
+            @(Get-ChildItem -LiteralPath $entryPath -Recurse -File)
+        }
+
+        foreach ($file in $entryFiles) {
+            $relative = [IO.Path]::GetRelativePath($packageOutput, $file.FullName).Replace('\', '/')
+            if ($file.Extension -ne '.py') {
+                throw "OpenAPI Generator produced a non-Python file in the required source: $relative"
+            }
+
             $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
             $files[$relative] = $text.TrimEnd("`n") + "`n"
         }
@@ -798,6 +892,16 @@ $report = [ordered]@{
             sourceEntries = $TypeScriptGeneratedSourceEntries
         },
         [ordered]@{
+            path = $PythonGeneratedClientRelativePath
+            kind = 'python-generated-client'
+            generator = 'openapi-generator-cli'
+            generatorVersion = $OpenApiGeneratorVersion
+            generatorJarSha256 = $OpenApiGeneratorJarSha256
+            generatorOptions = $PythonGeneratorOptions
+            projectionTransforms = @($PythonProjectionTransforms | ForEach-Object { $_.name })
+            sourceEntries = $PythonGeneratedSourceEntries
+        },
+        [ordered]@{
             path = $RustGeneratedClientRelativePath
             kind = 'rust-generated-client'
             generator = 'openapi-generator-cli'
@@ -815,16 +919,25 @@ $generatedFiles[0].text = "$reportJson`n"
 Write-ToolVersionDiagnostics $toolVersions
 
 $typeScriptClientDirectory = Join-Path $repoRoot $TypeScriptGeneratedClientRelativePath
+$pythonClientDirectory = Join-Path $repoRoot $PythonGeneratedClientRelativePath
 $rustClientDirectory = Join-Path $repoRoot $RustGeneratedClientRelativePath
 $stagingDirectory = New-StagingDirectory $repoRoot
 try {
     # Generation finishes outside the checkout before anything is written, so a failure leaves the last good client.
     $typeScriptClientFiles = Invoke-TypeScriptClientGeneration $projectionPath $stagingDirectory
+    $pythonClientFiles = Invoke-PythonClientGeneration $projectionPath $stagingDirectory
     $rustClientFiles = Invoke-RustClientGeneration $projectionPath $stagingDirectory
 }
 finally {
     Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# Every generated client, published together with the metadata files as one rollback scope. Add a language here.
+$generatedClients = @(
+    [pscustomobject]@{ directory = $typeScriptClientDirectory; files = $typeScriptClientFiles },
+    [pscustomobject]@{ directory = $pythonClientDirectory; files = $pythonClientFiles },
+    [pscustomobject]@{ directory = $rustClientDirectory; files = $rustClientFiles }
+)
 
 if ($Mode -eq 'Generate') {
     # Refuse before writing anything, so a Markdown hit leaves the last good client and metadata in place.
@@ -834,11 +947,6 @@ if ($Mode -eq 'Generate') {
         throw 'Markdown files exist under sdk/. Remove them; generated SDK trees must not contain Markdown.'
     }
 
-    # Every client and metadata file is published in one rollback scope.
-    $generatedClients = @(
-        [pscustomobject]@{ directory = $typeScriptClientDirectory; files = $typeScriptClientFiles },
-        [pscustomobject]@{ directory = $rustClientDirectory; files = $rustClientFiles }
-    )
     Publish-GeneratedOutputs $generatedFiles $generatedClients
 
     foreach ($file in $generatedFiles) {
@@ -846,6 +954,7 @@ if ($Mode -eq 'Generate') {
     }
 
     Write-Host "Generated $TypeScriptGeneratedClientRelativePath ($($typeScriptClientFiles.Count) files)."
+    Write-Host "Generated $PythonGeneratedClientRelativePath ($($pythonClientFiles.Count) files)."
     Write-Host "Generated $RustGeneratedClientRelativePath ($($rustClientFiles.Count) files)."
 }
 else {
@@ -868,6 +977,26 @@ else {
     foreach ($relative in @($trackedClientFiles.Keys | Sort-Object -CaseSensitive)) {
         if (-not $typeScriptClientFiles.ContainsKey($relative)) {
             $mismatches.Add("Unexpected $TypeScriptGeneratedClientRelativePath/$relative.")
+        }
+    }
+
+    $trackedPythonClientFiles = Get-TrackedGeneratedClientFiles $pythonClientDirectory
+    foreach ($relative in $pythonClientFiles.Keys) {
+        $displayPath = "$PythonGeneratedClientRelativePath/$relative"
+        if (-not $trackedPythonClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Missing $displayPath.")
+            continue
+        }
+
+        $actual = ([IO.File]::ReadAllText($trackedPythonClientFiles[$relative])) -replace "`r`n", "`n"
+        if ($actual -cne $pythonClientFiles[$relative]) {
+            $mismatches.Add("Stale $displayPath.")
+        }
+    }
+
+    foreach ($relative in @($trackedPythonClientFiles.Keys | Sort-Object -CaseSensitive)) {
+        if (-not $pythonClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Unexpected $PythonGeneratedClientRelativePath/$relative.")
         }
     }
 
