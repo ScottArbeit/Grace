@@ -5,6 +5,7 @@ param(
     [switch]$SkipFormat,
     [switch]$SkipBuild,
     [switch]$SkipTests,
+    [switch]$ReportHostedTestNames,
     [string]$Configuration = "Release"
 )
 
@@ -352,12 +353,20 @@ function Invoke-FullSolutionTests([string]$Configuration) {
     $runName = "{0:yyyyMMdd-HHmmss}-{1}" -f (Get-Date), [guid]::NewGuid().ToString("N").Substring(0, 8)
     $resultsDirectory = Join-Path (Get-Location).Path (Join-Path "TestResults/validate-full" $runName)
     $hangArguments = Get-FullTestHangArguments $resultsDirectory
+    if ($ReportHostedTestNames) { $hangArguments += @("--logger", "trx") }
 
     Write-Host ("Running: dotnet test `"src/Grace.slnx`" -c {0} --no-build --no-restore {1}" -f $Configuration, ($hangArguments -join " "))
     # The exit code is read here, never through an exception, whatever the caller's preference.
     $PSNativeCommandUseErrorActionPreference = $false
     dotnet test "src/Grace.slnx" -c $Configuration --no-build --no-restore @hangArguments
     $testExitCode = $LASTEXITCODE
+    if ($ReportHostedTestNames) {
+        try {
+            & (Join-Path $PSScriptRoot "write-hosted-test-results.ps1") -ResultsDirectory $resultsDirectory -Checkout $env:GraceSourceRevisionId -PullRequestHead $env:GRACE_TEST_RESULTS_HEAD_SHA
+        } catch {
+            Write-Host "Named hosted test results could not be reported."
+        }
+    }
 
     if ($testExitCode -ne 0) {
         $script:nativeExitCode = $testExitCode

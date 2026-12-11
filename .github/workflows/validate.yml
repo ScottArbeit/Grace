@@ -181,7 +181,8 @@ jobs:
         env:
           GRACE_TEST_SERVER_CLEANUP: "0"
           GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
-        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release
+          GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
 
       - name: Test every non-hosted project on fork pull requests
         if: env.RUN_HOSTED_TESTS != 'true'
