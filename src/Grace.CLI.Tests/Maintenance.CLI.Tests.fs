@@ -288,6 +288,16 @@ module MaintenanceCliTests =
         |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
         |> Array.exactlyOne
 
+    /// Returns the single root directory row of the list-contents directory listing without ANSI styling.
+    let private rootDirectoryRow (output: string) =
+        Text
+            .RegularExpressions
+            .Regex
+            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+            .Split('\n')
+        |> Array.filter (fun line -> Text.RegularExpressions.Regex.IsMatch(line, @"\s/\.(\s|$)"))
+        |> Array.exactlyOne
+
     /// Removes ANSI styling, line wrapping, and spaces so full-hash assertions do not depend on console width.
     let private withoutWhitespace (value: string) = Text.RegularExpressions.Regex.Replace(value, @"\x1b\[[0-9;]*m|\s", String.Empty)
 
@@ -608,6 +618,55 @@ module MaintenanceCliTests =
             |> should contain $"RootBLAKE3versionhash:{rootBlake3Hash}"
 
             fullBlake3Only |> should not' (contain "SHA-256"))
+
+    /// Verifies that the default list-contents directory listing keeps the root SHA-256 opt-in, while other rows keep their hashes.
+    [<Test>]
+    let ``maintenance list-contents directory listing shows root SHA-256 only with show-sha256`` () =
+        withTempRepo (fun _ ->
+            createIndex ()
+            let rootBlake3Hash, rootSha256Hash = readRootHashes ()
+
+            let _, listContentsJson, _ = runJsonMaintenance [| "list-contents" |]
+            use document = parseJsonOutput listContentsJson
+
+            let directories =
+                document
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .GetProperty("Directories")
+
+            let files = directories[ 0 ].GetProperty("Files")
+            let fileSha256Hash = files[ 0 ].GetProperty("Sha256Hash").GetString()
+
+            rootSha256Hash.Substring(0, 8)
+            |> should not' (equal (fileSha256Hash.Substring(0, 8)))
+
+            let defaultOutput = runHumanMaintenance [| "list-contents" |]
+
+            rootHashLine defaultOutput
+            |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
+
+            defaultOutput
+            |> should not' (contain (rootSha256Hash.Substring(0, 8)))
+
+            rootDirectoryRow defaultOutput
+            |> should not' (contain (rootSha256Hash.Substring(0, 8)))
+
+            defaultOutput
+            |> should contain (fileSha256Hash.Substring(0, 8))
+
+            let showSha256Output =
+                runHumanMaintenance [| "list-contents"
+                                       "--show-sha256" |]
+
+            rootHashLine showSha256Output
+            |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)} (SHA-256 {rootSha256Hash.Substring(0, 8)})"
+
+            rootDirectoryRow showSha256Output
+            |> should contain (rootSha256Hash.Substring(0, 8))
+
+            showSha256Output
+            |> should contain (fileSha256Hash.Substring(0, 8)))
 
     /// Verifies that maintenance update-index accepts the shared hash display options for its root summary.
     [<Test>]

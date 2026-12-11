@@ -889,6 +889,10 @@ module Maintenance =
                     writeRootHashSummary parseResult graceStatus
 
                     if listDirectories then
+                        let showSha256 =
+                            (HashOptions.bindVersionHashDisplayMode parseResult)
+                                .ShowSha256
+
                         if directoryCount = 0 then
                             AnsiConsole.MarkupLine($"[{Colors.Verbose}]No directory entries found in the local Grace status file.[/]")
                         else
@@ -919,8 +923,16 @@ module Maintenance =
                                         " ")
                                     + $"({directoryVersion.DirectoryVersionId})"
 
+                                // The root row's SHA-256 is the root version hash, so it follows the same --show-sha256 opt-in as the summary line.
+                                let directorySha256Display =
+                                    if directoryVersion.RelativePath = Constants.RootDirectoryPath
+                                       && not showSha256 then
+                                        String.replicate 8 " "
+                                    else
+                                        getShortSha256Hash directoryVersion.Sha256Hash
+
                                 AnsiConsole.MarkupLine(
-                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {getShortSha256Hash directoryVersion.Sha256Hash}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
+                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {directorySha256Display}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
                                 )
 
                                 if listFiles then
