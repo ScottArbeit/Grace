@@ -410,6 +410,10 @@ module PhysicalDeletionActorChild =
     [<Literal>]
     let ReplacedDeletionAfterDeadline = "replaced-deletion-after-deadline"
 
+    /// The scenario where a delete's event write fails after its reminder is stored, and the retried delete commits (#1220).
+    [<Literal>]
+    let FailedWriteThenRetry = "failed-write-then-retry"
+
     /// The scenario where a reminder is delivered for a LogicalDeleted stored before reminders were recorded (#1220).
     [<Literal>]
     let LegacyDeletionErases = "legacy-deletion-erases"
@@ -836,6 +840,88 @@ module PhysicalDeletionActorChild =
                 + $"secondAnsweredOk={secondAnsweredOk} erasedOnce={state.ClearCount = 1} storageEmpty={state.DurableEvents.Count = 0}"
         }
 
+    /// A repository with no recovery period, deleted with Force through Handle while its event write fails: the attempt
+    /// stores its reminder, then fails. A new activation loads what storage holds, and the same request is retried with
+    /// the same correlation ID and commits. The failed attempt's reminder, past its deadline, goes to the committed
+    /// activation; then the committed reminder goes to a reloaded one. Returns what each step answered and changed.
+    let private failedWriteThenRetryAsync () =
+        task {
+            let reminders = installTestReminders ()
+
+            let failing =
+                PhysicalDeletionTestState<Repository.RepositoryEvent>(
+                    [
+                        repositoryCreated (Guid.NewGuid())
+                        { Event = Repository.RepositoryEventType.LogicalDeleteDaysSet 0.0f; Metadata = metadata "no-recovery-period" }
+                    ],
+                    true
+                )
+
+            let! actor = activateRepositoryAsync failing
+            let! firstOk = handleDeleteAsync actor true "delete"
+            let firstReminder = reminders.Stored.Values |> Seq.tryExactlyOne
+
+            // A new activation loads storage as the failed attempt left it.
+            let retryState = failing.Reactivated()
+            let reloadedDeletes = logicalDeletes retryState.DurableEvents
+            let! retried = activateRepositoryAsync retryState
+            let! beforeRetry = (box retried :?> IRepositoryActor).Get "read"
+
+            let! retryOk = handleDeleteAsync retried true "delete"
+
+            let committedReminder =
+                match recordedReminder retryState.DurableEvents with
+                | Some (_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(reminders.Stored[reminderId], deadline)
+                | _ -> None
+
+            let firstIsOther =
+                match firstReminder, committedReminder with
+                | Some first, Some (committed, _) -> first.ReminderId <> committed.ReminderId
+                | _ -> false
+
+            let now = Grace.Shared.Utilities.getCurrentInstant ()
+
+            let firstDue =
+                firstReminder
+                |> Option.exists (fun first -> first.ReminderTime <= now)
+
+            let committedDue =
+                committedReminder
+                |> Option.exists (fun (_, deadline) -> deadline <= now)
+
+            let eventsBefore = List.ofSeq retryState.DurableEvents
+
+            let! firstAnsweredOk =
+                match firstReminder with
+                | Some first -> deliverStoredAsync retried first
+                | None -> Task.FromResult false
+
+            // The committed deletion is as it was: storage unchanged, its recorded reminder still stored.
+            let firstErasedNothing = retryState.ClearCount = 0
+
+            let committedUntouched =
+                List.ofSeq retryState.DurableEvents = eventsBefore
+                && (match committedReminder, recordedReminder retryState.DurableEvents with
+                    | Some (committed, _), Some (_, reminderId, _) ->
+                        committed.ReminderId = reminderId
+                        && reminders.Stored.ContainsKey reminderId
+                    | _ -> false)
+
+            let reloadState = retryState.Reactivated()
+            let! reloaded = activateRepositoryAsync reloadState
+
+            let! committedAnsweredOk =
+                match committedReminder with
+                | Some (committed, _) -> deliverStoredAsync reloaded committed
+                | None -> Task.FromResult false
+
+            return
+                $"firstOk={firstOk} firstStored={firstReminder.IsSome} reloadedDeletes={reloadedDeletes} notDeletedBeforeRetry={beforeRetry.DeletedAt.IsNone} "
+                + $"retryOk={retryOk} committedArmed={committedReminder.IsSome} firstIsOther={firstIsOther} firstDue={firstDue} committedDue={committedDue} "
+                + $"firstAnsweredOk={firstAnsweredOk} firstErasedNothing={firstErasedNothing} committedUntouched={committedUntouched} "
+                + $"committedAnsweredOk={committedAnsweredOk} erasedOnce={reloadState.ClearCount = 1} storageEmpty={reloadState.DurableEvents.Count = 0}"
+        }
+
     /// A LogicalDeleted stored before reminders were recorded on it, then a reminder with its correlation ID. Returns
     /// whether the delivery answered Ok and erased the repository.
     let private legacyDeletionAsync () =
@@ -1142,6 +1228,7 @@ module PhysicalDeletionActorChild =
                 | "repository", DeliveredBeforeDeadline -> deliveredBeforeDeadlineAsync ()
                 | "repository", DeliveredAfterDeadline -> deliveredAfterDeadlineAsync ()
                 | "repository", ReplacedDeletionAfterDeadline -> replacedDeletionAfterDeadlineAsync ()
+                | "repository", FailedWriteThenRetry -> failedWriteThenRetryAsync ()
                 | "repository", LegacyDeletionErases -> legacyDeletionAsync ()
                 | "repository", ForceDeleteSkipsLiveBranchRead -> deleteWithScriptedLiveBranchQueryAsync true [ Ok [] ]
                 | "repository", LiveBranchOnSecondPage -> deleteWithScriptedLiveBranchQueryAsync false [ Ok []; Ok [ 1 ] ]
@@ -1344,6 +1431,36 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["firstEventsUnchanged"], Is.True, "The replaced deletion's reminder writes no event.")
             Assert.That(Boolean.Parse outcome["secondAnsweredOk"], Is.True, "The current deletion's reminder answers Ok.")
             Assert.That(Boolean.Parse outcome["erasedOnce"], Is.True, "The current deletion's reminder erases the repository's record once.")
+            Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository."))
+
+    /// #1220: a delete whose event write fails after its reminder is stored leaves no LogicalDeleted. When the same request
+    /// is retried and commits, the failed attempt's reminder, past its deadline, erases nothing and leaves the committed
+    /// deletion and its reminder as they were; the committed reminder then erases the repository once.
+    [<Test>]
+    member _.``a failed delete write's reminder can't erase a retried delete, and the committed reminder still erases``() =
+        let outcome = runChild "repository" PhysicalDeletionActorChild.FailedWriteThenRetry
+
+        Assert.Multiple (fun () ->
+            Assert.That(Boolean.Parse outcome["firstOk"], Is.False, "The first attempt's event write fails.")
+            Assert.That(Boolean.Parse outcome["firstStored"], Is.True, "The failed attempt stored exactly one reminder.")
+            Assert.That(Int32.Parse outcome["reloadedDeletes"], Is.EqualTo 0, "Storage holds no LogicalDeleted after the failed attempt.")
+            Assert.That(Boolean.Parse outcome["notDeletedBeforeRetry"], Is.True, "A new activation loads the repository as not deleted.")
+            Assert.That(Boolean.Parse outcome["retryOk"], Is.True, "The retried delete commits.")
+            Assert.That(Boolean.Parse outcome["committedArmed"], Is.True, "The committed LogicalDeleted names a stored reminder.")
+            Assert.That(Boolean.Parse outcome["firstIsOther"], Is.True, "The failed attempt's reminder isn't the committed one.")
+            Assert.That(Boolean.Parse outcome["firstDue"], Is.True, "The failed attempt's reminder is past its deadline.")
+            Assert.That(Boolean.Parse outcome["committedDue"], Is.True, "The committed deadline has passed.")
+            Assert.That(Boolean.Parse outcome["firstAnsweredOk"], Is.True, "The failed attempt's reminder answers Ok, so the service deletes it.")
+            Assert.That(Boolean.Parse outcome["firstErasedNothing"], Is.True, "The failed attempt's reminder erases nothing.")
+
+            Assert.That(
+                Boolean.Parse outcome["committedUntouched"],
+                Is.True,
+                "After the failed attempt's reminder, storage and the committed reminder are unchanged."
+            )
+
+            Assert.That(Boolean.Parse outcome["committedAnsweredOk"], Is.True, "The committed reminder answers Ok.")
+            Assert.That(Boolean.Parse outcome["erasedOnce"], Is.True, "The committed reminder erases the repository's record once.")
             Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository."))
 
     /// #1220: a LogicalDeleted stored before deletions recorded their reminder is still erased by a reminder with its
