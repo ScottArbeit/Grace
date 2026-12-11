@@ -31,6 +31,35 @@ $TypeScriptGeneratorOptions = @(
 $TypeScriptGeneratedClientRelativePath = 'sdk/typescript/grace/src/internal/generated/openapi'
 $TypeScriptGeneratedSourceEntries = @('apis', 'models', 'runtime.ts', 'index.ts')
 
+# The Python client is generated as the grace_sdk._generated.openapi subpackage, so its absolute imports resolve inside
+# the existing grace-sdk package. Its third-party runtime dependencies are declared in that package's pyproject.toml.
+$PythonGeneratorOptions = @(
+    '-g', 'python',
+    '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
+    '--additional-properties', 'packageName=grace_sdk._generated.openapi'
+)
+$PythonGeneratedClientRelativePath = 'sdk/python/grace-sdk/src/grace_sdk/_generated/openapi'
+$PythonGeneratedSourceEntries = @('api', 'models', '__init__.py', 'api_client.py', 'api_response.py', 'configuration.py', 'exceptions.py', 'rest.py')
+
+# The Python generator reads a copy of the projection with these rewrites; the checked-in projection is unchanged.
+# Each rewrite must match at least once, so one that is no longer needed fails generation instead of lingering.
+$PythonProjectionTransforms = @(
+    [ordered]@{
+        # 7.22.0's Python generator throws on a property whose whole schema is the 3.1 `type: 'null'`. An empty schema
+        # generates an Any field that still accepts the null Grace sends.
+        name = 'null-only-property-to-empty-schema'
+        pattern = "(?m)^(?<indent> +)(?<name>[A-Za-z0-9_]+):\n\k<indent>  type: 'null'\n"
+        replacement = '${indent}${name}: {}' + "`n"
+    },
+    [ordered]@{
+        # The Python generator types a uuid-format enum as UUID but checks the enum against strings, so no value can
+        # pass. Without the format, the field is a string and the enum check works.
+        name = 'drop-uuid-format-from-enums'
+        pattern = "(?m)^(?<indent> +)format: uuid\n(?=\k<indent>enum:\n)"
+        replacement = ''
+    }
+)
+
 # Directories under sdk/ that hold installed dependencies, caches or build output, skipped by the Markdown check.
 $SdkScanExcludedDirectoryNames = @(
     'node_modules', 'dist', 'target', 'bin', 'obj', 'build', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -246,6 +275,71 @@ function Invoke-TypeScriptClientGeneration {
     return , $files
 }
 
+# Generates the Python client outside the checkout from a transformed copy of the projection and returns the required
+# source files, keyed by their path relative to the generated client directory.
+function Invoke-PythonClientGeneration {
+    param(
+        [string] $ProjectionPath,
+        [string] $StagingDirectory
+    )
+
+    $projectionText = ([IO.File]::ReadAllText($ProjectionPath)) -replace "`r`n", "`n"
+    foreach ($transform in $PythonProjectionTransforms) {
+        $matchCount = [regex]::Matches($projectionText, $transform.pattern).Count
+        if ($matchCount -eq 0) {
+            throw "Python projection transform $($transform.name) matched nothing; remove it or update it."
+        }
+
+        $projectionText = [regex]::Replace($projectionText, $transform.pattern, $transform.replacement)
+    }
+
+    $pythonProjection = Join-Path $StagingDirectory 'python-projection.yaml'
+    Write-Utf8NoBomLfFile $pythonProjection $projectionText
+
+    $java = Get-JavaCommand
+    $jar = Get-OpenApiGeneratorJar
+    $rawOutput = Join-Path $StagingDirectory 'python'
+    $generatorArguments = @('-jar', $jar, 'generate', '-i', $pythonProjection, '-o', $rawOutput) + $PythonGeneratorOptions
+
+    Write-Host "Generating Python client with OpenAPI Generator $OpenApiGeneratorVersion."
+    $output = & $java @generatorArguments 2>&1
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        $output | ForEach-Object { Write-Host $_ }
+        throw "OpenAPI Generator failed for python with exit code $exitCode."
+    }
+
+    $output | Where-Object { $_ -match '\b(WARN|ERROR)\b' } | ForEach-Object { Write-Host "  $_" }
+
+    $packageOutput = Join-Path $rawOutput 'grace_sdk/_generated/openapi'
+    $files = [System.Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $PythonGeneratedSourceEntries) {
+        $entryPath = Join-Path $packageOutput $entry
+        if (-not (Test-Path -LiteralPath $entryPath)) {
+            throw "OpenAPI Generator did not produce $entry for python."
+        }
+
+        $entryFiles = if (Test-Path -LiteralPath $entryPath -PathType Leaf) {
+            @(Get-Item -LiteralPath $entryPath)
+        }
+        else {
+            @(Get-ChildItem -LiteralPath $entryPath -Recurse -File)
+        }
+
+        foreach ($file in $entryFiles) {
+            $relative = [IO.Path]::GetRelativePath($packageOutput, $file.FullName).Replace('\', '/')
+            if ($file.Extension -ne '.py') {
+                throw "OpenAPI Generator produced a non-Python file in the required source: $relative"
+            }
+
+            $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
+            $files[$relative] = $text.TrimEnd("`n") + "`n"
+        }
+    }
+
+    return , $files
+}
+
 function Get-TrackedGeneratedClientFiles {
     param([string] $ClientDirectory)
 
@@ -256,6 +350,12 @@ function Get-TrackedGeneratedClientFiles {
 
     foreach ($file in Get-ChildItem -LiteralPath $ClientDirectory -Recurse -File -Force) {
         $relative = [IO.Path]::GetRelativePath($ClientDirectory, $file.FullName).Replace('\', '/')
+        # Installed dependencies, caches and build output (such as __pycache__) are not generated source.
+        $directories = @($relative.Split('/') | Select-Object -SkipLast 1)
+        if (@($directories | Where-Object { $SdkScanExcludedDirectoryNames -contains $_ -or $_ -like '*.egg-info' }).Count -gt 0) {
+            continue
+        }
+
         $files[$relative] = $file.FullName
     }
 
@@ -323,26 +423,30 @@ function Get-PathKind {
     return 'absent'
 }
 
-# Stages the client and every metadata file next to its target, verifies them, then swaps them in by exact rename.
-# Every target is checked before anything is written. If a swap fails, each path is restored independently; any path
-# that cannot be restored is reported with the backup that was kept, and the run fails.
+# Stages every client and metadata file next to its target, verifies them, then swaps them in by exact rename. Each
+# client is one { directory; files } entry in $Clients, and all clients and files share one rollback scope: every
+# target is checked before anything is written, and no backup is deleted until every swap has succeeded. If any step
+# fails, each path is restored independently; any path that cannot be restored is reported with the backup that was
+# kept, and the run fails.
 function Publish-GeneratedOutputs {
     param(
         [object[]] $GeneratedFiles,
-        [string] $ClientDirectory,
-        $ClientFiles
+        [object[]] $Clients
     )
 
     $token = [guid]::NewGuid().ToString('N')
-    $client = [pscustomobject]@{
-        target = $ClientDirectory
-        incoming = "$ClientDirectory.incoming-$token"
-        previous = "$ClientDirectory.previous-$token"
-        rejected = "$ClientDirectory.rejected-$token"
-        hadPrevious = $false
-        movedAside = $false
-        swapped = $false
-    }
+    $clients = @($Clients | ForEach-Object {
+            [pscustomobject]@{
+                target = $_.directory
+                files = $_.files
+                incoming = "$($_.directory).incoming-$token"
+                previous = "$($_.directory).previous-$token"
+                rejected = "$($_.directory).rejected-$token"
+                hadPrevious = $false
+                movedAside = $false
+                swapped = $false
+            }
+        })
     $files = @($GeneratedFiles | ForEach-Object {
             [pscustomobject]@{
                 target = $_.path
@@ -355,12 +459,15 @@ function Publish-GeneratedOutputs {
             }
         })
 
-    $clientKind = Get-PathKind $client.target
-    if ($clientKind -eq 'file') {
-        throw "Generated client path $($client.target) is a file; expected a directory or nothing."
+    foreach ($client in $clients) {
+        $clientKind = Get-PathKind $client.target
+        if ($clientKind -eq 'file') {
+            throw "Generated client path $($client.target) is a file; expected a directory or nothing."
+        }
+
+        $client.hadPrevious = $clientKind -eq 'directory'
     }
 
-    $client.hadPrevious = $clientKind -eq 'directory'
     foreach ($file in $files) {
         $kind = Get-PathKind $file.target
         if ($kind -eq 'directory') {
@@ -374,11 +481,13 @@ function Publish-GeneratedOutputs {
     $publishError = $null
 
     try {
-        foreach ($relative in $ClientFiles.Keys) {
-            Write-Utf8NoBomLfFile (Join-Path $client.incoming $relative) $ClientFiles[$relative]
-        }
+        foreach ($client in $clients) {
+            foreach ($relative in $client.files.Keys) {
+                Write-Utf8NoBomLfFile (Join-Path $client.incoming $relative) $client.files[$relative]
+            }
 
-        Assert-StagedClient $client.incoming $ClientFiles
+            Assert-StagedClient $client.incoming $client.files
+        }
 
         foreach ($file in $files) {
             Write-Utf8NoBomLfFile $file.incoming $file.text
@@ -387,14 +496,16 @@ function Publish-GeneratedOutputs {
             }
         }
 
-        if ($client.hadPrevious) {
-            Move-ExactDirectory $client.target $client.previous
-            $client.movedAside = $true
-        }
+        foreach ($client in $clients) {
+            if ($client.hadPrevious) {
+                Move-ExactDirectory $client.target $client.previous
+                $client.movedAside = $true
+            }
 
-        Move-ExactDirectory $client.incoming $client.target
-        $client.swapped = $true
-        Assert-StagedClient $client.target $ClientFiles
+            Move-ExactDirectory $client.incoming $client.target
+            $client.swapped = $true
+            Assert-StagedClient $client.target $client.files
+        }
 
         foreach ($file in $files) {
             if ($file.hadPrevious) {
@@ -430,31 +541,40 @@ function Publish-GeneratedOutputs {
             }
         }
 
-        try {
-            if ($client.swapped) {
-                Move-ExactDirectory $client.target $client.rejected
-            }
+        for ($index = $clients.Count - 1; $index -ge 0; $index--) {
+            $client = $clients[$index]
+            try {
+                if ($client.swapped) {
+                    Move-ExactDirectory $client.target $client.rejected
+                }
 
-            if ($client.movedAside) {
-                Move-ExactDirectory $client.previous $client.target
+                if ($client.movedAside) {
+                    Move-ExactDirectory $client.previous $client.target
+                }
             }
-        }
-        catch {
-            $backup = if ($client.movedAside -and (Test-Path -LiteralPath $client.previous)) { "; previous copy kept at $($client.previous)" } else { '' }
-            $failures.Add("Not restored: $($client.target) ($($_.Exception.Message))$backup")
+            catch {
+                $backup = if ($client.movedAside -and (Test-Path -LiteralPath $client.previous)) { "; previous copy kept at $($client.previous)" } else { '' }
+                $failures.Add("Not restored: $($client.target) ($($_.Exception.Message))$backup")
+            }
         }
     }
 
     # Remove what this run created, path by path. A backup is deleted only after a successful publication.
     $cleanup = New-Object System.Collections.Generic.List[object]
-    $cleanup.Add(@($client.incoming, 'directory'))
-    $cleanup.Add(@($client.rejected, 'directory'))
+    foreach ($client in $clients) {
+        $cleanup.Add(@($client.incoming, 'directory'))
+        $cleanup.Add(@($client.rejected, 'directory'))
+    }
+
     foreach ($file in $files) {
         $cleanup.Add(@($file.incoming, 'file'))
     }
 
     if ($null -eq $publishError) {
-        $cleanup.Add(@($client.previous, 'directory'))
+        foreach ($client in $clients) {
+            $cleanup.Add(@($client.previous, 'directory'))
+        }
+
         foreach ($file in $files) {
             $cleanup.Add(@($file.previous, 'file'))
         }
@@ -617,6 +737,11 @@ internal static class GraceRawClientMetadata
     )
 }
 
+# Dot-sourcing loads only the functions above, for sdk/scripts/test-generate-sdk-clients.ps1.
+if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
 $repoRoot = Get-RepoRoot
 $projectionRelativePath = 'src/OpenAPI/Grace.OpenAPI.3.1.2.yaml'
 $projectionPath = Join-Path $repoRoot $projectionRelativePath
@@ -669,6 +794,16 @@ $report = [ordered]@{
             generatorJarSha256 = $OpenApiGeneratorJarSha256
             generatorOptions = $TypeScriptGeneratorOptions
             sourceEntries = $TypeScriptGeneratedSourceEntries
+        },
+        [ordered]@{
+            path = $PythonGeneratedClientRelativePath
+            kind = 'python-generated-client'
+            generator = 'openapi-generator-cli'
+            generatorVersion = $OpenApiGeneratorVersion
+            generatorJarSha256 = $OpenApiGeneratorJarSha256
+            generatorOptions = $PythonGeneratorOptions
+            projectionTransforms = @($PythonProjectionTransforms | ForEach-Object { $_.name })
+            sourceEntries = $PythonGeneratedSourceEntries
         }
     )
 }
@@ -678,14 +813,22 @@ $generatedFiles[0].text = "$reportJson`n"
 Write-ToolVersionDiagnostics $toolVersions
 
 $typeScriptClientDirectory = Join-Path $repoRoot $TypeScriptGeneratedClientRelativePath
+$pythonClientDirectory = Join-Path $repoRoot $PythonGeneratedClientRelativePath
 $stagingDirectory = New-StagingDirectory $repoRoot
 try {
     # Generation finishes outside the checkout before anything is written, so a failure leaves the last good client.
     $typeScriptClientFiles = Invoke-TypeScriptClientGeneration $projectionPath $stagingDirectory
+    $pythonClientFiles = Invoke-PythonClientGeneration $projectionPath $stagingDirectory
 }
 finally {
     Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# Every generated client, published together with the metadata files as one rollback scope. Add a language here.
+$generatedClients = @(
+    [pscustomobject]@{ directory = $typeScriptClientDirectory; files = $typeScriptClientFiles },
+    [pscustomobject]@{ directory = $pythonClientDirectory; files = $pythonClientFiles }
+)
 
 if ($Mode -eq 'Generate') {
     # Refuse before writing anything, so a Markdown hit leaves the last good client and metadata in place.
@@ -695,13 +838,14 @@ if ($Mode -eq 'Generate') {
         throw 'Markdown files exist under sdk/. Remove them; generated SDK trees must not contain Markdown.'
     }
 
-    Publish-GeneratedOutputs $generatedFiles $typeScriptClientDirectory $typeScriptClientFiles
+    Publish-GeneratedOutputs $generatedFiles $generatedClients
 
     foreach ($file in $generatedFiles) {
         Write-Host "Generated $([IO.Path]::GetRelativePath($repoRoot, $file.path))."
     }
 
     Write-Host "Generated $TypeScriptGeneratedClientRelativePath ($($typeScriptClientFiles.Count) files)."
+    Write-Host "Generated $PythonGeneratedClientRelativePath ($($pythonClientFiles.Count) files)."
 }
 else {
     $mismatches = New-Object System.Collections.Generic.List[string]
@@ -726,6 +870,26 @@ else {
         }
     }
 
+    $trackedPythonClientFiles = Get-TrackedGeneratedClientFiles $pythonClientDirectory
+    foreach ($relative in $pythonClientFiles.Keys) {
+        $displayPath = "$PythonGeneratedClientRelativePath/$relative"
+        if (-not $trackedPythonClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Missing $displayPath.")
+            continue
+        }
+
+        $actual = ([IO.File]::ReadAllText($trackedPythonClientFiles[$relative])) -replace "`r`n", "`n"
+        if ($actual -cne $pythonClientFiles[$relative]) {
+            $mismatches.Add("Stale $displayPath.")
+        }
+    }
+
+    foreach ($relative in @($trackedPythonClientFiles.Keys | Sort-Object -CaseSensitive)) {
+        if (-not $pythonClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Unexpected $PythonGeneratedClientRelativePath/$relative.")
+        }
+    }
+
     foreach ($markdownFile in Get-SdkMarkdownFiles $repoRoot) {
         $mismatches.Add("Markdown is not allowed under sdk/: $markdownFile.")
     }
@@ -740,7 +904,7 @@ else {
         $expected = $file.text -replace "`r`n", "`n"
         $actualNormalized = $actual -replace "`r`n", "`n"
 
-        if ($actualNormalized -ne $expected) {
+        if ($actualNormalized -cne $expected) {
             $mismatches.Add("Stale $([IO.Path]::GetRelativePath($repoRoot, $file.path)).")
         }
     }
