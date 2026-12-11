@@ -4884,6 +4884,28 @@ type BranchExactSaveRetryTests() =
                 Action (fun () ->
                     Assert.That(first |> Result.isOk, Is.True, $"{first}")
                     Assert.That(retry |> Result.isOk, Is.True, $"{retry}")
+
+                    // Both results name the Save's Reference and its Branch, and no Branch event, since neither wrote one.
+                    for result in [ first; retry ] do
+                        match result with
+                        | Ok returnValue ->
+                            Assert.That(
+                                returnValue.Properties
+                                |> Seq.map (fun property -> $"{property.Key}={property.Value}")
+                                |> Seq.sort
+                                |> Seq.toArray,
+                                Is.EqualTo(
+                                    [|
+                                        $"{nameof BranchId}={branchId}"
+                                        $"{nameof BranchName}=exact-retry"
+                                        $"{nameof ParentBranchId}={DefaultParentBranchId}"
+                                        $"{nameof ReferenceId}={saveReferenceId}"
+                                        $"{nameof RepositoryId}={repositoryId}"
+                                    |]
+                                )
+                            )
+                        | Error _ -> ()
+
                     Assert.That(branchDocument.Writes, Is.EqualTo(0), "Neither Save writes the Branch's stored history.")
                     Assert.That(unbox<string> branchDocument.Document.Value, Is.EqualTo(storedBefore))
                     Assert.That(afterRetry.LatestSave.ReferenceId, Is.EqualTo(saveReferenceId))
