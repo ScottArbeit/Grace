@@ -4920,9 +4920,11 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let original = liveItemNamed copyB repositoryId "notes.txt"
 
-            // A deletes the file, then creates a folder at the freed name.
-            File.Delete(pathA)
+            // A deletes the file, then creates a folder at the freed name. Sync captures no local delete, so the delete
+            // reaches the server over HTTP, as in #1143's tests, and A's run applies it.
+            let! _ = changeNamespaceAsync repositoryId original true
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.Exists(pathA), Is.False, "A didn't apply the delete.")
             Directory.CreateDirectory(pathA) |> ignore
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
@@ -4973,10 +4975,19 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let original = liveItemNamed copyB repositoryId "notes.txt"
-            File.Delete(pathA)
+            // As above: the delete reaches the server over HTTP, A applies it, then A creates the folder.
+            let! _ = changeNamespaceAsync repositoryId original true
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.Exists(pathA), Is.False, "A didn't apply the delete.")
             Directory.CreateDirectory(pathA) |> ignore
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            Assert.That(
+                (liveItemNamed copyA repositoryId "notes.txt")
+                    .ItemKind,
+                Is.EqualTo(ItemKind.Directory)
+            )
+
             File.WriteAllText(pathB, "edited on B")
 
             localSql
