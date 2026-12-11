@@ -8,10 +8,24 @@
 
   Run from repo root:
     pwsh ./scripts/start-debuglocal.ps1
+
+  -Isolated starts this worktree's own stack instead, beside other worktrees' stacks and the default stack: no fixed
+  ports, its own containers, state, logs, Orleans identity and ports, and its own Service Bus topic in the test
+  namespace named by GRACE_TEST_SERVICEBUS_CONNECTION_STRING. It runs without the Aspire dashboard. Run it with `&`
+  from PowerShell to get the stack's GRACE_SERVER_URI and GRACE_TOKEN in your session; the PAT is never saved:
+    & ./scripts/start-debuglocal.ps1 -Isolated
+  Run the script with `&` or `pwsh -File`; dot-sourcing it isn't supported.
+  An isolated start needs PowerShell 7.7 or later, the first release on .NET 11. On an earlier PowerShell, a start run
+  with `&` or `pwsh -File` starts no stack and leaves the calling session's location, modules and environment as they
+  were.
+  -Isolated -Stop stops that stack and keeps its data, and still works on PowerShell 7.6. The AppHost runs without a
+  window, so this is how to stop the stack.
 #>
 
 [CmdletBinding()]
 param(
+  [switch] $Isolated,
+  [switch] $Stop,
   [string] $LaunchProfile = "DebugLocal",
   [string] $ProjectPath = "src/Grace.Aspire.AppHost/Grace.Aspire.AppHost.csproj",
   [string] $LaunchSettingsPath = "src/Grace.Aspire.AppHost/Properties/launchSettings.json",
@@ -20,6 +34,7 @@ param(
   [string] $BootstrapUserIdFallback = "test-admin",
   [string] $TokenName = "local-dev",
   [int]    $TokenDays = 30,
+  [Alias('St')]
   [int]    $StartupTimeoutSeconds = 240,
   [int]    $CleanupWaitSeconds = 5,
   [switch] $NoBuild,
@@ -110,6 +125,74 @@ function Get-BootstrapUsersFromLaunchProfile([string] $LaunchSettingsFile, [stri
     Write-Detail "Could not parse launch settings at '$LaunchSettingsFile': $($_.Exception.Message)" "Yellow"
     return $null
   }
+}
+
+function Resolve-BootstrapUser(
+  [string] $BootstrapUserId,
+  [string] $BootstrapUserIdFallback,
+  [string] $LaunchSettingsFile,
+  [string] $ProfileName
+) {
+  $resolvedUserId = ""
+  $resolvedSource = ""
+
+  $trimmedParameterUserId =
+    if ([string]::IsNullOrWhiteSpace($BootstrapUserId)) { "" } else { $BootstrapUserId.Trim() }
+
+  if (-not [string]::IsNullOrWhiteSpace($trimmedParameterUserId)) {
+    $resolvedUserId = $trimmedParameterUserId
+    $resolvedSource = "script parameter (-BootstrapUserId)"
+  }
+
+  $existingUsers = $env:grace__authz__bootstrap__system_admin_users
+  $firstEnvUser = Get-FirstUserId $existingUsers
+  if ([string]::IsNullOrWhiteSpace($resolvedUserId) -and -not [string]::IsNullOrWhiteSpace($firstEnvUser)) {
+    $resolvedUserId = $firstEnvUser
+    $resolvedSource = "environment variable (grace__authz__bootstrap__system_admin_users)"
+  }
+
+  $profileUsers = Get-BootstrapUsersFromLaunchProfile -LaunchSettingsFile $LaunchSettingsFile -ProfileName $ProfileName
+  $firstProfileUser = Get-FirstUserId $profileUsers
+  if ([string]::IsNullOrWhiteSpace($resolvedUserId) -and -not [string]::IsNullOrWhiteSpace($firstProfileUser)) {
+    $resolvedUserId = $firstProfileUser
+    $resolvedSource = "launch profile value ($ProfileName in launchSettings.json)"
+  }
+
+  $trimmedFallbackUserId =
+    if ([string]::IsNullOrWhiteSpace($BootstrapUserIdFallback)) { "" } else { $BootstrapUserIdFallback.Trim() }
+
+  if ([string]::IsNullOrWhiteSpace($resolvedUserId) -and -not [string]::IsNullOrWhiteSpace($trimmedFallbackUserId)) {
+    $resolvedUserId = $trimmedFallbackUserId
+    $resolvedSource = "fallback default (-BootstrapUserIdFallback)"
+  }
+
+  if ([string]::IsNullOrWhiteSpace($resolvedUserId)) {
+    throw "Could not resolve a bootstrap user ID. Pass -BootstrapUserId explicitly."
+  }
+
+  $effectiveUsers = Merge-UserIds @($existingUsers, $resolvedUserId)
+  if ([string]::IsNullOrWhiteSpace($effectiveUsers)) {
+    throw "Could not compute effective bootstrap users."
+  }
+
+  return [pscustomobject]@{
+    UserId         = $resolvedUserId
+    Source         = $resolvedSource
+    EffectiveUsers = $effectiveUsers
+    ProfileUsers   = $profileUsers
+  }
+}
+
+function Get-BootstrapTokenValue([object] $Response) {
+  if ($null -ne $Response.ReturnValue -and $null -ne $Response.ReturnValue.Token) {
+    return [string]$Response.ReturnValue.Token
+  }
+
+  if ($null -ne $Response.Token) {
+    return [string]$Response.Token
+  }
+
+  return $null
 }
 
 function Test-GraceHealth([string] $HealthUrl) {
@@ -576,12 +659,397 @@ function Write-FailureDiagnostics(
   }
 }
 
+<#
+  Stops an isolated start when this PowerShell's .NET lacks the process APIs the launcher starts the AppHost with: a
+  pipe it can create, and a start that takes explicit standard handles and a list of handles to inherit. .NET 11 added
+  them; PowerShell 7.7 is the first release on .NET 11. Tests set -SimulateMissingProcessApis through
+  $PSDefaultParameterValues; nothing can make the check pass without the APIs.
+#>
+function Assert-IsolatedStartSupported {
+  [CmdletBinding()]
+  param([switch] $SimulateMissingProcessApis)
+
+  $present = -not $SimulateMissingProcessApis
+  foreach ($property in 'InheritedHandles', 'StandardInputHandle', 'StandardOutputHandle', 'StandardErrorHandle') {
+    $present = $present -and $null -ne [Diagnostics.ProcessStartInfo].GetProperty($property)
+  }
+  $present = $present -and @([Microsoft.Win32.SafeHandles.SafeFileHandle].GetMethods() | Where-Object { $_.IsStatic -and $_.Name -eq 'CreateAnonymousPipe' }).Count -gt 0
+  if (-not $present) {
+    throw "An isolated start needs PowerShell 7.7 or later, the first release on .NET 11, whose process APIs it starts the AppHost with. This is PowerShell $($PSVersionTable.PSVersion) on .NET $([Environment]::Version). No stack was started. -Isolated -Stop still works on PowerShell 7.6."
+  }
+}
+
+# A start checks this PowerShell before it changes anything; run with & or pwsh -File, that leaves the caller's
+# location, loaded modules and environment as they were. A stop
+# doesn't need these APIs.
+if ($Isolated -and -not $Stop) { Assert-IsolatedStartSupported }
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
 Set-Location $repoRoot
 
+if ($Stop -and -not $Isolated) {
+  throw "-Stop applies only with -Isolated. Stop a default DebugLocal stack with the Stop-Process command this script printed when it started it."
+}
+
+if ($Isolated -and $PSBoundParameters.ContainsKey("GraceServerUri")) {
+  throw "-GraceServerUri doesn't apply with -Isolated: the stack's Grace.Server picks its own port, and the script reports it."
+}
+
+if ($Isolated -and $PSBoundParameters.ContainsKey("LaunchProfile")) {
+  throw "-LaunchProfile doesn't apply with -Isolated: an isolated stack starts from the DebugLocal profile's settings without its fixed ports."
+}
+
+if ($Isolated -and $SkipAuthProbe) {
+  throw "-SkipAuthProbe doesn't apply with -Isolated: an isolated stack's PAT request runs only after its TestAuth probe of /authenticate/me passes."
+}
+
 $logRoot = Join-Path $repoRoot ".grace/logs"
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
+
+if ($Isolated) {
+  Import-Module (Join-Path $scriptDir "DebugLocalIsolation.psm1") -Force
+  $isolatedRunId = Get-IsolatedRunId -RepoRoot $repoRoot
+  $isolatedPaths = Get-IsolatedRunPaths -RunId $isolatedRunId
+
+  # The test namespace's connection string stays in memory, and no file or log the launcher writes holds it. While the
+  # launcher holds its lock, neither connection string name is in its environment, so the processes it starts, Docker
+  # commands included, get the string only when it hands it over: on the Service Bus helper's standard input, and in
+  # the AppHost's environment.
+  $serviceBusConnection = $env:GRACE_TEST_SERVICEBUS_CONNECTION_STRING
+  $deleteTopic = $null
+  if (-not [string]::IsNullOrWhiteSpace($serviceBusConnection)) {
+    $deleteTopic = { param($Topic, $Namespace) Remove-IsolatedServiceBusTopic -Topic $Topic -Namespace $Namespace -ConnectionString $serviceBusConnection }
+  }
+
+  # Stops this worktree's stack, keeps its data, and keeps in the launcher state whatever it couldn't clean up, so the
+  # next stop retries it. Returns whether cleanup finished.
+  $stopIsolatedStack = {
+    param([string] $Reason)
+    Write-Step "Stopping isolated DebugLocal stack $isolatedRunId ($Reason)." "Yellow"
+    $currentState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
+    $result = Stop-IsolatedDebugLocal -RunId $isolatedRunId -State $currentState -DeleteTopic $deleteTopic -ExitWaitSeconds ([Math]::Max($CleanupWaitSeconds, 1) * 6)
+    foreach ($action in $result.Actions) { Write-Detail $action ($(if ($action -like 'could not*' -or $action -like 'left*') { "Red" } else { "DarkGray" })) }
+    if ($result.Actions.Count -eq 0) { Write-Detail "Nothing of run $isolatedRunId was running." }
+    if ($null -ne $currentState) {
+      $currentState.Processes = @($result.RemainingProcesses)
+      # Kept apart from Processes, so a later stop reports them again and a launch waits for them; they grant nothing.
+      $currentState | Add-Member -NotePropertyName UnresolvedProcesses -NotePropertyValue @($result.UnresolvedProcesses) -Force
+      if ($result.TopicCleared) {
+        $currentState.ServiceBusTopic = $null
+        $currentState.ServiceBusNamespace = $null
+      }
+      $stoppedAt = if ($result.Complete) { (Get-Date).ToUniversalTime().ToString("o") } else { $null }
+      $currentState | Add-Member -NotePropertyName StoppedAtUtc -NotePropertyValue $stoppedAt -Force
+      Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $currentState
+    }
+    Write-Detail "Kept this stack's data under $($isolatedPaths.StateRoot)."
+    return $result.Complete
+  }
+
+  if ($Stop) {
+    $isolatedLock = Enter-IsolatedRunLock -Paths $isolatedPaths
+    $savedServiceBusSettings = Remove-IsolatedServiceBusSettings
+    try {
+      $stopComplete = & $stopIsolatedStack "requested with -Stop"
+    } finally {
+      Restore-IsolatedServiceBusSettings -Saved $savedServiceBusSettings
+      Exit-IsolatedRunLock -Lock $isolatedLock
+    }
+
+    if (-not $stopComplete) {
+      throw "Stopping isolated DebugLocal stack $isolatedRunId didn't finish; the steps above say what's left. Running the same stop again retries only what it owns, which the launcher state keeps. A process it reports as unresolved is kept in that state apart from what it owns, and another stop reports it again but leaves it alone: check that process before you end it yourself, then stop again so the launch is unblocked."
+    }
+
+    return
+  }
+
+  $isolatedRunStamp = Get-Date -Format "yyyyMMdd-HHmmss"
+  $isolatedStdoutLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stdout.log"
+  $isolatedStderrLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.stderr.log"
+  $isolatedNeedsCleanup = $false
+  # This launch's job, once it starts an AppHost; the reuse path has none and trusts the record.
+  $runJob = $null
+  $isolatedLock = Enter-IsolatedRunLock -Paths $isolatedPaths
+  $savedServiceBusSettings = Remove-IsolatedServiceBusSettings
+
+  try {
+    Write-Step "Preparing isolated DebugLocal stack for this worktree."
+    Write-Detail "Repo root: $repoRoot"
+    Write-Detail "Run id: $isolatedRunId"
+    Write-Detail "State: $($isolatedPaths.StateRoot)"
+
+    if (-not $IsWindows) {
+      throw "Isolated DebugLocal runs on Windows for now: it finds its own processes through Win32_Process."
+    }
+
+    if ($null -eq $deleteTopic) {
+      throw "Isolated DebugLocal needs GRACE_TEST_SERVICEBUS_CONNECTION_STRING: a Manage connection string for the Azure Service Bus test namespace, the one the hosted tests use."
+    }
+
+    $serviceBusNamespace = Get-IsolatedServiceBusNamespace -ConnectionString $serviceBusConnection
+    $bootstrap = Resolve-BootstrapUser `
+      -BootstrapUserId $BootstrapUserId `
+      -BootstrapUserIdFallback $BootstrapUserIdFallback `
+      -LaunchSettingsFile (Resolve-PathFromRepoRoot -RepoRoot $repoRoot -PathValue $LaunchSettingsPath) `
+      -ProfileName "DebugLocal"
+    Write-Detail "Bootstrap user ID: $($bootstrap.UserId) ($($bootstrap.Source))"
+
+    # Reads a time the launcher state recorded; ConvertFrom-Json may already have made it a DateTime.
+    $readUtc = {
+      param($Value)
+      if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+      return [datetime]::Parse([string] $Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+    }
+
+    # Returns this stack's Grace.Server address once Grace.Server wrote it after $LaunchedAtUtc, answers health checks,
+    # and is the only process listening on it; otherwise $null, with the reason in $script:IsolatedEndpointReason. A
+    # refused endpoint also keeps that look's process table and listener ids in $script:IsolatedEndpointEvidence, so a
+    # launch that times out can describe where its listeners' ancestry was lost without looking again. With $Job, the
+    # launch's own job decides whether the one listener is this stack's, asked through one handle to that listener held
+    # across a second listener read; without it, the record does.
+    $readOwnedEndpoint = {
+      param($State, [datetime] $LaunchedAtUtc, $Job = $null)
+      $script:IsolatedEndpointEvidence = $null
+      $address = Read-IsolatedServerAddress -AddressFile $isolatedPaths.AddressFile
+      if ($null -eq $address) {
+        $script:IsolatedEndpointReason = "Grace.Server hasn't recorded an address yet"
+        return $null
+      }
+
+      $addressWrittenAtUtc = (Get-Item -LiteralPath $isolatedPaths.AddressFile).LastWriteTimeUtc
+      $processTable = Get-ProcessTable
+      $port = ([Uri] $address).Port
+      # ProcessIds is $null for an Unknown read, which readiness refuses, and empty when the port is Free.
+      $listenerRead = Read-IsolatedTcpListeners -Port $port
+      $listenerProcessIds = $listenerRead.ProcessIds
+      $membership = @{}
+      if ($null -ne $Job) {
+        $membership.Pinned = $null
+        $candidate = Get-IsolatedPinCandidate -Read $listenerRead
+        if ($null -ne $candidate) {
+          $membership.Pinned = Get-IsolatedPinnedListener -Job $Job -ProcessId $candidate -ReadListeners { (Read-IsolatedTcpListeners -Port $port).ProcessIds }.GetNewClosure()
+        }
+      }
+      $ownership = Test-IsolatedEndpointOwned `
+        -RunId $isolatedRunId `
+        -State $State `
+        -Address $address `
+        -AddressWrittenAtUtc $addressWrittenAtUtc `
+        -LaunchedAtUtc $LaunchedAtUtc `
+        -ProcessTable $processTable `
+        -ListenerProcessIds $listenerProcessIds @membership
+      $script:IsolatedEndpointReason = $ownership.Reason
+      if (-not $ownership.Owned) {
+        $script:IsolatedEndpointEvidence = [pscustomobject]@{ State = $State; ProcessTable = $processTable; ListenerProcessIds = $listenerProcessIds; LaunchedAtUtc = $LaunchedAtUtc }
+      }
+      if (-not $ownership.Owned -or -not (Test-GraceHealth -HealthUrl "$address/healthz")) { return $null }
+      return $address
+    }
+
+    $isolatedState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
+    $isolatedServerUri = $null
+    $preflightTable = @(Get-ProcessTable)
+    $ownedNow = @(Select-IsolatedOwnedProcesses -RunId $isolatedRunId -State $isolatedState -ProcessTable $preflightTable)
+    $unresolvedNow = @(Select-IsolatedUnresolvedProcesses -RunId $isolatedRunId -ProcessTable $preflightTable `
+        -OwnedProcessIds @($ownedNow | ForEach-Object { [int] $_.ProcessId }))
+    # An earlier stop's unresolved processes block too, until a stop sees them gone.
+    $unresolvedKept = if ($null -ne $isolatedState -and $null -ne $isolatedState.PSObject.Properties['UnresolvedProcesses']) { @($isolatedState.UnresolvedProcesses) } else { @() }
+    $unresolvedNow = @($unresolvedNow) + @($unresolvedKept | Where-Object { $null -ne $_ -and @($unresolvedNow | ForEach-Object { [int] $_.ProcessId }) -notcontains [int] $_.ProcessId })
+    $unresolvedBlocker = Get-IsolatedUnresolvedBlocker -RunId $isolatedRunId -UnresolvedProcesses $unresolvedNow
+    if ($null -ne $unresolvedBlocker) { throw $unresolvedBlocker }
+
+    if ($ownedNow.Count -gt 0) {
+      if ($null -ne $isolatedState) {
+        $isolatedServerUri = & $readOwnedEndpoint $isolatedState (& $readUtc $isolatedState.StartedAtUtc)
+      }
+
+      if ($null -eq $isolatedServerUri) {
+        throw "This worktree's isolated stack is still running ($($ownedNow.Count) process(es)), but its endpoint isn't ready: $($script:IsolatedEndpointReason). Stop it with: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop"
+      }
+
+      Write-Step "This worktree's isolated stack is already healthy at $isolatedServerUri; reusing it." "Green"
+    } else {
+      $startBlocker = Get-IsolatedStartBlocker -RunId $isolatedRunId -State $isolatedState
+      if ($null -ne $startBlocker) { throw $startBlocker }
+
+      $recordedAddress = Read-IsolatedServerAddress -AddressFile $isolatedPaths.AddressFile
+      if ($null -ne $recordedAddress) {
+        $recordedPort = ([Uri] $recordedAddress).Port
+        $portPlan = Get-IsolatedRecordedPortPlan -Port $recordedPort -Read (Read-IsolatedTcpListeners -Port $recordedPort)
+        if ($portPlan.KeepAddress) {
+          Write-Detail $portPlan.Message
+        } else {
+          Remove-Item -LiteralPath $isolatedPaths.AddressFile -Force
+          Write-Detail $portPlan.Message "Yellow"
+        }
+      }
+
+      $plan = New-IsolatedDebugLocalPlan `
+        -RepoRoot $repoRoot `
+        -ProjectPath (Resolve-PathFromRepoRoot -RepoRoot $repoRoot -PathValue $ProjectPath) `
+        -LaunchSettingsPath (Resolve-PathFromRepoRoot -RepoRoot $repoRoot -PathValue $LaunchSettingsPath) `
+        -BootstrapUsers $bootstrap.EffectiveUsers `
+        -NoBuild:$NoBuild
+
+      # The AppHost is built, and its executable found, before anything of the stack exists, without the Service Bus
+      # connection string, standard input, or build servers; the launch below starts that executable itself.
+      if ($null -ne $plan.BuildArgs) {
+        $isolatedBuildLog = Join-Path $logRoot "start-debuglocal-$isolatedRunId-$isolatedRunStamp.build.log"
+        Write-Step "Building this worktree's AppHost, without the Service Bus connection string or build servers."
+        Write-Detail "Command: dotnet $($plan.BuildCommandLine)"
+        Write-Detail "Build log: $isolatedBuildLog"
+        Invoke-IsolatedAppHostBuild -Plan $plan -LogPath $isolatedBuildLog
+      }
+      $appHostExecutable = Resolve-IsolatedAppHostExecutable -Plan $plan
+
+      # Record the topic before creating it, so a stop deletes it even if this launch fails partway.
+      $launchedAtUtc = (Get-Date).ToUniversalTime()
+      $newState = [pscustomobject]@{
+        RunId               = $isolatedRunId
+        RepoRoot            = $repoRoot
+        StartedAtUtc        = $launchedAtUtc.ToString("o")
+        ServiceBusNamespace = $serviceBusNamespace
+        ServiceBusTopic     = $plan.ServiceBusTopic
+        GraceServerUri      = $null
+        StdoutLog           = $isolatedStdoutLog
+        StderrLog           = $isolatedStderrLog
+        Processes           = @()
+      }
+      Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $newState
+      $isolatedNeedsCleanup = $true
+
+      Write-Step "Creating this stack's Service Bus topic in the test namespace $serviceBusNamespace."
+      $createdNamespace = New-IsolatedServiceBusTopic -Topic $plan.ServiceBusTopic -ConnectionString $serviceBusConnection
+      if ($createdNamespace -ne $serviceBusNamespace) {
+        throw "The Service Bus helper created topic $($plan.ServiceBusTopic) in $createdNamespace, not $serviceBusNamespace."
+      }
+      Write-Detail "Topic: $($plan.ServiceBusTopic); subscription: $($plan.ServiceBusSubscription)"
+
+      Write-Step "Starting this worktree's Grace.Aspire.AppHost in the background." "Green"
+      Write-Detail "Command: $appHostExecutable $($plan.AppHostCommandLine)"
+      Write-Detail "AppHost stdout log: $isolatedStdoutLog"
+      Write-Detail "AppHost stderr log: $isolatedStderrLog"
+
+      # Only this process gets the connection string. The AppHost takes it out of its own environment before Aspire
+      # starts anything, and gives it to Grace.Server alone. It joins this launch's job before it runs, so everything
+      # it starts is a member; this launcher holds the job's only handle until it exits.
+      $runJob = New-IsolatedRunJob
+      $appHostProcess = Start-IsolatedAppHost `
+        -FilePath $appHostExecutable `
+        -Arguments $plan.AppHostArgs `
+        -WorkingDirectory $repoRoot `
+        -Environment $plan.Environment `
+        -ConnectionString $serviceBusConnection `
+        -StdoutLog $isolatedStdoutLog `
+        -StderrLog $isolatedStderrLog `
+        -Job $runJob
+
+      $launcher = Get-ProcessTable | Where-Object { $_.ProcessId -eq $appHostProcess.Id } | Select-Object -First 1
+      if ($null -ne $launcher) { $newState.Processes = @(ConvertTo-ProcessRecord -Process $launcher) }
+      Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $newState
+      Write-Detail "Launcher PID: $($appHostProcess.Id)"
+
+      Write-Step "Waiting for this stack's Grace.Server to record a new address, listen on it alone, and become healthy."
+      $deadline = (Get-Date).AddSeconds($StartupTimeoutSeconds)
+      $script:IsolatedEndpointReason = "Grace.Server hasn't recorded an address yet"
+      $script:IsolatedEndpointEvidence = $null
+      $attempt = 0
+      while ($null -eq $isolatedServerUri) {
+        if ($appHostProcess.HasExited) { throw "AppHost exited early with code $($appHostProcess.ExitCode). See $isolatedStdoutLog." }
+        if ((Get-Date) -gt $deadline) {
+          # Once per failed launch, from the last refused look: where each unowned listener's ancestry was lost. It
+          # diagnoses only that; it doesn't prove whether Aspire's orchestrator would stay inside a Windows job object.
+          $listenerDiagnostic = $null
+          if ($null -ne $script:IsolatedEndpointEvidence) {
+            try {
+              $evidence = $script:IsolatedEndpointEvidence
+              $listenerDiagnostic = Get-IsolatedListenerDiagnostic -RunId $isolatedRunId -State $evidence.State -ProcessTable $evidence.ProcessTable `
+                -ListenerProcessIds $evidence.ListenerProcessIds -LaunchedAtUtc $evidence.LaunchedAtUtc
+            } catch {
+              $listenerDiagnostic = 'listener diagnostic unavailable'
+            }
+          }
+          $diagnosticText = if ([string]::IsNullOrEmpty($listenerDiagnostic)) { '' } else { " Listener ancestry: $listenerDiagnostic." }
+          throw "This stack's Grace.Server wasn't ready within $StartupTimeoutSeconds second(s): $($script:IsolatedEndpointReason).$diagnosticText See $isolatedStdoutLog."
+        }
+
+        $isolatedServerUri = & $readOwnedEndpoint $newState $launchedAtUtc $runJob
+        if ($null -eq $isolatedServerUri) {
+          $attempt++
+          if ($attempt % 20 -eq 1) { Write-Detail "Waiting: $($script:IsolatedEndpointReason)." }
+          Start-Sleep -Milliseconds 500
+        }
+      }
+
+      # The record holds only what the run owns by its record and ancestry: job membership grants readiness, never
+      # anything a later Stop may end.
+      $newState.GraceServerUri = $isolatedServerUri
+      $newState.Processes = @(Select-IsolatedOwnedProcesses -RunId $isolatedRunId -State $newState -ProcessTable (Get-ProcessTable) |
+          ForEach-Object { ConvertTo-ProcessRecord -Process $_ })
+      Write-IsolatedLauncherState -Path $isolatedPaths.LauncherState -State $newState
+      Write-Detail "Grace.Server is healthy at $isolatedServerUri; recorded $($newState.Processes.Count) process(es) of this stack." "Green"
+    }
+
+    # The TestAuth probe goes only to the endpoint this stack owns now, and must pass before any PAT request.
+    Write-Step "Running auth readiness probe through TestAuth." "Green"
+    $probeState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
+    $probeOwnedUri = & $readOwnedEndpoint $probeState (& $readUtc $probeState.StartedAtUtc) $runJob
+    Invoke-IsolatedTestAuthProbe -Isolated:$Isolated -SkipAuthProbe:$SkipAuthProbe -GraceServerUri $isolatedServerUri -OwnedServerUri $probeOwnedUri -BootstrapUserId $bootstrap.UserId
+    Write-Detail "Auth readiness probe passed." "Green"
+
+    # Check the endpoint again right before the PAT request, so the PAT goes only to this stack's Grace.Server.
+    $currentState = Read-IsolatedLauncherState -Path $isolatedPaths.LauncherState
+    $confirmedUri = & $readOwnedEndpoint $currentState (& $readUtc $currentState.StartedAtUtc) $runJob
+    if ($confirmedUri -ne $isolatedServerUri) {
+      throw "This stack's Grace.Server endpoint changed before the PAT request: $($script:IsolatedEndpointReason). No PAT was requested."
+    }
+
+    $createToken = $null
+    if (-not $NoTokenBootstrap) {
+      $createToken = {
+        Write-Step "Creating a personal access token for this stack using TestAuth context." "Green"
+        $requestBody = @{
+          TokenName        = if ([string]::IsNullOrWhiteSpace($TokenName)) { "local-dev" } else { $TokenName.Trim() }
+          ExpiresInSeconds = [int64]($TokenDays * 86400L)
+          NoExpiry         = $false
+        } | ConvertTo-Json
+        $tokenBootstrapResult = Invoke-TokenBootstrap -GraceServerUri $isolatedServerUri -BootstrapUserId $bootstrap.UserId -RequestBodyJson $requestBody
+        Get-BootstrapTokenValue -Response $tokenBootstrapResult.Response
+      }
+    }
+
+    Publish-IsolatedCliAccess -Paths $isolatedPaths -GraceServerUri $isolatedServerUri -CreateToken $createToken
+
+    Write-Step "Isolated DebugLocal stack $isolatedRunId is ready." "Green"
+    Write-Detail "Grace server URI: $isolatedServerUri"
+    Write-Detail "No Aspire dashboard: Grace.Server has the test namespace's connection string, which the dashboard would show."
+    if ($null -ne $createToken) {
+      Write-Detail "Set GRACE_SERVER_URI and GRACE_TOKEN in this PowerShell session, if you ran this script with '&'. The PAT isn't saved anywhere." "Green"
+    }
+    Write-Host ""
+    Write-Host "Point another shell at this stack's endpoint (PowerShell):" -ForegroundColor Cyan
+    Write-Host "  . '$($isolatedPaths.CliEnvironment)'"
+    Write-Host ""
+    Write-Host "Point another shell at this stack's endpoint (bash/zsh):" -ForegroundColor Cyan
+    Write-Host "  . '$($isolatedPaths.CliEnvironmentSh)'"
+    Write-Host ""
+    Write-Detail "Stop command: pwsh ./scripts/start-debuglocal.ps1 -Isolated -Stop" "Yellow"
+  } catch {
+    $isolatedError = $_
+    if ($isolatedNeedsCleanup) {
+      $null = & $stopIsolatedStack "startup failed"
+    }
+    throw $isolatedError
+  } finally {
+    # Closing the job's handle ends nothing: the job has no limits, and its processes run on.
+    if ($null -ne $runJob) { $runJob.Dispose() }
+    Restore-IsolatedServiceBusSettings -Saved $savedServiceBusSettings
+    Exit-IsolatedRunLock -Lock $isolatedLock
+  }
+
+  return
+}
 
 $runId = Get-Date -Format "yyyyMMdd-HHmmss"
 $resolvedProjectPath = ""
@@ -617,44 +1085,15 @@ try {
 
   Write-Step "Resolving bootstrap user identity with deterministic precedence."
 
-  $trimmedParameterBootstrapUserId =
-    if ([string]::IsNullOrWhiteSpace($BootstrapUserId)) { "" } else { $BootstrapUserId.Trim() }
-
-  if (-not [string]::IsNullOrWhiteSpace($trimmedParameterBootstrapUserId)) {
-    $resolvedBootstrapUserId = $trimmedParameterBootstrapUserId
-    $resolvedBootstrapSource = "script parameter (-BootstrapUserId)"
-  }
-
-  $existingBootstrapUsers = $env:grace__authz__bootstrap__system_admin_users
-  $firstEnvBootstrapUser = Get-FirstUserId $existingBootstrapUsers
-  if ([string]::IsNullOrWhiteSpace($resolvedBootstrapUserId) -and -not [string]::IsNullOrWhiteSpace($firstEnvBootstrapUser)) {
-    $resolvedBootstrapUserId = $firstEnvBootstrapUser
-    $resolvedBootstrapSource = "environment variable (grace__authz__bootstrap__system_admin_users)"
-  }
-
-  $launchProfileBootstrapUsers = Get-BootstrapUsersFromLaunchProfile -LaunchSettingsFile $resolvedLaunchSettingsPath -ProfileName $LaunchProfile
-  $firstLaunchProfileBootstrapUser = Get-FirstUserId $launchProfileBootstrapUsers
-  if ([string]::IsNullOrWhiteSpace($resolvedBootstrapUserId) -and -not [string]::IsNullOrWhiteSpace($firstLaunchProfileBootstrapUser)) {
-    $resolvedBootstrapUserId = $firstLaunchProfileBootstrapUser
-    $resolvedBootstrapSource = "launch profile value ($LaunchProfile in launchSettings.json)"
-  }
-
-  $trimmedFallbackBootstrapUserId =
-    if ([string]::IsNullOrWhiteSpace($BootstrapUserIdFallback)) { "" } else { $BootstrapUserIdFallback.Trim() }
-
-  if ([string]::IsNullOrWhiteSpace($resolvedBootstrapUserId) -and -not [string]::IsNullOrWhiteSpace($trimmedFallbackBootstrapUserId)) {
-    $resolvedBootstrapUserId = $trimmedFallbackBootstrapUserId
-    $resolvedBootstrapSource = "fallback default (-BootstrapUserIdFallback)"
-  }
-
-  if ([string]::IsNullOrWhiteSpace($resolvedBootstrapUserId)) {
-    throw "Could not resolve a bootstrap user ID. Pass -BootstrapUserId explicitly."
-  }
-
-  $effectiveBootstrapUsers = Merge-UserIds @($existingBootstrapUsers, $resolvedBootstrapUserId)
-  if ([string]::IsNullOrWhiteSpace($effectiveBootstrapUsers)) {
-    throw "Could not compute effective bootstrap users."
-  }
+  $bootstrap = Resolve-BootstrapUser `
+    -BootstrapUserId $BootstrapUserId `
+    -BootstrapUserIdFallback $BootstrapUserIdFallback `
+    -LaunchSettingsFile $resolvedLaunchSettingsPath `
+    -ProfileName $LaunchProfile
+  $resolvedBootstrapUserId = $bootstrap.UserId
+  $resolvedBootstrapSource = $bootstrap.Source
+  $effectiveBootstrapUsers = $bootstrap.EffectiveUsers
+  $launchProfileBootstrapUsers = $bootstrap.ProfileUsers
 
   $env:grace__authz__bootstrap__system_admin_users = $effectiveBootstrapUsers
 
@@ -768,13 +1207,7 @@ try {
 
     Write-Detail "Token bootstrap completed in $($tokenBootstrapResult.Attempts) attempt(s), $($tokenBootstrapResult.ElapsedSeconds)s total." "Green"
 
-    $response = $tokenBootstrapResult.Response
-    $token = $null
-    if ($null -ne $response.ReturnValue -and $null -ne $response.ReturnValue.Token) {
-      $token = [string]$response.ReturnValue.Token
-    } elseif ($null -ne $response.Token) {
-      $token = [string]$response.Token
-    }
+    $token = Get-BootstrapTokenValue -Response $tokenBootstrapResult.Response
 
     if ([string]::IsNullOrWhiteSpace($token)) {
       Set-LastFailureInfo -FailureInfo (
