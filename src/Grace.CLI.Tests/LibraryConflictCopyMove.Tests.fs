@@ -2052,3 +2052,107 @@ module LibraryConflictCopyMoveTests =
                 Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
                 removeFolder folder
         }
+
+    /// S4 on disk and in a real local database, as copy B holds it once sync has moved its edits to their conflict copy
+    /// and recorded the move, before A's delete applies: the item notes.txt is still live here, and its own file now sits
+    /// at the conflict-copy name.
+    let private folderReplacesEditedMoved () =
+        task {
+            let folder = windowsFolder ()
+            let start = folderReplacesEdited ()
+
+            let notes = start.Operations[0].MaterializedBase.Value
+
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.RootDirectory <- rootOf folder
+            configuration.ObjectDirectory <- Path.Combine(rootOf folder, ".grace", "objects")
+            configuration.GraceStatusFile <- Path.Combine(rootOf folder, "grace-local.db")
+            configuration.RepositoryId <- Guid.NewGuid()
+            do! LibraryLocalState.initialize configuration.GraceStatusFile
+
+            LibraryLocalState.enable
+                configuration.GraceStatusFile
+                {
+                    LibraryLocalState.RepositoryId = configuration.RepositoryId
+                    Catalog =
+                        {
+                            RepositoryId = configuration.RepositoryId
+                            Version = Guid.NewGuid()
+                            Libraries = [| "Library" |]
+                            CreatedAt = getCurrentInstant ()
+                            CreatedBy = "library-test"
+                            PreviousVersion = None
+                        }
+                    AppliedCursor = "cursor-2"
+                    BaselinePageToken = None
+                    State = "current"
+                    Paused = false
+                    Baseline = None
+                }
+
+            // The item as B materialized it before either edit.
+            do
+                use connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={configuration.GraceStatusFile}")
+                connection.Open()
+                use command = connection.CreateCommand()
+                command.CommandText <- "INSERT INTO library_items(repository_id,item_id,item_json) VALUES($repository,$item,$json);"
+
+                command.Parameters.AddWithValue("$repository", configuration.RepositoryId.ToString("D"))
+                |> ignore
+
+                command.Parameters.AddWithValue("$item", notes.ItemId.ToString("D"))
+                |> ignore
+
+                command.Parameters.AddWithValue("$json", serialize notes)
+                |> ignore
+
+                command.ExecuteNonQuery() |> ignore
+
+            for operation in start.Operations do
+                LibraryLocalState.insertOperation configuration.GraceStatusFile configuration.RepositoryId operation
+
+            Directory.CreateDirectory(configuration.ObjectDirectory)
+            |> ignore
+
+            for text in [ "e1"; "e2" ] do
+                File.WriteAllBytes(Path.Combine(configuration.ObjectDirectory, (savedObject text).ObjectPath), bytesOf text)
+
+            File.WriteAllBytes(Path.Combine(folder, "notes.txt"), bytesOf "e2")
+            LibrarySynchronization.finishConflictCopyMoves configuration
+            return folder, configuration, start, notes
+        }
+
+    /// Review of ace74f72: after S4's move is recorded, an editor saves notes.txt again before A's delete applies. Sync's
+    /// own capture records that file as a new edit of the item there, never chained on the moved edits and never taken
+    /// for them, whether it holds the moved chain's newest bytes or new ones. Otherwise the save stays at notes.txt
+    /// unrecorded, or is accepted as an edit of the conflict copy, and the incoming folder can't take the name.
+    [<Test>]
+    let ``a save at the original path after a recorded move is captured as its own edit`` ([<Values("e2", "e3")>] text: string) =
+        task {
+            let! folder, configuration, start, notes = folderReplacesEditedMoved ()
+
+            try
+                Assert.That(pendingSources configuration, Is.EqualTo(chainAt start start.ConflictCopy), "The move is recorded.")
+                File.WriteAllBytes(Path.Combine(folder, "notes.txt"), bytesOf text)
+
+                Assert.That(LibrarySynchronization.captureSaved configuration, Is.True, "The save at notes.txt wasn't captured.")
+
+                let added =
+                    LibraryLocalState.readOperations configuration.GraceStatusFile configuration.RepositoryId
+                    |> Array.filter (fun operation -> not (start.Chain |> List.contains operation.OperationId))
+
+                Assert.That(added, Has.Length.EqualTo(1))
+
+                match added[0].Work with
+                | OperationWork.SavedFile (intent, _) ->
+                    Assert.Multiple(
+                        Action (fun () ->
+                            Assert.That(intent.SourcePath, Is.EqualTo start.Original)
+                            Assert.That(intent.Object.Content, Is.EqualTo((savedObject text).Content))
+                            Assert.That(intent.Base, Is.EqualTo(SavedBase.MaterializedItem notes), "Not chained on the moved edits."))
+                    )
+                | other -> Assert.Fail($"Expected a saved file, got {other}.")
+            finally
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+                removeFolder folder
+        }

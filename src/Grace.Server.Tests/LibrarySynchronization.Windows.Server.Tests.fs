@@ -4956,6 +4956,101 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(File.ReadAllBytes(Path.Combine(library, copy)), Is.EqualTo(Text.UTF8Encoding(false).GetBytes("edited on B")), library)
         }
 
+    /// #1148, review of ace74f72: as above, and B's run stops after it has moved its edit to the conflict-copy name and
+    /// recorded the move, before A's delete applies (a SQLite trigger fails that delete's completion). An editor then
+    /// saves notes.txt again on B. That save is captured as its own edit and kept under its own receipt's name, not taken
+    /// for the moved edit, and both copies end with the folder notes.txt and both of B's versions.
+    [<Test>]
+    let ``a save at a replaced file's name after its edit moved away is kept too`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "folder-replaces-edited-file-saved-again"
+            use proxy = createdProxy
+            let pathA, pathB = Path.Combine(copyA, "Library", "notes.txt"), Path.Combine(copyB, "Library", "notes.txt")
+            File.WriteAllText(pathA, "original notes")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let original = liveItemNamed copyB repositoryId "notes.txt"
+            File.Delete(pathA)
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            Directory.CreateDirectory(pathA) |> ignore
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            File.WriteAllText(pathB, "edited on B")
+
+            localSql
+                copyB
+                "CREATE TRIGGER fail_delete_completion BEFORE UPDATE OF applied_cursor ON library_repository_state BEGIN SELECT RAISE(ABORT,'delete completion interrupted'); END;"
+            |> ignore
+
+            let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+
+            Assert.That(
+                interrupted.ExitCode,
+                Is.Not.Zero,
+                interrupted.StandardOutput
+                + interrupted.StandardError
+            )
+
+            let edit =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.find (fun operation ->
+                    operation.Direction = "local"
+                    && (operation.MaterializedBase
+                        |> Option.exists (fun item -> item.ItemId = original.ItemId)))
+
+            let copy = conflictCopyName "notes.txt" edit.OperationId
+            let movedTo: string = edit.SourcePath
+
+            // The edit moved and its move is recorded; A's delete hasn't applied, so the item is still live here.
+            Assert.That(movedTo, Is.EqualTo("Library/" + copy))
+            Assert.That(Path.Exists(pathB), Is.False, "B's edit is still at notes.txt.")
+            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", copy)), Is.EqualTo("edited on B"))
+
+            Assert.That(
+                (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+                 |> Array.find (fun item -> item.ItemId = original.ItemId))
+                    .Tombstone
+                    .IsNone,
+                Is.True
+            )
+
+            localSql copyB "DROP TRIGGER fail_delete_completion;"
+            |> ignore
+
+            File.WriteAllText(pathB, "saved again on B")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let again =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun operation ->
+                    operation.Direction = "local"
+                    && operation.OperationId <> edit.OperationId
+                    && operation.Kind = Grace.Types.Common.ItemKind.File)
+
+            Assert.That(again, Has.Length.EqualTo(1), "The second save wasn't captured as its own operation.")
+
+            // The second save is its own edit, not chained on the moved one.
+            Assert.That(again[0].PredecessorId, Is.EqualTo(None))
+            Assert.That(again[0].Accepted.IsSome, Is.True)
+
+            let keptAs = again[0].Accepted.Value.Item.Namespace.Value.Name
+
+            Assert.That(keptAs, Is.Not.EqualTo("notes.txt"))
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        copy, "edited on B"
+                        keptAs, "saved again on B"
+                    |]
+                    [| "notes.txt" |]
+        }
+
     /// #1148, crash during the local move: as File first, and B's run stops after it moves its folder to the conflict-copy
     /// name and before it records the move. A SQLite trigger fails the transaction that records it, which leaves the
     /// local state a crash there leaves. B's next run records the move and finishes, and both copies end as File first

@@ -1231,16 +1231,6 @@ module internal LibrarySynchronization =
                         | _ -> false
 
                     let pendingSource =
-                        let pending =
-                            operations
-                            |> Array.filter (fun operation ->
-                                operation.Direction = "local"
-                                && not operation.Terminal)
-
-                        let samePath =
-                            pending
-                            |> Array.filter (fun operation -> pathsEqual operation.SourcePath relative)
-
                         /// Whether these are exactly the bytes the operation saved.
                         let savedBytes (operation: PendingOperation) =
                             (operation.SourceObject
@@ -1257,18 +1247,10 @@ module internal LibrarySynchronization =
                                 | _ -> false)
 
                         // A live item's save is found by its item, not only by the path it was captured at, because a
-                        // folder rename moves it.
+                        // folder rename moves it. #1148: a moved chain is found only at its own SourcePath, so a later
+                        // save at the original path is never taken for it.
                         kept
-                        || (if samePath.Length > 0 then
-                                samePath
-                            else
-                                match prior with
-                                | Some prior ->
-                                    pending
-                                    |> Array.filter (fun operation ->
-                                        operation.MaterializedBase
-                                        |> Option.exists (fun materialized -> materialized.ItemId = prior.ItemId))
-                                | None -> [||])
+                        || LibraryConflictCopyMove.savesComparedAt operations prior relative
                            |> Array.tryLast
                            |> Option.exists savedBytes
 
@@ -1316,34 +1298,11 @@ module internal LibrarySynchronization =
                        )
                        && not unpreparedRenameTarget
                        && publishedPending.Length <> 1 then
-                        let recorded = operations
-
-                        /// The item an unapplied save edits, as far as this copy knows: the one it was captured
-                        /// against, or the one its create, or the save it chains on, produced.
-                        let rec editedItemId (operation: PendingOperation) =
-                            match operation.MaterializedBase, operation.Accepted with
-                            | Some item, _ -> Some item.ItemId
-                            | None, Some change -> Some change.Item.ItemId
-                            | None, None ->
-                                operation.PredecessorId
-                                |> Option.bind (fun id ->
-                                    recorded
-                                    |> Array.tryFind (fun value -> value.OperationId = id))
-                                |> Option.bind editedItemId
-
                         // #1146: a save of a file whose earlier save hasn't applied chains on the newest such save, of
                         // this item or, with no live item here, at this path. It then edits whatever that save
                         // produces: the item, or its conflict copy. Saves of a new file chain on its create this way.
-                        let predecessor =
-                            recorded
-                            |> Array.filter (fun operation ->
-                                operation.Direction = "local"
-                                && not operation.Terminal
-                                && operation.SourceObject.IsSome
-                                && (match prior with
-                                    | Some item -> editedItemId operation = Some item.ItemId
-                                    | None -> pathsEqual operation.SourcePath relative))
-                            |> Array.tryLast
+                        // #1148: never on a moved chain away from its own SourcePath.
+                        let predecessor = LibraryConflictCopyMove.predecessorAt operations prior relative
 
                         let placement = { Parent = parent; Name = Path.GetFileName(path) }
 
