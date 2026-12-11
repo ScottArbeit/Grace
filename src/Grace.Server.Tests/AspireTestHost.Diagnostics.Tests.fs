@@ -412,9 +412,15 @@ type TestRunIsolationTests() =
     /// with `read`.
     let readAppHostModelWithArgsAsync (args: string array) (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
         task {
+            // The isolated AppHost clears both names in this process, even if the caller did not set them for the model.
             let originals =
-                environment
-                |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
+                [
+                    Constants.EnvironmentVariables.AzureServiceBusConnectionString
+                    "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
+                ]
+                @ (environment |> List.map fst)
+                |> List.distinct
+                |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
 
             try
                 environment
@@ -1705,6 +1711,36 @@ type TestRunIsolationTests() =
             finally
                 removeRunFolders planA.RunId
                 removeRunFolders planB.RunId
+        }
+
+    [<Test>]
+    member _.BuildingAnIsolatedModelKeepsTheParentHostedTestSetting() =
+        task {
+            let alias = "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"
+            let original = Environment.GetEnvironmentVariable alias
+
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
+            let marker = Program.IsolatedRunArgumentPrefix + runId
+
+            let settings =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    Constants.EnvironmentVariables.AzureServiceBusConnectionString, fakeServiceBusConnectionString
+                    Constants.EnvironmentVariables.AzureServiceBusTopic, "grace-test-1258"
+                ]
+
+            try
+                Environment.SetEnvironmentVariable(alias, "synthetic-hosted-test-value")
+                do! readAppHostModelWithArgsAsync [| marker |] settings ignore
+                Assert.That(Environment.GetEnvironmentVariable alias = "synthetic-hosted-test-value", Is.True)
+            finally
+                Environment.SetEnvironmentVariable(alias, original)
+                removeRunFolders runId
         }
 
     /// An isolated stack's Service Bus connection string is a setting of its Grace.Server alone: no other resource's
