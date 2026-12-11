@@ -66,6 +66,7 @@
     <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
     <Compile Include="UploadSession.DedupeWrites.Actor.Tests.fs" />
     <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
+    <Compile Include="ReminderDelivery.Server.Tests.fs" />
     <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="PermissionUnavailable.Server.Tests.fs" />
@@ -81,6 +82,7 @@
     <Compile Include="Services.VersionHashPrefixResolution.Tests.fs" />
     <Compile Include="Services.ReferenceOrdering.Tests.fs" />
     <Compile Include="Branch.ReferenceListHandler.Tests.fs" />
+    <Compile Include="Branch.ReferenceDestination.Actor.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
     <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
     <Compile Include="NameCache.Server.Tests.fs" />
@@ -112,7 +114,7 @@
     <PackageReference Include="FsCheck" Version="3.6.0" />
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageReference Include="NUnit" Version="5.0.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
     <PackageReference Include="NUnit.Analyzers" Version="4.15.0">
@@ -131,7 +133,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Update="FSharp.Core" Version="11.0.101" />
+    <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
 
 </Project>

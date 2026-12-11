@@ -151,11 +151,11 @@
 		<PackageReference Include="Giraffe" Version="8.3.0" />
 		<PackageReference Include="MessagePack" Version="3.1.12" />
 		<PackageReference Include="MessagePack.Annotations" Version="3.1.12" />
-		<PackageReference Include="MessagePack.NodaTime" Version="3.5.12" />
+		<PackageReference Include="MessagePack.NodaTime" Version="3.5.14" />
 		<PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
-		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="11.0.0" />
-		<PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="11.0.0" />
-		<PackageReference Include="Microsoft.AspNetCore.SignalR.StackExchangeRedis" Version="11.0.0" />
+		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="11.0.1" />
+		<PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="11.0.1" />
+		<PackageReference Include="Microsoft.AspNetCore.SignalR.StackExchangeRedis" Version="11.0.1" />
 		<PackageReference Include="Microsoft.Azure.Cosmos" Version="3.64.0" />
 		<PackageReference Include="Microsoft.Azure.StackExchangeRedis" Version="3.3.1" />
 		<PackageReference Include="Microsoft.OpenApi" Version="3.11.1" />
@@ -184,7 +184,7 @@
 		<PackageReference Include="StackExchange.Redis" Version="3.5.0" />
 	</ItemGroup>
 	<ItemGroup>
-		<PackageReference Update="FSharp.Core" Version="11.0.101" />
+		<PackageReference Update="FSharp.Core" Version="11.0.102" />
 	</ItemGroup>
 	<ItemGroup>
 		<InternalsVisibleTo Include="Grace.Server.Tests" />
