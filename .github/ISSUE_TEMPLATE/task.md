@@ -12,8 +12,8 @@ assignees: []
 
 ## Done when
 
-<!-- Checks anyone can run on the PR's head: a command and its expected output, a test that fails on main today,
-an HTTP call, a screenshot. Try each one on main before filing; it should fail today for the reason you expect. -->
+<!-- List observable checks for the complete outcome, such as a command and expected output or an HTTP response.
+Record what works or fails on the base and what can't run yet. Keep remaining checks open across partial PRs. -->
 
 - [ ]
 
