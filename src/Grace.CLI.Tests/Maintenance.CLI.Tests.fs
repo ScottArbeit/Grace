@@ -244,6 +244,63 @@ module MaintenanceCliTests =
         |> Async.AwaitTask
         |> Async.RunSynchronously
 
+    /// Writes status metadata whose root SHA-256 is known but whose root BLAKE3 is missing.
+    let private writeStatusMetaWithoutBlake3Snapshot root =
+        let status =
+            { GraceStatus.Default with
+                RootDirectoryId = DirectoryVersionId("11111111-1111-1111-1111-111111111111")
+                RootDirectorySha256Hash = Sha256Hash "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                RootDirectoryBlake3Hash = Blake3Hash String.Empty
+            }
+
+        LocalStateDb.replaceStatusSnapshot (Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)) status
+        |> Async.AwaitTask
+        |> Async.RunSynchronously
+
+    /// Runs a human-output maintenance command and returns stdout after asserting it exited cleanly.
+    let private runHumanMaintenance args =
+        let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr (Array.append [| "maintenance" |] args)
+        exitCode |> should equal 0
+        standardError |> should equal String.Empty
+        standardOut
+
+    /// Reads the full root hashes that maintenance stats JSON reports for the current index.
+    let private readRootHashes () =
+        let _, standardOut, _ = runJsonMaintenance [| "stats" |]
+        use document = parseJsonOutput standardOut
+        let returnValue = document.RootElement.GetProperty("ReturnValue")
+
+        returnValue
+            .GetProperty("RootBlake3Hash")
+            .GetString(),
+        returnValue
+            .GetProperty("RootSha256Hash")
+            .GetString()
+
+    /// Returns the single root hash line without ANSI styling, so assertions pin its exact text and hash length.
+    let private rootHashLine (output: string) =
+        Text
+            .RegularExpressions
+            .Regex
+            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+            .Split('\n')
+        |> Array.map (fun line -> line.Trim())
+        |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
+        |> Array.exactlyOne
+
+    /// Returns the single root directory row of the list-contents directory listing without ANSI styling.
+    let private rootDirectoryRow (output: string) =
+        Text
+            .RegularExpressions
+            .Regex
+            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+            .Split('\n')
+        |> Array.filter (fun line -> Text.RegularExpressions.Regex.IsMatch(line, @"\s/\.(\s|$)"))
+        |> Array.exactlyOne
+
+    /// Removes ANSI styling, line wrapping, and spaces so full-hash assertions do not depend on console width.
+    let private withoutWhitespace (value: string) = Text.RegularExpressions.Regex.Replace(value, @"\x1b\[[0-9;]*m|\s", String.Empty)
+
     /// Verifies that maintenance check ignore entries json emits one clean envelope.
     [<Test>]
     let ``maintenance check ignore entries json emits one clean envelope`` () =
@@ -493,6 +550,188 @@ module MaintenanceCliTests =
                 .GetProperty("RootBlake3Hash")
                 .GetString()
             |> should equal "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    /// Verifies that maintenance stats and list-contents human summaries show the BLAKE3 root hash by default.
+    [<Test>]
+    let ``maintenance root summaries show BLAKE3 root hash by default`` () =
+        withTempRepo (fun _ ->
+            createIndex ()
+            let rootBlake3Hash, rootSha256Hash = readRootHashes ()
+
+            rootBlake3Hash.Substring(0, 8)
+            |> should not' (equal (rootSha256Hash.Substring(0, 8)))
+
+            for command in
+                [|
+                    [| "stats" |]
+                    [|
+                        "list-contents"
+                        "--list-directories"
+                        "false"
+                    |]
+                |] do
+                let standardOut = runHumanMaintenance command
+
+                rootHashLine standardOut
+                |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
+
+                standardOut |> should not' (contain "SHA-256")
+
+                standardOut
+                |> should not' (contain (rootSha256Hash.Substring(0, 8)))
+
+                standardOut
+                |> should contain "All values taken from the local Grace status file."
+
+                standardOut
+                |> should contain "Number of directories: 1."
+
+                standardOut
+                |> should contain "Number of files: 1; total file size: 15.")
+
+    /// Verifies that maintenance root summaries show SHA-256 only with --show-sha256, and full values with --full-hashes.
+    [<Test>]
+    let ``maintenance root summaries show SHA-256 only with show-sha256`` () =
+        withTempRepo (fun _ ->
+            createIndex ()
+            let rootBlake3Hash, rootSha256Hash = readRootHashes ()
+
+            runHumanMaintenance [| "stats"
+                                   "--show-sha256" |]
+            |> rootHashLine
+            |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)} (SHA-256 {rootSha256Hash.Substring(0, 8)})"
+
+            runHumanMaintenance [| "list-contents"
+                                   "--list-directories"
+                                   "false"
+                                   "--show-sha256"
+                                   "--full-hashes" |]
+            |> withoutWhitespace
+            |> should contain $"RootBLAKE3versionhash:{rootBlake3Hash}(SHA-256{rootSha256Hash})"
+
+            let fullBlake3Only =
+                runHumanMaintenance [| "stats"
+                                       "--full-hashes" |]
+
+            fullBlake3Only
+            |> withoutWhitespace
+            |> should contain $"RootBLAKE3versionhash:{rootBlake3Hash}"
+
+            fullBlake3Only |> should not' (contain "SHA-256"))
+
+    /// Verifies that the default list-contents directory listing keeps the root SHA-256 opt-in, while other rows keep their hashes.
+    [<Test>]
+    let ``maintenance list-contents directory listing shows root SHA-256 only with show-sha256`` () =
+        withTempRepo (fun _ ->
+            createIndex ()
+            let rootBlake3Hash, rootSha256Hash = readRootHashes ()
+
+            let _, listContentsJson, _ = runJsonMaintenance [| "list-contents" |]
+            use document = parseJsonOutput listContentsJson
+
+            let directories =
+                document
+                    .RootElement
+                    .GetProperty("ReturnValue")
+                    .GetProperty("Directories")
+
+            let files = directories[ 0 ].GetProperty("Files")
+            let fileSha256Hash = files[ 0 ].GetProperty("Sha256Hash").GetString()
+
+            rootSha256Hash.Substring(0, 8)
+            |> should not' (equal (fileSha256Hash.Substring(0, 8)))
+
+            let defaultOutput = runHumanMaintenance [| "list-contents" |]
+
+            rootHashLine defaultOutput
+            |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
+
+            defaultOutput
+            |> should not' (contain (rootSha256Hash.Substring(0, 8)))
+
+            rootDirectoryRow defaultOutput
+            |> should not' (contain (rootSha256Hash.Substring(0, 8)))
+
+            defaultOutput
+            |> should contain (fileSha256Hash.Substring(0, 8))
+
+            let showSha256Output =
+                runHumanMaintenance [| "list-contents"
+                                       "--show-sha256" |]
+
+            rootHashLine showSha256Output
+            |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)} (SHA-256 {rootSha256Hash.Substring(0, 8)})"
+
+            rootDirectoryRow showSha256Output
+            |> should contain (rootSha256Hash.Substring(0, 8))
+
+            showSha256Output
+            |> should contain (fileSha256Hash.Substring(0, 8)))
+
+    /// Verifies that maintenance update-index accepts the shared hash display options for its root summary.
+    [<Test>]
+    let ``maintenance update-index accepts hash display options`` () =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "maintenance"
+                    "update-index"
+                    "--show-sha256"
+                    "--full-hashes"
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
+        displayMode.ShowSha256 |> should equal true
+        displayMode.FullHashes |> should equal true
+
+    /// Verifies that root summaries read BLAKE3 from status metadata when the root index row is absent.
+    [<Test>]
+    let ``maintenance stats human summary reads BLAKE3 root hash from status metadata`` () =
+        withTempRepo (fun root ->
+            writeStatusMetaOnlySnapshot root
+
+            let standardOut = runHumanMaintenance [| "stats" |]
+
+            standardOut
+            |> rootHashLine
+            |> should equal "Root BLAKE3 version hash: bbbbbbbb"
+
+            standardOut |> should not' (contain "aaaaaaaa"))
+
+    /// Verifies that a missing BLAKE3 root hash renders as unavailable instead of falling back to SHA-256.
+    [<Test>]
+    let ``maintenance stats human summary never substitutes SHA-256 for a missing BLAKE3 root hash`` () =
+        withTempRepo (fun root ->
+            writeStatusMetaWithoutBlake3Snapshot root
+
+            let standardOut = runHumanMaintenance [| "stats" |]
+
+            standardOut
+            |> rootHashLine
+            |> should equal "Root BLAKE3 version hash: unavailable"
+
+            standardOut |> should not' (contain "aaaaaaaa")
+            standardOut |> should not' (contain "SHA-256")
+
+            runHumanMaintenance [| "stats"
+                                   "--show-sha256" |]
+            |> rootHashLine
+            |> should equal "Root BLAKE3 version hash: unavailable (SHA-256 aaaaaaaa)")
+
+    /// Verifies that a status without any root hash says the root entry is missing.
+    [<Test>]
+    let ``maintenance stats human summary reports missing root entry`` () =
+        withTempRepo (fun _ ->
+            let standardOut = runHumanMaintenance [| "stats" |]
+
+            standardOut
+            |> rootHashLine
+            |> should equal "Root BLAKE3 version hash: unavailable (root directory entry missing)."
+
+            standardOut |> should not' (contain "SHA-256"))
 
     /// Verifies that maintenance list contents json emits contents envelope with clean stdout.
     [<Test>]
