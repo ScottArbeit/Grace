@@ -31,7 +31,9 @@ For `Grace.Server.Tests` and `scripts/validate.ps1 -Full`, supply
 `GRACE_TEST_SERVICEBUS_CONNECTION_STRING` from a Standard test namespace. Use a namespace-scoped SAS policy with
 Manage, Send, and Listen. The tests create a unique topic and two subscriptions and delete the topic at teardown.
 Azure deletes the topic after an hour of inactivity if teardown cannot run. Validate uses the repository secret of
-the same name. Pull requests from forks run the non-hosted test projects without that secret.
+the same name. Pull requests from forks run the non-hosted test projects without that secret. An
+[isolated DebugLocal stack](#isolated-debuglocal-for-parallel-worktrees) uses the same setting and the same topic
+pattern.
 
 ## Test Toggles
 
@@ -191,6 +193,62 @@ pwsh ./scripts/start-debuglocal.ps1 \
   --StartupTimeoutSeconds 300 \
   --CleanupWaitSeconds 10
 ```
+
+## Isolated DebugLocal For Parallel Worktrees
+
+`-Isolated` starts a DebugLocal stack that belongs to one worktree, so two worktrees on one Windows machine can each run
+their own stack beside each other and beside a default DebugLocal stack. A start needs PowerShell 7.7 or later, the
+first release on .NET 11, and `GRACE_TEST_SERVICEBUS_CONNECTION_STRING`, the same test-namespace setting the hosted
+tests use. On an earlier PowerShell, a start run with `&` or `pwsh -File` starts no stack and leaves the calling
+session's location, modules, and environment as they were; `-Isolated -Stop` still works on PowerShell 7.6.
+
+Run the script with `&` or `pwsh -File`; dot-sourcing it isn't supported. Run it with `&` from PowerShell, so the
+stack's `GRACE_SERVER_URI` and `GRACE_TOKEN` land in your session. From bash or zsh, start `pwsh` first. The PAT stays
+in that session's memory; no file, log, or state the launcher writes holds it.
+
+An isolated stack runs in test mode, so its auth preflight asks only `/authenticate/me`, through TestAuth as the
+bootstrap user, and needs no OIDC settings. It goes only to the endpoint the stack owns, over local http with no proxy
+or redirect, must name exactly that user, and must pass before the PAT request. `-Isolated` refuses `-SkipAuthProbe`.
+
+```powershell
+& ./scripts/start-debuglocal.ps1 -Isolated
+& ./scripts/start-debuglocal.ps1 -Isolated -Stop
+```
+
+The AppHost runs without a window, so stop the stack with `-Isolated -Stop`.
+
+To point another shell at the stack's endpoint, dot-source the file the script prints:
+`~/.grace/aspire/test-runs/<run-id>/cli-environment.ps1`, or `cli-environment.sh` for bash / zsh. It sets
+`GRACE_SERVER_URI` only.
+
+The run id is `wt-` plus a hash of the worktree's path. An isolated stack:
+
+- asks for no fixed port: Aspire picks the emulator host ports, including Cosmos Data Explorer's, Grace.Server binds port
+  `0` and records the port in the run folder, and Orleans gets a leased silo and gateway pair;
+- names its containers, Orleans cluster, and Orleans service with the run id, and keeps Azurite data, the
+  Grace.Server address, launcher state, the endpoint files, and Grace.Server's request logs (its `TEMP`) under
+  `~/.grace/aspire/test-runs/<run-id>`, with Grace.Server logs under `~/.grace/aspire/logs/test-runs/<run-id>`;
+- creates a `grace-test-<guid>` topic with a `grace-server` subscription in the test namespace, with the same Azure SDK
+  calls and options as the hosted tests (`scripts/DebugLocalServiceBus`), and never uses the developer's namespace,
+  topic, or user secrets for Service Bus;
+- runs without the Aspire dashboard: Grace.Server inherits the connection string from the AppHost process, and the
+  dashboard would show it among Grace.Server's environment variables. Grace.Server sends no traces and no Azure Monitor
+  telemetry.
+
+The launcher sends the PAT request only to an address that Grace.Server wrote after this launch started, and only when
+every process listening on it belongs to the stack. One start or stop of a worktree's stack runs at a time; a second one
+stops with a message. A restart binds the port Grace.Server recorded last time, unless another process now holds it,
+and reuses the run's Azurite data.
+
+`-Isolated -Stop` stops only the processes the launch recorded and their descendants, then removes only the run's own
+containers and deletes its topic from the namespace it was created in. It keeps the run's data. It reports only what it
+verified. When something it owns is left, it keeps that in the launcher state, exits with an error, and the next stop
+retries it; a start refuses to run until that stop finishes. Stop never ends a process that carries the run's marker
+but that the launch didn't record, such as an AppHost whose launcher exited before recording it, or a process holding
+a recorded id whose creation time can't be read. Stop reports that process as unresolved, keeps it in the launcher
+state apart from what it owns, and exits with an error. Running Stop again reports it again and still leaves it alone,
+so retrying helps only with what Stop owns. Check the reported process before you end it by hand; a start refuses to
+run until a stop finds its id gone, or held by a process it can verify is another one.
 
 ## DebugLocal Diagnostics Artifacts
 
