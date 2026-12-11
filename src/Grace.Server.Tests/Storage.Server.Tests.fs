@@ -1392,6 +1392,17 @@ module private StorageManifestUploadHelpers =
             return sizes.Value[0]
         }
 
+    /// Writes one line naming the checks a #1175 hosted test passed. Each test calls it as its last statement, so it is
+    /// written only when every assertion before it held; Validate's console otherwise lists only failed and skipped
+    /// tests. Like AspireTestHost's logProgress, it also writes to standard error, which the default console logger shows
+    /// for a passing test. Callers pass only fixed text, never names, identifiers, sizes or process output.
+    let writeReceipt (testCase: string) (checks: string) =
+        let receipt = $"Grace.Server.Tests progress: #1175 receipt {testCase}: {checks}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
     /// Defines query parameter behavior for the surrounding tests used by the server integration storage scenario.
     let queryParameter (name: string) (uri: Uri) =
         uri
@@ -2254,6 +2265,10 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(wrongPoolResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), wrongPoolBody)
             Assert.That(wrongPoolBody, Does.Contain("storage pool"))
             Assert.That(wrongPoolBody, Does.Not.Contain(firstPlacement.ObjectKey))
+
+            writeReceipt
+                "same-pool discovery through the Storage routes"
+                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a repository-scoped pool was refused"
         }
 
     /// Verifies the large binary save lifecycle requires finalized manifest and downloads after route change scenario.
@@ -3248,6 +3263,10 @@ type StorageManifestUploadSessionRoutes() =
 
             Assert.That(finalBlockWindowSize, Is.LessThan(4096))
             Assert.That(postingSize, Is.LessThan(4096))
+
+            writeReceipt
+                "bounded index items across finalized manifests"
+                "every manifest record stayed under 4096 B and within 16 B of the others; the shared block-window record grew by at most 16 B across the manifests that contain its block; the block-window record after Save and the shared posting stayed under 4096 B"
         }
 
     /// Measures the Cosmos request units the dedupe index spends on one large finalization and one discovery of
@@ -3861,6 +3880,10 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(otherRepositoryResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), otherRepositoryBody)
             Assert.That(otherRepositoryBody, Does.Contain("authorized scope"))
             Assert.That(otherRepositoryBody, Does.Not.Contain("cas/content/"))
+
+            writeReceipt
+                "scoped download refusal"
+                "a download under another authorized scope and one from another repository were refused without a content URI; the manifest's own repository and scope were answered 200"
         }
 
     /// Verifies the storage routes lock raw and JSON response contracts scenario.
