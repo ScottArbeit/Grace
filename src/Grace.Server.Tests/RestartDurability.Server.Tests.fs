@@ -1033,9 +1033,11 @@ module internal PhysicalDeletionRestartScenarios =
                             let! counterBeforePass = getCounterAsync ()
                             require (counterBeforePass.Count = 1L) $"The save should leave one holder; the counter has {counterBeforePass.Count}."
 
-                            // Reclaiming the reference runs through the Reference's own physical-deletion reminder, which
-                            // removes the reference-root edge, so nothing points at the root any more.
-                            let referenceReminderId = Guid.NewGuid()
+                            // The Save's automatic expiry, fired now, deletes the Reference and its reference-root edge, so
+                            // nothing points at the root any more. Expiry leaves the tree, so no reclaim is scheduled and the
+                            // scenario runs the DirectoryVersion's pass itself. A physical-deletion reminder under any other
+                            // id comes only from a logical delete, and the Reference keeps itself when that delete isn't stored.
+                            let referenceReminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryGuid referenceId
                             let referenceCorrelationId = generateCorrelationId ()
 
                             let referenceReminder =

@@ -199,8 +199,15 @@ module ManifestContributionAccounting =
         | Ok bound -> bound
         | Error error -> invalidOp error
 
-    /// Confirms the Reference actor still retains the same root named by this delivery.
-    let private isCurrentLiveReference
+    /// Confirms a Reference actor read is the same Reference with the same root named by this delivery.
+    let private isSameReference repositoryId referenceId rootDirectoryVersionId (currentReference: ReferenceDto) =
+        currentReference.ReferenceId = referenceId
+        && currentReference.RepositoryId = repositoryId
+        && currentReference.DirectoryId = rootDirectoryVersionId
+
+    /// Confirms the Reference actor still retains the same root named by this delivery. A logically deleted Reference
+    /// is still retained until its physical deletion, which releases what this accounting adds, so it counts too.
+    let private isCurrentRetainedReference
         (dependencies: ManifestContributionAccountingDependencies)
         repositoryId
         referenceId
@@ -209,12 +216,7 @@ module ManifestContributionAccounting =
         =
         task {
             let! currentReference = dependencies.GetReference repositoryId referenceId correlationId
-
-            return
-                currentReference.ReferenceId = referenceId
-                && currentReference.RepositoryId = repositoryId
-                && currentReference.DirectoryId = rootDirectoryVersionId
-                && currentReference.DeletedAt.IsNone
+            return isSameReference repositoryId referenceId rootDirectoryVersionId currentReference
         }
 
     /// Confirms a DirectoryVersion actor read belongs to the requested immutable repository node.
@@ -238,8 +240,7 @@ module ManifestContributionAccounting =
                 if currentReference.ReferenceId = eventReferenceId
                    && currentReference.RepositoryId = eventRepositoryId
                    && currentReference.DirectoryId
-                      <> DirectoryVersionId.Empty
-                   && currentReference.DeletedAt.IsNone then
+                      <> DirectoryVersionId.Empty then
                     let referenceRoot =
                         ExactRelationship.ReferenceRoot
                             {
@@ -251,15 +252,15 @@ module ManifestContributionAccounting =
                     match! dependencies.ExactRelationships.VerifyAsync(referenceRoot, cancellationToken) with
                     | ExactRelationshipPresence.Present -> ()
                     | ExactRelationshipPresence.Absent ->
-                        let! stillLive =
-                            isCurrentLiveReference
+                        let! stillRetained =
+                            isCurrentRetainedReference
                                 dependencies
                                 currentReference.RepositoryId
                                 currentReference.ReferenceId
                                 currentReference.DirectoryId
                                 correlationId
 
-                        if stillLive then
+                        if stillRetained then
                             let! _ = dependencies.ExactRelationships.EnsurePresentAsync(referenceRoot, cancellationToken)
                             ()
 
@@ -281,8 +282,8 @@ module ManifestContributionAccounting =
                                     cancellationToken.ThrowIfCancellationRequested()
                                     let candidate = manifestCandidates[manifestIndex]
 
-                                    let! referenceStillLive =
-                                        isCurrentLiveReference
+                                    let! referenceStillRetained =
+                                        isCurrentRetainedReference
                                             dependencies
                                             currentReference.RepositoryId
                                             currentReference.ReferenceId
@@ -293,7 +294,7 @@ module ManifestContributionAccounting =
                                         dependencies.GetDirectoryVersion currentReference.RepositoryId directoryVersionId correlationId
 
                                     let currentManifest =
-                                        if referenceStillLive
+                                        if referenceStillRetained
                                            && isCurrentDirectoryVersion currentReference.RepositoryId directoryVersionId currentDirectoryVersion then
                                             directManifests correlationId currentDirectoryVersion
                                             |> Array.tryFind (fun manifest ->
@@ -328,8 +329,8 @@ module ManifestContributionAccounting =
                                     pending.Push(VisitChild(directoryVersionId, childCandidates[childIndex]))
                                     childIndex <- childIndex - 1
                         | VisitChild (parentDirectoryVersionId, childDirectoryVersionId) ->
-                            let! referenceStillLive =
-                                isCurrentLiveReference
+                            let! referenceStillRetained =
+                                isCurrentRetainedReference
                                     dependencies
                                     currentReference.RepositoryId
                                     currentReference.ReferenceId
@@ -338,7 +339,7 @@ module ManifestContributionAccounting =
 
                             let! currentParent = dependencies.GetDirectoryVersion currentReference.RepositoryId parentDirectoryVersionId correlationId
 
-                            if referenceStillLive
+                            if referenceStillRetained
                                && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent then
                                 let relationship =
                                     ExactRelationship.ParentChild
@@ -360,8 +361,8 @@ module ManifestContributionAccounting =
                                         )
 
                                     if incoming.Relationships.Length > 0 then
-                                        let! latestReferenceStillLive =
-                                            isCurrentLiveReference
+                                        let! latestReferenceStillRetained =
+                                            isCurrentRetainedReference
                                                 dependencies
                                                 currentReference.RepositoryId
                                                 currentReference.ReferenceId
@@ -373,7 +374,7 @@ module ManifestContributionAccounting =
 
                                         let! latestChild = dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
 
-                                        if latestReferenceStillLive
+                                        if latestReferenceStillRetained
                                            && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId latestParent
                                            && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId latestChild then
                                             let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
@@ -382,8 +383,8 @@ module ManifestContributionAccounting =
                                         pending.Push(ConvergeParentChild(parentDirectoryVersionId, childDirectoryVersionId))
                                         pending.Push(VisitDirectory childDirectoryVersionId)
                         | ConvergeParentChild (parentDirectoryVersionId, childDirectoryVersionId) ->
-                            let! referenceStillLive =
-                                isCurrentLiveReference
+                            let! referenceStillRetained =
+                                isCurrentRetainedReference
                                     dependencies
                                     currentReference.RepositoryId
                                     currentReference.ReferenceId
@@ -394,7 +395,7 @@ module ManifestContributionAccounting =
 
                             let! currentChild = dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
 
-                            if referenceStillLive
+                            if referenceStillRetained
                                && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent
                                && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId currentChild then
                                 let relationship =
@@ -408,15 +409,12 @@ module ManifestContributionAccounting =
                                 let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
                                 ()
 
-                    let! referenceStillLive =
-                        isCurrentLiveReference
-                            dependencies
-                            currentReference.RepositoryId
-                            currentReference.ReferenceId
-                            currentReference.DirectoryId
-                            correlationId
+                    // Automatic expiry applies only to a Reference that isn't logically deleted; a deleted one already
+                    // has its physical-deletion reminder.
+                    let! latestReference = dependencies.GetReference currentReference.RepositoryId currentReference.ReferenceId correlationId
 
-                    if referenceStillLive then
+                    if isSameReference currentReference.RepositoryId currentReference.ReferenceId currentReference.DirectoryId latestReference
+                       && latestReference.DeletedAt.IsNone then
                         do!
                             dependencies.EnsureAutomaticPhysicalDeletionReminder
                                 currentReference.RepositoryId

@@ -287,7 +287,9 @@ module Reference =
     let planManifestSaveBoundary repositoryId referenceId (directoryVersion: DirectoryVersion) correlationId =
         planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId [ directoryVersion ] correlationId
 
-    /// Completes ordered Reference physical-deletion effects without changing DirectoryVersion-owned manifest retention.
+    /// Completes Reference physical deletion in order: remove its `ReferenceRoot` edge, run `afterRootRemoval` (which
+    /// hands a logically deleted Reference's root to reclaim), then clear its state. Because the clear is last, a retry
+    /// after a crash anywhere before it repeats the hand-off. The DirectoryVersion's own reclaim releases manifests.
     let internal completeReferencePhysicalDeletion (removeReferenceRoot: unit -> Task) (afterRootRemoval: unit -> Task) (clearReferenceState: unit -> Task) =
         task {
             do! removeReferenceRoot ()
@@ -350,8 +352,8 @@ module Reference =
 
     /// Validates the root DirectoryVersion state a new Reference names before the operation continues.
     ///
-    /// An absent root and a condemned root (DeletedAt set) both get the typed missing answer naming the root, so a Reference
-    /// never pins a condemned root and a save can rebuild its tree with fresh ids.
+    /// Missing, condemned, and other-repository roots get the typed missing answer naming the root so
+    /// a Save can rebuild its tree with fresh ids.
     let validateReferenceRootDirectoryVersion
         correlationId
         repositoryId
@@ -360,7 +362,9 @@ module Reference =
         blake3Hash
         (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
         =
-        if MissingDirectoryVersionChecks.isMissingOrCondemned directoryVersionDto then
+        if MissingDirectoryVersionChecks.isMissingOrCondemned directoryVersionDto
+           || directoryVersionDto.DirectoryVersion.RepositoryId
+              <> repositoryId then
             let missingIds = if directoryId = DirectoryVersionId.Empty then [] else [ directoryId ]
 
             (GraceError.Create "Reference root DirectoryVersion does not exist." correlationId)
@@ -568,6 +572,10 @@ module Reference =
 
         let mutable referenceDto = ReferenceDto.Default
 
+        /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
+        /// until a later turn resolves it.
+        let mutable stateWrite = StateWriteOutcome.Known
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
@@ -610,8 +618,44 @@ module Reference =
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     this.correlationId <- reminder.CorrelationId
+                    do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        referenceDto.DeletedAt.IsSome
+                        && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
+                        ->
+                        // A Save or Checkpoint expiry that fires after the Reference was logically deleted does nothing.
+                        // The deletion scheduled its own reminder, due when the logical-delete period ends, and that one
+                        // deletes the Reference and hands its root to reclaim.
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Skipped automatic expiry for a logically deleted reference; its deletion reminder deletes it; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            physicalDeletionReminderState.CorrelationId,
+                            referenceDto.RepositoryId,
+                            referenceDto.ReferenceId
+                        )
+
+                        return Ok()
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        referenceDto.DeletedAt.IsNone
+                        && reminder.ReminderId
+                           <> automaticPhysicalDeletionReminderId physicalDeletionReminderState.RepositoryId (this.GetPrimaryKey())
+                        ->
+                        // Only a logical delete schedules a deletion reminder under another id, and it does so before it
+                        // writes the delete. Arriving at a Reference that isn't logically deleted, this reminder outlived a
+                        // delete that never committed, or one that was undone, so the Reference is retained.
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a reference whose logical delete isn't stored; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            physicalDeletionReminderState.CorrelationId,
+                            physicalDeletionReminderState.RepositoryId,
+                            this.GetPrimaryKey()
+                        )
+
+                        return Ok()
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState ->
 
                         this.correlationId <- physicalDeletionReminderState.CorrelationId
@@ -642,15 +686,34 @@ module Reference =
                                             invalidOp $"Reference-root relationship remained present for Reference {referenceId}."
                                     })
                                 (fun () ->
-                                    // Mark the branch as needing to update its latest references.
-                                    let branchActorProxy =
-                                        Branch.CreateActorProxy
-                                            physicalDeletionReminderState.BranchId
-                                            physicalDeletionReminderState.RepositoryId
-                                            this.correlationId
+                                    task {
+                                        // A logically deleted Reference (the branch cascade) hands its root to reclaim.
+                                        // Save and Checkpoint expiry has no DeletedAt and leaves the tree.
+                                        if referenceDto.DeletedAt.IsSome then
+                                            do!
+                                                DirectoryVersion.scheduleReclaimAsync
+                                                    (DirectoryVersion.rootReclaimReminderId
+                                                        physicalDeletionReminderState.RepositoryId
+                                                        referenceId
+                                                        physicalDeletionReminderState.DirectoryVersionId)
+                                                    physicalDeletionReminderState.DirectoryVersionId
+                                                    referenceDto.OwnerId
+                                                    referenceDto.OrganizationId
+                                                    physicalDeletionReminderState.RepositoryId
+                                                    $"Reference {referenceId} was physically deleted."
+                                                    physicalDeletionReminderState.CorrelationId
 
-                                    branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId)
-                                (fun () -> state.ClearStateAsync())
+                                        // Mark the branch as needing to update its latest references.
+                                        let branchActorProxy =
+                                            Branch.CreateActorProxy
+                                                physicalDeletionReminderState.BranchId
+                                                physicalDeletionReminderState.RepositoryId
+                                                this.correlationId
+
+                                        do! branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId
+                                    }
+                                    :> Task)
+                                (fun () -> this.ClearStateWhenKnownAsync())
 
                         log.LogInformation(
                             "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for reference; RepositoryId: {RepositoryId}; BranchId: {BranchId}; ReferenceId: {ReferenceId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
@@ -676,6 +739,30 @@ module Reference =
                             )
                 }
 
+        /// Resolves a state write whose outcome is unknown before this activation acts on its state or answers a read of
+        /// it. Storage then holds this activation's state, including the failed write, so a logical delete whose write
+        /// failed is durable before a reminder decides anything from it. Until storage answers, this throws.
+        member private this.EnsureStateResolvedAsync() : Task =
+            task {
+                if stateWrite <> StateWriteOutcome.Known then
+                    let! knowledge =
+                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: ReferenceEvent) right ->
+                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+
+                    stateWrite <- knowledge
+
+                    referenceDto <-
+                        state.State
+                        |> Seq.fold (fun referenceDto event -> ReferenceDto.UpdateDto event referenceDto) ReferenceDto.Default
+            }
+
+        /// Clears this Reference's state once storage is known to hold it under a current ETag.
+        member private this.ClearStateWhenKnownAsync() : Task =
+            if stateWrite <> StateWriteOutcome.Known then
+                Task.FromException(InvalidOperationException "Reference state is still being confirmed after a failed write; retry.")
+            else
+                state.ClearStateAsync()
+
         /// Applies one persisted Reference event to this activation's in-memory state.
         member private this.ApplyEvent(referenceEvent: ReferenceEvent) =
             task {
@@ -685,8 +772,15 @@ module Reference =
                     /// Persists the event and refreshes this activation before any publication attempt.
                     let persistEvent () =
                         task {
+                            // A write waits until storage is known to hold this activation's state and its ETag is
+                            // current.
+                            if stateWrite <> StateWriteOutcome.Known then
+                                invalidOp "Reference state is still being confirmed after a failed write; retry."
+
                             state.State.Add(referenceEvent)
+                            stateWrite <- StateWriteOutcome.Unknown
                             do! state.WriteStateAsync()
+                            stateWrite <- StateWriteOutcome.Known
 
                             referenceDto <-
                                 referenceDto
@@ -750,14 +844,22 @@ module Reference =
             member this.Exists correlationId =
                 this.correlationId <- correlationId
 
-                not
-                <| referenceDto.ReferenceId.Equals(ReferenceDto.Default.ReferenceId)
-                |> returnTask
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    return
+                        not
+                        <| referenceDto.ReferenceId.Equals(ReferenceDto.Default.ReferenceId)
+                }
 
             /// Returns the current Reference actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
-                referenceDto |> returnTask
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    return referenceDto
+                }
 
             /// Returns reference type data from the Reference actor state or related storage.
             member this.GetReferenceType correlationId =
@@ -865,7 +967,11 @@ module Reference =
             /// Reports whether this Reference actor state is marked logically deleted.
             member this.IsDeleted correlationId =
                 this.correlationId <- correlationId
-                referenceDto.DeletedAt.IsSome |> returnTask
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+                    return referenceDto.DeletedAt.IsSome
+                }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
@@ -954,14 +1060,12 @@ module Reference =
                                         )
                         }
 
-                    /// Validates root directory version hashes before the operation continues.
-                    let validateRootDirectoryVersionHashes repositoryId directoryId sha256Hash blake3Hash =
+                    /// Background accounting records the relationship. Reclaim can run between this read and that write.
+                    let validateRoot repositoryId directoryId sha256Hash blake3Hash =
                         task {
-                            let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId metadata.CorrelationId
-                            let! directoryVersionDto = directoryVersionActorProxy.Get metadata.CorrelationId
-
-                            return
-                                validateReferenceRootDirectoryVersion metadata.CorrelationId repositoryId directoryId sha256Hash blake3Hash directoryVersionDto
+                            let root = DirectoryVersion.CreateActorProxy directoryId repositoryId metadata.CorrelationId
+                            let! snapshot = root.Get metadata.CorrelationId
+                            return validateReferenceRootDirectoryVersion metadata.CorrelationId repositoryId directoryId sha256Hash blake3Hash snapshot
                         }
 
                     task {
@@ -972,7 +1076,7 @@ module Reference =
                                 task {
                                     match command with
                                     | Create (_, _, _, repositoryId, _, directoryId, sha256Hash, blake3Hash, _, _, _, _) ->
-                                        match! validateRootDirectoryVersionHashes repositoryId directoryId sha256Hash blake3Hash with
+                                        match! validateRoot repositoryId directoryId sha256Hash blake3Hash with
                                         | Ok () -> return Ok(createdEventFor command)
                                         | Error graceError -> return Error graceError
                                     | AddLink link -> return Ok(LinkAdded link)
@@ -1043,7 +1147,7 @@ module Reference =
                                                     })
                                                 (fun () ->
                                                     publishGraceEvent (GraceEvent.ReferenceEvent { Event = PhysicalDeleted; Metadata = metadata }) metadata)
-                                                (fun () -> state.ClearStateAsync())
+                                                (fun () -> this.ClearStateWhenKnownAsync())
 
                                         this.DeactivateActorOnIdle()
                                         return Ok PhysicalDeleted
@@ -1059,6 +1163,7 @@ module Reference =
                     }
 
                 task {
+                    do! this.EnsureStateResolvedAsync()
                     currentCommand <- $"{getDiscriminatedUnionCaseName command} {getDiscriminatedUnionCaseName referenceDto.ReferenceType}"
                     this.correlationId <- metadata.CorrelationId
 
