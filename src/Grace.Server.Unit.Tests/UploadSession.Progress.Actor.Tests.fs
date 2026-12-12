@@ -81,8 +81,16 @@ type UploadSessionProgressFixture() =
 
     let factory =
         ActorTestHarness.grainFactory (fun grainInterface _ ->
-            otherGrainCalls.Add grainInterface.Name
-            failwith $"The upload session called {grainInterface.Name} on a path that calls no other grain.")
+            if grainInterface = typeof<IContentBlockMetadataActor> then
+                ActorTestHarness.dispatchProxy<IContentBlockMetadataActor> (fun methodInfo _ ->
+                    otherGrainCalls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "AcquireUploadHold" -> box (Task.FromResult(Ok(): Result<unit, GraceError>))
+                    | name -> failwith $"Unexpected block call {name}.")
+                |> box
+            else
+                failwith $"Unexpected grain {grainInterface.Name}.")
 
     let metadata correlationId timestamp =
         {
@@ -171,7 +179,7 @@ type UploadSessionProgressFixture() =
     /// The grain factory the upload session and the actor context resolve other grains through.
     member _.Factory = factory
 
-    /// Interfaces of any other grain the upload session called.
+    /// Calls made to the block actor.
     member _.OtherGrainCalls = otherGrainCalls.ToArray()
 
     /// Every write committed to the stored document so far.
@@ -651,7 +659,7 @@ type UploadSessionProgressActorTests() =
     /// confirmation's instant; #1276's deadline keys off that instant.
     ///
     /// Current-main assumptions, which a deadline implementation may change: the confirmation commits exactly one write,
-    /// its event is the last one stored (a deadline event could follow it), and it calls no other grain.
+    /// its event is the last one stored (a deadline event could follow it), and only the block hold is acquired.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ConfirmingNewContentRecordsProgressAtItsInstant() =
@@ -689,7 +697,7 @@ type UploadSessionProgressActorTests() =
                         )
 
                         Assert.That(step.CommittedSession.LastOperationId, Is.EqualTo(Some "confirm"), "LastOperationId")
-                        Assert.That(fixture.OtherGrainCalls, Is.Empty, "No other grain (current main)"))
+                        Assert.That(fixture.OtherGrainCalls, Is.EqualTo [| "AcquireUploadHold" |], "Only the confirmation acquires a hold"))
                 )
             })
 
@@ -769,6 +777,6 @@ type UploadSessionProgressActorTests() =
                             Assert.That(step.CommittedSession, Is.EqualTo confirmed.CommittedSession, $"{step.Step} leaves the stored session")
                             Assert.That(step.Reply, Is.EqualTo(Some confirmed.CommittedSession), $"{step.Step} returns the stored session")
 
-                        Assert.That(fixture.OtherGrainCalls, Is.Empty, "No other grain (current main)"))
+                        Assert.That(fixture.OtherGrainCalls, Is.EqualTo [| "AcquireUploadHold" |], "Only the confirmation acquires a hold"))
                 )
             })

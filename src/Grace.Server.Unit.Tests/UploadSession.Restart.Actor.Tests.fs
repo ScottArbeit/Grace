@@ -1,5 +1,13 @@
 namespace Grace.Server.Tests
 
+open Giraffe
+open Grace.Server.Security
+open Grace.Types
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
+open Azure.Storage.Blobs.Models
+open System.IO
+open System.Security.Claims
 open Grace.Actors.Interfaces
 open Grace.Shared
 open Grace.Types.ContentBlockMetadata
@@ -19,6 +27,8 @@ open System.Threading.Tasks
 /// calls (counted from one) that fail the way Azure reports a failed request.
 type private InMemoryStagingStore(existing: string seq) =
     member val Existing = HashSet<string>(existing, StringComparer.Ordinal)
+    member val Read: string -> byte array = fun _ -> failwith "Unexpected download" with get, set
+    member val Put: string -> byte array -> unit = fun _ _ -> failwith "Unexpected upload" with get, set
     member val Deletes = ResizeArray<string>()
     member val FailingDeletes = HashSet<int>()
 
@@ -35,6 +45,17 @@ type private InMemoryStagingStore(existing: string seq) =
 type private InMemoryStagingBlob(store: InMemoryStagingStore, key: string) =
     inherit Azure.Storage.Blobs.Specialized.BlockBlobClient()
 
+    override _.DownloadContentAsync(_ct: CancellationToken) =
+        let details = BlobsModelFactory.BlobDownloadDetails(eTag = Azure.ETag("existing"))
+        Task.FromResult(Azure.Response.FromValue(BlobsModelFactory.BlobDownloadResult(content = BinaryData(store.Read key), details = details), null))
+
+    override _.UploadAsync(stream: Stream, options: BlobUploadOptions, _ct: CancellationToken) =
+        Assert.That(options.Conditions.IfNoneMatch.Value, Is.EqualTo(Azure.ETag.All))
+        use bytes = new MemoryStream()
+        stream.CopyTo bytes
+        store.Put key (bytes.ToArray())
+        Task.FromResult(Azure.Response.FromValue(BlobsModelFactory.BlobContentInfo(eTag = Azure.ETag("created")), null))
+
     override _.DeleteIfExistsAsync(_snapshots, _conditions, _cancellationToken) = task { return Azure.Response.FromValue(store.DeleteIfExists key, null) }
 
 /// The CAS container the staging cleanup reads from the shared client cache, backed by the in-memory store.
@@ -43,13 +64,18 @@ type private InMemoryStagingContainer(store: InMemoryStagingStore) =
 
     override _.GetBlockBlobClientCore(blobName) = InMemoryStagingBlob(store, blobName)
 
+/// The server caches the grain identity when routing a confirmation.
+type IConfirmationSessionReference =
+    inherit IUploadSessionActor
+    inherit IGrainBase
+
 /// Drives the real UploadSession grain's Handle through finalize, a stop, and a fresh activation from its stored events,
 /// so the instants its completion and cleanup count from are read back from what was persisted (#1145).
 [<Parallelizable(ParallelScope.Self)>]
 type UploadSessionRestartActorTests() =
 
     let repositoryId = Guid.Parse("75ce5e36-25f6-4da0-afdd-ad4ad56540d5")
-    let storagePoolId = StoragePoolId "pool-session-restart"
+    let storagePoolId = StoragePoolRouting.defaultStoragePoolId
     let stoppedBeforeReminder = "stopped before Reminder.Create"
 
     /// Event metadata for one request at `timestamp`.
@@ -158,6 +184,14 @@ type UploadSessionRestartActorTests() =
         }
 
     /// What one scenario saw: the stored events, the reminders created, and when block evidence was last read.
+    member val private BlockEvents = Unchecked.defaultof<StoredGrainDocument<List<ContentBlockMetadataEvent>>> with get, set
+
+    /// Read the committed block events, independently of the activation.
+    member private this.StoredBlock() =
+        unbox<ContentBlockMetadataEvent array> this.BlockEvents.Document.Value
+        |> Array.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty
+
+    member val private Block = Unchecked.defaultof<IContentBlockMetadataActor> with get, set
     member val private Reminders = ResizeArray<ReminderDto>()
 
     member val private LastEvidenceRead = Instant.MinValue with get, set
@@ -223,9 +257,19 @@ type UploadSessionRestartActorTests() =
                 | "WriteAfterAuthoritativeMetadata" -> box (Task.FromResult(Array.empty<DedupeIndex.DedupeIndexRecord>))
                 | name -> failwith $"Unexpected dedupe call {name}.")
 
+        let mutable current = Unchecked.defaultof<IUploadSessionActor>
+
+        let reference =
+            ActorTestHarness.dispatchProxy<IConfirmationSessionReference> (fun methodInfo arguments ->
+                if methodInfo.Name = "get_GrainContext" then
+                    box ((current :?> IGrainBase).GrainContext)
+                else
+                    methodInfo.Invoke(current, arguments))
+
         let factory =
             ActorTestHarness.grainFactory (fun grainInterface _ ->
-                if grainInterface = typeof<IContentBlockMetadataActor> then box evidence
+                if grainInterface = typeof<IUploadSessionActor> then box reference
+                elif grainInterface = typeof<IContentBlockMetadataActor> then box evidence
                 elif grainInterface = typeof<IReminderActor> then box reminder
                 elif grainInterface = typeof<IDedupeIndexActor> then box dedupe
                 else failwith $"Unexpected grain {grainInterface.Name}.")
@@ -235,15 +279,24 @@ type UploadSessionRestartActorTests() =
                 let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate(), this.Clock)
                 ActorTestHarness.attachGrain grain (GrainId.Create("uploadsession", "upload-session-restart")) factory ignore
                 do! grain.OnActivateAsync(CancellationToken.None)
-                return grain :> IUploadSessionActor
+                current <- grain
+                return current
             }
 
         ActorTestHarness.withActorContext factory (fun () ->
             task {
                 let metadataGrain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(metadataEvents.Activate())
-                ActorTestHarness.attachGrain metadataGrain (GrainId.Create("contentblockmetadata", "upload-session-restart")) factory ignore
+
+                ActorTestHarness.attachGrain
+                    metadataGrain
+                    (GrainId.Create("contentblockmetadata", Grace.Actors.ContentBlockMetadataActorKey.Create storagePoolId block.Address))
+                    factory
+                    ignore
+
                 do! metadataGrain.OnActivateAsync(CancellationToken.None)
                 contentBlockMetadata <- metadataGrain :> IContentBlockMetadataActor
+                this.BlockEvents <- metadataEvents
+                this.Block <- contentBlockMetadata
                 do! body activate
             })
 
@@ -724,4 +777,229 @@ type UploadSessionRestartActorTests() =
                     )
                 finally
                     Utilities.memoryCache.Remove containerKey
+            })
+
+    /// Exercise the HTTP caller and both real actors with a controlled staging read and conditional final PUT.
+    [<TestCase("staging"); TestCase("shared"); TestCase("interrupted"); TestCase("put"); TestCase("hold"); TestCase("lost hold"); TestCase("abandon")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.ConfirmationAcrossDeadline(scenario: string) =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let started = SystemClock.Instance.GetCurrentInstant()
+                let deadline = started.Plus(Duration.FromHours 1)
+                let mutable now = started
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! actor = activate ()
+                let! initial = handle actor start (metadata "start" now)
+                let session = initial.Session
+                let! _ = handle actor intent (metadata "intent" now)
+
+                let route =
+                    match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId storagePoolId "route" with
+                    | Ok route -> route
+                    | Error error -> failwith error.Error
+
+                let placement = Grace.Actors.Services.getContentBlockStagingPlacement route repositoryId session.UploadSessionId block.Address None
+                let finalKey = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey block.Address)
+                let storage = InMemoryStagingStore [ placement.ObjectKey ]
+                let sibling = Guid.NewGuid()
+                let shared = scenario <> "staging" && scenario <> "put"
+
+                if shared then
+                    let! held = this.Block.AcquireUploadHold repositoryId sibling (metadata "sibling" now)
+                    Assert.That(held, Is.EqualTo(Ok(): Result<unit, GraceError>))
+
+                if scenario = "shared" || scenario = "abandon" then
+                    storage.Existing.Add finalKey |> ignore
+
+                let mutable puts = 0
+                let mutable reads = 0
+
+                storage.Read <-
+                    fun key ->
+                        Assert.That(storage.Existing.Contains key, Is.True)
+
+                        if key = placement.ObjectKey then
+                            reads <- reads + 1
+                            if scenario = "staging" then now <- deadline
+
+                        block.Payload
+
+                storage.Put <-
+                    fun key payload ->
+                        Assert.That(payload, Is.EqualTo block.Payload)
+                        Assert.That(key, Is.EqualTo finalKey)
+                        puts <- puts + 1
+
+                        Assert.That(
+                            this
+                                .StoredBlock()
+                                .UploadHolds.Contains(repositoryId, session.UploadSessionId),
+                            Is.True
+                        )
+
+                        if scenario = "put" then now <- deadline
+
+                        if not (storage.Existing.Add key) then
+                            raise (Azure.RequestFailedException(409, "existing", "BlobAlreadyExists", null))
+
+                let cacheKey = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
+                    Utilities.memoryCache,
+                    cacheKey,
+                    InMemoryStagingContainer storage :> Azure.Storage.Blobs.BlobContainerClient
+                )
+                |> ignore
+
+                try
+                    use activity = new Diagnostics.Activity("confirmation")
+                    activity.Start() |> ignore
+
+                    use services =
+                        ServiceCollection()
+                            .AddGiraffe()
+                            .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                            .BuildServiceProvider()
+
+                    let parameters = Parameters.Storage.ConfirmContentBlockUploadParameters()
+                    parameters.OwnerId <- string session.OwnerId
+                    parameters.OrganizationId <- string session.OrganizationId
+                    parameters.RepositoryId <- string repositoryId
+                    parameters.CorrelationId <- "confirmation"
+                    parameters.UploadSessionId <- session.UploadSessionId
+                    parameters.AuthorizedScope <- session.AuthorizedScope
+                    parameters.StoragePlacement <- placement
+                    parameters.ContentBlockAddress <- block.Address
+                    parameters.OperationId <- "confirm"
+
+                    let invoke () =
+                        task {
+                            let context = DefaultHttpContext()
+                            context.RequestServices <- services
+                            context.Request.Method <- "POST"
+                            context.Request.ContentType <- "application/json"
+                            context.Request.Body <- new MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                            context.Response.Body <- new MemoryStream()
+                            context.Items[ Constants.CorrelationId ] <- parameters.CorrelationId
+
+                            context.Items[ nameof GraceIds ] <-
+                                { GraceIds.Default with
+                                    OwnerId = session.OwnerId
+                                    OrganizationId = session.OrganizationId
+                                    RepositoryId = repositoryId
+                                    RepositoryIdString = string repositoryId
+                                    HasRepository = true
+                                    HasOrganization = true
+                                    HasOwner = true
+                                }
+
+                            context.User <-
+                                ClaimsPrincipal(
+                                    ClaimsIdentity(
+                                        [
+                                            Claim(PrincipalMapper.GraceUserIdClaim, "tester")
+                                        ],
+                                        "test"
+                                    )
+                                )
+
+                            let! _ = Grace.Server.Storage.ConfirmContentBlockUpload (fun ctx -> Task.FromResult(Some ctx)) context
+
+                            TestContext.Out.WriteLine($"{context.Response.StatusCode} reads={reads} puts={puts}")
+                            return context.Response.StatusCode
+                        }
+
+                    now <- deadline.Minus(Duration.FromSeconds 1L)
+
+                    if scenario = "interrupted" then
+                        stored.BeforeCommit <- fun _ -> failwith "confirmation not saved"
+
+                    if scenario = "hold" then
+                        this.BlockEvents.AfterCommit <- fun _ -> now <- deadline
+
+                    if scenario = "lost hold" then
+                        this.BlockEvents.AfterCommit <- fun _ -> failwith "lost hold reply"
+
+                    let! status = invoke ()
+                    this.BlockEvents.AfterCommit <- ignore
+
+                    let noPut =
+                        scenario = "staging"
+                        || scenario = "hold"
+                        || scenario = "lost hold"
+
+                    Assert.That(reads, Is.EqualTo 1)
+                    Assert.That(puts, Is.EqualTo(if noPut then 0 else 1))
+                    let evidence = this.StoredBlock()
+                    Assert.That(evidence.UploadHolds.Contains(repositoryId, sibling), Is.EqualTo shared)
+                    let owner = repositoryId, session.UploadSessionId
+
+                    if scenario = "lost hold" then
+                        Assert.That(status, Is.EqualTo 500)
+                        Assert.That(evidence.UploadHolds.Contains owner, Is.True)
+                        let! _ = activate ()
+                        now <- deadline
+                        let! retry = invoke ()
+                        Assert.That(retry, Is.EqualTo 400)
+                    elif scenario = "interrupted"
+                         || scenario = "shared"
+                         || scenario = "abandon" then
+                        Assert.That(evidence.UploadHolds.Contains owner, Is.True)
+
+                        if scenario = "interrupted" then
+                            Assert.That(status, Is.Not.EqualTo 200)
+                            stored.BeforeCommit <- ignore
+                            let! _ = activate ()
+                            let! retry = invoke ()
+                            Assert.That(retry, Is.EqualTo 200)
+                        else
+                            Assert.That(status, Is.EqualTo 200)
+
+                        let! resumed = activate ()
+                        let! saved = resumed.Get "saved"
+                        Assert.That(saved.ConfirmedBlockUploads.Length, Is.EqualTo 1)
+
+                        Assert.That(
+                            saved.ConfirmedBlockUploads[0]
+                                .StoragePlacement
+                                .ETag,
+                            Is.EqualTo(Some "existing")
+                        )
+
+                        let terminal =
+                            if scenario = "abandon" then
+                                UploadSessionCommand.Abandon "abandon"
+                            else
+                                finalize
+
+                        let! _ = handle resumed terminal (metadata "terminal" now)
+                        ()
+                    else
+                        Assert.That(status, Is.EqualTo 400)
+                        let! resumed = activate ()
+                        now <- deadline.Plus(Duration.FromSeconds 200L)
+                        let! retry = invoke ()
+                        Assert.That(retry, Is.EqualTo 400)
+                        let! saved = resumed.Get "saved"
+                        Assert.That(saved.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                        Assert.That(saved.ConfirmedBlockUploads, Is.Empty)
+                        Assert.That(reads, Is.EqualTo 1)
+
+                    Assert.That(this.Reminders.Count, Is.EqualTo 1)
+                    let after = this.StoredBlock()
+                    Assert.That(after.RetiredUploadHolds.Contains owner, Is.True)
+                    Assert.That(after.UploadHolds.Contains owner, Is.False)
+                    Assert.That(after.UploadHolds.Contains(repositoryId, sibling), Is.EqualTo shared)
+                    Assert.That(storage.Existing.Contains finalKey, Is.EqualTo(not noPut))
+                    Assert.That(storage.Deletes, Does.Not.Contain finalKey)
+                finally
+                    Utilities.memoryCache.Remove cacheKey
             })

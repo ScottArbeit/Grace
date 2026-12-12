@@ -69,9 +69,6 @@ module Storage =
     let private getReadableWholeFileContentObjectKey (repositoryDto: RepositoryDto) (fileVersion: FileVersion) correlationId =
         task { return getWholeFileContentObjectKey fileVersion }
 
-    /// Builds the object key for a content block within its storage-account shard.
-    let private getContentBlockObjectKey (contentBlockAddress: ContentBlockAddress) = StorageKeys.contentBlockObjectKey contentBlockAddress
-
     /// Implements append shard evidence fragment for the server request pipeline.
     let private appendShardEvidenceFragment (storageAccountName: StorageAccountName) (uri: Uri) =
         let builder = UriBuilder(uri)
@@ -105,10 +102,6 @@ module Storage =
             Ok()
         else
             Error(invalidManifestAddressError correlationId)
-
-    /// Implements expected content block storage placement for the server request pipeline.
-    let private expectedContentBlockStoragePlacement (route: StoragePoolRouting.StoragePoolRoute) (contentBlockAddress: ContentBlockAddress) eTag =
-        StoragePoolRouting.storagePlacementForObjectKey route.Shard (getContentBlockObjectKey contentBlockAddress) eTag
 
     /// Implements expected content block staging placement for the server request pipeline.
     let private expectedContentBlockStagingPlacement
@@ -157,62 +150,6 @@ module Storage =
             else
                 Ok()
 
-    /// Implements content block payload validation error for the server request pipeline.
-    let private contentBlockPayloadValidationError contentBlockAddress error correlationId =
-        GraceError.Create $"ContentBlock payload for {contentBlockAddress} is invalid: {error}." correlationId
-
-    /// Validates validate content block payload inputs before server processing continues.
-    let private validateContentBlockPayload contentBlockAddress (payload: byte array) correlationId =
-        if isNull payload then
-            Error(GraceError.Create "ContentBlock payload is required." correlationId)
-        elif payload.LongLength = 0L then
-            Error(GraceError.Create "ContentBlock payload must not be empty." correlationId)
-        else
-            match ContentBlockFormat.decode payload with
-            | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-            | Ok decodedBlock ->
-                match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
-                | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-                | Ok () -> Ok()
-
-    /// Implements decode content block payload for the server request pipeline.
-    let private decodeContentBlockPayload contentBlockAddress (payload: byte array) correlationId =
-        match ContentBlockFormat.decode payload with
-        | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-        | Ok decodedBlock ->
-            match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
-            | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-            | Ok () -> Ok decodedBlock
-
-    /// Implements content block payloads are equivalent for the server request pipeline.
-    let private contentBlockPayloadsAreEquivalent (expected: ContentBlockFormat.DecodedContentBlock) (actual: ContentBlockFormat.DecodedContentBlock) =
-        expected.Address = actual.Address
-        && expected.Payload.SequenceEqual(actual.Payload)
-        && expected.Chunks.Length = actual.Chunks.Length
-        && Array.forall2
-            (fun (expectedChunk: ContentBlockFormat.ContentBlockChunk) (actualChunk: ContentBlockFormat.ContentBlockChunk) ->
-                expectedChunk.LogicalOffset = actualChunk.LogicalOffset
-                && expectedChunk.PhysicalOffset = actualChunk.PhysicalOffset
-                && expectedChunk.Length = actualChunk.Length
-                && expectedChunk.Address = actualChunk.Address
-                && expectedChunk.Bytes.SequenceEqual(actualChunk.Bytes))
-            expected.Chunks
-            actual.Chunks
-
-    /// Coordinates read content block payload from placement processing for Grace Server.
-    let private readContentBlockPayloadFromPlacement (placement: ContentBlockStoragePlacement) correlationId =
-        task {
-            try
-                match! getAzureContentBlockClientForPlacement placement correlationId with
-                | Error error -> return Error error
-                | Ok blobClient ->
-                    let! downloadResult = blobClient.DownloadContentAsync()
-                    return Ok(downloadResult.Value.Content.ToArray(), Some(downloadResult.Value.Details.ETag.ToString()))
-            with
-            | :? RequestFailedException as ex ->
-                return Error(GraceError.Create $"ContentBlock payload could not be read from object storage: {ex.Message}" correlationId)
-        }
-
     /// Coordinates delete content block payload best effort processing for Grace Server.
     let private deleteContentBlockPayloadBestEffort placement correlationId =
         task {
@@ -223,9 +160,6 @@ module Storage =
 
     /// Coordinates delete content block staging payload processing for Grace Server.
     let private deleteContentBlockStagingPayload placement correlationId = deleteContentBlockPayloadBestEffort placement correlationId
-
-    /// Represents materialized content block used by Grace Server APIs and background services.
-    type private MaterializedContentBlock = { StoragePlacement: ContentBlockStoragePlacement }
 
     /// Issues a SAS URI for an already-routed content-block placement and rejects missing placement metadata.
     let private createAzureContentBlockSasUriForPlacement (placement: ContentBlockStoragePlacement) permission correlationId =
@@ -240,66 +174,6 @@ module Storage =
                     { RepositoryId = RepositoryId.Empty; StoragePoolId = StoragePoolId String.Empty; Shard = shard }
 
                 return! createAzureContentBlockSasUriForObjectKey route placement.ObjectKey permission correlationId
-        }
-
-    /// Determines whether existing blob conflict.
-    let private isExistingBlobConflict (ex: RequestFailedException) =
-        ex.Status = int HttpStatusCode.Conflict
-        || ex.Status = int HttpStatusCode.PreconditionFailed
-        || String.Equals(ex.ErrorCode, "BlobAlreadyExists", StringComparison.OrdinalIgnoreCase)
-
-    /// Implements materialize validated content block for the server request pipeline.
-    let private materializeValidatedContentBlock
-        (route: StoragePoolRouting.StoragePoolRoute)
-        (contentBlockAddress: ContentBlockAddress)
-        (payload: byte array)
-        correlationId
-        =
-        task {
-            let finalPlacement = expectedContentBlockStoragePlacement route contentBlockAddress None
-
-            match validateContentBlockPayload contentBlockAddress payload correlationId with
-            | Error error -> return Error error
-            | Ok () ->
-                match! getAzureContentBlockClientForPlacement finalPlacement correlationId with
-                | Error error -> return Error error
-                | Ok finalBlobClient ->
-                    try
-                        use payloadStream = new MemoryStream(payload, writable = false)
-                        let conditions = BlobRequestConditions()
-                        conditions.IfNoneMatch <- ETag.All
-                        let uploadOptions = BlobUploadOptions()
-                        uploadOptions.Conditions <- conditions
-                        let! uploadResult = finalBlobClient.UploadAsync(payloadStream, uploadOptions)
-
-                        return
-                            Ok { StoragePlacement = expectedContentBlockStoragePlacement route contentBlockAddress (Some(uploadResult.Value.ETag.ToString())) }
-                    with
-                    | :? RequestFailedException as ex when isExistingBlobConflict ex ->
-                        match! readContentBlockPayloadFromPlacement finalPlacement correlationId with
-                        | Error error -> return Error error
-                        | Ok (existingPayload, existingETag) ->
-                            match decodeContentBlockPayload contentBlockAddress existingPayload correlationId,
-                                  decodeContentBlockPayload contentBlockAddress payload correlationId
-                                with
-                            | Error error, _ ->
-                                return
-                                    Error(
-                                        GraceError.Create
-                                            $"Existing final ContentBlock {contentBlockAddress} is invalid and cannot be treated as a successful upload: {error.Error}"
-                                            correlationId
-                                    )
-                            | _, Error error -> return Error error
-                            | Ok existingBlock, Ok stagedBlock when not (contentBlockPayloadsAreEquivalent existingBlock stagedBlock) ->
-                                return
-                                    Error(
-                                        GraceError.Create
-                                            $"Existing final ContentBlock {contentBlockAddress} does not match the staged validated payload."
-                                            correlationId
-                                    )
-                            | Ok _, Ok _ -> return Ok { StoragePlacement = expectedContentBlockStoragePlacement route contentBlockAddress existingETag }
-                    | :? RequestFailedException as ex ->
-                        return Error(GraceError.Create $"ContentBlock payload could not be materialized to final CAS storage: {ex.Message}" correlationId)
         }
 
     /// Resolves resolve storage ids data from request or repository state.
@@ -2055,35 +1929,22 @@ module Storage =
                                                             do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
                                                             return! context |> result400BadRequest error
                                                         | Ok () ->
-                                                            match!
-                                                                materializeValidatedContentBlock
-                                                                    route
-                                                                    parameters.ContentBlockAddress
-                                                                    stagedPayload
-                                                                    correlationId
-                                                                with
-                                                            | Error error ->
-                                                                do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
-                                                                return! context |> result400BadRequest error
-                                                            | Ok finalMaterialization ->
-                                                                let command =
-                                                                    UploadSessionCommand.ConfirmBlockUploaded
-                                                                        {
-                                                                            OperationId = parameters.OperationId
-                                                                            ContentBlockAddress = parameters.ContentBlockAddress
-                                                                            Payload = stagedPayload
-                                                                            StoragePlacement = finalMaterialization.StoragePlacement
-                                                                        }
+                                                            // No final placement exists yet. Only the session can admit the write.
+                                                            let command =
+                                                                UploadSessionCommand.ConfirmBlockUploaded
+                                                                    {
+                                                                        OperationId = parameters.OperationId
+                                                                        ContentBlockAddress = parameters.ContentBlockAddress
+                                                                        Payload = stagedPayload
+                                                                        StoragePlacement = ContentBlockStoragePlacement.Empty
+                                                                    }
 
-                                                                let! result = requestContext.UploadSessionActor.Handle command requestContext.Metadata
+                                                            let! result = requestContext.UploadSessionActor.Handle command requestContext.Metadata
+                                                            do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
 
-                                                                match result with
-                                                                | Ok returnValue ->
-                                                                    do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
-                                                                    return! context |> result200Ok returnValue
-                                                                | Error error ->
-                                                                    do! deleteContentBlockStagingPayload parameters.StoragePlacement correlationId
-                                                                    return! context |> result400BadRequest error
+                                                            match result with
+                                                            | Ok returnValue -> return! context |> result200Ok returnValue
+                                                            | Error error -> return! context |> result400BadRequest error
                 with
                 | ex ->
                     let exceptionResponse = ExceptionResponse.Create ex

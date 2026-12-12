@@ -97,7 +97,7 @@ type UploadSessionCleanupReminderTests() =
                         Assert.That(sessionWrites, Is.Zero, "The move writes no UploadSession")
                         Assert.That(reminders.ReminderDocuments.Keys, Is.EquivalentTo [ reminderId ], "No new Reminder")
                         Assert.That(afterMove, Is.EqualTo { existing with ReminderTime = confirmedAt.Plus hour }, "The same Reminder, moved")
-                        Assert.That(progress.OtherGrainCalls, Is.Empty, "No other grain"))
+                        Assert.That(progress.OtherGrainCalls, Is.EqualTo [| "AcquireUploadHold" |], "The original confirmation acquires the hold"))
                 )
 
                 // No genuine progress: each leaves the Reminder as the confirmation moved it.
@@ -141,7 +141,13 @@ type UploadSessionCleanupReminderTests() =
 
                         Assert.That(reminders.ReminderDocuments.Keys, Is.EquivalentTo [ reminderId ], "Still one Reminder")
                         Assert.That(afterAll, Is.EqualTo afterMove, "The Reminder is as the confirmation moved it")
-                        Assert.That(progress.OtherGrainCalls, Is.Empty, "No other grain"))
+
+                        Assert.That(
+                            progress.OtherGrainCalls,
+                            Is.EqualTo [| "AcquireUploadHold"
+                                          "AcquireUploadHold" |],
+                            "Only distinct confirmation operations acquire the hold"
+                        ))
                 )
             }
             :> Task)
