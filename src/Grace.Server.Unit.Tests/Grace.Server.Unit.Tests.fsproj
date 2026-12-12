@@ -71,6 +71,7 @@
     <Compile Include="UploadSession.DedupeWrites.Actor.Tests.fs" />
     <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
     <Compile Include="ReminderDelivery.Server.Tests.fs" />
+    <Compile Include="UploadSession.CleanupReminder.Actor.Tests.fs" />
     <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="PermissionUnavailable.Server.Tests.fs" />

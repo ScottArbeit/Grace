@@ -48,24 +48,30 @@ type ContentBlockMetadataPersistenceActorTests() =
             IsFinalizeContribution = true
         }
 
+    /// One stored block's events, kept as the Cosmos grain document JSON an activation reads.
     let storedEvents () =
         StoredGrainDocument<List<ContentBlockMetadataEvent>>(
-            (fun events -> box (events.ToArray())),
-            (fun stored -> List<ContentBlockMetadataEvent>(unbox<ContentBlockMetadataEvent array> stored)),
+            (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> document)),
             (fun () -> List<ContentBlockMetadataEvent>())
         )
 
-    /// The operation IDs of the merges storage holds.
-    let durableMerges (document: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
+    /// The events storage holds, read back from the stored document.
+    let durableEvents (document: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
         match document.Document with
         | Some stored ->
-            unbox<ContentBlockMetadataEvent array> stored
-            |> Array.choose (fun metadataEvent ->
-                match metadataEvent.Event with
-                | ContentBlockMetadataEventType.PhysicalRangesMerged (operationId, _) -> Some operationId
-                | _ -> None)
-            |> Array.toList
-        | None -> []
+            ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> stored)
+            |> Seq.toArray
+        | None -> Array.empty
+
+    /// The operation IDs of the merges storage holds.
+    let durableMerges (document: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
+        durableEvents document
+        |> Array.choose (fun metadataEvent ->
+            match metadataEvent.Event with
+            | ContentBlockMetadataEventType.PhysicalRangesMerged (operationId, _) -> Some operationId
+            | _ -> None)
+        |> Array.toList
 
     /// A DedupeIndex double that records the metadata the grain publishes after each accepted command.
     let dedupeDouble (publications: List<ContentBlockMetadata>) =
@@ -167,6 +173,55 @@ type ContentBlockMetadataPersistenceActorTests() =
                   @ answered "Get (version, range count)" metadata
                     @ answered "GetRangePresence (later range)" presence
         }
+
+    /// Two repositories may start sessions with the same caller-chosen GUID; a hold names the repository and the session.
+    let sessionOneInRepositoryA = (Guid.Parse "11111111-1111-1111-1111-111111111111", Guid.Parse "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    let sessionOneInRepositoryB = (Guid.Parse "22222222-2222-2222-2222-222222222222", Guid.Parse "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    let sessionTwoInRepositoryA = (Guid.Parse "11111111-1111-1111-1111-111111111111", Guid.Parse "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+
+    let noHolders: Set<RepositoryId * UploadSessionId> = Set.empty
+
+    /// The holds and retirements storage records, folded from the stored events.
+    let durableHolds (document: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
+        let dto =
+            durableEvents document
+            |> Array.fold (fun dto metadataEvent -> ContentBlockMetadataDto.UpdateDto metadataEvent dto) ContentBlockMetadataDto.Empty
+
+        dto.UploadHolds, dto.RetiredUploadHolds
+
+    /// How many hold and release events storage holds.
+    let durableHoldEvents (document: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
+        let events = durableEvents document
+
+        let count isMatch =
+            events
+            |> Array.filter (fun metadataEvent -> isMatch metadataEvent.Event)
+            |> Array.length
+
+        count (function
+            | ContentBlockMetadataEventType.UploadHoldAcquired _ -> true
+            | _ -> false),
+        count (function
+            | ContentBlockMetadataEventType.UploadHoldReleased _ -> true
+            | _ -> false)
+
+    let acquireHold (actor: IContentBlockMetadataActor) (repositoryId, uploadSessionId) =
+        attempt (fun () -> actor.AcquireUploadHold repositoryId uploadSessionId (EventMetadata.New "hold" "tester"))
+
+    let releaseHold (actor: IContentBlockMetadataActor) (repositoryId, uploadSessionId) =
+        attempt (fun () -> actor.ReleaseUploadHold repositoryId uploadSessionId (EventMetadata.New "release" "tester"))
+
+    let expectAccepted what outcome =
+        match outcome with
+        | Choice1Of2 (Ok ()) -> ()
+        | Choice1Of2 (Error (error: GraceError)) -> Assert.Fail($"{what} was refused: {error.Error}")
+        | Choice2Of2 (ex: Exception) -> Assert.Fail($"{what} failed: {ex.Message}")
+
+    let expectRefused what outcome =
+        match outcome with
+        | Choice1Of2 (Error (_: GraceError)) -> ()
+        | Choice1Of2 (Ok ()) -> Assert.Fail($"{what} must be refused, but it was accepted.")
+        | Choice2Of2 (ex: Exception) -> Assert.Fail($"{what} must be refused, but it failed: {ex.Message}")
 
     /// Fails the next `count` calls of a storage hook with `message`.
     let failNext (count: int) (message: string) =
@@ -428,4 +483,241 @@ type ContentBlockMetadataPersistenceActorTests() =
                 Assert.That(mergesIn events, Is.EqualTo([ "older-upload-merge" ]))
                 Assert.That(reloads.Value, Is.Zero, "No read reloaded storage.")
                 Assert.That(document.Writes, Is.EqualTo(1))
+            })
+
+    /// Each session holds the block on its own: a session's release ends only its own hold, a session with the same GUID
+    /// in another repository is a different holder, and holding again writes nothing.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SessionsHoldABlockIndependentlyAndOnlyTheirOwnReleaseEndsTheirHold() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                for holder in
+                    [
+                        sessionOneInRepositoryA
+                        sessionOneInRepositoryB
+                        sessionTwoInRepositoryA
+                    ] do
+                    let! acquired = acquireHold actor holder
+                    expectAccepted "An acquisition" acquired
+
+                Assert.That(
+                    fst (durableHolds document),
+                    Is.EqualTo(
+                        set [ sessionOneInRepositoryA
+                              sessionOneInRepositoryB
+                              sessionTwoInRepositoryA ]
+                    )
+                )
+
+                Assert.That(document.Writes, Is.EqualTo(3))
+
+                let! released = releaseHold actor sessionOneInRepositoryA
+                expectAccepted "The first session's release" released
+
+                Assert.That(
+                    durableHolds document,
+                    Is.EqualTo(
+                        (set [ sessionOneInRepositoryB
+                               sessionTwoInRepositoryA ],
+                         set [ sessionOneInRepositoryA ])
+                    )
+                )
+
+                let! heldAgain = acquireHold actor sessionOneInRepositoryB
+                expectAccepted "Holding again" heldAgain
+                Assert.That(document.Writes, Is.EqualTo(4), "Holding again wrote nothing.")
+
+                for holder in
+                    [
+                        sessionOneInRepositoryB
+                        sessionTwoInRepositoryA
+                    ] do
+                    let! released = releaseHold actor holder
+                    expectAccepted "A release" released
+
+                let! releasedAgain = releaseHold actor sessionTwoInRepositoryA
+                expectAccepted "Releasing again" releasedAgain
+
+                Assert.That(fst (durableHolds document), Is.Empty)
+                Assert.That(snd (durableHolds document), Has.Count.EqualTo(3))
+                Assert.That(document.Writes, Is.EqualTo(6), "Releasing again wrote nothing.")
+                Assert.That(publications, Is.Empty, "Holds publish nothing to DedupeIndex.")
+            })
+
+    /// A session that released its hold cannot hold the block again, including when its release arrived before any hold.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ALateAcquisitionAfterReleaseIsRefused() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                let! acquired = acquireHold actor sessionOneInRepositoryA
+                expectAccepted "The acquisition" acquired
+                let! released = releaseHold actor sessionOneInRepositoryA
+                expectAccepted "The release" released
+
+                let! late = acquireHold actor sessionOneInRepositoryA
+                expectRefused "An acquisition after the release" late
+
+                let! releasedFirst = releaseHold actor sessionTwoInRepositoryA
+                expectAccepted "A release before any hold" releasedFirst
+                let! lateFirst = acquireHold actor sessionTwoInRepositoryA
+                expectRefused "An acquisition after a release that arrived first" lateFirst
+
+                Assert.That(
+                    durableHolds document,
+                    Is.EqualTo(
+                        (noHolders,
+                         set [ sessionOneInRepositoryA
+                               sessionTwoInRepositoryA ])
+                    )
+                )
+
+                Assert.That(document.Writes, Is.EqualTo(3), "Refused acquisitions wrote nothing.")
+                Assert.That(publications, Is.Empty)
+            })
+
+    /// Holds never create, change or hide the block's Metadata: a held block without metadata still reads as absent, and
+    /// releasing every hold on a block with metadata leaves that metadata exactly as it was.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.HoldsNeitherCreateNorChangeMetadata() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                let! acquired = acquireHold actor sessionOneInRepositoryA
+                expectAccepted "The acquisition" acquired
+
+                let! exists = actor.Exists "reader"
+                let! metadata = actor.Get "reader"
+                let! presence = actor.GetRangePresence olderQuery "reader"
+                Assert.That(exists, Is.False, "A held block without metadata has no metadata.")
+                Assert.That(metadata.IsNone, Is.True)
+                Assert.That(presence, Is.EqualTo(ContentBlockRangePresence.Absent))
+                Assert.That(publications, Is.Empty)
+
+                let! merged = send actor "older-upload-merge" olderRange
+                let mergedMetadata = (expectDecision "The merge" merged).Metadata
+
+                let! acquiredAfterMerge = acquireHold actor sessionTwoInRepositoryA
+                expectAccepted "An acquisition after the merge" acquiredAfterMerge
+
+                for holder in
+                    [
+                        sessionOneInRepositoryA
+                        sessionTwoInRepositoryA
+                    ] do
+                    let! released = releaseHold actor holder
+                    expectAccepted "A release" released
+
+                let! exists = actor.Exists "reader"
+                let! metadata = actor.Get "reader"
+                let! presence = actor.GetRangePresence olderQuery "reader"
+                Assert.That(exists, Is.True)
+                Assert.That(metadata, Is.EqualTo(Some mergedMetadata), "Releasing every hold left the metadata as it was.")
+                Assert.That(presence, Is.EqualTo(ContentBlockRangePresence.Reclaimable))
+                Assert.That(fst (durableHolds document), Is.Empty)
+                Assert.That(publications, Has.Count.EqualTo(1), "Only the merge published to DedupeIndex.")
+            })
+
+    /// A rejected hold or release write is retried from what storage holds on the same activation: the retry writes the
+    /// event once, and storage never holds an unwritten copy of it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARejectedHoldWriteIsRetriedFromWhatStorageHolds() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                let rejectAcquisition = failNext 1 "simulated rejected hold write"
+                document.BeforeCommit <- fun _ -> rejectAcquisition ()
+                let! rejected = acquireHold actor sessionOneInRepositoryA
+                expectFailure "The rejected acquisition" rejected
+                Assert.That(document.Document, Is.Null, "Storage holds nothing.")
+
+                let! retried = acquireHold actor sessionOneInRepositoryA
+                expectAccepted "The retried acquisition" retried
+                Assert.That(durableHoldEvents document, Is.EqualTo((1, 0)), "Storage holds the acquisition once.")
+                Assert.That(fst (durableHolds document), Is.EqualTo(set [ sessionOneInRepositoryA ]))
+
+                let rejectRelease = failNext 1 "simulated rejected release write"
+                document.BeforeCommit <- fun _ -> rejectRelease ()
+                let! rejectedRelease = releaseHold actor sessionOneInRepositoryA
+                expectFailure "The rejected release" rejectedRelease
+                Assert.That(durableHolds document, Is.EqualTo((set [ sessionOneInRepositoryA ], noHolders)), "Storage still holds the hold.")
+
+                let! retriedRelease = releaseHold actor sessionOneInRepositoryA
+                expectAccepted "The retried release" retriedRelease
+                Assert.That(durableHoldEvents document, Is.EqualTo((1, 1)))
+                Assert.That(durableHolds document, Is.EqualTo((noHolders, set [ sessionOneInRepositoryA ])))
+                Assert.That(document.Writes, Is.EqualTo(2))
+                Assert.That(publications, Is.Empty)
+            })
+
+    /// A release that committed but lost its reply still retires the session on the same activation: a later acquisition
+    /// from that session is refused, because storage says it released.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReleaseWhoseReplyWasLostStillRefusesALateAcquisition() =
+        let document = storedEvents ()
+        document.EnforceEtag <- true
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                let! acquired = acquireHold actor sessionOneInRepositoryA
+                expectAccepted "The acquisition" acquired
+
+                let loseReply = failNext 1 "simulated lost release reply"
+                document.AfterCommit <- fun _ -> loseReply ()
+                let! lost = releaseHold actor sessionOneInRepositoryA
+                expectFailure "The release whose reply was lost" lost
+                Assert.That(durableHolds document, Is.EqualTo((noHolders, set [ sessionOneInRepositoryA ])), "The release committed.")
+
+                let! late = acquireHold actor sessionOneInRepositoryA
+                expectRefused "An acquisition after the committed release" late
+
+                let! releasedAgain = releaseHold actor sessionOneInRepositoryA
+                expectAccepted "Releasing again" releasedAgain
+                Assert.That(document.Writes, Is.EqualTo(2), "Neither the refusal nor the repeated release wrote.")
+                Assert.That(document.RejectedWrites, Is.Zero)
+                Assert.That(publications, Is.Empty)
+            })
+
+    /// While the reload after a rejected release keeps failing, no hold or release is decided or written; once a reload
+    /// succeeds, the release is written from what storage holds.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AFailedReloadDecidesNoHold() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                let! acquired = acquireHold actor sessionOneInRepositoryA
+                expectAccepted "The acquisition" acquired
+
+                let rejectRelease = failNext 1 "simulated rejected release write"
+                document.BeforeCommit <- fun _ -> rejectRelease ()
+                // The reload right after the rejected write, and the next two calls' reloads, fail.
+                document.BeforeRead <- failNext 3 "simulated ContentBlockMetadata reload failure"
+
+                let! rejected = releaseHold actor sessionOneInRepositoryA
+                expectFailure "The rejected release" rejected
+                let! otherAcquisition = acquireHold actor sessionTwoInRepositoryA
+                expectFailure "An acquisition while the reload fails" otherAcquisition
+                let! retriedRelease = releaseHold actor sessionOneInRepositoryA
+                expectFailure "A release while the reload fails" retriedRelease
+                Assert.That(document.Writes, Is.EqualTo(1), "Nothing was written while the reload failed.")
+                Assert.That(durableHolds document, Is.EqualTo((set [ sessionOneInRepositoryA ], noHolders)))
+
+                let! recovered = releaseHold actor sessionOneInRepositoryA
+                expectAccepted "The release after a successful reload" recovered
+                Assert.That(durableHolds document, Is.EqualTo((noHolders, set [ sessionOneInRepositoryA ])))
+                Assert.That(durableHoldEvents document, Is.EqualTo((1, 1)))
+                Assert.That(document.Writes, Is.EqualTo(2))
+                Assert.That(publications, Is.Empty)
             })
