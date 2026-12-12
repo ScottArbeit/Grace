@@ -243,6 +243,53 @@ type ContentBlockMetadataPersistenceActorTests() =
         | Choice1Of2 (Error error) -> failwith $"{what} answered an error: {error.Error}"
         | Choice2Of2 (ex: Exception) -> failwith $"{what} failed: {ex.Message}"
 
+    /// Use the upload actor's actual finalize command so a difference in either side's operation identity fails the test.
+    let finalizeMergeId (repositoryId, sessionId) operationId address =
+        let session =
+            { Grace.Types.UploadSession.UploadSessionDto.Default with
+                RepositoryId = repositoryId
+                UploadSessionId = sessionId
+                StoragePoolId = storagePoolId
+                ConfirmedBlockUploads =
+                    [|
+                        {
+                            ContentBlockAddress = address
+                            PayloadLength = olderRange.PhysicalLength
+                            StoragePlacement = placement
+                            Ranges = [| olderRange |]
+                            ConfirmedAt = NodaTime.Instant.FromUnixTimeSeconds 1L
+                        }
+                    |]
+            }
+
+        let manifest =
+            FileManifest.Create(
+                "manifest",
+                olderRange.PhysicalLength,
+                [
+                    ContentBlock.Create(address, 0L, olderRange.PhysicalLength)
+                ]
+            )
+
+        match Grace.Actors.UploadSession.createContentBlockMetadataMergeCommandsForFinalizedUploads storagePoolId operationId session manifest with
+        | [| ContentBlockMetadataCommand.MergePhysicalRanges merge |] -> merge.OperationId
+        | _ -> failwith "Expected one uploaded block merge."
+
+    let holder = sessionOneInRepositoryA
+    let finalizeId = "finalize:1"
+    let expectedMerge = finalizeMergeId holder finalizeId contentBlockAddress
+
+    /// Ask the real grain to release the included block for this repository, session and completion.
+    let releaseCompleted (actor: IContentBlockMetadataActor) =
+        attempt (fun () -> actor.ReleaseCompletedUploadHold (fst holder) (snd holder) finalizeId (EventMetadata.New "completion" "tester"))
+
+    /// Start each completion scenario from a committed hold.
+    let holdBlock actor =
+        task {
+            let! held = acquireHold actor holder
+            expectAccepted "Acquire" held
+        }
+
     /// With older metadata present, a rejected merge retried on the same activation must not be answered as a replay
     /// unless storage holds that merge: the retry writes it, and storage then holds it exactly once.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -721,3 +768,189 @@ type ContentBlockMetadataPersistenceActorTests() =
                 Assert.That(document.Writes, Is.EqualTo(2))
                 Assert.That(publications, Is.Empty)
             })
+
+    /// A completion release must not turn a held but unmerged block into an unprotected block.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CompletionReleaseBeforeTheMergeKeepsTheHold() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                do! holdBlock actor
+                let! early = releaseCompleted actor
+                expectRefused "Release before any merge" early
+                Assert.That(document.Writes, Is.EqualTo(1))
+                Assert.That(durableHolds document, Is.EqualTo((set [ holder ], noHolders)))
+                Assert.That(publications, Is.Empty)
+            })
+
+    /// The merge ID alone cannot identify the storage pool. The recorded merge must belong to this grain.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AMergeForAnotherPoolCannotAuthorizeCompletionRelease() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                do! holdBlock actor
+                let foreign = { mergeOf expectedMerge olderRange with StoragePoolId = StoragePoolId "other-pool" }
+                let! result = actor.MergePhysicalRanges foreign (EventMetadata.New "merge" "tester")
+                Assert.That(Result.isOk result, Is.True)
+                let! refused = releaseCompleted actor
+                expectRefused "A merge for another pool" refused
+                Assert.That(durableHolds document, Is.EqualTo((set [ holder ], noHolders)))
+                Assert.That(document.Writes, Is.EqualTo(2))
+            })
+
+    /// Neither an unrelated merge nor an event of a different kind with the right ID proves completion.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CompletionReleaseRequiresTheExactPersistedMerge() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                do! holdBlock actor
+
+                let foreign =
+                    [
+                        finalizeMergeId sessionOneInRepositoryB finalizeId contentBlockAddress
+                        finalizeMergeId sessionTwoInRepositoryA finalizeId contentBlockAddress
+                        finalizeMergeId holder "other-finalize" contentBlockAddress
+                        finalizeMergeId holder finalizeId (String('d', 64))
+                    ]
+
+                for id in foreign do
+                    let! result = send actor id olderRange
+                    expectDecision "Foreign merge" result |> ignore
+                    let! refused = releaseCompleted actor
+                    expectRefused $"Release after {id}" refused
+
+                let! current = actor.Get "read"
+
+                let replacement =
+                    ContentBlockMetadataCommand.ReplaceWholeRecord
+                        { OperationId = expectedMerge; ExpectedMetadataVersion = Some current.Value.MetadataVersion; Metadata = current.Value }
+
+                let! replaced = actor.Handle replacement (EventMetadata.New "replace" "tester")
+                Assert.That(Result.isOk replaced, Is.True)
+                let! wrongKind = releaseCompleted actor
+                expectRefused "Whole-record replacement under the merge ID" wrongKind
+                Assert.That(durableHolds document, Is.EqualTo((set [ holder ], noHolders)))
+                Assert.That(document.Writes, Is.EqualTo(6))
+                Assert.That(publications, Has.Count.EqualTo(5))
+            })
+
+    /// The exact merge survives reactivation and a later merge. Releasing and replaying must leave both ranges intact.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CompletionReleaseAfterRestartPreservesMetadataAndReplaysWithoutWriting() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        task {
+            do!
+                withActivation document publications (fun actor ->
+                    task {
+                        do! holdBlock actor
+                        let! merged = send actor expectedMerge olderRange
+                        expectDecision "Completion merge" merged |> ignore
+                        let! later = send actor "other-session" laterRange
+                        expectDecision "Later merge" later |> ignore
+                    })
+
+            for _ in 1..2 do
+                do!
+                    withActivation document publications (fun actor ->
+                        task {
+                            document.BeforeRead <- fun () -> failwith "Healthy release should not reload"
+                            let! released = releaseCompleted actor
+                            expectAccepted "Completion release" released
+                            let! current = actor.Get "after release"
+                            Assert.That(current, Is.EqualTo(Some publications[1]))
+                            Assert.That(durableHolds document, Is.EqualTo((noHolders, set [ holder ])))
+                            Assert.That(document.Writes, Is.EqualTo(4))
+                            Assert.That(publications, Has.Count.EqualTo(2))
+                        })
+        }
+
+    /// A rejected write can leave an uncommitted merge in the activation until a reload succeeds.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARejectedMergeCannotAuthorizeCompletionReleaseDuringOrAfterReloadFailure() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                do! holdBlock actor
+                let! older = send actor "existing" olderRange
+                expectDecision "Earlier merge" older |> ignore
+                let reject = failNext 1 "rejected merge"
+                document.BeforeCommit <- fun _ -> reject ()
+                document.BeforeRead <- failNext 2 "reload unavailable"
+                let! failed = send actor expectedMerge laterRange
+                expectFailure "Rejected merge" failed
+                let! blocked = releaseCompleted actor
+                expectFailure "Release while reload fails" blocked
+                let! refused = releaseCompleted actor
+                expectRefused "Release after reloading the rejected merge" refused
+                Assert.That(durableMerges document, Is.EqualTo([ "existing" ]))
+                Assert.That(durableHolds document, Is.EqualTo((set [ holder ], noHolders)))
+                Assert.That(document.Writes, Is.EqualTo(2))
+                Assert.That(publications, Has.Count.EqualTo(1))
+            })
+
+    /// A committed merge needs no retry or DedupeIndex publication to prove completion after a lost reply.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ALostMergeReplyStillAllowsExactlyOneCompletionRelease() =
+        let document = storedEvents ()
+        document.EnforceEtag <- true
+        let publications = List<ContentBlockMetadata>()
+
+        withActivation document publications (fun actor ->
+            task {
+                do! holdBlock actor
+                let lose = failNext 1 "lost merge reply"
+                document.AfterCommit <- fun _ -> lose ()
+                document.BeforeRead <- failNext 1 "first reload unavailable"
+                let! lost = send actor expectedMerge olderRange
+                expectFailure "Lost merge reply" lost
+                Assert.That(durableMerges document, Is.EqualTo([ expectedMerge ]))
+
+                for _ in 1..2 do
+                    let! released = releaseCompleted actor
+                    expectAccepted "Completion release" released
+
+                Assert.That(durableHoldEvents document, Is.EqualTo((1, 1)))
+                Assert.That(document.Writes, Is.EqualTo(3))
+                Assert.That(document.RejectedWrites, Is.Zero)
+                Assert.That(publications, Is.Empty)
+            })
+
+    /// An excluded upload can retire without a merge and remains absent after reactivation and replay.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnExcludedBlockNeedsNoMergeForOrdinaryRelease() =
+        let document = storedEvents ()
+        let publications = List<ContentBlockMetadata>()
+
+        task {
+            do!
+                withActivation document publications (fun actor ->
+                    task {
+                        do! holdBlock actor
+                        let! released = releaseHold actor holder
+                        expectAccepted "Ordinary release" released
+                    })
+
+            do!
+                withActivation document publications (fun actor ->
+                    task {
+                        let! replay = releaseHold actor holder
+                        expectAccepted "Ordinary replay" replay
+                        let! current = actor.Get "excluded"
+                        Assert.That(current.IsNone, Is.True)
+                        Assert.That(durableHolds document, Is.EqualTo((noHolders, set [ holder ])))
+                        Assert.That(document.Writes, Is.EqualTo(2))
+                        Assert.That(publications, Is.Empty)
+                    })
+        }
