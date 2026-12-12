@@ -95,16 +95,21 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
         with
         | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
 
-    let reminder =
-        ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo _ ->
+    let reminders = Dictionary<string, Grace.Types.Reminder.ReminderDto>()
+
+    let reminder key =
+        ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo arguments ->
             match methodInfo.Name with
             | "get_GrainContext" ->
                 ActorTestHarness.dispatchProxy<IGrainContext> (fun methodInfo _ ->
                     match methodInfo.Name with
-                    | "get_GrainId" -> box (GrainId.Create("reminder", "dedupe-index-cluster"))
+                    | "get_GrainId" -> box (GrainId.Create("reminder", key))
                     | name -> failwith $"Unexpected reminder context call {name}.")
                 |> box
-            | "Create" -> box Task.CompletedTask
+            | "Get" -> box (Task.FromResult(reminders.GetValueOrDefault(key, Grace.Types.Reminder.ReminderDto.Default)))
+            | "Create" ->
+                reminders[key] <- unbox arguments[0]
+                box Task.CompletedTask
             | name -> failwith $"Unexpected reminder call {name}.")
 
     /// Counts one storage point read of a record of `kind`: an activation's read, or a `ReadStateAsync` reload.
@@ -399,12 +404,15 @@ type DedupeIndexCluster(storagePoolId: StoragePoolId) =
                     postingGrains[key] <- grain :> IDedupeTokenPostingActor
                     box (this.CountedProxy<IDedupeTokenPostingActor> "Posting" (Some(Posting, key)) (fun () -> box postingGrains[key]))
                 elif grainInterface = typeof<IReminderActor> then
-                    box reminder
+                    box (reminder key)
                 else
                     failwith $"Unexpected grain {grainInterface.Name}."
 
             proxies[(grainInterface, key)] <- proxy
             proxy
+
+    /// Expiry tests expect one stored Reminder throughout the session.
+    member _.PendingReminder = Seq.exactlyOne reminders.Values
 
     /// Runs `body` with this cluster as the process-wide actor context.
     member this.Run(body: unit -> Task) =
