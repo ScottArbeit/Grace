@@ -170,6 +170,7 @@ module UploadSession =
             | None -> true
             | Some cleanupOperationId when
                 session.LifecycleState = UploadSessionLifecycleState.RetentionPending
+                && session.CleanupReminderScheduledAt.IsNone
                 && cleanupOperationId = expectedCleanupOperationId
                 ->
                 true
@@ -1673,28 +1674,52 @@ module UploadSession =
                 needsReload <- false
             }
 
-        /// Write the one cleanup Reminder before committing expiry or abandonment. A failed first write cannot leave a
-        /// closed session with no way to resume. An unknown outcome retries under the same derived id.
+        /// Replace the one session-scoped wakeup, including the transition to terminal retention.
+        member private this.ScheduleCleanup(session: UploadSessionDto, operationId, due, correlationId) =
+            let cleanup = createCleanupReminderState session.UploadSessionId session.RepositoryId operationId correlationId
+
+            ReminderDto.CreateWithId
+                (cleanupReminderId session.RepositoryId session.UploadSessionId)
+                actorName
+                this.IdentityString
+                session.OwnerId
+                session.OrganizationId
+                session.RepositoryId
+                ReminderTypes.PhysicalDeletion
+                due
+                (ReminderState.UploadSessionPhysicalDeletion cleanup)
+                correlationId
+            |> createReminder
+
+        /// Start needs a wakeup before it can commit. Later progress must commit first, so a failed
+        /// session write cannot postpone expiry. The previous wakeup survives an interrupted move.
+        member private this.RecordProgress(decision: UploadSessionDecision, metadata: EventMetadata) =
+            task {
+                let before = progress.Deadline
+
+                if before.IsNone then
+                    do! this.ScheduleCleanup(decision.Session, decision.OperationId, metadata.Timestamp.Plus(inactivityWindow), metadata.CorrelationId)
+
+                do! this.ApplyEvents decision.Events
+
+                match before, progress.Deadline with
+                | Some previous, Some due when due > previous -> do! this.ScheduleCleanup(uploadSessionDto, decision.OperationId, due, metadata.CorrelationId)
+                | _ -> ()
+            }
+
+        /// Persist the retention wakeup before closing so a failed write cannot strand cleanup.
         member private this.BeginClosure(terminal: UploadSessionEvent) =
             task {
-                let session = uploadSessionDto
                 let metadata = terminal.Metadata
-                let cleanup = createCleanupReminderState session.UploadSessionId session.RepositoryId (eventOperationId terminal) metadata.CorrelationId
 
-                let reminder =
-                    ReminderDto.CreateWithId
-                        (cleanupReminderId session.RepositoryId session.UploadSessionId)
-                        actorName
-                        this.IdentityString
-                        session.OwnerId
-                        session.OrganizationId
-                        session.RepositoryId
-                        ReminderTypes.PhysicalDeletion
-                        (metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration))
-                        (ReminderState.UploadSessionPhysicalDeletion cleanup)
+                do!
+                    this.ScheduleCleanup(
+                        uploadSessionDto,
+                        eventOperationId terminal,
+                        metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration),
                         metadata.CorrelationId
+                    )
 
-                do! createReminder reminder
                 do! this.ApplyEvents [ terminal ]
             }
 
@@ -2234,18 +2259,50 @@ module UploadSession =
                         metadataIndex <- metadataIndex + 1
             }
 
-        /// Schedules schedule finalize cleanup reminder work for the UploadSession actor.
+        /// Completion switches directly to retention, with no intermediate inactivity write.
         member private this.ScheduleFinalizeCleanupReminder decision (finalize: FinalizeManifest) (metadata: EventMetadata) =
-            task {
-                let reminderState =
-                    createCleanupReminderState decision.Session.UploadSessionId decision.Session.RepositoryId finalize.OperationId metadata.CorrelationId
+            this.ScheduleCleanup(decision.Session, finalize.OperationId, finalizeCleanupDueAt decision.Session, metadata.CorrelationId)
 
-                do!
-                    this.CreateReminderAt
-                        ReminderTypes.PhysicalDeletion
-                        (finalizeCleanupDueAt decision.Session)
-                        (ReminderState.UploadSessionPhysicalDeletion reminderState)
-                        metadata.CorrelationId
+        /// A due Reminder may predate the last committed progress, or have been captured before a
+        /// successful replacement. Only repair the stored earlier wakeup, using the persisted deadline.
+        member private this.ResumeScheduling(reminder: ReminderDto, now: Instant) =
+            task {
+                let session = uploadSessionDto
+
+                match session.LifecycleState, progress.Deadline with
+                | UploadSessionLifecycleState.NotStarted, _ ->
+                    // Start scheduled a wakeup but its session write never committed.
+                    return true
+                | UploadSessionLifecycleState.Finalized, _ ->
+                    // Finalized committed but scheduling or recording retention was interrupted.
+                    let completion = state.State[state.State.Count - 1]
+                    let operationId = eventOperationId completion
+                    let due = finalizeCleanupDueAt session
+                    let replace = reminder.ReminderTime <> due
+
+                    if replace then
+                        do! this.ScheduleCleanup(session, operationId, due, completion.Metadata.CorrelationId)
+
+                    do! this.ApplyEvents(cleanupEventsDueAt operationId due completion.Metadata)
+                    return replace
+                | UploadSessionLifecycleState.RetentionPending, _ ->
+                    // A queued inactivity delivery cannot consume its replacement during retention.
+                    return
+                        session.CleanupReminderScheduledAt
+                        |> Option.exists (fun due -> now < due && reminder.ReminderTime <> due)
+                | UploadSessionLifecycleState.StateDeleted, _ -> return false
+                | _, Some deadline when
+                    reminder.ReminderTime <= now
+                    && now < deadline
+                    && reminder.ReminderId = cleanupReminderId session.RepositoryId session.UploadSessionId
+                    ->
+                    let! current = getReminderById reminder.ReminderId reminder.CorrelationId
+
+                    if current = Some reminder then
+                        do! createReminder { reminder with ReminderTime = deadline }
+
+                    return true
+                | _ -> return false
             }
 
         /// Validates finalize cleanup reminder before the operation continues.
@@ -2302,9 +2359,15 @@ module UploadSession =
                         let now = clock.GetCurrentInstant()
                         let! replaced = this.CheckExpiry(now, reminderState.CorrelationId)
 
-                        if replaced then
-                            // DeleteIfUnchanged keeps the replacement for the end of retention.
+                        let! handled = if replaced then Task.FromResult true else this.ResumeScheduling(reminder, now)
+
+                        if handled then
+                            // DeleteIfUnchanged keeps an updated inactivity or retention deadline.
                             return Ok()
+                        elif now < reminder.ReminderTime then
+                            // The service can select a due id and then fetch its future replacement.
+                            // An error leaves that exact document pending for delivery at its own time.
+                            return Error(graceError reminderState.CorrelationId "UploadSession cleanup is not due yet.")
                         else
                             let metadata =
                                 {
@@ -2315,7 +2378,9 @@ module UploadSession =
                                     Properties = Dictionary<string, string>()
                                 }
 
-                            let command = UploadSessionCommand.DeletePhysicalState reminderState.OperationId
+                            // A captured inactivity delivery may run after the retention deadline.
+                            let operationId = defaultArg uploadSessionDto.CleanupReminderOperationId reminderState.OperationId
+                            let command = UploadSessionCommand.DeletePhysicalState operationId
 
                             match decideCommand state.State uploadSessionDto command metadata with
                             | Ok decision ->
@@ -2481,6 +2546,9 @@ module UploadSession =
                                     // The decision also describes retention. Record that only after the effects succeed.
                                     do! this.BeginClosure decision.Events.Head
                                     do! this.FinishClosure()
+                                | UploadSessionCommand.Start _
+                                | UploadSessionCommand.ConfirmBlockUploaded _
+                                | UploadSessionCommand.ClaimReuseRanges _ -> do! this.RecordProgress(decision, metadata)
                                 | _ -> do! this.ApplyEvents decision.Events
 
                             match command with

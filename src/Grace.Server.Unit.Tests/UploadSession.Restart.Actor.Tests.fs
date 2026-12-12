@@ -249,6 +249,7 @@ type UploadSessionRestartActorTests() =
 
     member val private Block = Unchecked.defaultof<IContentBlockMetadataActor> with get, set
     member val private Reminders = ResizeArray<ReminderDto>()
+    member val private ReminderWrites = 0 with get, set
 
     member val private LastEvidenceRead = Instant.MinValue with get, set
 
@@ -259,7 +260,7 @@ type UploadSessionRestartActorTests() =
     member val private Clock: IClock = SystemClock.Instance with get, set
 
     /// Runs `body` with a real UploadSession grain over `stored`, a real ContentBlockMetadata grain, and doubles for
-    /// the reminder and dedupe grains. The first reminder Create fails when `stopBeforeReminder` is set.
+    /// the reminder and dedupe grains. The first finalize Reminder write fails when `stopBeforeReminder` is set.
     member private this.WithUploadSession
         (stored: StoredGrainDocument<List<UploadSessionEvent>>)
         stopBeforeReminder
@@ -277,7 +278,8 @@ type UploadSessionRestartActorTests() =
         this.OnEvidenceRead <- ignore
         this.Clock <- SystemClock.Instance
         let mutable contentBlockMetadata = Unchecked.defaultof<IContentBlockMetadataActor>
-        let mutable reminderCreates = 0
+        this.ReminderWrites <- 0
+        let mutable interruptFinalize = stopBeforeReminder
 
         let reminder =
             ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo arguments ->
@@ -289,12 +291,23 @@ type UploadSessionRestartActorTests() =
                         | name -> failwith $"Unexpected reminder context call {name}.")
                     |> box
                 | "Create" ->
-                    reminderCreates <- reminderCreates + 1
+                    let value = unbox<ReminderDto> arguments[0]
 
-                    if stopBeforeReminder && reminderCreates = 1 then
+                    let completing =
+                        match value.State with
+                        | ReminderState.UploadSessionPhysicalDeletion state -> state.OperationId = "finalize:cleanup"
+                        | _ -> false
+
+                    if interruptFinalize && completing then
+                        interruptFinalize <- false
                         box (Task.FromException(InvalidOperationException stoppedBeforeReminder))
                     else
-                        this.Reminders.Add(unbox<ReminderDto> arguments[0])
+                        this.ReminderWrites <- this.ReminderWrites + 1
+
+                        this.Reminders.RemoveAll(fun saved -> saved.ReminderId = value.ReminderId)
+                        |> ignore
+
+                        this.Reminders.Add value
                         box Task.CompletedTask
                 | name -> failwith $"Unexpected reminder call {name}.")
 
@@ -517,7 +530,9 @@ type UploadSessionRestartActorTests() =
                     completedAt
                     + Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration
 
+                let beforeReplay = this.ReminderWrites
                 let! replay = handle restarted finalize (metadata "retry" (completedAt + Duration.FromHours 1))
+                Assert.That(this.ReminderWrites - beforeReplay, Is.EqualTo(if stopBeforeReminder then 1 else 0), "Repair only interrupted scheduling")
                 let! upload = restarted.Get "after-retry"
                 let! events = restarted.GetEvents "events"
 
@@ -1226,9 +1241,17 @@ type UploadSessionRestartActorTests() =
                         { OperationId = "discovery"; ExpiresAt = now.Plus(Duration.FromMinutes 10L); MinimumReuseRunLength = 1; Hints = [| hint |] }
 
                 let! _ = handle actor discovery (metadata "discovery" now)
+                now <- now.Plus(Duration.FromMinutes 3L)
                 let claim = Parameters.Storage.ClaimReuseRangesParameters(OperationId = "claim", DiscoveryOperationId = "discovery", Hints = [| hint |])
                 let! claimStatus, claimBody = invokeUpload session claim Grace.Server.Storage.ClaimReuseRanges
                 Assert.That(claimStatus, Is.EqualTo 200, claimBody)
+                let moved = this.Reminders |> Seq.exactlyOne
+                Assert.That(moved.ReminderTime, Is.EqualTo(now.Plus(Duration.FromMinutes 60L)))
+                Assert.That(this.ReminderWrites, Is.EqualTo 2, "Start and the first claim")
+                now <- now.Plus(Duration.FromMinutes 1L)
+                let! repeated, _ = invokeUpload session claim Grace.Server.Storage.ClaimReuseRanges
+                Assert.That(repeated, Is.EqualTo 200)
+                Assert.That(this.ReminderWrites, Is.EqualTo 2, "Claim replay")
                 let key = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
 
                 Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
@@ -1255,6 +1278,8 @@ type UploadSessionRestartActorTests() =
                     this.BlockEvents.BeforeCommit <- ignore
                     this.BlockEvents.AfterCommit <- ignore
                     let reminder = this.Reminders |> Seq.exactlyOne
+                    Assert.That(reminder.ReminderId, Is.EqualTo moved.ReminderId)
+                    Assert.That(this.ReminderWrites, Is.EqualTo 3, "Completion replaces inactivity with retention once")
                     now <- reminder.ReminderTime.Plus(Duration.FromSeconds 1L)
                     let! restarted = activate ()
                     let! pending = restarted.Get "pending"
@@ -1302,4 +1327,53 @@ type UploadSessionRestartActorTests() =
                     Assert.That(merges (), Is.EqualTo 1)
                 finally
                     Utilities.memoryCache.Remove key
+            })
+
+    /// A wakeup captured before completion must not compact the session during retention. If the
+    /// replacement failed, the captured delivery restores it without a client replay.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.InactivityDeliveryAfterCompletion(interrupted: bool) =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored interrupted (fun activate ->
+            task {
+                let mutable now = SystemClock.Instance.GetCurrentInstant()
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! actor = activate ()
+                do! this.Upload actor
+                let original = this.Reminders |> Seq.exactlyOne
+                now <- original.ReminderTime.Minus(Duration.FromSeconds 1L)
+                let due = now.Plus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
+
+                try
+                    let! _ = handle actor finalize (metadata "finish" now)
+                    Assert.That(interrupted, Is.False)
+                with
+                | :? InvalidOperationException as error when
+                    interrupted
+                    && error.Message = stoppedBeforeReminder
+                    ->
+                    ()
+
+                let! restarted = activate ()
+                now <- original.ReminderTime
+
+                let! result =
+                    (restarted :> IGraceReminderWithGuidKey)
+                        .ReceiveReminderAsync original
+
+                Assert.That(Result.isOk result, Is.True)
+                let! saved = restarted.Get "pending"
+                Assert.That(saved.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                Assert.That(saved.BlockUploadIntents, Has.Length.EqualTo 1)
+                let pending = this.Reminders |> Seq.exactlyOne
+                Assert.That(pending.ReminderTime, Is.EqualTo due)
+                Assert.That(pending.ReminderId, Is.EqualTo original.ReminderId)
+                Assert.That(this.ReminderWrites, Is.EqualTo 2)
             })

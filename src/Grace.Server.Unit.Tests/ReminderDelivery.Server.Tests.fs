@@ -296,6 +296,84 @@ type ReminderDeliveryTests() =
         let fixture = ReminderDeliveryFixture()
         ActorTestHarness.withActorContext fixture.Factory (fun () -> body fixture :> Task)
 
+    /// The session cannot commit Start without a wakeup. Retrying a failed Start uses the same id.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.StartupReminderFailure(lostReply: bool) =
+        inActorContext (fun fixture ->
+            task {
+                let id =
+                    Grace.Actors.UploadSession.cleanupReminderId
+                        (Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5")
+                        (Guid.Parse "5a1d2c3b-4e5f-4a6b-9c7d-8e9f0a1b1276")
+
+                let document = fixture.Document id
+                let fail _ = raise (System.IO.IOException "start reminder")
+
+                if lostReply then
+                    document.AfterCommit <- fail
+                else
+                    document.BeforeCommit <- fail
+
+                try
+                    do! fixture.Start()
+                    Assert.Fail "Start succeeded without writing its Reminder"
+                with
+                | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "start reminder")
+
+                Assert.That(fixture.SessionWrites, Is.Zero)
+                document.BeforeCommit <- ignore
+                document.AfterCommit <- ignore
+                do! fixture.Start()
+                let deadline = fixture.StoredSession.StartedAt.Plus(Duration.FromMinutes 60L)
+                let saved = unbox<ReminderDto> document.Document.Value
+                Assert.That(saved.ReminderTime, Is.EqualTo deadline)
+                let writes = document.Writes
+                fixture.AdvanceTo(deadline.Minus(Duration.FromMinutes 1L))
+                do! fixture.Start()
+                Assert.That(document.Writes, Is.EqualTo writes)
+                Assert.That(fixture.SessionWrites, Is.EqualTo 1)
+                Assert.That(fixture.ReminderDocuments.Count, Is.EqualTo 1)
+            })
+
+    /// A lost Start acknowledgement must leave a wakeup at the original deadline. A rejected
+    /// session write leaves only a harmless Reminder, which delivery can discard.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.StartupReminderSurvivesInterruptedSessionWrite(committed: bool) =
+        inActorContext (fun fixture ->
+            task {
+                let fail _ = raise (System.IO.IOException "start write")
+
+                if committed then
+                    fixture.SessionDocument.AfterCommit <- fail
+                else
+                    fixture.SessionDocument.BeforeCommit <- fail
+
+                try
+                    do! fixture.Start()
+                    Assert.Fail "Expected interrupted session write"
+                with
+                | :? System.IO.IOException as error -> Assert.That(error.Message, Is.EqualTo "start write")
+
+                fixture.SessionDocument.AfterCommit <- ignore
+                fixture.SessionDocument.BeforeCommit <- ignore
+                let id = fixture.ReminderDocuments.Keys |> Seq.exactlyOne
+                let document = fixture.Document id
+                let wake = unbox<ReminderDto> document.Document.Value
+                do! fixture.Restart()
+                fixture.AdvanceTo(wake.ReminderTime.Plus(Duration.FromHours 3))
+                let! delivered = Grace.Server.ReminderService.deliverDueReminder id "restart"
+                Assert.That(Result.isOk delivered, Is.True)
+
+                if committed then
+                    Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    Assert.That(document.Document.IsSome, Is.True)
+                else
+                    Assert.That(fixture.SessionWrites, Is.Zero)
+                    Assert.That(document.Document.IsNone, Is.True)
+            })
+
     /// No client retries. An overdue delivery starts expiry, loses the session write acknowledgement and
     /// resumes from the replacement Reminder after restart. Neither the outage nor delivery adds an hour.
     [<TestCase(false); TestCase(true)>]
@@ -307,23 +385,8 @@ type ReminderDeliveryTests() =
                 let session = fixture.StoredSession
                 let deadline = session.StartedAt.Plus(Duration.FromMinutes 60L)
                 let id = Grace.Actors.UploadSession.cleanupReminderId session.RepositoryId session.UploadSessionId
-                let state = Grace.Actors.UploadSession.createCleanupReminderState session.UploadSessionId session.RepositoryId "start" "prior"
-
-                let! _ =
-                    fixture.StoreReminder(
-                        ReminderDto.CreateWithId
-                            id
-                            ActorName.UploadSession
-                            fixture.SessionActorId
-                            session.OwnerId
-                            session.OrganizationId
-                            session.RepositoryId
-                            ReminderTypes.PhysicalDeletion
-                            deadline
-                            (ReminderState.UploadSessionPhysicalDeletion state)
-                            "prior"
-                    )
-
+                let initial = unbox<ReminderDto> (fixture.Document id).Document.Value
+                Assert.That(initial.ReminderTime, Is.EqualTo deadline)
                 let deliver () = Grace.Server.ReminderService.deliverDueReminder id "overdue"
                 do! fixture.Restart()
                 fixture.AdvanceTo(deadline.Minus(Duration.FromTicks 1L))
@@ -381,25 +444,9 @@ type ReminderDeliveryTests() =
                 fixture.AdvanceTo at
                 let due = at.Plus(DefaultPhysicalDeletionReminderDuration)
 
-                if prior then
-                    let state = Grace.Actors.UploadSession.createCleanupReminderState session.UploadSessionId session.RepositoryId "progress" "prior"
-
-                    let! _ =
-                        fixture.StoreReminder(
-                            ReminderDto.CreateWithId
-                                id
-                                ActorName.UploadSession
-                                fixture.SessionActorId
-                                session.OwnerId
-                                session.OrganizationId
-                                session.RepositoryId
-                                ReminderTypes.PhysicalDeletion
-                                (at.Minus(Duration.FromMinutes 1L))
-                                (ReminderState.UploadSessionPhysicalDeletion state)
-                                "prior"
-                        )
-
-                    ()
+                if not prior then
+                    // A session created before inactivity scheduling has no pending Reminder.
+                    do! (fixture.Reminder id).Delete "no prior"
 
                 let fail _ = raise (System.IO.IOException "schedule")
 
@@ -443,6 +490,32 @@ type ReminderDeliveryTests() =
                 Assert.That(document.Document.IsNone, Is.True)
             })
 
+    /// The scanner selected the inactivity id just as the session switched to retention. Delivery
+    /// fetches the new value by id and must leave it in place until its own deadline.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DeliveryReadsFutureReplacement() =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.Start()
+                let id = fixture.ReminderDocuments.Keys |> Seq.exactlyOne
+                let document = fixture.Document id
+                let original = unbox<ReminderDto> document.Document.Value
+                fixture.AdvanceTo(original.ReminderTime.Minus(Duration.FromSeconds 1L))
+                let! replacement = fixture.Abandon()
+                Assert.That(replacement, Is.EqualTo id)
+                let retained = document.Document
+                let writes = fixture.SessionWrites
+                fixture.AdvanceTo original.ReminderTime
+                let! _ = Grace.Server.ReminderService.deliverDueReminder id "queued"
+                Assert.That(fixture.SessionWrites, Is.EqualTo writes, "The replacement is not due")
+                Assert.That(document.Document, Is.EqualTo retained)
+                fixture.AdvanceTo fixture.StoredSession.CleanupReminderScheduledAt.Value
+                let! delivered = Grace.Server.ReminderService.deliverDueReminder id "due"
+                Assert.That(Result.isOk delivered, Is.True)
+                Assert.That(document.Document.IsNone, Is.True)
+            })
+
     /// An abandoned session's cleanup Reminder is read, handed to the session with no Reminder call running, and deleted
     /// once the session answers Ok. The delivery writes no Reminder and makes the session's usual two writes: the
     /// PhysicalStateDeleted event and the compaction.
@@ -453,6 +526,7 @@ type ReminderDeliveryTests() =
             task {
                 do! fixture.Start()
                 let! reminderId = fixture.Abandon()
+                fixture.AdvanceTo fixture.StoredSession.CleanupReminderScheduledAt.Value
                 let reminderDocument = fixture.ReminderDocuments[reminderId]
                 let reminderWritesBefore = reminderDocument.Writes
                 let reminderClearsBefore = reminderDocument.ClearAttempts
@@ -601,6 +675,7 @@ type ReminderDeliveryTests() =
             task {
                 do! fixture.Start()
                 let! reminderId = fixture.Abandon()
+                fixture.AdvanceTo fixture.StoredSession.CleanupReminderScheduledAt.Value
                 let reminderDocument = fixture.ReminderDocuments[reminderId]
 
                 let rescheduledTo =
@@ -659,6 +734,7 @@ type ReminderDeliveryTests() =
             task {
                 do! fixture.Start()
                 let! reminderId = fixture.Abandon()
+                fixture.AdvanceTo fixture.StoredSession.CleanupReminderScheduledAt.Value
                 let reminderDocument = fixture.ReminderDocuments[reminderId]
                 let storedBefore = reminderDocument.Document
                 let delivered = unbox<ReminderDto> storedBefore.Value

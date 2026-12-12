@@ -79,9 +79,13 @@ type UploadSessionProgressFixture() =
 
     let otherGrainCalls = ResizeArray<string>()
 
+    let reminders = ReminderDeliveryFixture()
+
     let factory =
-        ActorTestHarness.grainFactory (fun grainInterface _ ->
-            if grainInterface = typeof<IContentBlockMetadataActor> then
+        ActorTestHarness.grainFactory (fun grainInterface key ->
+            if grainInterface = typeof<IReminderActor> then
+                box (reminders.Reminder(unbox<Guid> key))
+            elif grainInterface = typeof<IContentBlockMetadataActor> then
                 ActorTestHarness.dispatchProxy<IContentBlockMetadataActor> (fun methodInfo _ ->
                     otherGrainCalls.Add methodInfo.Name
 
@@ -178,6 +182,14 @@ type UploadSessionProgressFixture() =
 
     /// The grain factory the upload session and the actor context resolve other grains through.
     member _.Factory = factory
+
+    /// Real Reminder documents accessed by this session.
+    member _.Reminders = reminders
+
+    /// Deliver a captured Reminder to the current activation.
+    member _.Deliver reminder =
+        (actor :> IGraceReminderWithGuidKey)
+            .ReceiveReminderAsync reminder
 
     /// Calls made to the block actor.
     member _.OtherGrainCalls = otherGrainCalls.ToArray()
