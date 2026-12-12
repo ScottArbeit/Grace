@@ -83,3 +83,73 @@ module DirectoryVersion =
             | LogicalDeleted deleteReason -> { currentDirectoryVersionDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
             | PhysicalDeleted -> currentDirectoryVersionDto // Do nothing because it's about to be deleted anyway.
             | Undeleted -> { currentDirectoryVersionDto with DeletedAt = None; DeleteReason = String.Empty }
+
+    /// Reads and writes the typed answer a save or Reference create gets when it names DirectoryVersions the server no
+    /// longer has. A DirectoryVersion is missing when its actor holds no state, or when it is condemned (DeletedAt is
+    /// set), because a new save must never revive it.
+    module MissingDirectoryVersions =
+
+        /// Names the GraceError property that lists the missing DirectoryVersionIds as an array of GUID strings.
+        [<Literal>]
+        let PropertyName = "MissingDirectoryVersionIds"
+
+        /// Adds the missing DirectoryVersionIds to a GraceError, keeping first-seen order and dropping duplicates and
+        /// empty ids. An error with no remaining ids is returned unchanged.
+        let addTo (directoryVersionIds: DirectoryVersionId seq) (graceError: GraceError) =
+            let ids =
+                directoryVersionIds
+                |> Seq.filter (fun directoryVersionId -> directoryVersionId <> DirectoryVersionId.Empty)
+                |> Seq.distinct
+                |> Seq.map (fun directoryVersionId -> directoryVersionId.ToString())
+                |> Seq.toArray
+
+            if ids.Length > 0 then graceError.Properties[ PropertyName ] <- ids
+
+            graceError
+
+        /// Parses one GUID, ignoring blanks and the empty GUID.
+        let private tryParseId (text: string) =
+            match Guid.TryParse(text) with
+            | true, directoryVersionId when directoryVersionId <> DirectoryVersionId.Empty -> Some directoryVersionId
+            | _ -> None
+
+        /// Reads ids from the shapes the property takes in memory, after Orleans serialization, and after JSON.
+        let rec private idsFromValue (value: obj) : DirectoryVersionId seq =
+            match value with
+            | null -> Seq.empty
+            | :? Guid as directoryVersionId ->
+                tryParseId (directoryVersionId.ToString())
+                |> Option.toList
+                :> seq<_>
+            | :? string as text -> tryParseId text |> Option.toList :> seq<_>
+            | :? System.Text.Json.JsonElement as element ->
+                match element.ValueKind with
+                | System.Text.Json.JsonValueKind.Array ->
+                    element.EnumerateArray()
+                    |> Seq.collect (fun item -> idsFromValue (box item))
+                    |> Seq.toArray
+                    :> seq<_>
+                | System.Text.Json.JsonValueKind.String -> idsFromValue (box (element.GetString()))
+                | _ -> Seq.empty
+            | :? System.Collections.IEnumerable as items ->
+                items
+                |> Seq.cast<obj>
+                |> Seq.collect idsFromValue
+                |> Seq.toArray
+                :> seq<_>
+            | _ -> Seq.empty
+
+        /// Returns the missing DirectoryVersionIds a GraceError carries, or an empty array when it carries none.
+        let get (graceError: GraceError) : DirectoryVersionId array =
+            if
+                isNull (box graceError)
+                || isNull graceError.Properties
+            then
+                Array.empty
+            else
+                let mutable value = null
+
+                if graceError.Properties.TryGetValue(PropertyName, &value) then
+                    idsFromValue value |> Seq.distinct |> Seq.toArray
+                else
+                    Array.empty

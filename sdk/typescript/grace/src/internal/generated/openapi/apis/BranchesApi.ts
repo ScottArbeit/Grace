@@ -114,6 +114,11 @@ import {
     ListContentsParametersToJSON,
 } from '../models/ListContentsParameters.js';
 import {
+    type MissingDirectoryVersionsError,
+    MissingDirectoryVersionsErrorFromJSON,
+    MissingDirectoryVersionsErrorToJSON,
+} from '../models/MissingDirectoryVersionsError.js';
+import {
     type RebaseParameters,
     RebaseParametersFromJSON,
     RebaseParametersToJSON,
