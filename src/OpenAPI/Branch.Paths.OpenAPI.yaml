@@ -168,7 +168,7 @@
         '200':
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
-          $ref: './Responses.OpenAPI.yaml#/400'
+          $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
         '404':
           $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
@@ -197,7 +197,7 @@
         '200':
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
-          $ref: './Responses.OpenAPI.yaml#/400'
+          $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
         '404':
           $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
@@ -226,7 +226,7 @@
         '200':
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
-          $ref: './Responses.OpenAPI.yaml#/400'
+          $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
         '404':
           $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
@@ -255,7 +255,7 @@
         '200':
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
-          $ref: './Responses.OpenAPI.yaml#/400'
+          $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
         '404':
           $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
@@ -284,7 +284,7 @@
         '200':
           $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
         '400':
-          $ref: './Responses.OpenAPI.yaml#/400'
+          $ref: './Responses.OpenAPI.yaml#/MissingDirectoryVersions400'
         '404':
           $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':

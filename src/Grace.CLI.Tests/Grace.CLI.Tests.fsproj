@@ -54,6 +54,7 @@
     <Compile Include="Doctor.CLI.Tests.fs" />
     <Compile Include="CommandOutputContract.CLI.Tests.fs" />
     <Compile Include="CurrentStateCapture.CLI.Tests.fs" />
+    <Compile Include="MissingDirectoryVersionRecovery.CLI.Tests.fs" />
     <Compile Include="Watch.Tests.fs" />
     <Compile Include="LocalPlanner.SDK.Tests.fs" />
     <Compile Include="ManifestUpload.SDK.Tests.fs" />

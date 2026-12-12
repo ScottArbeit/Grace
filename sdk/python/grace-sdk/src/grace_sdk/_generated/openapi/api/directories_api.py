@@ -384,7 +384,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -454,7 +454,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -524,7 +524,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1516,7 +1516,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1586,7 +1586,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1656,7 +1656,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1799,7 +1799,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1869,7 +1869,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1939,7 +1939,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '404': "GraceError",
             '500': "GraceError",
         }

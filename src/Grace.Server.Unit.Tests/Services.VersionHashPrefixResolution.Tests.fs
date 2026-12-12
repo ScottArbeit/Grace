@@ -2,8 +2,10 @@ namespace Grace.Server.Tests
 
 open Grace.Actors
 open Grace.Types.Common
+open Grace.Types.Reference
 open NUnit.Framework
 open System
+open System.Threading.Tasks
 
 /// Covers hash Candidate behavior in no-Aspire server unit tests.
 type HashCandidate =
@@ -38,6 +40,59 @@ type ServicesVersionHashPrefixResolutionTests() =
     let uniqueBlake3 = "ba5eba11abcdef0123456789abcdef0123456789abcdef0123456789abcdef01"
     let ambiguousBlake3 = "ba5e9999abcdef0123456789abcdef0123456789abcdef0123456789abcdef01"
     let unrelatedBlake3 = "cd5e9999abcdef0123456789abcdef0123456789abcdef0123456789abcdef01"
+
+    /// A root DirectoryVersion candidate with the given hashes.
+    let rootCandidate (sha256Hash: string) (blake3Hash: string) =
+        DirectoryVersion(
+            DirectoryVersionId = Guid.NewGuid(),
+            RepositoryId = repositoryId,
+            RelativePath = RelativePath ".",
+            Sha256Hash = Sha256Hash sha256Hash,
+            Blake3Hash = Blake3Hash blake3Hash
+        )
+
+    /// A Reference pointing to a DirectoryVersion, deleted when `deleted` is true.
+    let referenceTo (directoryVersion: DirectoryVersion) deleted =
+        { ReferenceDto.Default with
+            ReferenceId = Guid.NewGuid()
+            RepositoryId = repositoryId
+            DirectoryId = directoryVersion.DirectoryVersionId
+            Sha256Hash = directoryVersion.Sha256Hash
+            Blake3Hash = directoryVersion.Blake3Hash
+            DeletedAt = if deleted then Some(NodaTime.Instant.FromUnixTimeSeconds 1L) else None
+        }
+
+    /// Runs the live-Reference rule over `resolution` with a Reference query that answers `references` in one page, and
+    /// returns the result with how many times the query was opened.
+    let preferWithRequested
+        (sha256Hash: string)
+        (blake3Hash: string)
+        (references: ReferenceDto list)
+        (resolution: Services.VersionHashPrefixResolution<DirectoryVersion>)
+        =
+        let mutable opened = 0
+
+        let openQuery (_: DirectoryVersion array) : Services.ReferencePageSource =
+            opened <- opened + 1
+            let mutable read = false
+
+            {
+                HasMoreResults = fun () -> not read
+                ReadNextAsync =
+                    fun () ->
+                        read <- true
+                        Task.FromResult(references |> List.toArray)
+            }
+
+        let result =
+            (Services.preferUniqueLiveReferenceTarget openQuery (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) resolution)
+                .GetAwaiter()
+                .GetResult()
+
+        result, opened
+
+    /// Runs the live-Reference rule for a lookup that asked for the exact full pair `uniqueSha256` and `uniqueBlake3`.
+    let preferWith references resolution = preferWithRequested uniqueSha256 uniqueBlake3 references resolution
 
     /// Verifies that sha256 Prefix Resolution Returns No Matches For Zero Scoped Candidates.
     [<Test>]
@@ -336,3 +391,140 @@ type ServicesVersionHashPrefixResolutionTests() =
         match resolution with
         | Services.AmbiguousMatches matches -> Assert.That(matches, Has.Length.EqualTo(2))
         | _ -> Assert.Fail($"Expected paired hashes to preserve true ambiguity, got {resolution}.")
+
+    /// Two roots with the same full hash pair, one of them the target of a live Reference: that one is chosen.
+    [<Test>]
+    member _.SameHashRootsPreferTheOneALiveReferencePointsTo() =
+        let refused = rootCandidate uniqueSha256 uniqueBlake3
+        let recovered = rootCandidate uniqueSha256 uniqueBlake3
+
+        let result, opened =
+            preferWith
+                [ referenceTo recovered false ]
+                (Services.AmbiguousMatches [| refused
+                                              recovered |])
+
+        Assert.That(opened, Is.EqualTo(1))
+
+        match result with
+        | Services.UniqueMatch chosen -> Assert.That(chosen.DirectoryVersionId, Is.EqualTo(recovered.DirectoryVersionId))
+        | _ -> Assert.Fail($"Expected the live Reference target, got {result}.")
+
+    /// Several live References to the same candidate count as one target, so it is still chosen.
+    [<Test>]
+    member _.SameHashRootsPreferATargetSeveralLiveReferencesShare() =
+        let first = rootCandidate uniqueSha256 uniqueBlake3
+        let second = rootCandidate uniqueSha256 uniqueBlake3
+
+        let result, _ =
+            preferWith
+                [
+                    referenceTo second false
+                    referenceTo second false
+                    referenceTo second false
+                ]
+                (Services.AmbiguousMatches [| first
+                                              second |])
+
+        match result with
+        | Services.UniqueMatch chosen -> Assert.That(chosen.DirectoryVersionId, Is.EqualTo(second.DirectoryVersionId))
+        | _ -> Assert.Fail($"Expected the shared live Reference target, got {result}.")
+
+    /// Same-hash roots that no live Reference points to keep the ambiguity; a deleted Reference is not live.
+    [<Test>]
+    member _.SameHashRootsWithoutALiveReferenceStayAmbiguous() =
+        let first = rootCandidate uniqueSha256 uniqueBlake3
+        let second = rootCandidate uniqueSha256 uniqueBlake3
+
+        let ambiguous =
+            Services.AmbiguousMatches [| first
+                                         second |]
+
+        let result, opened = preferWith [ referenceTo second true ] ambiguous
+
+        Assert.That(opened, Is.EqualTo(1))
+        Assert.That(result, Is.EqualTo(ambiguous))
+
+    /// Two distinct same-hash candidates, each a live Reference target, keep the ambiguity.
+    [<Test>]
+    member _.SameHashRootsWithTwoLiveTargetsStayAmbiguous() =
+        let first = rootCandidate uniqueSha256 uniqueBlake3
+        let second = rootCandidate uniqueSha256 uniqueBlake3
+
+        let ambiguous =
+            Services.AmbiguousMatches [| first
+                                         second |]
+
+        let result, _ =
+            preferWith
+                [
+                    referenceTo first false
+                    referenceTo second false
+                ]
+                ambiguous
+
+        Assert.That(result, Is.EqualTo(ambiguous))
+
+    /// A single live target that is not among the lookup's candidates keeps the ambiguity rather than reading it.
+    [<Test>]
+    member _.SameHashRootsWithALiveTargetOutsideTheCandidatesStayAmbiguous() =
+        let first = rootCandidate uniqueSha256 uniqueBlake3
+        let second = rootCandidate uniqueSha256 uniqueBlake3
+        let third = rootCandidate uniqueSha256 uniqueBlake3
+
+        let ambiguous =
+            Services.AmbiguousMatches [| first
+                                         second |]
+
+        let result, _ = preferWith [ referenceTo third false ] ambiguous
+
+        Assert.That(result, Is.EqualTo(ambiguous))
+
+    /// Candidates whose full hash pairs differ are ordinary prefix ambiguity: unchanged, and no Reference query runs.
+    [<Test>]
+    member _.DifferentHashPairsKeepTheirAmbiguityWithoutAReferenceQuery() =
+        let first = rootCandidate uniqueSha256 uniqueBlake3
+        let second = rootCandidate uniqueSha256 ambiguousBlake3
+
+        let ambiguous =
+            Services.AmbiguousMatches [| first
+                                         second |]
+
+        let result, opened = preferWith [ referenceTo first false ] ambiguous
+
+        Assert.That(opened, Is.EqualTo(0))
+        Assert.That(result, Is.EqualTo(ambiguous))
+
+    /// A single match and no match are returned unchanged without a Reference query.
+    [<Test>]
+    member _.UniqueAndEmptyLookupsMakeNoReferenceQuery() =
+        let only = rootCandidate uniqueSha256 uniqueBlake3
+
+        let uniqueResult, uniqueOpened = preferWith [ referenceTo only false ] (Services.UniqueMatch only)
+        let emptyResult, emptyOpened = preferWith [] Services.NoMatches
+
+        Assert.That(uniqueOpened, Is.EqualTo(0))
+        Assert.That(emptyOpened, Is.EqualTo(0))
+        Assert.That(uniqueResult, Is.EqualTo(Services.UniqueMatch only))
+        Assert.That(emptyResult, Is.EqualTo(Services.NoMatches: Services.VersionHashPrefixResolution<DirectoryVersion>))
+
+    /// A prefix lookup can return same-pair candidates while its TOP read leaves out one with a different full pair, so
+    /// it keeps the ambiguity and runs no Reference query even when one candidate is a live target.
+    [<Test>]
+    member _.PrefixLookupsKeepTheirAmbiguityWithoutAReferenceQuery() =
+        let olderRecovery = rootCandidate uniqueSha256 uniqueBlake3
+        let newerRecovery = rootCandidate uniqueSha256 uniqueBlake3
+
+        let ambiguous =
+            Services.AmbiguousMatches [| newerRecovery
+                                         olderRecovery |]
+
+        let result, opened = preferWithRequested "ab" "ba" [ referenceTo newerRecovery false ] ambiguous
+
+        Assert.That(opened, Is.EqualTo(0))
+        Assert.That(result, Is.EqualTo(ambiguous))
+
+        let blake3PrefixResult, blake3PrefixOpened = preferWithRequested uniqueSha256 "ba5e" [ referenceTo newerRecovery false ] ambiguous
+
+        Assert.That(blake3PrefixOpened, Is.EqualTo(0))
+        Assert.That(blake3PrefixResult, Is.EqualTo(ambiguous))

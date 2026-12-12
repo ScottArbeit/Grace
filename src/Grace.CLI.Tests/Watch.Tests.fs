@@ -5452,6 +5452,79 @@ module WatchTests =
     let private processPendingWatchWorkWithUploadForTest upload =
         processPendingWatchWorkWithUploadAndIncrementalForTest upload (fun _ _ _ -> Task.FromResult(()))
 
+    /// Runs one pending-file pass whose copy step may request a resync, then counts the uploads the guarded production
+    /// uploader starts with the pending file's check.
+    let private pendingFileUploadsAfterCopy (supersedeDuringCopy: bool) =
+        let mutable uploadsStarted = 0
+
+        withTempRepo (fun root ->
+            let filePath = Path.Combine(root, "superseded-during-copy.txt")
+            let uploads = ref 0
+
+            Watch.setStableFileIdentityNowForWatchTests (fun () -> DateTime(2026, 12, 7, 2, 0, 0, DateTimeKind.Utc))
+            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+            File.WriteAllText(filePath, "pending bytes")
+            Watch.OnChanged(changedEvent filePath)
+
+            // The copy to the object cache, during which a resync supersedes the pending work.
+            let copyToObjectCache (fullPath: FilePath) =
+                task {
+                    if supersedeDuringCopy then
+                        Watch.requestGraceWatchExplicitResyncForWatchTests "superseded while the pending file was copied"
+
+                    match! Services.createLocalFileVersion (FileInfo($"{fullPath}")) with
+                    | Some localFileVersion -> return Some localFileVersion.ToFileVersion
+                    | None -> return None
+                }
+
+            let manifestUpload (fileVersion: FileVersion) =
+                uploads.Value <- uploads.Value + 1
+
+                let result: Grace.SDK.ManifestUpload.ManifestUploadResult =
+                    { FileVersion = fileVersion; Manifest = None; UploadSessionId = None; UploadedBlockCount = 0; UsedManifestUpload = true }
+
+                Task.FromResult(Ok(GraceReturnValue.Create result "pending-file-upload-test"))
+
+            let wholeFileUpload (parameters: GetUploadMetadataForFilesParameters) =
+                uploads.Value <- uploads.Value + 1
+                Task.FromResult(Ok(GraceReturnValue.Create parameters.FileVersions "pending-file-upload-test"))
+
+            let guardedCopyAndUpload (stillAllowed: unit -> bool) parameters fullPath =
+                Watch.copyFileToObjectDirectoryAndUploadToStorageWithClients
+                    copyToObjectCache
+                    (fun _ -> Task.FromResult(None))
+                    (Services.uploadFilesToObjectStorageWithClientsWhile stillAllowed manifestUpload wholeFileUpload)
+                    parameters
+                    fullPath
+
+            let readStatus () = Task.FromResult(GraceStatus.Default)
+
+            (Watch.processChangedFilesWithGuardedClients
+                readStatus
+                readStatus
+                guardedCopyAndUpload
+                (fun status _ -> Task.FromResult(Some status))
+                scannerHostileDifferenceDiscovery
+                (fun status _ _ -> Task.FromResult(Some status))
+                (fun _ _ _ -> Task.FromResult(()))
+                (fun _ _ -> Task.FromResult(())))
+                .GetAwaiter()
+                .GetResult()
+            |> ignore
+
+            uploadsStarted <- uploads.Value)
+
+        uploadsStarted
+
+    /// Verifies that a resync superseding queued file work while its content is copied stops the upload before it
+    /// writes, while unsuperseded work uploads once.
+    [<Test>]
+    let ``watch pending file upload starts no write after a resync supersedes it during the copy`` () =
+        pendingFileUploadsAfterCopy false
+        |> should equal 1
+
+        pendingFileUploadsAfterCopy true |> should equal 0
+
     /// Verifies that an unstable first identity attempt waits for its deterministic retry boundary and uploads only final bytes.
     [<Test>]
     let ``watch stable identity retries locked content then uploads final bytes once`` () =
