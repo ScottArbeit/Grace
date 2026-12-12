@@ -541,6 +541,11 @@ module Organization =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
+    /// The SDK call `grace organization undelete` sends. CLI tests replace it to run the registered command without a
+    /// server.
+    let mutable internal sendUndelete: Parameters.Organization.UndeleteOrganizationParameters -> Task<GraceResult<string>> =
+        fun parameters -> Organization.Undelete(parameters)
+
     // Undelete subcommand
     /// Executes the undelete command by binding ParseResult values to the SDK request and CLI output contract.
     type Undelete() =
@@ -557,7 +562,7 @@ module Organization =
                     match validateIncomingParameters with
                     | Ok _ ->
                         let parameters =
-                            Parameters.Organization.DeleteOrganizationParameters(
+                            Parameters.Organization.UndeleteOrganizationParameters(
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
@@ -573,14 +578,14 @@ module Organization =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! result = Organization.Delete(parameters)
+                                            let! result = sendUndelete parameters
                                             t0.Increment(100.0)
                                             return result
                                         })
 
                             return result |> renderOutput parseResult
                         else
-                            let! result = Organization.Delete(parameters)
+                            let! result = sendUndelete parameters
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 

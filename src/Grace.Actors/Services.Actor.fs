@@ -1231,6 +1231,18 @@ module Services =
             | None -> return None
         }
 
+    /// Reads the owner Grace recorded for an organization, from the organization's own record. None means no
+    /// organization has this ID. A read that fails throws instead, so callers can tell it apart from "not found".
+    let getRecordedOrganizationOwner (organizationId: OrganizationId) correlationId =
+        task {
+            let organizationActorProxy = Organization.CreateActorProxy organizationId correlationId
+            let! organization = organizationActorProxy.Get correlationId
+
+            match organization.UpdatedAt with
+            | Some _ -> return Some organization.OwnerId
+            | None -> return None
+        }
+
     /// Checks whether a repository has been deleted by querying the actor, and updates the MemoryCache with the result
     ///   unless a delete or undelete cleared it since this lookup began (#1220).
     let repositoryIsDeleted (repositoryId: string) correlationId =

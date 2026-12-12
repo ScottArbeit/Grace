@@ -476,8 +476,14 @@ module Application =
         /// Handles the Grace Server require owner read request.
         let requireOwnerRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OwnerRead ownerResourceFromContext
 
-        /// Handles the Grace Server require organization admin request.
-        let requireOrganizationAdmin: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OrganizationAdmin organizationResourceFromContext
+        /// Requires OrganizationAdmin on the organization the request names. ValidateIds resolves an organization by its ID without checking its owner, and inherited permissions come from
+        /// the owner the request names, so this wrapper first confirms that owner is the one Grace recorded for the
+        /// organization. That costs one Organization actor read per request.
+        let requireOrganizationAdmin: HttpHandler =
+            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.OrganizationAdmin organizationResourceFromContext (fun context resource ->
+                AuthorizationMiddleware.organizationRecordedUnderRequestOwner
+                    (fun organizationId -> Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context))
+                    resource)
 
         /// Handles the Grace Server require organization write or admin request.
         let requireOrganizationWriteOrAdmin: HttpHandler =
@@ -1496,7 +1502,7 @@ module Application =
                         POST [ route "/create" (composeHandlers requireOwnerWriteOrAdmin Organization.Create)
                                |> addMetadata typeof<Organization.CreateOrganizationParameters>
 
-                               route "/delete" Organization.Delete
+                               route "/delete" (composeHandlers requireOrganizationAdmin Organization.Delete)
                                |> addMetadata typeof<Organization.DeleteOrganizationParameters>
 
                                route "/get" (composeHandlers requireOrganizationRead Organization.Get)
@@ -1517,7 +1523,7 @@ module Application =
                                route "/setType" Organization.SetType
                                |> addMetadata typeof<Organization.SetOrganizationTypeParameters>
 
-                               route "/undelete" Organization.Undelete
+                               route "/undelete" (composeHandlers requireOrganizationAdmin Organization.Undelete)
                                |> addMetadata typeof<Organization.UndeleteOrganizationParameters> ]
                     ]
                 subRoute
@@ -1526,7 +1532,7 @@ module Application =
                         POST [ route "/create" (composeHandlers requireSystemOperateOrAdmin Owner.Create)
                                |> addMetadata typeof<Owner.CreateOwnerParameters>
 
-                               route "/delete" Owner.Delete
+                               route "/delete" (composeHandlers requireOwnerAdmin Owner.Delete)
                                |> addMetadata typeof<Owner.DeleteOwnerParameters>
 
                                route "/get" (composeHandlers requireOwnerRead Owner.Get)
@@ -1547,7 +1553,7 @@ module Application =
                                route "/setType" Owner.SetType
                                |> addMetadata typeof<Owner.SetOwnerTypeParameters>
 
-                               route "/undelete" Owner.Undelete
+                               route "/undelete" (composeHandlers requireOwnerAdmin Owner.Undelete)
                                |> addMetadata typeof<Owner.UndeleteOwnerParameters> ]
                     ]
                 subRoute
