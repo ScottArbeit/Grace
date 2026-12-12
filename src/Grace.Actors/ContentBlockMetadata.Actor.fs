@@ -13,6 +13,7 @@ open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
 open System.Threading.Tasks
 
 /// Groups Orleans actor helpers for content block metadata actor key keys, proxies, state, or workflow transitions.
@@ -774,8 +775,48 @@ module ContentBlockMetadata =
 
         let log = loggerFactory.CreateLogger("ContentBlockMetadata.Actor")
         let mutable metadataDto = ContentBlockMetadataDto.Empty
+
+        /// True after an event write whose outcome is unknown, until a reload of the persisted events succeeds. The failed
+        /// write's events stay in this activation's list, and storage may or may not hold them.
+        let mutable persistedStateIsUncertain = false
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
+
+        /// Reloads the persisted events and rebuilds the metadata from them when an event write's outcome is unknown, so
+        /// no command treats an unwritten event as an applied operation. A failed reload is logged, keeps the state
+        /// uncertain, and propagates, so the command decides, writes and publishes nothing; the next command tries again.
+        member private this.EnsurePersistedStateIsCurrentAsync() =
+            task {
+                if persistedStateIsUncertain then
+                    let! reloadFailure =
+                        task {
+                            try
+                                do! state.ReadStateAsync()
+                                return None
+                            with
+                            | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                        }
+
+                    match reloadFailure with
+                    | None ->
+                        metadataDto <-
+                            state.State
+                            |> Seq.fold (fun dto event -> ContentBlockMetadataDto.UpdateDto event dto) ContentBlockMetadataDto.Empty
+
+                        persistedStateIsUncertain <- false
+                    | Some reloadFailure ->
+                        log.LogWarning(
+                            reloadFailure.SourceException,
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload ContentBlockMetadata events after an event write's outcome was lost. It decides no command until a reload succeeds. Actor {ActorId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            this.correlationId,
+                            this.IdentityString
+                        )
+
+                        reloadFailure.Throw()
+            }
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -794,9 +835,32 @@ module ContentBlockMetadata =
                 for metadataEvent in events do
                     state.State.Add(metadataEvent)
 
-                do! state.WriteStateAsync()
+                let! writeFailure =
+                    task {
+                        try
+                            do! state.WriteStateAsync()
+                            return None
+                        with
+                        | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                    }
 
-                metadataDto <- applyEvents events metadataDto
+                match writeFailure with
+                | None -> metadataDto <- applyEvents events metadataDto
+                | Some writeFailure ->
+                    persistedStateIsUncertain <- true
+
+                    // A failed reload is logged there and leaves the state uncertain; the write's own failure is what this
+                    // command reports.
+                    let! _ =
+                        task {
+                            try
+                                do! this.EnsurePersistedStateIsCurrentAsync()
+                                return true
+                            with
+                            | _ -> return false
+                        }
+
+                    writeFailure.Throw()
             }
 
         /// Runs ContentBlockMetadata command decisions, applies emitted events, and persists the result.
@@ -804,6 +868,7 @@ module ContentBlockMetadata =
             task {
                 this.correlationId <- eventMetadata.CorrelationId
                 RequestContext.Set(Constants.CurrentCommandProperty, commandName command)
+                do! this.EnsurePersistedStateIsCurrentAsync()
 
                 match decideCommand state.State metadataDto command eventMetadata with
                 | Ok decision ->
