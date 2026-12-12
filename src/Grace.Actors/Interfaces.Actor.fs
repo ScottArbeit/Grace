@@ -647,10 +647,18 @@ module Interfaces =
         abstract member AcquireUploadHold:
             repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
 
-        /// Releases an upload session's hold and retires it, even when no hold arrived first. Releasing again is a no-op.
-        /// Publishes nothing to DedupeIndex.
+        /// Releases an unfinished session's hold or a block omitted from the completed manifest. Retires the session
+        /// even when no hold arrived first. Releasing again is a no-op. Publishes nothing to DedupeIndex.
         abstract member ReleaseUploadHold:
             repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
+
+        /// Releases an included block only after this session's finalize merge has committed on this block.
+        abstract member ReleaseCompletedUploadHold:
+            repositoryId: RepositoryId ->
+            uploadSessionId: UploadSessionId ->
+            finalizeOperationId: UploadSessionOperationId ->
+            eventMetadata: EventMetadata ->
+                Task<Result<unit, GraceError>>
 
     /// Defines the operations for the cluster-scoped dedupe discovery index actor.
     [<Interface>]
