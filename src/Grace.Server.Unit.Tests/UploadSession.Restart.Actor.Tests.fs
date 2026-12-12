@@ -49,7 +49,7 @@ type private InMemoryStagingContainer(store: InMemoryStagingStore) =
 type UploadSessionRestartActorTests() =
 
     let repositoryId = Guid.Parse("75ce5e36-25f6-4da0-afdd-ad4ad56540d5")
-    let storagePoolId = StoragePoolId "pool-session-restart"
+    let storagePoolId = StoragePoolRouting.defaultStoragePoolId
     let stoppedBeforeReminder = "stopped before Reminder.Create"
 
     /// Event metadata for one request at `timestamp`.
@@ -679,6 +679,122 @@ type UploadSessionRestartActorTests() =
                                 "What storage keeps"
                             ))
                     )
+                finally
+                    Utilities.memoryCache.Remove containerKey
+            })
+
+    /// A previous intent can have the ID that cleanup will use. Check every committed document so a later retry
+    /// cannot hide the loss of the intent before the deletion was recorded.
+    [<TestCase(false, false, false)>]
+    [<TestCase(false, false, true)>]
+    [<TestCase(false, true, false)>]
+    [<TestCase(false, true, true)>]
+    [<TestCase(true, false, false)>]
+    [<TestCase(true, false, true)>]
+    [<TestCase(true, true, false)>]
+    [<TestCase(true, true, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.CleanupRecordsDeletionBeforeDiscardingIntent(viaReminder: bool, expire: bool, collision: bool) =
+        let stored = storedEvents ()
+        let cleanupId = if expire then "expire:cleanup" else "finalize:cleanup"
+        let intentId = if collision then cleanupId else "intent"
+
+        let register =
+            match intent with
+            | UploadSessionCommand.RegisterBlockUploadIntent request -> UploadSessionCommand.RegisterBlockUploadIntent { request with OperationId = intentId }
+            | _ -> failwith "Expected RegisterBlockUploadIntent."
+
+        let route =
+            match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId StoragePoolRouting.defaultStoragePoolId "route" with
+            | Ok route -> route
+            | Error error -> failwith error.Error
+
+        let containerKey = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
+        let storage = InMemoryStagingStore Seq.empty
+
+        /// Read the intent and deletion IDs from the serialized document, independently of the active grain.
+        let records () =
+            let events = stored.Activate().State
+
+            let intents =
+                events
+                |> Seq.choose (fun e ->
+                    match e.Event with
+                    | UploadSessionEventType.BlockUploadIntentRegistered (id, _) -> Some id
+                    | _ -> None)
+                |> Seq.toArray
+
+            let deletions =
+                events
+                |> Seq.choose (fun e ->
+                    match e.Event with
+                    | UploadSessionEventType.PhysicalStateDeleted id -> Some id
+                    | _ -> None)
+                |> Seq.toArray
+
+            intents, deletions
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
+                    Utilities.memoryCache,
+                    containerKey,
+                    InMemoryStagingContainer storage :> Azure.Storage.Blobs.BlobContainerClient
+                )
+                |> ignore
+
+                try
+                    let! actor = activate ()
+                    let now = SystemClock.Instance.GetCurrentInstant()
+                    let! _ = handle actor start (metadata "start" now)
+                    let! _ = handle actor register (metadata "intent" now)
+
+                    if expire then
+                        let! _ = handle actor (UploadSessionCommand.Expire "expire") (metadata "expire" now)
+                        ()
+                    else
+                        let! _ = handle actor confirm (metadata "confirm" now)
+                        let! _ = handle actor finalize (metadata "finalize" now)
+                        ()
+
+                    let reminder = this.Reminders |> Seq.exactlyOne
+                    let! pending = actor.Get "pending"
+                    Assert.That(pending.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    Assert.That(pending.CleanupReminderOperationId, Is.EqualTo(Some cleanupId))
+                    Assert.That(records (), Is.EqualTo(([| intentId |], Array.empty<string>)))
+
+                    let commits = ResizeArray<string array * string array>()
+                    stored.AfterCommit <- fun _ -> commits.Add(records ())
+
+                    let mutable current = actor
+
+                    for attempt in 0..2 do
+                        commits.Clear()
+
+                        if viaReminder then
+                            match! (current :> IGraceReminderWithGuidKey)
+                                .ReceiveReminderAsync reminder
+                                with
+                            | Ok () -> ()
+                            | Error error -> failwith error.Error
+                        else
+                            let! decision = handle current (UploadSessionCommand.DeletePhysicalState cleanupId) (metadata $"cleanup-{attempt}" now)
+                            if attempt > 0 then Assert.That(decision.WasIdempotentReplay, Is.True)
+
+                        if attempt = 0 then
+                            Assert.That(commits[0], Is.EqualTo(([| intentId |], [| cleanupId |])), "Commit deletion with the intent still present")
+
+                        for _, deletions in commits do
+                            Assert.That(deletions, Is.EqualTo [| cleanupId |], $"Deletion history during delivery {attempt}")
+
+                        Assert.That(records (), Is.EqualTo((Array.empty<string>, [| cleanupId |])), $"Stored after delivery {attempt}")
+                        let! reloaded = activate ()
+                        current <- reloaded
+                        let! deleted = reloaded.Get "deleted"
+                        Assert.That(deleted.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
+                        Assert.That(deleted.FinalizedManifestAddress, Is.EqualTo pending.FinalizedManifestAddress)
+
+                    Assert.That(storage.Deletes.Count, Is.EqualTo(if viaReminder then 1 else 0))
                 finally
                     Utilities.memoryCache.Remove containerKey
             })

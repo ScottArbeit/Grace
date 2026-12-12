@@ -1365,6 +1365,13 @@ module UploadSession =
         elif
             match command with
             | UploadSessionCommand.ConfirmBlockUploaded _ -> hasAppliedBlockUploadConfirmedOperationId events operationId
+            | UploadSessionCommand.DeletePhysicalState _ ->
+                // An earlier upload intent can have the ID derived for cleanup. Only a recorded deletion permits replay.
+                events
+                |> Seq.exists (fun recorded ->
+                    match recorded.Event with
+                    | UploadSessionEventType.PhysicalStateDeleted id -> id = operationId
+                    | _ -> false)
             | _ -> hasAppliedOperationId events operationId
         then
             okDecision session operationId [] true "Upload session command replayed."
