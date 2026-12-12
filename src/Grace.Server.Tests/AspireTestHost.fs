@@ -2505,6 +2505,7 @@ module AspireTestHost =
         open Orleans.Configuration
         open Orleans.Hosting
         open Orleans.Serialization
+        open Orleans.Serialization.NodaTime
 
         /// Runs `useClient` with a client connected to the hosted silo, then disconnects it.
         let withClientAsync (state: TestHostState) (useClient: IClusterClient -> Task) =
@@ -2524,7 +2525,11 @@ module AspireTestHost =
                                 options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
                             |> ignore
 
+                            // The same codecs the silo registers, so grain results carrying NodaTime values decode here.
                             clientBuilder.Services.AddSerializer (fun serializerBuilder ->
+                                serializerBuilder.AddNodaTimeSerializers()
+                                |> ignore
+
                                 serializerBuilder.AddJsonSerializer(
                                     isSupported =
                                         (fun valueType ->
