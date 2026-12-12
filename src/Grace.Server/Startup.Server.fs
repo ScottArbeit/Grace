@@ -1438,13 +1438,13 @@ module Application =
                 subRoute
                     "/diff"
                     [
-                        POST [ route "/getDiff" Diff.GetDiff
+                        POST [ route "/getDiff" (composeHandlers requireRepositoryRead Diff.GetDiff)
                                |> addMetadata typeof<Diff.GetDiffParameters>
 
-                               route "/getDiffBySha256Hash" Diff.GetDiffBySha256Hash
+                               route "/getDiffBySha256Hash" (composeHandlers requireRepositoryRead Diff.GetDiffBySha256Hash)
                                |> addMetadata typeof<Diff.GetDiffBySha256HashParameters>
 
-                               route "/getDiffByBlake3Hash" Diff.GetDiffByBlake3Hash
+                               route "/getDiffByBlake3Hash" (composeHandlers requireRepositoryRead Diff.GetDiffByBlake3Hash)
                                |> addMetadata typeof<Diff.GetDiffByBlake3HashParameters>
 
                                route "/populate" (composeHandlers requireRepositoryRead Diff.Populate)

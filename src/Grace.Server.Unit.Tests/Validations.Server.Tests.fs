@@ -697,24 +697,27 @@ type DiffPopulateComposition() =
                 box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = recorded })
             | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
-    /// A Diff grain stub whose Compute answers as populated for the authorized Repository.
-    let diff (calls: List<string>) =
+    /// A Diff grain stub whose Compute answers with the given result for this call's correlation id.
+    let diff (compute: CorrelationId -> GraceResult<string>) (calls: List<string>) =
         ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDiffActor> (fun methodInfo arguments ->
             calls.Add $"Diff.{methodInfo.Name}"
 
             match methodInfo.Name with
-            | "Compute" ->
-                let returnValue = GraceReturnValue.Create "DiffActor.Compute: populated." (unbox<string> arguments[0])
-                returnValue.Properties.Add("OwnerId", $"{ownerId}")
-                returnValue.Properties.Add("OrganizationId", $"{organizationId}")
-                returnValue.Properties.Add("RepositoryId", $"{repositoryId}")
-                returnValue.Properties.Add("HasDifferences", "True")
-                box (Task.FromResult(Ok returnValue: GraceResult<string>))
+            | "Compute" -> box (Task.FromResult(compute (unbox<string> arguments[0])))
             | name -> failwith $"Unexpected Diff call {name}.")
 
-    /// A populate for two DirectoryVersions of the authorized Repository answers 200 with the Diff grain's result.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.PopulateForTheAuthorizedRepositoryAnswersTheNormalEnvelope() =
+    /// The Diff grain's Compute result when it populated the diff for the authorized Repository.
+    let populatedForAuthorizedRepository (callCorrelationId: CorrelationId) : GraceResult<string> =
+        let returnValue = GraceReturnValue.Create "DiffActor.Compute: populated." callCorrelationId
+        returnValue.Properties.Add("OwnerId", $"{ownerId}")
+        returnValue.Properties.Add("OrganizationId", $"{organizationId}")
+        returnValue.Properties.Add("RepositoryId", $"{repositoryId}")
+        returnValue.Properties.Add("HasDifferences", "True")
+        Ok returnValue
+
+    /// Runs POST /diff/populate through the real handler for two DirectoryVersions of the authorized Repository, with
+    /// the Diff grain answering Compute as given. Returns the status code, the response body, and the grain calls made.
+    let runPopulate (compute: CorrelationId -> GraceResult<string>) =
         task {
             let calls = List<string>()
             let turns = SimulatedGrainTurns("diff-populate", TimeSpan.FromSeconds 30.0)
@@ -729,7 +732,7 @@ type DiffPopulateComposition() =
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId (directoryVersion (unbox<Guid> key) calls))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IDiffActor> then
                         let grainId = GrainId.Create(GrainType.Create("diff"), grainKey)
-                        box (ActorTestHarness.turnGated<IIdentifiedDiffActor> turns grainId (diff calls))
+                        box (ActorTestHarness.turnGated<IIdentifiedDiffActor> turns grainId (diff compute calls))
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -788,12 +791,26 @@ type DiffPopulateComposition() =
                     :> Task)
 
             let statusCode, body = observed.Value.Value
+            return statusCode, body, calls
+        }
+
+    /// A populate for two DirectoryVersions of the authorized Repository answers 200 with the envelope the SDK reads:
+    /// GraceReturnValue<string> whose ReturnValue is the Diff grain's message (#1243).
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PopulateForTheAuthorizedRepositoryAnswersTheNormalEnvelope() =
+        task {
+            let! statusCode, body, calls = runPopulate populatedForAuthorizedRepository
             use document = Text.Json.JsonDocument.Parse body
             let properties = document.RootElement.GetProperty("Properties")
 
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(statusCode, Is.EqualTo(StatusCodes.Status200OK), body)
+
+                    // Read the body the way Grace.SDK's Diff.Populate does.
+                    let sdkReturnValue = Text.Json.JsonSerializer.Deserialize<GraceReturnValue<string>>(body, Grace.Shared.Constants.JsonSerializerOptions)
+
+                    Assert.That(sdkReturnValue.ReturnValue, Is.EqualTo("DiffActor.Compute: populated."), body)
 
                     Assert.That(
                         properties
@@ -809,8 +826,6 @@ type DiffPopulateComposition() =
                         Is.EqualTo($"{directoryVersionId2}")
                     )
 
-                    Assert.That(body, Does.Contain("DiffActor.Compute: populated."))
-
                     Assert.That(
                         calls |> Seq.sort |> Seq.toArray,
                         Is.EqualTo(
@@ -822,5 +837,27 @@ type DiffPopulateComposition() =
                             |> Array.sort
                         )
                     ))
+            )
+        }
+
+    /// When the Diff grain's Compute fails for the authorized Repository, populate answers the declared 500 with the
+    /// grain's GraceError, not a 200 envelope wrapping the error (#1243).
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PopulateWhoseComputeFailsAnswersServerError() =
+        task {
+            let failed (callCorrelationId: CorrelationId) : GraceResult<string> =
+                let graceError = GraceError.Create "Exception while creating diff." callCorrelationId
+                graceError.Properties.Add("RepositoryId", $"{repositoryId}")
+                Error graceError
+
+            let! statusCode, body, _ = runPopulate failed
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(statusCode, Is.EqualTo(StatusCodes.Status500InternalServerError), body)
+
+                    let graceError = Text.Json.JsonSerializer.Deserialize<GraceError>(body, Grace.Shared.Constants.JsonSerializerOptions)
+
+                    Assert.That(graceError.Error, Is.EqualTo("Exception while creating diff."), body))
             )
         }

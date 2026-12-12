@@ -491,25 +491,29 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.PathWrite, ResourceKind.Path))
 
-    /// Verifies that /diff/populate requires RepositoryRead in the manifest and in the Startup route it describes (#1243).
-    [<Test>]
-    member _.DiffPopulateRequiresRepositoryRead() =
-        assertRouteSecurity "POST" "/diff/populate" (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
+    /// Verifies that every /diff route requires RepositoryRead in the manifest and in the Startup route it describes
+    /// (#1243).
+    [<TestCase("/diff/getDiff", "Diff.GetDiff")>]
+    [<TestCase("/diff/getDiffBySha256Hash", "Diff.GetDiffBySha256Hash")>]
+    [<TestCase("/diff/getDiffByBlake3Hash", "Diff.GetDiffByBlake3Hash")>]
+    [<TestCase("/diff/populate", "Diff.Populate")>]
+    member _.DiffRouteRequiresRepositoryRead(path: string, handler: string) =
+        assertRouteSecurity "POST" path (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
 
-        // Every live POST /diff/populate registration, from comment-free code, across all /diff groups and line breaks.
-        let populateHandlers =
+        // Every live POST registration of the path, from comment-free code, across all /diff groups and line breaks.
+        let registeredHandlers =
             parseStartupRouteRegistrations ()
-            |> List.filter (fun (method_, path, _) -> method_ = "POST" && path = "/diff/populate")
-            |> List.map (fun (_, _, handler) -> handler)
+            |> List.filter (fun (method_, routePath, _) -> method_ = "POST" && routePath = path)
+            |> List.map (fun (_, _, registeredHandler) -> registeredHandler)
 
         Assert.That(
-            populateHandlers,
+            registeredHandlers,
             Is.EqualTo(
                 [
-                    "(composeHandlers requireRepositoryRead Diff.Populate)"
+                    $"(composeHandlers requireRepositoryRead {handler})"
                 ]
             ),
-            "Startup.Server.fs must register POST /diff/populate once, guarded with requireRepositoryRead."
+            $"Startup.Server.fs must register POST {path} once, guarded with requireRepositoryRead."
         )
 
     /// Verifies that scope creation routes require parent write or admin operations.

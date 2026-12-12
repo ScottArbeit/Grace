@@ -220,10 +220,14 @@ module Diff =
                         if isComputedForAnotherRepository repositoryId populated then
                             return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
                         else
-                            let returnValue = GraceReturnValue.Create populated correlationId
-                            returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
-                            returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
-                            return! context |> result200Ok returnValue
+                            match populated with
+                            | Ok computed ->
+                                // The declared envelope is GraceReturnValue<string>: answer the Diff actor's message.
+                                let returnValue = GraceReturnValue.Create computed.ReturnValue correlationId
+                                returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+                                returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+                                return! context |> result200Ok returnValue
+                            | Error graceError -> return! context |> result500ServerError graceError
                     else
                         let! error = validationResults |> getFirstError
                         return! diffBadRequest context parameters (getErrorOptionMessage error)
