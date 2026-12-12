@@ -136,6 +136,33 @@ module DirectoryVersion =
                 return VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) resource
         }
 
+    /// Returns the live references of one branch that the caller can observe, deciding each exactly as
+    /// canObserveReferenceInBranch does. The caller's repository authority and branch authority depend only on the
+    /// branch, so they are checked once for the branch, and only when it has a live reference, instead of once per
+    /// reference.
+    let internal getObservableLiveReferencesInBranch (context: HttpContext) (branchDto: BranchDto) (branchReferences: ReferenceDto seq) =
+        task {
+            let liveReferences =
+                branchReferences
+                |> Seq.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone)
+                |> Seq.toArray
+
+            if liveReferences.Length = 0 then
+                return Array.empty<ReferenceDto>
+            else
+                let! caller = getVisibilityCallerAudience context branchDto
+                let! branchAudience = getBranchResourceAudience context branchDto
+                let branchResource = branchVisibilityResource branchDto
+
+                if not (VisibilityAuthorization.canObserveBranch caller (fun _ -> branchAudience) branchResource) then
+                    return Array.empty<ReferenceDto>
+                else
+                    return
+                        liveReferences
+                        |> Array.filter (fun referenceDto ->
+                            VisibilityAuthorization.canObserveBranchReference caller (fun _ -> branchAudience) (referenceVisibilityResource referenceDto))
+        }
+
     /// Gets references in the repository that the caller can observe at response time.
     let private getObservableReferences
         (context: HttpContext)
@@ -150,15 +177,33 @@ module DirectoryVersion =
 
             for branchDto in branches do
                 let! branchReferences = getReferences repositoryId branchDto.BranchId Int32.MaxValue correlationId
-
-                for referenceDto in
-                    branchReferences
-                    |> Seq.filter (fun referenceDto -> referenceDto.DeletedAt.IsNone) do
-                    let! canObserve = canObserveReferenceInBranch context branchDto referenceDto
-
-                    if canObserve then visibleReferences.Add(referenceDto)
+                let! observableReferences = getObservableLiveReferencesInBranch context branchDto branchReferences
+                visibleReferences.AddRange(observableReferences)
 
             return visibleReferences :> seq<ReferenceDto>
+        }
+
+    /// Collects the directory versions reachable from the given reference roots. References often share a root
+    /// directory version, so each distinct root is loaded once, in first-seen order; the result is the same set the
+    /// per-reference loads would give.
+    let internal collectReachableDirectoryVersions
+        (loadRecursiveDirectoryVersions: DirectoryVersionId -> Task<DirectoryVersionDto seq>)
+        (references: ReferenceDto seq)
+        =
+        task {
+            let directoryVersions = Dictionary<DirectoryVersionId, DirectoryVersion>()
+
+            for rootDirectoryId in
+                references
+                |> Seq.map (fun referenceDto -> referenceDto.DirectoryId)
+                |> Seq.distinct do
+                let! recursiveDirectories = loadRecursiveDirectoryVersions rootDirectoryId
+
+                for directoryVersionDto in recursiveDirectories do
+                    let directoryVersion = directoryVersionDto.DirectoryVersion
+                    directoryVersions[directoryVersion.DirectoryVersionId] <- directoryVersion
+
+            return directoryVersions.Values :> seq<DirectoryVersion>
         }
 
     /// Loads the unique directory versions reachable from the caller-observable reference roots.
@@ -171,17 +216,15 @@ module DirectoryVersion =
         =
         task {
             let! references = getObservableReferences context ownerId organizationId repositoryId correlationId
-            let directoryVersions = Dictionary<DirectoryVersionId, DirectoryVersion>()
 
-            for referenceDto in references do
-                let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-                let! recursiveDirectories = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
+            let loadRecursiveDirectoryVersions rootDirectoryId =
+                task {
+                    let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryId repositoryId correlationId
+                    let! recursiveDirectories = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
+                    return recursiveDirectories :> seq<DirectoryVersionDto>
+                }
 
-                for directoryVersionDto in recursiveDirectories do
-                    let directoryVersion = directoryVersionDto.DirectoryVersion
-                    directoryVersions[directoryVersion.DirectoryVersionId] <- directoryVersion
-
-            return directoryVersions.Values :> seq<DirectoryVersion>
+            return! collectReachableDirectoryVersions loadRecursiveDirectoryVersions references
         }
 
     /// Checks whether a directory version id is reachable from at least one caller-observable reference root.
