@@ -225,6 +225,70 @@ module LibraryLocalStateTests =
             return configuration, (readRepository db initial.RepositoryId).Value, first.Accepted.Value.Item
         }
 
+    /// An exclusive lock leaves the accepted item alone while the same scan saves a later file.
+    [<Test>]
+    let ``capture retries a locked edit without losing other saves`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, state, item = renameCopy ()
+            let library = Path.Combine(configuration.RootDirectory, "Library")
+            let path = Path.Combine(library, "item.bin")
+            let edit = [| 4uy; 5uy |]
+            File.WriteAllBytes(path, edit)
+            File.WriteAllText(Path.Combine(library, "another.bin"), "other save")
+
+            let pending () =
+                readOperations configuration.GraceStatusFile state.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+
+            do
+                use held = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                let failure = Assert.Throws<IOException>(Action(fun () -> File.ReadAllBytes(path) |> ignore))
+                Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+                let result = LibrarySynchronization.captureSavedAfter (LibrarySynchronization.composeNamesWith ignore) ignore configuration
+                Assert.That(result.LeftForNextCapture, Is.True)
+                Assert.That(pending () |> Array.map (fun op -> op.SourcePath), Is.EqualTo<string array>([| "Library/another.bin" |]))
+
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte array>(edit))
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.True)
+            Assert.That(LibrarySynchronization.captureSaved configuration, Is.False)
+            let saves = pending ()
+            Assert.That(saves.Length, Is.EqualTo(2))
+
+            let recovered =
+                saves
+                |> Array.find (fun op -> op.SourcePath = "Library/item.bin")
+
+            Assert.That(recovered.MaterializedBase, Is.EqualTo(Some item))
+            Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration recovered.SourceObject.Value), Is.EqualTo<byte array>(edit))
+        }
+
+    /// A sharing violation while verifying an existing object must still fail capture.
+    [<Test>]
+    let ``capture propagates a locked saved object`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! configuration, _, _ = renameCopy ()
+            let relative = "Library/item.bin"
+            let path = Path.Combine(configuration.RootDirectory, relative)
+            File.WriteAllText(path, "changed")
+            let saved = LibraryFilesystem.captureObject configuration relative (LibraryFilesystem.stableIdentity path)
+            use held = File.Open(LibraryFilesystem.objectPath configuration saved, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            let failure =
+                Assert.Throws<IOException>(
+                    Action (fun () ->
+                        LibrarySynchronization.captureSaved configuration
+                        |> ignore)
+                )
+
+            Assert.That(failure.HResult, Is.EqualTo(0x80070020))
+        }
+
     /// Checks persisted pause against real saved/terminal rows, capture, classification and stale completion callers.
     [<Test>]
     let ``pause preserves progress and exact work while stale callers cannot complete`` () =
@@ -1431,7 +1495,7 @@ module LibraryLocalStateTests =
                         not operation.Terminal
                         && operation.OperationId <> dependent.OperationId)
 
-                Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte>(laterBytes))
+                Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration captured.SourceObject.Value), Is.EqualTo<byte array>(laterBytes))
                 Assert.That(captured.MaterializedBase, Is.EqualTo(Some last.Accepted.Value.Item))
                 Assert.That(captured.RequestJson.IsNone, Is.True)
 

@@ -217,6 +217,19 @@ module internal LibraryFilesystem =
         use stream = openStableSource path
         streamIdentity stream
 
+    /// Only a locked working file can wait for another scan. A locked object or staging file must still fail the run.
+    exception CaptureSourceLocked
+
+    /// Recognizes Windows sharing and byte-range lock violations only while reading the working file.
+    let private readCaptureSource read source =
+        try
+            read source
+        with
+        | :? IOException as ex when ex.HResult = 0x80070020 || ex.HResult = 0x80070021 -> raise CaptureSourceLocked
+
+    /// Checks the working file before deciding whether it needs a saved object.
+    let captureIdentity path = readCaptureSource stableIdentity path
+
     /// Resolves a frozen locator under the configured object directory, independent of working-file placement.
     let objectPath (configuration: GraceConfiguration) (reference: SavedObject) =
         let root =
@@ -270,7 +283,7 @@ module internal LibraryFilesystem =
         let temporary = Path.Combine(configuration.ObjectDirectory, $"library-capture-{Guid.NewGuid():N}.tmp")
 
         try
-            use source = openStableSource sourcePath
+            use source = readCaptureSource openStableSource sourcePath
             if source.Length <= 0L then invalidOp "Library capture excludes empty files."
 
             do
@@ -281,7 +294,8 @@ module internal LibraryFilesystem =
             let captured = stableIdentity temporary
 
             if captured <> expected
-               || streamIdentity source <> captured then
+               || readCaptureSource streamIdentity source
+                  <> captured then
                 invalidOp "Library source changed before object capture."
 
             let name = Grace.CLI.Services.getLocalObjectCacheFileName relative captured.Sha256Hash captured.Blake3Hash
