@@ -749,6 +749,7 @@ module internal PhysicalDeletionRestartScenarios =
             member _.Create reminder correlationId = inner.Create reminder correlationId
             member _.GetOrAdd reminder correlationId = inner.GetOrAdd reminder correlationId
             member _.Delete correlationId = inner.Delete correlationId
+            member _.DeleteIfUnchanged delivered correlationId = inner.DeleteIfUnchanged delivered correlationId
             member _.Exists correlationId = inner.Exists correlationId
             member _.Get correlationId = inner.Get correlationId
 
@@ -1681,11 +1682,21 @@ type SharedGraceServerRestartScenarios() =
     member _.DurableActorStateRehydratesAcrossGraceServerProjectRestart() =
         RestartDurabilityScenario.verifyAfterRestartAsync (requireContext "durable actor state" durabilityContext)
 
-    /// Rejects expired preparations while replaying the already accepted operation unchanged.
+    /// Rejects expired preparations while replaying the already accepted operation unchanged. Its last statement writes a
+    /// fixed, value-free line to NUnit progress and standard error, so default `dotnet test` output names the pass.
     [<Test>]
     member _.LibraryPreparationExpiryPreservesRejectionAndAcceptedReplay() =
-        (requireContext "Library preparation expiry" libraryExpiry)
-            .VerifyAfterRestartAsync()
+        task {
+            do!
+                (requireContext "Library preparation expiry" libraryExpiry)
+                    .VerifyAfterRestartAsync()
+
+            let receipt = "Grace.Server.Tests progress: #1145 receipt LibraryPreparationExpiryPreservesRejectionAndAcceptedReplay passed"
+            TestContext.Progress.WriteLine(receipt)
+            TestContext.Progress.Flush()
+            Console.Error.WriteLine(receipt)
+            Console.Error.Flush()
+        }
 
     /// Recovers the retained decision after a real intervening counter add without repeating accounting.
     [<Test>]

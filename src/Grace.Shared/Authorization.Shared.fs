@@ -194,6 +194,9 @@ module Authorization =
                   LibraryRead
                   LibraryWrite ]
 
+        /// Creating DirectoryVersions only; Branch writes and Repository writes are separate grants.
+        let private directoryVersionWriterOperations = set [ DirectoryVersionWrite ]
+
         let private branchAdminOperations =
             set [ BranchAdmin
                   BranchWrite
@@ -226,6 +229,7 @@ module Authorization =
                 { RoleId = "RepositoryReader"; AllowedOperations = repositoryReaderOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "LibraryReader"; AllowedOperations = libraryReaderOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "LibraryWriter"; AllowedOperations = libraryWriterOperations; AppliesTo = Set.ofList [ scopeRepository ] }
+                { RoleId = "DirectoryVersionWriter"; AllowedOperations = directoryVersionWriterOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "BranchAdmin"; AllowedOperations = branchAdminOperations; AppliesTo = Set.ofList [ scopeBranch ] }
                 { RoleId = "BranchWriter"; AllowedOperations = branchWriterOperations; AppliesTo = Set.ofList [ scopeBranch ] }
                 { RoleId = "BranchReader"; AllowedOperations = branchReaderOperations; AppliesTo = Set.ofList [ scopeBranch ] }
