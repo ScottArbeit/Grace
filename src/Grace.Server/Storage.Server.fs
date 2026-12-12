@@ -481,10 +481,9 @@ module Storage =
         storagePoolId
         (keyChunkAddresses: ChunkAddress array)
         (hints: ContentBlockReuseRangeHint array)
-        (records: DedupeIndex.DedupeIndexRecord array)
+        (discovery: DiscoverContentBlocksResult)
         =
         let boundHints = ResizeArray<ContentBlockReuseRangeHint>()
-        let discovery = DedupeIndex.discover storagePoolId keyChunkAddresses (getCurrentInstant ()) records
 
         let discoveredHints =
             discovery.CandidateContentBlocks
@@ -1486,12 +1485,20 @@ module Storage =
                     else
                         Ok()
 
-    /// Attempts to find finalized scoped content block metadata and returns an option or result instead of throwing.
-    let internal tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state =
-        DedupeIndex.tryFindFinalizedScopedContentBlockMetadata storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress state
-
-    /// Validates validate manifest for content block download inputs before server processing continues.
-    let private validateManifestForContentBlockDownload repositoryId (parameters: GetContentBlockDownloadUriParameters) correlationId =
+    /// Validates validate manifest for content block download inputs before server processing continues. `scopedLookup`
+    /// returns the block's finalized metadata for the storage pool, repository, scope, manifest, and block it is given.
+    let private validateManifestForContentBlockDownload
+        (scopedLookup: CorrelationId
+                           -> StoragePoolId
+                           -> RepositoryId
+                           -> RelativePath
+                           -> ManifestAddress
+                           -> ContentBlockAddress
+                           -> Task<ContentBlockMetadata option>)
+        repositoryId
+        (parameters: GetContentBlockDownloadUriParameters)
+        correlationId
+        =
         task {
             if String.IsNullOrWhiteSpace parameters.AuthorizedScope then
                 return Error(GraceError.Create "AuthorizedScope is required for ContentBlock manifest download authorization." correlationId)
@@ -1502,18 +1509,14 @@ module Storage =
                     if String.IsNullOrWhiteSpace parameters.StoragePoolId then
                         return Error(GraceError.Create "StoragePoolId is required for ContentBlock manifest download authorization." correlationId)
                     else
-                        let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-
                         match!
-                            dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                                (
-                                    parameters.StoragePoolId,
-                                    repositoryId,
-                                    parameters.AuthorizedScope,
-                                    parameters.ManifestAddress,
-                                    parameters.ContentBlockAddress,
-                                    correlationId
-                                )
+                            scopedLookup
+                                correlationId
+                                parameters.StoragePoolId
+                                repositoryId
+                                parameters.AuthorizedScope
+                                parameters.ManifestAddress
+                                parameters.ContentBlockAddress
                             with
                         | Some metadata -> return Ok metadata.StoragePlacement
                         | None ->
@@ -1622,8 +1625,19 @@ module Storage =
                     return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
 
-    /// Handles the Grace Server get content block download uri request.
-    let GetContentBlockDownloadUri: HttpHandler =
+    /// Handles the content block download uri request with the scoped metadata lookup and the read SAS signer it is
+    /// given.
+    let internal getContentBlockDownloadUriWith
+        (scopedLookup: CorrelationId
+                           -> StoragePoolId
+                           -> RepositoryId
+                           -> RelativePath
+                           -> ManifestAddress
+                           -> ContentBlockAddress
+                           -> Task<ContentBlockMetadata option>)
+        (signReadUri: ContentBlockStoragePlacement -> CorrelationId -> Task<Result<Uri, GraceError>>)
+        : HttpHandler
+        =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 let correlationId = getCorrelationId context
@@ -1638,10 +1652,10 @@ module Storage =
                         parameters.ContentBlockAddress <- normalizedContentBlockAddress
                         let _, repositoryId = resolveStorageIds graceIds parameters
 
-                        match! validateManifestForContentBlockDownload repositoryId parameters correlationId with
+                        match! validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId with
                         | Error error -> return! context |> result400BadRequest error
                         | Ok storagePlacement ->
-                            match! createAzureContentBlockSasUriForPlacement storagePlacement azureBlobReadPermissions correlationId with
+                            match! signReadUri storagePlacement correlationId with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok downloadUri ->
                                 context.SetStatusCode StatusCodes.Status200OK
@@ -1653,6 +1667,11 @@ module Storage =
 
                     return! context.WriteTextAsync $"{getCurrentInstantExtended ()} Error in {context.Request.Path} at {DateTime.Now.ToLongTimeString()}."
             }
+
+    /// Handles the Grace Server get content block download uri request.
+    let GetContentBlockDownloadUri: HttpHandler =
+        getContentBlockDownloadUriWith DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata (fun placement correlationId ->
+            createAzureContentBlockSasUriForPlacement placement azureBlobReadPermissions correlationId)
 
     /// Discovers reusable ContentBlocks for key chunks without exposing a per-chunk existence oracle.
     let DiscoverContentBlocks: HttpHandler =
@@ -1692,9 +1711,7 @@ module Storage =
                             match resolveRepositoryDedupeStoragePoolId repositoryDto correlationId with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok storagePoolId ->
-                                let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-                                let! snapshot = dedupeIndexActor.Snapshot correlationId
-                                let result = DedupeIndex.discover storagePoolId keyChunkAddresses (getCurrentInstant ()) snapshot
+                                let! result = DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses
 
                                 return!
                                     context
@@ -1806,10 +1823,9 @@ module Storage =
                         | Error error -> return! context |> result400BadRequest error
                         | Ok requestContext ->
                             let storagePoolId = requestContext.SessionForScope.StoragePoolId
-                            let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-                            let! records = dedupeIndexActor.Snapshot correlationId
+                            let! discovery = DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses
 
-                            match validateIssuedDedupeDiscoveryHints correlationId storagePoolId keyChunkAddresses hints records with
+                            match validateIssuedDedupeDiscoveryHints correlationId storagePoolId keyChunkAddresses hints discovery with
                             | Error error -> return! context |> result400BadRequest error
                             | Ok boundHints ->
                                 let command =

@@ -660,34 +660,50 @@ module Interfaces =
             eventMetadata: EventMetadata ->
                 Task<Result<unit, GraceError>>
 
-    /// Defines the operations for the cluster-scoped dedupe discovery index actor.
+    /// Defines the operations for one manifest record, keyed by `DedupeIndex.manifestRecordKey`: the authoritative fact
+    /// that a repository finalized a manifest under each listed scope, and the manifest's blocks.
     [<Interface>]
-    type IDedupeIndexActor =
+    type IDedupeManifestActor =
         inherit IGrainWithStringKey
 
-        /// Registers a finalized manifest after upload-session state has been persisted.
-        abstract member RegisterFinalizedManifest:
-            registration: DedupeIndex.FinalizedManifestRegistration -> correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexRecord array>
+        /// Adds the record's scope to the stored record. Registering a scope the record already lists changes nothing.
+        abstract member Register: record: DedupeIndex.DedupeManifestRecord -> correlationId: CorrelationId -> Task
 
-        /// Publishes dedupe index candidates after authoritative ContentBlock metadata has been persisted.
-        abstract member WriteAfterAuthoritativeMetadata:
-            metadata: ContentBlockMetadata -> correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexRecord array>
+        /// Returns the record, or None when no Finalize wrote it.
+        abstract member Get: correlationId: CorrelationId -> Task<DedupeIndex.DedupeManifestRecord option>
 
-        /// Returns the current dedupe index snapshot for bounded discovery.
-        abstract member Snapshot: correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexRecord array>
+    /// Defines the operations for one block's block-window record, keyed by `DedupeIndex.blockWindowsKey`. Its upkeep is
+    /// driven by one-way hints and is safe to repeat.
+    [<Interface>]
+    type IDedupeBlockWindowsActor =
+        inherit IGrainWithStringKey
 
-        /// Returns the current dedupe index state for server-side authorization gates.
-        abstract member SnapshotState: correlationId: CorrelationId -> Task<DedupeIndex.DedupeIndexState>
+        /// Hints that a Finalize accepted this block, with its chunk addresses and a manifest that contains it. One-way, so
+        /// Finalize never waits for index upkeep.
+        [<Orleans.Concurrency.OneWay>]
+        abstract member IndexBlock: manifestAddress: ManifestAddress -> chunkAddresses: ChunkAddress array -> correlationId: CorrelationId -> Task
 
-        /// Returns finalized metadata for one scoped manifest/block authorization lookup without snapshotting the full index.
-        abstract member TryGetFinalizedScopedContentBlockMetadata:
-            storagePoolId: StoragePoolId *
-            repositoryId: RepositoryId *
-            authorizedScope: string *
-            manifestAddress: ManifestAddress *
-            contentBlockAddress: ContentBlockAddress *
-            correlationId: CorrelationId ->
-                Task<ContentBlockMetadata option>
+        /// Hints that the block's authoritative metadata changed. One-way, so a metadata write never waits for index upkeep.
+        [<Orleans.Concurrency.OneWay>]
+        abstract member MetadataChanged: metadata: ContentBlockMetadata -> correlationId: CorrelationId -> Task
+
+        /// Returns the block's chunk addresses and current windows, for discovery.
+        abstract member Get: correlationId: CorrelationId -> Task<DedupeIndex.DedupeBlockWindowsState>
+
+    /// Defines the operations for one protected chunk token's posting, keyed by `DedupeIndex.tokenPostingKey`.
+    [<Interface>]
+    type IDedupeTokenPostingActor =
+        inherit IGrainWithStringKey
+
+        /// Adds a window reference. Adding one the posting already holds changes nothing.
+        abstract member AddReference: reference: DedupeIndex.DedupePostingReference -> correlationId: CorrelationId -> Task
+
+        /// Drops references discovery found stale. One-way, so discovery never waits for the write.
+        [<Orleans.Concurrency.OneWay>]
+        abstract member RemoveReferences: references: DedupeIndex.DedupePostingReference array -> correlationId: CorrelationId -> Task
+
+        /// Returns the posting's window references.
+        abstract member Get: correlationId: CorrelationId -> Task<DedupeIndex.DedupePostingReference array>
 
     /// Defines the operations for the UploadSession actor.
     [<Interface>]

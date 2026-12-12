@@ -58,7 +58,10 @@ module Orleans =
                             | StateName.Diff -> repositoryId ()
                             | StateName.DirectoryAppearance -> repositoryId ()
                             | StateName.DirectoryVersion -> repositoryId ()
-                            | StateName.DedupeIndex -> StateName.DedupeIndex
+                            // Each dedupe index record is its own partition, so every read and write is a point operation.
+                            | StateName.DedupeManifest -> grainId.Key.ToString()
+                            | StateName.DedupeBlockWindows -> grainId.Key.ToString()
+                            | StateName.DedupeTokenPosting -> grainId.Key.ToString()
                             | StateName.FileAppearance -> repositoryId ()
                             | StateName.NamedSection -> repositoryId ()
                             | StateName.Organization -> StateName.Organization

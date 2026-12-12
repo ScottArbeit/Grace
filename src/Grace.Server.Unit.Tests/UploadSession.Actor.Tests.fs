@@ -2874,8 +2874,7 @@ type UploadSessionActorTests() =
         let stateDeletedReplayRefreshIndex =
             finalizeBranch.IndexOf("this.LoadAuthoritativeFinalizedManifestMetadata decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
 
-        let replayDedupeRepairIndex =
-            finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize replayMetadata metadata", StringComparison.Ordinal)
+        let replayDedupeRepairIndex = finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize metadata", StringComparison.Ordinal)
 
         let replayCleanupEnsureIndex =
             finalizeBranch.IndexOf("this.EnsureFinalizeCleanupReminder decision finalize metadata", replayGuardIndex, StringComparison.Ordinal)
@@ -2896,7 +2895,7 @@ type UploadSessionActorTests() =
 
         let scheduleCleanupIndex = finalizeBranch.IndexOf("this.ScheduleFinalizeCleanupReminder decision finalize metadata", StringComparison.Ordinal)
 
-        let dedupeIndex = finalizeBranch.IndexOf("this.RegisterFinalizedManifestInDedupe decision finalize Array.empty metadata", StringComparison.Ordinal)
+        let dedupeIndex = finalizeBranch.LastIndexOf("this.RegisterFinalizedManifestInDedupe decision finalize metadata", StringComparison.Ordinal)
 
         Assert.That(replayGuardIndex, Is.GreaterThanOrEqualTo(0), "Finalize replays must not derive metadata merge side effects from the replay command body.")
 
@@ -2909,7 +2908,7 @@ type UploadSessionActorTests() =
         Assert.That(
             replayMetadataRepairIndex,
             Is.GreaterThan(replayManifestValidateIndex),
-            "Finalize replays must repair ContentBlockMetadata side effects before repairing DedupeIndex metadata records."
+            "Finalize replays must repair ContentBlockMetadata side effects before repeating the DedupeIndex registration."
         )
 
         Assert.That(
@@ -2921,7 +2920,7 @@ type UploadSessionActorTests() =
         Assert.That(
             replayDedupeRepairIndex,
             Is.GreaterThan(replayMetadataRepairIndex),
-            "Finalize replays must repair DedupeIndex registration with repaired/current authoritative ContentBlockMetadata before returning success."
+            "Finalize replays must repeat the DedupeIndex registration after repairing authoritative ContentBlockMetadata, before returning success."
         )
 
         Assert.That(

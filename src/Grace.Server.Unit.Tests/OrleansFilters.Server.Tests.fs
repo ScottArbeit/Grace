@@ -44,6 +44,16 @@ type OrleansPartitionKeyProviderTests() =
         Assert.That(sourceText, Does.Contain("let firstGrainKeySegment () = $\"{grainId.Key}\".Split('|')[0]"))
         Assert.That(sourceText, Does.Contain("| StateName.ContentBlockMetadata -> firstGrainKeySegment ()"))
 
+    /// Each dedupe index record is its own partition, so every index read and write is a point operation (#1175).
+    [<Test>]
+    member _.DedupeIndexRecordsMapToTheirWholeGrainKey() =
+        let filePath = tryResolveSourcePath ()
+        let sourceText = File.ReadAllText(filePath)
+
+        Assert.That(sourceText, Does.Contain("| StateName.DedupeManifest -> grainId.Key.ToString()"))
+        Assert.That(sourceText, Does.Contain("| StateName.DedupeBlockWindows -> grainId.Key.ToString()"))
+        Assert.That(sourceText, Does.Contain("| StateName.DedupeTokenPosting -> grainId.Key.ToString()"))
+
     /// Verifies that manifest Content Boundary Actors Map To Repository Segment.
     [<Test>]
     member _.ManifestContentBoundaryActorsMapToRepositorySegment() =
