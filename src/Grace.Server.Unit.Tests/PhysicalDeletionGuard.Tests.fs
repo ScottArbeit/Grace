@@ -218,6 +218,9 @@ type PhysicalDeletionTestState<'TEvent>(durable: seq<'TEvent>, failWrites: bool)
     let mutable activationEvents = List<'TEvent>(durableEvents)
     let mutable clearCount = 0
 
+    /// Simulates storage committing a clear and losing its reply.
+    member val LoseClearReply = false with get, set
+
     /// The number of times the actor cleared its state.
     member _.ClearCount = clearCount
 
@@ -247,11 +250,15 @@ type PhysicalDeletionTestState<'TEvent>(durable: seq<'TEvent>, failWrites: bool)
                 durableEvents.AddRange activationEvents
                 Task.CompletedTask
 
-        member _.ClearStateAsync() =
+        member this.ClearStateAsync() =
             clearCount <- clearCount + 1
             durableEvents.Clear()
-            activationEvents.Clear()
-            Task.CompletedTask
+
+            if this.LoseClearReply then
+                Task.FromException(TimeoutException("lost clear reply"))
+            else
+                activationEvents.Clear()
+                Task.CompletedTask
 
 /// One actor kind under test: how to build it over a state and what its delete-related events and reminder look like.
 type PhysicalDeletionTestKind<'TEvent> =
@@ -1212,7 +1219,7 @@ module PhysicalDeletionActorChild =
         }
 
     /// Resolve the same mixed-case names on both cache tiers before erasing the renamed Branch.
-    let private eraseBranchAsync scenario =
+    let private eraseBranchAsync (scenario: string) =
         task {
             let repo, other, id, sibling = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
             let created = branchCreated (Guid.NewGuid()) (Guid.NewGuid()) id repo Reference.ReferenceDto.Default
@@ -1228,7 +1235,10 @@ module PhysicalDeletionActorChild =
                     false
                 )
 
-            let! branch = activateWithKeyAsync (Grace.Actors.Branch.BranchActor(state)) id
+            state.LoseClearReply <- scenario.EndsWith("-lost", StringComparison.Ordinal)
+            let branch = Grace.Actors.Branch.BranchActor(state) :> Grain
+            let deactivations = attach branch id
+            do! branch.OnActivateAsync Threading.CancellationToken.None
             let factory = DispatchProxy.Create<IGrainFactory, PhysicalDeletionTestGrainFactoryProxy>()
             let names = Dictionary<string, IBranchNameActor>()
 
@@ -1264,11 +1274,13 @@ module PhysicalDeletionActorChild =
             memoryCache.CreateBranchNameEntry(other, renamed, sibling)
             do! (proxy other renamed).SetBranchId sibling "other"
 
-            if scenario = "command" then
+            if scenario.StartsWith("command", StringComparison.Ordinal) then
                 let! result = (box branch :?> IBranchActor).Handle Branch.BranchCommand.DeletePhysical (metadata "erase")
 
                 match result with
+                | Error _ when state.LoseClearReply -> ()
                 | Error error -> failwith error.Error
+                | Ok _ when state.LoseClearReply -> failwith "command swallowed clear failure"
                 | Ok _ -> ()
             else
                 let notice =
@@ -1286,13 +1298,27 @@ module PhysicalDeletionActorChild =
                                 }
                     }
 
-                let! result =
-                    (box branch :?> IGraceReminderWithGuidKey)
-                        .ReceiveReminderAsync notice
+                try
+                    let! result =
+                        (box branch :?> IGraceReminderWithGuidKey)
+                            .ReceiveReminderAsync notice
 
-                match result with
-                | Error error -> failwith error.Error
-                | Ok _ -> ()
+                    match result with
+                    | Error error -> failwith error.Error
+                    | Ok _ when state.LoseClearReply -> failwith "reminder swallowed clear failure"
+                    | Ok _ -> ()
+                with
+                | :? TimeoutException when state.LoseClearReply -> ()
+
+            // Orleans routes the next lookup to a fresh activation only if the previous one retired.
+            let! receiver =
+                if deactivations.Requests > 0 then
+                    activateWithKeyAsync (Grace.Actors.Branch.BranchActor(state.Reactivated())) id
+                else
+                    Task.FromResult branch
+
+            (factory :?> PhysicalDeletionTestGrainFactoryProxy).Grains[ id ] <- receiver
+            let! resolved = Grace.Actors.Services.resolveBranchId Guid.Empty Guid.Empty repo (string id) "" "after-clear"
 
             let mutable released = true
 
@@ -1314,7 +1340,7 @@ module PhysicalDeletionActorChild =
                 memoryCache.GetBranchIdEntry(id).IsNone
                 && memoryCache.GetDeletedBranchIdEntry(id).IsNone
 
-            return $"warmed={warmed} isolated={isolated} released={released} idsGone={idsGone} rows={state.DurableEvents.Count}"
+            return $"warmed={warmed} isolated={isolated} released={released} idsGone={idsGone} missing={resolved.IsNone} rows={state.DurableEvents.Count}"
         }
 
     /// Runs one scenario for one actor kind and prints its outcome on one line. Returns the process exit code.
@@ -1451,6 +1477,8 @@ type PhysicalDeletionFailedWriteTests() =
     /// A physical erase must remove both spellings, both ID answers and the durable record.
     [<TestCase("reminder")>]
     [<TestCase("command")>]
+    [<TestCase("command-lost")>]
+    [<TestCase("reminder-lost")>]
     member _.BranchIdentityIsReleasedAfterPhysicalDeletion(scenario: string) =
         let result = runChild "branch" scenario
 
@@ -1461,6 +1489,7 @@ type PhysicalDeletionFailedWriteTests() =
                     "isolated"
                     "released"
                     "idsGone"
+                    "missing"
                 ] do
                 Assert.That(Boolean.Parse result[key], Is.True, key)
 

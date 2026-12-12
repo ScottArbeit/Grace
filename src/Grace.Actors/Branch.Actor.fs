@@ -695,8 +695,11 @@ module Branch =
                         // A lost clear reply must not leave a cached ID after storage is gone.
                         memoryCache.RemoveBranchIdEntry branchId
                         memoryCache.RemoveDeletedBranchIdEntry branchId
-                        do! state.ClearStateAsync()
-                        this.DeactivateActorOnIdle()
+                        // Storage may have committed even if the reply failed. Reload before answering another lookup.
+                        try
+                            do! state.ClearStateAsync()
+                        finally
+                            this.DeactivateActorOnIdle()
                     })
 
         override this.OnActivateAsync(ct) =
