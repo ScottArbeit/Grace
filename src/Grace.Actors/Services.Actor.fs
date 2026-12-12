@@ -437,6 +437,13 @@ module Services =
     queryRequestOptions.PopulateIndexMetrics <- true
 #endif
 
+    /// A copy of the given query options routed to one repository's partition, where every Reference is stored;
+    ///   each Reference query already filters on that partition, so routing changes where it runs, not what it returns.
+    let internal routeToRepositoryPartition (options: QueryRequestOptions) (repositoryId: RepositoryId) =
+        let routed = options.ShallowCopy() :?> QueryRequestOptions
+        routed.PartitionKey <- PartitionKey(string repositoryId)
+        routed
+
     /// Gets an Azure Blob Storage container client for the container that holds the object files for the given repository.
     let getContainerClient (repositoryDto: RepositoryDto) correlationId =
         task {
@@ -2612,10 +2619,16 @@ module Services =
 
     /// Opens a Reference query in Cosmos as a page source; readPage reads one page and records the reader's metrics.
     let internal openReferenceQuery
+        (repositoryId: RepositoryId)
         (readPage: FeedIterator<ReferenceEventValue> -> Task<FeedResponse<ReferenceEventValue>>)
         (queryDefinition: QueryDefinition)
         =
-        let iterator = cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+        let iterator =
+            cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                queryDefinition,
+                requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+            )
+
         referencePageSource iterator (fun () -> readPage iterator)
 
     /// Reads every page a source has, so a boundary second is never cut short by page size.
@@ -2858,8 +2871,8 @@ module Services =
                             .WithParameter("@boundarySecond", boundarySecond)
 
                     let! references =
-                        selectNewestReferencesAsync maxCount isNotDeletedReference (openReferenceQuery readPage topQuery) (fun boundarySecond ->
-                            openReferenceQuery readPage (boundaryQuery boundarySecond))
+                        selectNewestReferencesAsync maxCount isNotDeletedReference (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
+                            openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -2951,8 +2964,8 @@ module Services =
                         selectNewestReferencesAsync
                             maxCount
                             (fun _ -> true)
-                            (openReferenceQuery readPage topQuery)
-                            (fun boundarySecond -> openReferenceQuery readPage (boundaryQuery boundarySecond))
+                            (openReferenceQuery repositoryId readPage topQuery)
+                            (fun boundarySecond -> openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
                     if indexMetrics.Length >= 2
                        && requestCharge.Length >= 2
@@ -3150,8 +3163,8 @@ module Services =
                         selectNewestReferencesAsync
                             maxCount
                             (fun _ -> true)
-                            (openReferenceQuery readPage topQuery)
-                            (fun boundarySecond -> openReferenceQuery readPage (boundaryQuery boundarySecond))
+                            (openReferenceQuery repositoryId readPage topQuery)
+                            (fun boundarySecond -> openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
                     if indexMetrics.Length >= 2
                        && requestCharge.Length >= 2
@@ -3215,7 +3228,7 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery readPage queryDefinition)
+                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3285,7 +3298,9 @@ module Services =
                                                 }
 
                                             let! latestReference =
-                                                findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery readPage queryDefinition)
+                                                findNewestQualifyingReferenceAsync
+                                                    isNotDeletedReference
+                                                    (openReferenceQuery repositoryId readPage queryDefinition)
 
                                             match latestReference with
                                             | Some referenceDto ->
@@ -3380,7 +3395,10 @@ module Services =
                             scopedDefinition
 
                     let! latestReferences =
-                        findNewestQualifyingReferenceOfEachTypeAsync isNotDeletedReference referenceTypes (openReferenceQuery readPage queryDefinition)
+                        findNewestQualifyingReferenceOfEachTypeAsync
+                            isNotDeletedReference
+                            referenceTypes
+                            (openReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3438,7 +3456,7 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery readPage queryDefinition)
+                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3501,7 +3519,7 @@ module Services =
                             (fun referenceDto ->
                                 isNotDeletedReference referenceDto
                                 && referenceIsVisible referenceDto)
-                            (openReferenceQuery readPage queryDefinition)
+                            (openReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3616,6 +3634,7 @@ module Services =
     /// Runs one single-partition Reference query and projects every matching Reference's stored events with `project`,
     /// deleted References included, so the caller decides what a deletion means.
     let private queryReferences
+        (repositoryId: RepositoryId)
         (project: ReferenceEvent array -> Task<'T>)
         (queryDefinition: QueryDefinition)
         (timingName: string)
@@ -3632,7 +3651,11 @@ module Services =
                 let requestCharge = stringBuilderPool.Get()
 
                 try
-                    let iterator = cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let iterator =
+                        cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                            queryDefinition,
+                            requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+                        )
 
                     while iterator.HasMoreResults do
                         addTiming TimingFlag.BeforeStorageQuery timingName correlationId
@@ -3670,8 +3693,8 @@ module Services =
 
     /// Runs one single-partition Reference query and projects every matching Reference, deleted ones included, so the
     /// caller decides what a deletion means.
-    let private queryReferenceDtos (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
-        queryReferences projectReferenceEvents queryDefinition timingName correlationId
+    let private queryReferenceDtos (repositoryId: RepositoryId) (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
+        queryReferences repositoryId projectReferenceEvents queryDefinition timingName correlationId
 
     /// Projects one Reference's stored events together with the CorrelationId of the request that created it, read from
     /// its Created event's metadata.
@@ -3731,7 +3754,7 @@ module Services =
                     definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
                 scopedDefinition
 
-        queryReferences projectReferenceWithCreatedCorrelationId queryDefinition "getReferencesCreatedAtOrAfter" correlationId
+        queryReferences repositoryId projectReferenceWithCreatedCorrelationId queryDefinition "getReferencesCreatedAtOrAfter" correlationId
 
     /// Gets a branch's References whose root is the given DirectoryVersion, deleted ones included.
     let getReferencesByDirectoryVersionId
@@ -3756,7 +3779,7 @@ module Services =
                 .WithParameter("@grainType", StateName.Reference)
                 .WithParameter("@partitionKey", repositoryId)
 
-        queryReferenceDtos queryDefinition "getReferencesByDirectoryVersionId" correlationId
+        queryReferenceDtos repositoryId queryDefinition "getReferencesByDirectoryVersionId" correlationId
 
     /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
     let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
@@ -4544,7 +4567,11 @@ module Services =
                         //logToConsole $"In getReferencesByReferenceId(): QueryText:{Environment.NewLine}{printQueryDefinition queryDefinition}."
 
                         // Execute the query.
-                        let iterator = cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+                        let iterator =
+                            cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                                queryDefinition,
+                                requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+                            )
 
                         // The query will return fewer results than the number of referenceIds if the supplied referenceIds have duplicates.
                         //   This is normal for `grace status` (BasedOn and Latest Promotion are likely to be the same, for instance).
