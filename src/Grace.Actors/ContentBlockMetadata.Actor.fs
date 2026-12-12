@@ -784,8 +784,9 @@ module ContentBlockMetadata =
         member val private correlationId: CorrelationId = String.Empty with get, set
 
         /// Reloads the persisted events and rebuilds the metadata from them when an event write's outcome is unknown, so
-        /// no command treats an unwritten event as an applied operation. A failed reload is logged, keeps the state
-        /// uncertain, and propagates, so the command decides, writes and publishes nothing; the next command tries again.
+        /// no command or read treats an unwritten event as applied or misses a committed one. A failed reload is logged,
+        /// keeps the state uncertain, and propagates, so a command decides, writes and publishes nothing and a read
+        /// answers nothing; the next command or read tries again.
         member private this.EnsurePersistedStateIsCurrentAsync() =
             task {
                 if persistedStateIsUncertain then
@@ -808,7 +809,7 @@ module ContentBlockMetadata =
                     | Some reloadFailure ->
                         log.LogWarning(
                             reloadFailure.SourceException,
-                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload ContentBlockMetadata events after an event write's outcome was lost. It decides no command until a reload succeeds. Actor {ActorId}.",
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload ContentBlockMetadata events after an event write's outcome was lost. It decides no command and answers no read until a reload succeeds. Actor {ActorId}.",
                             getCurrentInstantExtended (),
                             getMachineName,
                             this.correlationId,
@@ -901,31 +902,39 @@ module ContentBlockMetadata =
         interface IContentBlockMetadataActor with
             /// Reports whether this ContentBlockMetadata actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
-                metadataDto.Metadata.IsSome |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
+                    return metadataDto.Metadata.IsSome
+                }
 
             /// Returns the current ContentBlockMetadata actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
-                metadataDto.Metadata |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
+                    return metadataDto.Metadata
+                }
 
             /// Returns the persisted ContentBlockMetadata event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
-                (state.State :> IReadOnlyList<ContentBlockMetadataEvent>)
-                |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
+                    return state.State :> IReadOnlyList<ContentBlockMetadataEvent>
+                }
 
             /// Reports whether requested logical ranges are present in content-block metadata.
             member this.GetRangePresence query correlationId =
-                this.correlationId <- correlationId
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
 
-                match metadataDto.Metadata with
-                | Some metadata -> Grace.Types.ContentBlockMetadata.rangePresence metadata query
-                | None -> ContentBlockRangePresence.Absent
-                |> returnTask
+                    return
+                        match metadataDto.Metadata with
+                        | Some metadata -> Grace.Types.ContentBlockMetadata.rangePresence metadata query
+                        | None -> ContentBlockRangePresence.Absent
+                }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command eventMetadata = this.HandleCommand command eventMetadata
