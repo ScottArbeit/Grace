@@ -103,6 +103,9 @@ jobs:
       - name: Test the installed Python SDK wheel and its generated client wire check
         working-directory: sdk-check
         run: pwsh -NoProfile -File ./sdk/python/grace-sdk/scripts/test-installed-client.ps1
+      - name: Test the Rust SDK package and its generated client wire check
+        working-directory: sdk-check/sdk/rust/grace-sdk
+        run: cargo test --locked
 
   full:
     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse

@@ -388,6 +388,41 @@ module Repository =
         else
             Ok parseResult
 
+    /// Builds the repository init output from the local status written by initialization, carrying both full root hashes.
+    let internal toInitOutput (graceStatus: GraceStatus) : LocalOutputDto.RepositoryInitDto =
+        let fileCount =
+            graceStatus
+                .Index
+                .Values
+                .Select(fun directoryVersion -> directoryVersion.Files.Count)
+                .Sum()
+
+        let totalFileSize = graceStatus.Index.Values.Sum(fun directoryVersion -> directoryVersion.Files.Sum(fun f -> int64 f.Size))
+
+        let rootDirectoryVersion = graceStatus.Index.Values.First(fun d -> d.RelativePath = Constants.RootDirectoryPath)
+
+        {
+            Message = "Initialized repository."
+            DirectoryCount = Some graceStatus.Index.Count
+            FileCount = Some fileCount
+            TotalFileSize = Some totalFileSize
+            RootSha256Hash = Some rootDirectoryVersion.Sha256Hash
+            RootBlake3Hash = Some rootDirectoryVersion.Blake3Hash
+        }
+
+    /// Writes the repository init summary; the root hash shows BLAKE3 by default and SHA-256 only with --show-sha256.
+    let internal writeInitSummary (hashDisplayMode: HashOptions.VersionHashDisplayMode) (output: LocalOutputDto.RepositoryInitDto) =
+        let directoryCount = output.DirectoryCount |> Option.defaultValue 0
+        let fileCount = output.FileCount |> Option.defaultValue 0
+        let totalFileSize = output.TotalFileSize |> Option.defaultValue 0L
+
+        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of directories scanned: {directoryCount}.[/]")
+
+        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files scanned: {fileCount}; total file size: {totalFileSize:N0}.[/]")
+
+        AnsiConsole.MarkupLine
+            $"[{Colors.Highlighted}]{HashOptions.formatRootVersionHashSummary hashDisplayMode output.RootBlake3Hash output.RootSha256Hash}[/]"
+
     let mutable private beforeRepositoryInitializationSave = fun () -> ()
 
     /// Installs the deterministic seam used to prove initialization publication failures cannot create trusted local state.
@@ -802,34 +837,10 @@ module Repository =
 
                                                 })
 
-                                    let fileCount =
-                                        graceStatus
-                                            .Index
-                                            .Values
-                                            .Select(fun directoryVersion -> directoryVersion.Files.Count)
-                                            .Sum()
-
-                                    let totalFileSize = graceStatus.Index.Values.Sum(fun directoryVersion -> directoryVersion.Files.Sum(fun f -> int64 f.Size))
-
-                                    let rootDirectoryVersion = graceStatus.Index.Values.First(fun d -> d.RelativePath = Constants.RootDirectoryPath)
+                                    let output = toInitOutput graceStatus
 
                                     if showProgress then
-                                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of directories scanned: {graceStatus.Index.Count}.[/]")
-
-                                        AnsiConsole.MarkupLine(
-                                            $"[{Colors.Highlighted}]Number of files scanned: {fileCount}; total file size: {totalFileSize:N0}.[/]"
-                                        )
-
-                                        AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Root SHA-256 hash: {rootDirectoryVersion.Sha256Hash.Substring(0, 8)}[/]"
-
-                                    let output: LocalOutputDto.RepositoryInitDto =
-                                        {
-                                            Message = "Initialized repository."
-                                            DirectoryCount = Some graceStatus.Index.Count
-                                            FileCount = Some fileCount
-                                            TotalFileSize = Some totalFileSize
-                                            RootSha256Hash = Some rootDirectoryVersion.Sha256Hash
-                                        }
+                                        writeInitSummary (HashOptions.bindVersionHashDisplayMode parseResult) output
 
                                     return Ok(GraceReturnValue.Create output (parseResult |> getCorrelationId))
                             else
@@ -2173,6 +2184,8 @@ module Repository =
             new Command("init", Description = "Initializes a new repository with the contents of a directory.")
             |> addOption Options.directory
             |> addOption Options.graceConfig
+            |> addOption HashOptions.fullHashes
+            |> addOption HashOptions.showSha256
             |> addCommonOptions
 
         repositoryInitCommand.Action <- new Init()

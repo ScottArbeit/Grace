@@ -3435,7 +3435,7 @@ type BranchServer() =
                                             .GetInt32(),
                                         Is.EqualTo(3)
                                     )
-                            else
+                            elif outputMode <> "Normal" then
                                 Assert.That(initOutput, Is.Empty, $"{outputMode} output must not leak human progress or result text.")
 
                             if shouldFailBeforeSave then
@@ -3509,6 +3509,72 @@ type BranchServer() =
                                     |> Set.ofSeq
 
                                 Assert.That((serverIds = localIds), Is.True)
+
+                                // Issue 394: init and maintenance root summaries report the root BLAKE3 hash by default and both full hashes in JSON.
+                                let rootBlake3Hash = string initializedStatus.RootDirectoryBlake3Hash
+                                let rootSha256Hash = string initializedStatus.RootDirectorySha256Hash
+                                Assert.That(rootBlake3Hash.Length, Is.EqualTo(64))
+                                Assert.That(rootSha256Hash.Length, Is.EqualTo(64))
+
+                                let rootHashLine (output: string) =
+                                    System
+                                        .Text
+                                        .RegularExpressions
+                                        .Regex
+                                        .Replace(output, @"\x1b\[[0-9;?]*[A-Za-z]", String.Empty)
+                                        .Split('\n')
+                                    |> Array.map (fun line -> line.Trim())
+                                    |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
+
+                                if outputMode = "Json" then
+                                    use initJson = System.Text.Json.JsonDocument.Parse(initOutput)
+                                    let initReturnValue = initJson.RootElement.GetProperty("ReturnValue")
+
+                                    Assert.That(
+                                        initReturnValue
+                                            .GetProperty("RootBlake3Hash")
+                                            .GetString(),
+                                        Is.EqualTo(rootBlake3Hash),
+                                        initOutput
+                                    )
+
+                                    Assert.That(
+                                        initReturnValue
+                                            .GetProperty("RootSha256Hash")
+                                            .GetString(),
+                                        Is.EqualTo(rootSha256Hash),
+                                        initOutput
+                                    )
+                                elif outputMode = "Normal" then
+                                    Assert.That(
+                                        rootHashLine initOutput,
+                                        Is.EqualTo(
+                                            [|
+                                                $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
+                                            |]
+                                        ),
+                                        initOutput
+                                    )
+
+                                    Assert.That(initOutput, Does.Not.Contain("SHA-256"), initOutput)
+
+                                    let updateIndexExitCode, updateIndexOutput =
+                                        BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "maintenance"
+                                                                                                     "update-index" |]
+
+                                    Assert.That(updateIndexExitCode, Is.EqualTo(0), updateIndexOutput)
+
+                                    Assert.That(
+                                        rootHashLine updateIndexOutput,
+                                        Is.EqualTo(
+                                            [|
+                                                $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
+                                            |]
+                                        ),
+                                        updateIndexOutput
+                                    )
+
+                                    Assert.That(updateIndexOutput, Does.Not.Contain("SHA-256"), updateIndexOutput)
                         finally
                             Grace.CLI.Command.Repository.resetBeforeRepositoryInitializationSaveForTests ()
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
@@ -3518,6 +3584,7 @@ type BranchServer() =
             do! runInitialization "Json" true
             do! runInitialization "Minimal" false
             do! runInitialization "Silent" false
+            do! runInitialization "Normal" false
         }
 
     /// Issue 1142: in a new repository with no saves and no local status, `grace branch save` is the first save and its files are visible in the branch.
