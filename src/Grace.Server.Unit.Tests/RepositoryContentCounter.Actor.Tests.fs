@@ -427,6 +427,43 @@ module ActorTestHarness =
             | "NotifyPendingChange" -> box Task.CompletedTask
             | name -> failwith $"Unexpected storage meter call {name}.")
 
+/// Round-trips counter values through the Orleans serializer registration Grace.Server uses: generated record codecs,
+/// NodaTime codecs, and the production Grace JSON fallback.
+module CounterOrleansSerialization =
+    open Microsoft.Extensions.DependencyInjection
+    open Orleans.Serialization
+    open Orleans.Serialization.NodaTime
+
+    /// Builds the serializer services Grace.Server registers for its silo.
+    let productionServices () =
+        let services = ServiceCollection()
+
+        services.AddSerializer (fun builder ->
+            builder.AddAssembly(typeof<RepositoryContentCounterDto>.Assembly)
+            |> ignore
+
+            builder.AddAssembly(Reflection.Assembly.Load("Grace.Orleans.CodeGen"))
+            |> ignore
+
+            builder.AddNodaTimeSerializers() |> ignore
+
+            builder.AddJsonSerializer(
+                isSupported =
+                    (fun candidateType ->
+                        not (String.IsNullOrEmpty(candidateType.Namespace))
+                        && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
+            )
+            |> ignore)
+        |> ignore
+
+        services.BuildServiceProvider()
+
+    /// Serializes `value` and reads it back.
+    let roundTrip (serviceProvider: ServiceProvider) (value: 'T) : 'T =
+        let serializer = serviceProvider.GetRequiredService<Serializer<'T>>()
+        serializer.Deserialize(serializer.SerializeToArray(value))
+
 /// Covers repository Content Counter Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
 type RepositoryContentCounterActorTests() =
@@ -2123,6 +2160,27 @@ type RepositoryContentCounterActorTests() =
             ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
             |> ignore)
         |> ignore
+
+    /// #1129: through the Orleans serializer registration Grace.Server uses, a counter snapshot and its pending storage
+    /// meter changes, as `Get` and `GetPendingMeterChanges` return them, keep each recorded time to the tick.
+    [<Test>]
+    member this.PendingMeterChangeRecordedTimeRoundTripsThroughProductionOrleansSerialization() =
+        use serviceProvider = CounterOrleansSerialization.productionServices ()
+        let roundTrip value = CounterOrleansSerialization.roundTrip serviceProvider value
+
+        // A time with sub-millisecond ticks, the precision the counter's clock reads.
+        let recordedAt =
+            Instant
+                .FromUtc(2026, 12, 11, 23, 0, 0)
+                .PlusTicks(1_234_567L)
+
+        let counter =
+            this.StoredCounter()
+            |> RepositoryContentCounterDto.WithPendingMeterChanges [ { Revision = 1L; LogicalBytesDelta = 2765L; RecordedAt = recordedAt }
+                                                                     { Revision = 2L; LogicalBytesDelta = -2765L; RecordedAt = recordedAt.PlusTicks(1L) } ]
+
+        Assert.That(roundTrip counter.PendingMeterChanges, Is.EqualTo(counter.PendingMeterChanges))
+        Assert.That(roundTrip counter, Is.EqualTo(counter))
 
     /// Review P1: a counter document stored before `PendingRemovals` existed, read through the Cosmos grain document,
     /// replays its last change in the real grain, then keeps a new pending removal across fresh activations until the
