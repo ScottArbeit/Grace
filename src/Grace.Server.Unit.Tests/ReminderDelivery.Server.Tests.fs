@@ -374,11 +374,11 @@ type ReminderDeliveryTests() =
                     Assert.That(document.Document.IsNone, Is.True)
             })
 
-    /// No client retries. An overdue delivery starts expiry, loses the session write acknowledgement and
-    /// resumes from the replacement Reminder after restart. Neither the outage nor delivery adds an hour.
-    [<TestCase(false); TestCase(true)>]
+    /// Only a stored, due Reminder can cause a retry. A failed Expired write and a lost reply
+    /// both leave the original wakeup due until the next pass, without any returning client.
+    [<TestCase("none"); TestCase("before"); TestCase("after")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.OverdueReminderResumesExpiryAfterRestart(loseReply: bool) =
+    member _.OverdueReminderResumesExpiryAfterRestart(failure: string) =
         inActorContext (fun fixture ->
             task {
                 do! fixture.Start()
@@ -397,25 +397,53 @@ type ReminderDeliveryTests() =
                 fixture.AdvanceTo at
                 do! fixture.Restart()
 
-                if loseReply then
-                    fixture.SessionDocument.AfterCommit <- fun _ -> raise (System.IO.IOException "expiry response")
+                let document = fixture.Document id
+                let nextPass = at.Plus(Duration.FromMinutes 1L)
+
+                if failure <> "none" then
+                    let fail _ = raise (System.IO.IOException "expiry write")
+
+                    if failure = "before" then
+                        fixture.SessionDocument.BeforeCommit <- fail
+                    else
+                        fixture.SessionDocument.AfterCommit <- fail
 
                     try
                         let! _ = deliver ()
-                        Assert.Fail "Expected lost expiry response"
+                        Assert.Fail "Expected interrupted expiry write"
                     with
-                    | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "expiry response")
+                    | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "expiry write")
 
+                    fixture.SessionDocument.BeforeCommit <- ignore
                     fixture.SessionDocument.AfterCommit <- ignore
-                    Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.Expired)
-                else
-                    let! moved = deliver ()
-                    Assert.That(Result.isOk moved, Is.True, "A replaced Reminder was handled successfully.")
 
-                let document = fixture.Document id
+                    Assert.That(
+                        fixture.StoredSession.LifecycleState,
+                        Is.EqualTo(
+                            if failure = "before" then
+                                UploadSessionLifecycleState.Started
+                            else
+                                UploadSessionLifecycleState.Expired
+                        )
+                    )
+
+                    do! fixture.Restart()
+                    fixture.AdvanceTo nextPass
+                    let pending = unbox<ReminderDto> document.Document.Value
+                    Assert.That(pending.ReminderTime, Is.LessThan nextPass, "The next scanner pass must find the original wakeup due")
+                    Assert.That(pending, Is.EqualTo initial)
+
+                let! moved = deliver ()
+                Assert.That(Result.isOk moved, Is.True)
                 let replacement = unbox<ReminderDto> document.Document.Value
-                let due = at.Plus(DefaultPhysicalDeletionReminderDuration)
-                Assert.That(fixture.StoredSession.CompletedAt, Is.EqualTo(Some at))
+                let expiredAt = if failure = "before" then nextPass else at
+                let due = expiredAt.Plus(DefaultPhysicalDeletionReminderDuration)
+                Assert.That(fixture.StoredSession.CompletedAt, Is.EqualTo(Some expiredAt))
+                Assert.That(fixture.StoredSession.CleanupReminderScheduledAt, Is.EqualTo(Some due))
+                fixture.AdvanceTo(due.Minus(Duration.FromTicks 1L))
+                let! premature = deliver ()
+                Assert.That(Result.isError premature, Is.True)
+                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
                 Assert.That(replacement.ReminderTime, Is.EqualTo due)
                 Assert.That(fixture.ReminderDocuments.Count, Is.EqualTo 1)
                 do! fixture.Restart()
@@ -428,8 +456,8 @@ type ReminderDeliveryTests() =
                 Assert.That(fixture.SessionWrites, Is.EqualTo 5)
             })
 
-    /// Interrupt the Reminder write before closing the session. Either an old delivery or a retry must restore the
-    /// original deadline. A duplicate delivery cannot discard the replacement or run cleanup early.
+    /// With no prior wakeup the first write establishes one. Otherwise the failed write is the
+    /// switch to retention, after expiry and retirement. A lost reply must not reset retention.
     [<TestCase(false, false); TestCase(false, true); TestCase(true, false); TestCase(true, true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.InterruptedExpiryScheduling(prior: bool, lostReply: bool) =
@@ -463,30 +491,47 @@ type ReminderDeliveryTests() =
 
                 document.BeforeCommit <- ignore
                 document.AfterCommit <- ignore
-                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.Started)
+
+                let expected =
+                    if prior then
+                        UploadSessionLifecycleState.Expired
+                    else
+                        UploadSessionLifecycleState.Started
+
+                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo expected)
                 Assert.That(document.Document.IsSome, Is.EqualTo(prior || lostReply))
                 let deliver () = Grace.Server.ReminderService.deliverDueReminder id "deliver"
+                let pending () = unbox<ReminderDto> document.Document.Value
 
-                if prior then
-                    let! _ = deliver ()
-                    ()
+                if prior && lostReply then
+                    // Retirement finished. The scanner will next see this document at retention.
+                    Assert.That((pending ()).ReminderTime, Is.EqualTo due)
+                    do! fixture.Restart()
                 else
-                    let! retry = fixture.Read()
-                    Assert.That(retry.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    if prior then
+                        Assert.That((pending ()).ReminderTime, Is.LessThan at)
+                        fixture.AdvanceTo(at.Plus(Duration.FromMinutes 1L))
+                        let! _ = deliver ()
+                        ()
+                    else
+                        let! retry = fixture.Read()
+                        Assert.That(retry.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
 
-                Assert.That(fixture.StoredSession.CleanupReminderScheduledAt, Is.EqualTo(Some due))
-                let stored = unbox<ReminderDto> document.Document.Value
-                Assert.That(stored.ReminderTime, Is.EqualTo due)
-                do! fixture.Restart()
-                let! _ = deliver ()
-                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
-                Assert.That(document.Document.IsSome, Is.True)
-                Assert.That(fixture.SessionWrites, Is.EqualTo 3)
-                Assert.That(document.RejectedWrites, Is.Zero)
+                    Assert.That(fixture.StoredSession.CleanupReminderScheduledAt, Is.EqualTo(Some due))
+                    Assert.That((pending ()).ReminderTime, Is.EqualTo due)
+                    do! fixture.Restart()
+                    let! _ = deliver ()
+                    Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    Assert.That(document.Document.IsSome, Is.True)
+                    Assert.That(fixture.SessionWrites, Is.EqualTo 3)
+
+                let writes = document.Writes
                 fixture.AdvanceTo due
                 let! cleaned = deliver ()
                 Assert.That(Result.isOk cleaned, Is.True)
                 Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
+                Assert.That(document.RejectedWrites, Is.Zero)
+                Assert.That(document.Writes, Is.EqualTo writes, "No second retention write")
                 Assert.That(document.Document.IsNone, Is.True)
             })
 

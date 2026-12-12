@@ -405,6 +405,54 @@ type UploadSessionProgressActorTests() =
         let cluster = DedupeWritesCluster(StoragePoolId "pool-session-progress")
         cluster.Run(fun () -> body (UploadSessionProgressFixture()) cluster :> Task)
 
+    /// Retry only from a due wakeup, with no command or read to the session after the interruption.
+    [<TestCase("expiry"); TestCase("release")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DueReminderRetiresHold(failure: string) =
+        withExpiry (fun fixture cluster ->
+            task {
+                do! fixture.StartAndRegister()
+                let! _ = fixture.RequireNewBlockConfirmed()
+                let session = fixture.StoredSession
+                let address = fixture.Block.Address
+                let sibling = Guid.NewGuid()
+                let! held = (cluster.MetadataGrain address).AcquireUploadHold session.RepositoryId sibling (EventMetadata.New "shared" "tester")
+                Assert.That(Result.isOk held, Is.True)
+                let block = cluster.BlockDocument address
+                let deadline = fixture.Started.Plus(Duration.FromMinutes 70L)
+                let first = deadline.Plus(Duration.FromSeconds 1L)
+                fixture.AdvanceTo first
+                let fail () = raise (System.IO.IOException failure)
+
+                if failure = "expiry" then
+                    fixture.Storage.BeforeCommit <- fun _ -> fail ()
+                else
+                    block.BeforeCommit <- fun _ -> fail ()
+
+                do! expectFailure failure (fun () -> fixture.Deliver cluster.PendingReminder)
+                fixture.Storage.BeforeCommit <- ignore
+                block.BeforeCommit <- ignore
+                cluster.RestartBlocks()
+                do! fixture.Activate()
+                let retry = first.Plus(Duration.FromMinutes 1L)
+                fixture.AdvanceTo retry
+                Assert.That(cluster.PendingReminder.ReminderTime, Is.EqualTo deadline)
+                let! delivered = fixture.Deliver cluster.PendingReminder
+                Assert.That(Result.isOk delivered, Is.True)
+                let events = ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> block.Document.Value)
+
+                let saved =
+                    events
+                    |> Seq.fold (fun dto event -> ContentBlockMetadataDto.UpdateDto event dto) ContentBlockMetadataDto.Empty
+
+                Assert.That(saved.UploadHolds, Is.EqualTo(Set.singleton (session.RepositoryId, sibling)))
+                Assert.That(saved.RetiredUploadHolds.Contains(session.RepositoryId, session.UploadSessionId), Is.True)
+                let expiredAt = if failure = "expiry" then retry else first
+                let due = expiredAt.Plus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
+                Assert.That(fixture.StoredSession.CleanupReminderScheduledAt, Is.EqualTo(Some due))
+                Assert.That(cluster.PendingReminder.ReminderTime, Is.EqualTo due)
+            })
+
     /// A queued confirmation arrives at +30s with a pre-deadline request stamp. Retry at +200s after restart.
     [<TestCase(false); TestCase(true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

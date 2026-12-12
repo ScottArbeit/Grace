@@ -1707,44 +1707,66 @@ module UploadSession =
                 | _ -> ()
             }
 
-        /// Persist the retention wakeup before closing so a failed write cannot strand cleanup.
-        member private this.BeginClosure(terminal: UploadSessionEvent) =
+        /// Keep the inactivity wakeup due until Expired and all hold releases have committed. If the
+        /// session predates scheduling, establish a due wakeup first. A lost reply resumes at the
+        /// original terminal timestamp, even if the retention Reminder was already written.
+        member private this.CloseSession(terminal: UploadSessionEvent, recorded: bool) =
             task {
+                let session = uploadSessionDto
                 let metadata = terminal.Metadata
+                let operationId = eventOperationId terminal
+                let due = metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration)
 
-                do!
-                    this.ScheduleCleanup(
-                        uploadSessionDto,
-                        eventOperationId terminal,
-                        metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration),
-                        metadata.CorrelationId
-                    )
+                let! scheduleRetention =
+                    task {
+                        match terminal.Event with
+                        | UploadSessionEventType.Expired _ ->
+                            let id = cleanupReminderId session.RepositoryId session.UploadSessionId
 
-                do! this.ApplyEvents [ terminal ]
+                            let! pending =
+                                (Reminder.CreateActorProxy id metadata.CorrelationId)
+                                    .Get metadata.CorrelationId
+
+                            if recorded && pending.ReminderTime = due then
+                                return false
+                            else
+                                if pending.ReminderId = ReminderId.Empty
+                                   || pending.ReminderTime > metadata.Timestamp then
+                                    do! this.ScheduleCleanup(session, operationId, metadata.Timestamp, metadata.CorrelationId)
+
+                                return true
+                        | _ ->
+                            if not recorded then
+                                do! this.ScheduleCleanup(session, operationId, due, metadata.CorrelationId)
+
+                            return false
+                    }
+
+                if not recorded then do! this.ApplyEvents [ terminal ]
+
+                for intent in
+                    session.BlockUploadIntents
+                    |> Array.distinctBy (fun intent -> intent.ContentBlockAddress) do
+                    let key = ContentBlockMetadataActorKey.Create session.StoragePoolId intent.ContentBlockAddress
+                    let block = orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(key, metadata.CorrelationId)
+
+                    match! block.ReleaseUploadHold session.RepositoryId session.UploadSessionId metadata with
+                    | Error error -> invalidOp error.Error
+                    | Ok () -> ()
+
+                if scheduleRetention then
+                    do! this.ScheduleCleanup(session, operationId, due, metadata.CorrelationId)
+
+                do! this.ApplyEvents(cleanupEvents session operationId metadata)
             }
 
-        /// A command, scope read or delivery resumes an interrupted closure from the original event.
-        /// Do not authorize cleanup until each distinct block has retired this session, including unused intents.
+        /// Resume the terminal event before accepting another command or delivery.
         member private this.FinishClosure() =
-            task {
-                if uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired
-                   || uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Abandoned then
-                    let session = uploadSessionDto
-                    let terminal = state.State[state.State.Count - 1]
-                    let metadata = terminal.Metadata
-
-                    for intent in
-                        session.BlockUploadIntents
-                        |> Array.distinctBy (fun intent -> intent.ContentBlockAddress) do
-                        let key = ContentBlockMetadataActorKey.Create session.StoragePoolId intent.ContentBlockAddress
-                        let block = orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(key, metadata.CorrelationId)
-
-                        match! block.ReleaseUploadHold session.RepositoryId session.UploadSessionId metadata with
-                        | Error error -> invalidOp error.Error
-                        | Ok () -> ()
-
-                    do! this.ApplyEvents(cleanupEvents session (eventOperationId terminal) metadata)
-            }
+            if uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired
+               || uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Abandoned then
+                this.CloseSession(state.State[state.State.Count - 1], true)
+            else
+                Task.FromResult()
 
         /// The persisted progress alone sets the deadline. Return true only when this turn replaced the
         /// inactivity Reminder. The expiry operation has its own id, so a refused command cannot replay as a success.
@@ -1759,10 +1781,12 @@ module UploadSession =
                     let expire = UploadSessionCommand.Expire(Guid.NewGuid().ToString("N"))
 
                     match decideCommand state.State uploadSessionDto expire metadata with
-                    | Ok decision -> do! this.BeginClosure decision.Events.Head
+                    | Ok decision -> do! this.CloseSession(decision.Events.Head, false)
                     | Error error -> invalidOp error.Error
 
-                do! this.FinishClosure()
+                else
+                    do! this.FinishClosure()
+
                 return due
             }
 
@@ -2544,8 +2568,7 @@ module UploadSession =
                                 | UploadSessionCommand.Abandon _
                                 | UploadSessionCommand.Expire _ ->
                                     // The decision also describes retention. Record that only after the effects succeed.
-                                    do! this.BeginClosure decision.Events.Head
-                                    do! this.FinishClosure()
+                                    do! this.CloseSession(decision.Events.Head, false)
                                 | UploadSessionCommand.Start _
                                 | UploadSessionCommand.ConfirmBlockUploaded _
                                 | UploadSessionCommand.ClaimReuseRanges _ -> do! this.RecordProgress(decision, metadata)

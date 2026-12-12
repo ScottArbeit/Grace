@@ -290,6 +290,7 @@ type UploadSessionRestartActorTests() =
                         | "get_GrainId" -> box (GrainId.Create("reminder", "upload-session-restart"))
                         | name -> failwith $"Unexpected reminder context call {name}.")
                     |> box
+                | "Get" -> box (Task.FromResult(this.Reminders |> Seq.exactlyOne))
                 | "Create" ->
                     let value = unbox<ReminderDto> arguments[0]
 

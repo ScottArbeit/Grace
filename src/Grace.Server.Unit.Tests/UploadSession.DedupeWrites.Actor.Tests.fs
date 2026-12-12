@@ -70,8 +70,10 @@ type DedupeWritesCluster(storagePoolId: StoragePoolId) =
         with
         | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
 
+    let mutable pending = Grace.Types.Reminder.ReminderDto.Default
+
     let reminder =
-        ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo arguments ->
             match methodInfo.Name with
             | "get_GrainContext" ->
                 ActorTestHarness.dispatchProxy<IGrainContext> (fun methodInfo _ ->
@@ -79,8 +81,14 @@ type DedupeWritesCluster(storagePoolId: StoragePoolId) =
                     | "get_GrainId" -> box (GrainId.Create("reminder", "upload-session-dedupe-writes"))
                     | name -> failwith $"Unexpected reminder context call {name}.")
                 |> box
-            | "Create" -> box Task.CompletedTask
+            | "Get" -> box (Task.FromResult pending)
+            | "Create" ->
+                pending <- unbox arguments[0]
+                box Task.CompletedTask
             | name -> failwith $"Unexpected reminder call {name}.")
+
+    /// The last successful write to the session Reminder.
+    member _.PendingReminder = pending
 
     /// Runs before each DedupeIndex call reaches the grain, with the method name and arguments; throwing fails the call.
     member val BeforeDedupeCall: string -> obj array -> unit = (fun _ _ -> ()) with get, set
