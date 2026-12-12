@@ -44,6 +44,10 @@ pub struct CreateBranchParameters {
     pub reference_id: uuid::Uuid,
     #[serde(rename = "InitialPermissions", skip_serializing_if = "Option::is_none")]
     pub initial_permissions: Option<Vec<models::ReferenceType>>,
+    #[serde(rename = "Visibility", skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<models::ResourceVisibility>,
+    #[serde(rename = "Ownership", skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<models::ResourceOwnership>,
 }
 
 impl CreateBranchParameters {
@@ -64,6 +68,8 @@ impl CreateBranchParameters {
             parent_branch_name: None,
             reference_id,
             initial_permissions: None,
+            visibility: None,
+            ownership: None,
         }
     }
 }
