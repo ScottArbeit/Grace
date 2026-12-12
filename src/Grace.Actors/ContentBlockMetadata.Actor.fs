@@ -54,6 +54,9 @@ module ContentBlockMetadata =
         | ContentBlockMetadataEventType.PhysicalRangesCompacted (operationId, _) -> operationId
         | ContentBlockMetadataEventType.CompactionChurnStateSet (operationId, _) -> operationId
         | ContentBlockMetadataEventType.ActiveManifestCountAdjusted (adjust, _) -> adjust.OperationId
+        // Holds are idempotent by holder, not operation ID; every command requires a non-empty operation ID.
+        | ContentBlockMetadataEventType.UploadHoldAcquired _
+        | ContentBlockMetadataEventType.UploadHoldReleased _ -> String.Empty
 
     /// Checks whether the operation id has already produced a persisted event.
     let private hasAppliedOperationId (events: seq<ContentBlockMetadataEvent>) operationId =
@@ -764,6 +767,33 @@ module ContentBlockMetadata =
 
                     okDecision metadata operationId events false "ContentBlockMetadata active manifest count adjusted."
 
+    /// Decides an upload session's hold on this block (#1276): the events to record, none when the hold already stands,
+    /// or an error when the session already released its hold. Holds are keyed by repository and session, because a
+    /// session's GUID is unique only within its repository. Reads no clock and does no I/O.
+    let internal decideAcquireUploadHold (current: ContentBlockMetadataDto) repositoryId uploadSessionId (eventMetadata: EventMetadata) =
+        let holder = (repositoryId, uploadSessionId)
+
+        if repositoryId = RepositoryId.Empty
+           || uploadSessionId = UploadSessionId.Empty then
+            Error(graceError eventMetadata.CorrelationId "An upload hold requires a RepositoryId and an UploadSessionId.")
+        elif current.RetiredUploadHolds.Contains holder then
+            Error(graceError eventMetadata.CorrelationId "This upload session already released its hold on the ContentBlock; it cannot hold it again.")
+        elif current.UploadHolds.Contains holder then
+            Ok []
+        else
+            Ok [ { Event = ContentBlockMetadataEventType.UploadHoldAcquired(repositoryId, uploadSessionId); Metadata = eventMetadata } ]
+
+    /// Decides an upload session's release of its hold (#1276): it retires the session even when no hold arrived first, and
+    /// records nothing when the session already released. Reads no clock and does no I/O.
+    let internal decideReleaseUploadHold (current: ContentBlockMetadataDto) repositoryId uploadSessionId (eventMetadata: EventMetadata) =
+        if repositoryId = RepositoryId.Empty
+           || uploadSessionId = UploadSessionId.Empty then
+            Error(graceError eventMetadata.CorrelationId "An upload hold requires a RepositoryId and an UploadSessionId.")
+        elif current.RetiredUploadHolds.Contains((repositoryId, uploadSessionId)) then
+            Ok []
+        else
+            Ok [ { Event = ContentBlockMetadataEventType.UploadHoldReleased(repositoryId, uploadSessionId); Metadata = eventMetadata } ]
+
     /// Implements the Orleans grain for content block metadata actor.
     /// Keyed by the StoragePoolId and ContentBlockAddress composite key. Preserve whole-record MetadataVersion concurrency
     /// and exact range presence semantics; do not introduce per-chunk actor or grain state.
@@ -899,6 +929,35 @@ module ContentBlockMetadata =
                     return Error error
             }
 
+        /// Decides and persists an upload hold or release from the current persisted events. Unlike HandleCommand it
+        /// publishes nothing to DedupeIndex: a hold is not metadata and may name a block that has none.
+        member private this.RecordUploadHold
+            (operation: string)
+            (decide: ContentBlockMetadataDto -> Result<ContentBlockMetadataEvent list, GraceError>)
+            (eventMetadata: EventMetadata)
+            =
+            task {
+                this.correlationId <- eventMetadata.CorrelationId
+                RequestContext.Set(Constants.CurrentCommandProperty, operation)
+                do! this.EnsurePersistedStateIsCurrentAsync()
+
+                match decide metadataDto with
+                | Ok events ->
+                    if not events.IsEmpty then do! this.ApplyEvents events
+                    return Ok()
+                | Error error ->
+                    log.LogWarning(
+                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Refused ContentBlockMetadata {Operation}. Error: {Error}",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        eventMetadata.CorrelationId,
+                        operation,
+                        error.Error
+                    )
+
+                    return Error error
+            }
+
         interface IContentBlockMetadataActor with
             /// Reports whether this ContentBlockMetadata actor has persisted state.
             member this.Exists correlationId =
@@ -945,3 +1004,15 @@ module ContentBlockMetadata =
             /// Applies a manifest-retention delta through a stable actor method payload.
             member this.AdjustActiveManifestCount adjust eventMetadata =
                 this.HandleCommand (ContentBlockMetadataCommand.AdjustActiveManifestCount adjust) eventMetadata
+
+            member this.AcquireUploadHold repositoryId uploadSessionId eventMetadata =
+                this.RecordUploadHold
+                    "AcquireUploadHold"
+                    (fun current -> decideAcquireUploadHold current repositoryId uploadSessionId eventMetadata)
+                    eventMetadata
+
+            member this.ReleaseUploadHold repositoryId uploadSessionId eventMetadata =
+                this.RecordUploadHold
+                    "ReleaseUploadHold"
+                    (fun current -> decideReleaseUploadHold current repositoryId uploadSessionId eventMetadata)
+                    eventMetadata
