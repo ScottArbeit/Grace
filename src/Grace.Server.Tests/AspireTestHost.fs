@@ -94,6 +94,10 @@ module AspireTestHost =
     /// a test can expire an edit of a file the first upload created (#1145).
     let libraryUploadSecondExpiredRepositoryId = Guid.Parse("c4e81f36-29ad-4b70-9e5c-71f0a2d8b3e9")
 
+    /// The one repository where the hosted server finds the first finished Library upload it checks, whether by a
+    /// prepare or a submit, past its window, so a test can prepare an upload again after its window passed (#1145).
+    let libraryUploadPreparedAgainRepositoryId = Guid.Parse("5b0f7c42-e8d1-4a96-bc37-0d2e94a1f6c8")
+
     let private sharedStateLock = new SemaphoreSlim(1, 1)
     let mutable private sharedState: TestHostState option = None
     let mutable private sharedDescriptionClearPreAppendTestGate: (int * TcpListener) option = None
@@ -1607,7 +1611,7 @@ module AspireTestHost =
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
                 .WithEnvironment(
                     Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable,
-                    $"{libraryUploadExpiredRepositoryId:D};{libraryUploadSecondExpiredRepositoryId:D}@2"
+                    $"{libraryUploadExpiredRepositoryId:D};{libraryUploadSecondExpiredRepositoryId:D}@2;{libraryUploadPreparedAgainRepositoryId:D}"
                 )
             |> ignore
 

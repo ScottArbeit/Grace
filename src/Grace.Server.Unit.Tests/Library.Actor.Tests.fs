@@ -357,6 +357,23 @@ type LibraryActorTests() =
             { Event = UploadSessionEventType.PhysicalStateDeleted "cleanup"; Metadata = EventMetadata.New "corr-cleanup" "system" }
             (operationUpload operation (SystemClock.Instance.GetCurrentInstant()))
 
+    /// The upload start Library.Server.fs PrepareContent sends for `upload`'s operation, so a replayed prepare matches it.
+    let startFor (upload: UploadSessionDto) operation =
+        {
+            UploadSessionId = upload.UploadSessionId
+            OwnerId = Guid.Empty
+            OrganizationId = Guid.Empty
+            RepositoryId = repositoryId
+            StoragePoolId = upload.StoragePoolId
+            AuthorizedScope = upload.AuthorizedScope
+            FileContentHash = upload.FileContentHash
+            ExpectedSize = upload.ExpectedSize
+            ChunkingSuiteId = upload.ChunkingSuiteId
+            SamplingPolicySnapshot = upload.SamplingPolicySnapshot
+            OperationId = $"Library-prepare:{operation:D}"
+            LibraryPreparation = Some { OperationId = operation; PrincipalId = "user:test"; ExpectedSha256 = String.replicate 64 "a" }
+        }
+
     /// Builds a real RepositoryLibraryActor with exact keyed records and a controllable current permission result.
     let replayActor permission (receipt: LibraryReceiptDocument) =
         let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
@@ -4228,6 +4245,16 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1145 "Prepare after cleanup": preparing again for an operation whose upload is registered as `upload` answers
+    /// `expected`: preparedContentExpired, or the same live session.
+    member private this.PrepareAgain (upload: UploadSessionDto) operation (expected: Result<UploadSessionDto, string>) =
+        task {
+            LibraryTestGrainFactory.Register(repositoryId, upload)
+            let actor, _ = actorOver (LibraryMemoryTestStorage()) LibraryTestGrainFactory.Instance.Value
+            let! prepared = actor.PrepareContent (startFor upload operation) "corr-prepare-again"
+            Assert.That(prepared, Is.EqualTo expected)
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -4248,6 +4275,27 @@ type LibraryActorTests() =
         | "window-passed" -> this.WindowPassedIsRejected() :> Task
         | "long-upload-accepted" -> this.LongUploadIsAccepted() :> Task
         | "cleaned-up-session" -> this.CleanedUpSessionIsRejected() :> Task
+        | "prepare-after-cleanup" ->
+            let operation = Guid.NewGuid()
+            this.PrepareAgain (cleanedUpUpload operation) operation (Error RejectionReason.PreparedContentExpired) :> Task
+        | "prepare-after-window" ->
+            let operation = Guid.NewGuid()
+
+            let finished =
+                SystemClock.Instance.GetCurrentInstant()
+                - Duration.FromMinutes 16L
+
+            this.PrepareAgain (operationUpload operation finished) operation (Error RejectionReason.PreparedContentExpired) :> Task
+        | "prepare-within-window" ->
+            let operation = Guid.NewGuid()
+
+            let upload =
+                operationUpload
+                    operation
+                    (SystemClock.Instance.GetCurrentInstant()
+                     - Duration.FromMinutes 5L)
+
+            this.PrepareAgain upload operation (Ok upload) :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
@@ -4328,3 +4376,13 @@ type LibraryActorTests() =
     /// receipt, not an exception.
     [<Test>]
     member _.ASubmitAfterItsUploadSessionWasCleanedUpIsRejectedAsExpired() = folderRestoreInChild "cleaned-up-session"
+
+    /// #1145 "Prepare after cleanup": preparing again for an operation whose session was deleted, or whose window passed,
+    /// answers preparedContentExpired instead of handing back the dead session. On main, the first throws and the second
+    /// returns the session.
+    [<TestCase("prepare-after-cleanup"); TestCase("prepare-after-window")>]
+    member _.PreparingAgainAfterTheSessionIsDeadIsExpired(scenario: string) = folderRestoreInChild scenario
+
+    /// #1145: preparing again inside the window still hands back the same session, so an interrupted upload resumes.
+    [<Test>]
+    member _.PreparingAgainInsideTheWindowReturnsTheSameSession() = folderRestoreInChild "prepare-within-window"

@@ -4207,3 +4207,41 @@ module LibraryLocalStateTests =
             let! _ = LibrarySynchronization.submitReady Threading.CancellationToken.None server afterApply
             Assert.That(calls, Is.EqualTo([ chained.OperationId ]), "The chained save didn't submit once the replacement applied.")
         }
+
+    /// #1145 "Prepare after cleanup": a save whose upload finished, but which crashed before recording it, prepares again
+    /// after the window passed or cleanup ran, and Grace answers that the upload expired. Its frozen request goes in
+    /// without an upload, Grace answers with the permanent preparedContentExpired receipt, and the save is replaced the
+    /// same way. Before, a save had to be recorded as uploaded to take any rejection.
+    [<Test>]
+    let ``a save rejected as expired before its upload was recorded is replaced`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let initial, _ = prepared ()
+            enable db initial
+            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+            configuration.GraceStatusFile <- db
+            configuration.RepositoryId <- initial.RepositoryId
+            let placement = { Parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }; Name = "notes.txt" }
+            let save = savedNotes 1L [| 1uy |] (SavedBase.NewFile placement)
+            insertOperation db initial.RepositoryId save
+            let frozen = LibraryOperation.freezeRequest "frozen-request" save
+            updateOperation db initial.RepositoryId save frozen
+            Assert.That(frozen.Uploaded, Is.False)
+
+            let retired = LibrarySynchronization.recordReceipt configuration frozen (expiredReceipt frozen)
+
+            let live =
+                readOperations db initial.RepositoryId
+                |> Array.filter (fun operation -> not operation.Terminal)
+                |> Array.exactlyOne
+
+            Assert.That(LibraryOperation.replacementOf retired, Is.EqualTo(Some live.OperationId))
+            Assert.That(live.SourceObject, Is.EqualTo save.SourceObject)
+
+            let contentChanged = { expiredReceipt frozen with ReasonCode = Some RejectionReason.ContentChanged }
+
+            throws<InvalidOperationException> (fun () ->
+                LibraryOperation.receive contentChanged frozen
+                |> ignore)
+        }

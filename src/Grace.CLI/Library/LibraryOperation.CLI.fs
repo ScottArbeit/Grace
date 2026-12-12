@@ -533,7 +533,12 @@ module internal LibraryOperation =
             match operation.Work, accepted, rejected with
             | OperationWork.SavedFile (intent, _), Some value, _ when operation.Uploaded ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
-            | OperationWork.SavedFile (intent, _), _, Some value when operation.Uploaded ->
+            // #1145: an expired upload can be rejected before this copy recorded it as uploaded: its prepare answered
+            // that it expired, so the frozen request went in without uploading again.
+            | OperationWork.SavedFile (intent, _), _, Some value when
+                operation.Uploaded
+                || value.ReasonCode = RejectionCode.PreparedContentExpired
+                ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Rejected(request, value))
             | OperationWork.DirectoryCreate (intent, _), Some value, _ ->
                 OperationWork.DirectoryCreate(intent, DirectoryProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))

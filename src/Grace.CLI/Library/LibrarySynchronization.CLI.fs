@@ -1531,6 +1531,17 @@ module internal LibrarySynchronization =
     /// Stores a local operation's receipt without injected interruption (recordReceiptWith).
     let internal recordReceipt configuration operation receipt = recordReceiptWith (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
 
+    /// #1145: whether Grace answered a prepare with 410 Gone because the operation's upload expired: its window passed
+    /// or cleanup deleted it. Properties.ReasonCode is the reason code a submit's receipt carries.
+    let private preparedContentExpired (error: GraceError) =
+        let property name =
+            match error.Properties.TryGetValue name with
+            | true, value -> string value
+            | _ -> String.Empty
+
+        property "StatusCode" = "Gone"
+        && property "ReasonCode" = RejectionReason.PreparedContentExpired
+
     /// Freezes saved content or an explicit namespace intent; a chained save resolves only from its predecessor's
     /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance, or, for a save that
     /// expired, as stored after its replacement.
@@ -1562,7 +1573,17 @@ module internal LibrarySynchronization =
                     parameters.Sha256Hash <- content.Sha256Hash
                     parameters.Size <- content.Size
                     let! result = Libraries.PrepareContent parameters
-                    prepared <- Some(value result)
+
+                    match result with
+                    // #1145: the upload finished, and its window passed or cleanup deleted it, before this copy recorded
+                    // the upload. Nothing is left to upload, so the frozen request goes in as it is, and Grace answers it
+                    // with its permanent preparedContentExpired receipt, which replaces the save (recordReceipt).
+                    | Error error when
+                        operation.RequestJson.IsSome
+                        && preparedContentExpired error
+                        ->
+                        ()
+                    | _ -> prepared <- Some(value result)
 
                 let! request =
                     task {

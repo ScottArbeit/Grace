@@ -760,8 +760,10 @@ module Interfaces =
     type IRepositoryLibraryActor =
         inherit IGrainWithGuidKey
 
-        /// Starts or replays the repository-bound upload session used by one Library content operation.
-        abstract member PrepareContent: start: StartUploadSession -> correlationId: CorrelationId -> Task<UploadSessionDto>
+        /// Starts or replays the repository-bound upload session used by one Library content operation. A replay whose
+        /// session can no longer be consumed, because its window passed or cleanup deleted it, is
+        /// Error preparedContentExpired: the operation's content must be prepared again under a new operation (#1145).
+        abstract member PrepareContent: start: StartUploadSession -> correlationId: CorrelationId -> Task<Result<UploadSessionDto, string>>
 
         /// Creates the initial empty catalog from immutable repository creation facts when control state is absent.
         abstract member InitializeCatalog: libraryCatalog: LibraryCatalogDto -> correlationId: CorrelationId -> Task

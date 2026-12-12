@@ -3677,6 +3677,8 @@ paths:
           $ref: '#/components/responses/403'
         '409':
           $ref: '#/components/responses/409'
+        '410':
+          $ref: '#/components/responses/PreparedContentExpired410'
         '500':
           $ref: '#/components/responses/500'
   /libraries/content/read:
@@ -10226,6 +10228,21 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/LibraryContentPreparationReturnValue'
+    PreparedContentExpired410:
+      description: 'Gone. The operation''s prepared content can''t be used any more: its upload finished more than 15 minutes ago, or cleanup deleted it. Properties.ReasonCode is preparedContentExpired, the reason code a submit''s receipt carries for the same expiry. Prepare the content again under a new OperationId.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+          examples:
+            preparedContentExpired:
+              summary: The operation's prepared content expired
+              value:
+                Error: The prepared Library content expired. Prepare it again under a new operation.
+                EventTime: '2026-06-04T18:15:00Z'
+                CorrelationId: cli-20260604T181500Z-0001
+                Properties:
+                  ReasonCode: preparedContentExpired
     LibraryContentReadResponse:
       description: Signed immutable-content read URL that remains valid until its fixed expiry.
       content:

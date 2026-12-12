@@ -5813,3 +5813,89 @@ module LibrarySynchronizationWindowsServerTests =
 
             do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| "renamed.txt", "edited on A" |] [||]
         }
+
+    /// #1145 "Prepare after the window": A's save uploads, and the copy loses the answer to the upload's finish, so it
+    /// never records the upload. By the time it prepares again, the finished upload's window has passed (the hosted
+    /// server's test-only clock offset, AspireTestHost.libraryUploadPreparedAgainRepositoryId, expires the first
+    /// finished upload it checks in the repository). Prepare answers 410 Gone with ReasonCode preparedContentExpired,
+    /// the reason code a submit's receipt carries, instead of handing back the expired session. A's next run submits
+    /// the frozen request without uploading, takes Grace's permanent preparedContentExpired receipt, and replaces the
+    /// save, whose replacement is prepared, uploaded, and accepted in that same run. Both copies end with A's bytes.
+    /// Before, Prepare handed back the expired session.
+    [<Test>]
+    let ``a save prepared again after its upload's window passed is answered expired and syncs`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy =
+                enableCopiesWithRepositoryAsync "prepared-again" AspireTestHost.libraryUploadPreparedAgainRepositoryId
+
+            use proxy = createdProxy
+            let bytes = Array.init 70000 (fun index -> byte ((index * 7) % 251))
+            File.WriteAllBytes(Path.Combine(copyA, "Library", "again.bin"), bytes)
+            proxy.AfterNextManifestUpload(fun () -> raise (InvalidOperationException "Injected loss of the upload's finish response."))
+            let! lost = runGraceAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(lost.ExitCode, Is.Not.EqualTo(0), "The run that lost its upload's finish fails.")
+
+            let save =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
+                |> Array.filter (fun operation -> operation.SourcePath = "Library/again.bin")
+                |> Array.exactlyOne
+
+            Assert.That(save.RequestJson.IsSome, Is.True, "The save's request is frozen.")
+            Assert.That(save.Uploaded, Is.False, "The copy never recorded the upload.")
+
+            let content = save.SourceObject.Value.Content
+            let prepare = Parameters.Library.PrepareLibraryContentParameters()
+            prepare.OwnerId <- ownerId
+            prepare.OrganizationId <- organizationId
+            prepare.RepositoryId <- repositoryId.ToString("D")
+            prepare.OperationId <- save.OperationId
+            prepare.Blake3Hash <- content.Blake3Hash
+            prepare.Sha256Hash <- content.Sha256Hash
+            prepare.Size <- content.Size
+            prepare.CorrelationId <- generateCorrelationId ()
+            use! prepared = Client.PostAsync("/libraries/content/prepare", createJsonContent prepare)
+            let! body = prepared.Content.ReadAsStringAsync()
+            Assert.That(prepared.StatusCode, Is.EqualTo HttpStatusCode.Gone, body)
+            let error = deserialize<GraceError> body
+
+            let reasonCode =
+                match error.Properties.TryGetValue "ReasonCode" with
+                | true, reason -> string reason
+                | _ -> String.Empty
+
+            Assert.That(reasonCode, Is.EqualTo RejectionReason.PreparedContentExpired, body)
+
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let saves =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
+                |> Array.filter (fun operation -> operation.SourcePath = "Library/again.bin")
+
+            let retired =
+                saves
+                |> Array.find (fun operation -> operation.OperationId = save.OperationId)
+
+            let replacement =
+                Grace.CLI.LibraryOperation.carrying saves save.OperationId
+                |> Option.get
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(saves.Length, Is.EqualTo 2, "The save is carried by its expired operation and one replacement.")
+                    Assert.That(retired.Terminal, Is.True, "The expired operation is retired.")
+                    Assert.That(retired.Receipt.Value.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+                    Assert.That(replacement.OperationId, Is.Not.EqualTo save.OperationId)
+                    Assert.That(replacement.SourceObject, Is.EqualTo save.SourceObject, "The replacement carries the same saved object.")
+                    Assert.That(replacement.Accepted.IsSome, Is.True, "The replacement is accepted.")
+                    Assert.That(replacement.Terminal, Is.True, "The replacement applied."))
+            )
+
+            let! status = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "status")
+            Assert.That(status, Does.Contain("\"State\": \"current\""))
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.ReadAllBytes(Path.Combine(copyB, "Library", "again.bin")), Is.EqualTo bytes, "The other copy got the bytes.")
+            Assert.That(File.ReadAllBytes(Path.Combine(copyA, "Library", "again.bin")), Is.EqualTo bytes, "A kept its bytes.")
+        }

@@ -32,10 +32,11 @@ module LibraryTransfer =
     /// (UploadSessionDto.CompletedAt), not from when it was prepared, so an upload of any length can submit (#1145).
     let preparedContentWindow = Duration.FromMinutes 15L
 
-    /// Names the test-only setting that makes one finished-upload check for each named repository in this server process
-    /// see its window as passed, so a hosted test can expire an upload without waiting (#1145). Its value is a
-    /// ';'-separated list of "repositoryId" (the first check) or "repositoryId@n" (the nth check). It applies only while
-    /// GRACE_TESTING is "1".
+    /// Names the test-only setting that makes one finished upload in each named repository in this server process see
+    /// its window as passed, so a hosted test can expire an upload without waiting (#1145). Its value is a ';'-separated
+    /// list of "repositoryId" (the first finished-upload check) or "repositoryId@n" (the nth check). The upload that
+    /// check finds stays past its window for every later check, as it would once the clock passed it. It applies only
+    /// while GRACE_TESTING is "1".
     [<Literal>]
     let ExpiredWindowRepositoryIdVariable = "GRACE_TEST_LIBRARY_UPLOAD_EXPIRED_REPOSITORY_ID"
 
@@ -67,13 +68,21 @@ module LibraryTransfer =
     /// Counts the finished-upload checks seen so far in each named repository.
     let private expiredWindowCounts = System.Collections.Concurrent.ConcurrentDictionary<Guid, int>()
 
-    /// The instant a finished upload in this repository is checked against: the clock, or, for the one check a hosted
-    /// test named in this repository, one window later, so that check finds the window passed and the others don't.
-    let uploadCheckInstant (repositoryId: Guid) =
+    /// The uploads a named check found past their window.
+    let private expiredWindowUploads = System.Collections.Concurrent.ConcurrentDictionary<UploadSessionId, unit>()
+
+    /// The instant a finished upload in this repository is checked against: the clock, or, for the upload a hosted test's
+    /// named check found in this repository, one window later, so that upload finds its window passed and others don't.
+    let uploadCheckInstant (repositoryId: Guid) (uploadSessionId: UploadSessionId) =
         let now = SystemClock.Instance.GetCurrentInstant()
 
         match expiredWindowChecks.Value.TryFind repositoryId with
-        | Some expiredCheck when expiredWindowCounts.AddOrUpdate(repositoryId, 1, (fun _ count -> count + 1)) = expiredCheck -> now + preparedContentWindow
+        | Some _ when expiredWindowUploads.ContainsKey uploadSessionId -> now + preparedContentWindow
+        | Some expiredCheck when expiredWindowCounts.AddOrUpdate(repositoryId, 1, (fun _ count -> count + 1)) = expiredCheck ->
+            expiredWindowUploads.TryAdd(uploadSessionId, ())
+            |> ignore
+
+            now + preparedContentWindow
         | _ -> now
 
     /// The upload session a Library operation's prepare derives (Library.Server.fs PrepareContent), so each operation
