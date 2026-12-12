@@ -1998,7 +1998,7 @@ module MissingDirectoryVersionSdkTests =
 
     let private correlationId = "missing-directory-version-sdk-tests"
 
-    /// Reads one HTTP request's headers and Content-Length body from a loopback client.
+    /// Reads the SDK's chunked JSON request or a body with an explicit length.
     let private readRequest (stream: NetworkStream) =
         task {
             use buffer = new MemoryStream()
@@ -2026,13 +2026,18 @@ module MissingDirectoryVersionSdkTests =
                             |> Option.defaultValue 0
 
                         complete <-
-                            buffer.Length
-                            >= int64 (headerEnd + 4 + contentLength)
+                            if text.Contains("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase) then
+                                text.EndsWith("\r\n0\r\n\r\n", StringComparison.Ordinal)
+                            else
+                                buffer.Length
+                                >= int64 (headerEnd + 4 + contentLength)
+
+            return Encoding.UTF8.GetString(buffer.ToArray())
         }
 
     /// Answers every request with one status code and body, and runs the action with Grace.SDK pointed at it and no
     /// bearer token.
-    let private withLoopbackResponse (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
+    let private withCapturedRequest observe (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
@@ -2048,7 +2053,8 @@ module MissingDirectoryVersionSdkTests =
 
                         use client = client
                         use stream = client.GetStream()
-                        do! readRequest stream
+                        let! request = readRequest stream
+                        observe request
                         let bodyBytes = Encoding.UTF8.GetBytes(body)
 
                         let headerBytes =
@@ -2080,6 +2086,62 @@ module MissingDirectoryVersionSdkTests =
 
             serverTask.Wait(TimeSpan.FromSeconds(5.0))
             |> ignore
+
+    /// Runs SDK response tests without retaining the request.
+    let private withLoopbackResponse status reason body action = withCapturedRequest ignore status reason body action
+
+    /// Recovery has to use the command's destination even if the local configuration points elsewhere.
+    [<Test>]
+    let ``Recovery sends the assigned Branch on the SDK batch request`` () =
+        let branchId = Guid.NewGuid()
+        let ids = { GraceIds.Default with BranchId = branchId; BranchIdString = string branchId }
+        let recovery = Grace.CLI.Command.Branch.saveRecoveryOperations ids correlationId
+        let mutable request = ""
+
+        withCapturedRequest
+            (fun value -> request <- value)
+            400
+            "Bad Request"
+            (serialize (GraceError.Create "Rejected" correlationId))
+            (fun () ->
+                recovery
+                    .SaveDirectoryVersions(List<_>())
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(
+            request,
+            Does
+                .Contain(
+                    "/directory/SaveDirectoryVersions"
+                )
+                .IgnoreCase
+        )
+
+        Assert.That(request, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{branchId}\""))
+
+    /// The single-create SDK must preserve the caller's Branch when forwarding a JSON request.
+    [<Test>]
+    let ``Single create forwards the destination Branch through the SDK`` () =
+        let branchId = Guid.NewGuid()
+        let parameters = deserialize<CreateParameters> (serialize {| BranchId = string branchId |})
+        let mutable request = ""
+
+        withCapturedRequest
+            (fun value -> request <- value)
+            400
+            "Bad Request"
+            (serialize (GraceError.Create "Rejected" correlationId))
+            (fun () ->
+                DirectoryVersion
+                    .Create(parameters)
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(request, Does.Contain("/directory/Create").IgnoreCase)
+        Assert.That(request, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{branchId}\""))
 
     /// The GraceError body Grace Server writes for a save that names missing DirectoryVersions.
     let private missingAnswer (missingIds: DirectoryVersionId list) =

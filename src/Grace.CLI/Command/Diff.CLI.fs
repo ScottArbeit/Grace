@@ -389,7 +389,7 @@ module Diff =
 
                                         if (newDirectoryVersions.Count > 0) then
                                             (task {
-                                                let saveParameters = SaveDirectoryVersionsParameters()
+                                                let saveParameters = SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
                                                 saveParameters.OwnerId <- graceIds.OwnerIdString
                                                 saveParameters.OwnerName <- graceIds.OwnerName
                                                 saveParameters.OrganizationId <- graceIds.OrganizationIdString
@@ -723,7 +723,7 @@ module Diff =
 
                                             if (newDirectoryVersions.Count > 0) then
                                                 (task {
-                                                    let saveParameters = SaveDirectoryVersionsParameters()
+                                                    let saveParameters = SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
                                                     saveParameters.OwnerId <- graceIds.OwnerIdString
                                                     saveParameters.OwnerName <- graceIds.OwnerName
                                                     saveParameters.OrganizationId <- graceIds.OrganizationIdString

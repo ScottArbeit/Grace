@@ -39,6 +39,101 @@ type PathPermissionsTests() =
         let resource = Resource.Path(ownerId, organizationId, repositoryId, path)
         checkPermission (RoleCatalog.getAll ()) assignments rules [ principal ] (Set.singleton "engineering") operation resource
 
+    /// Rebuilding parents is allowed, staging outside the assigned subtree is forbidden.
+    [<Test>]
+    member _.StageOnlyAssignedDirectoriesAndStructuralParents() =
+        let policy =
+            directoryWritePaths
+                false
+                [
+                    rule "/src/client" [ DirectoryPermission.Modify ]
+                    rule "src/client/private" [ DirectoryPermission.NoAccess ]
+                ]
+                (Set.singleton "engineering")
+
+        for path in
+            [
+                "."
+                "src"
+                "src/client"
+                "src/client/lib"
+            ] do
+            Assert.That(canStageDirectory policy path, Is.True, path)
+
+        for path in
+            [
+                "src/server"
+                "src/client2"
+                "src/client/private"
+                "src/client/../server"
+                "/src/client"
+            ] do
+            Assert.That(canStageDirectory policy path, Is.False, path)
+
+    /// The proposed tree may reuse a denied sibling but cannot change or remove it.
+    [<Test>]
+    member _.CompareDestinationAndProposedTree() =
+        let nodes = Dictionary<Guid, DirectoryVersion>()
+
+        let directory path children files =
+            let id = Guid.NewGuid()
+            let node = DirectoryVersion(DirectoryVersionId = id, RepositoryId = repositoryId, RelativePath = path)
+
+            for child in children do
+                node.Directories.Add child
+
+            for file, hash in files do
+                node.Files.Add(FileVersion(RelativePath = file, Sha256Hash = hash))
+
+            nodes.Add(id, node)
+            id
+
+        let server = directory "src/server" [] [ "src/server/app.fs", "old" ]
+        let client hash = directory "src/client" [] [ "src/client/app.fs", hash ]
+        let root children readme = directory "." [ directory "src" children [] ] [ "README.md", readme ]
+        let old = root [ client "old"; server ] "old"
+
+        let policy =
+            directoryWritePaths
+                false
+                [
+                    rule "src/client" [ DirectoryPermission.Modify ]
+                ]
+                (Set.singleton "engineering")
+
+        let compare policy before after =
+            (checkDirectoryChanges policy repositoryId (fun id -> System.Threading.Tasks.Task.FromResult nodes[id]) before after)
+                .GetAwaiter()
+                .GetResult()
+
+        let proposed = root [ client "new"; server ] "old"
+        Assert.That(compare policy old proposed, Is.True)
+        Assert.That(compare policy old (root [ client "new"; server ] "changed"), Is.False)
+        Assert.That(compare policy old (root [ client "new" ] "old"), Is.False)
+
+        let changedSibling =
+            root
+                [
+                    client "old"
+                    directory "src/server" [] [ "src/server/app.fs", "changed" ]
+                ]
+                "old"
+
+        Assert.That(compare policy changedSibling proposed, Is.False)
+
+        let denied =
+            directoryWritePaths
+                true
+                [
+                    rule "/src/server" [ DirectoryPermission.NoAccess ]
+                ]
+                (Set.singleton "engineering")
+
+        Assert.That(compare denied old proposed, Is.True)
+        Assert.That(compare denied old changedSibling, Is.False)
+        let misplaced = directory "src/client" [] [ "src/server/app.fs", "new" ]
+        Assert.That(compare policy old (root [ misplaced; server ] "old"), Is.False)
+
     /// A repository grant cannot reopen a denied directory, even with a more specific grant.
     [<Test>]
     member _.DenialSurvivesEveryDescendantGrant() =

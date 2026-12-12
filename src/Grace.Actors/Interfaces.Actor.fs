@@ -137,6 +137,13 @@ module Interfaces =
         /// Validates incoming commands and converts them to events that are stored in the database.
         abstract member Handle: command: BranchCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
+        /// Checks the destination and changed paths in the same Branch turn as Reference creation.
+        abstract member HandleWithDirectoryPermissions:
+            command: BranchCommand ->
+            eventMetadata: EventMetadata ->
+            permissions: (RepositoryId * BranchId * string array * string array) option ->
+                Task<GraceResult<string>>
+
         /// Returns true if this branch has been deleted.
         abstract member IsDeleted: correlationId: CorrelationId -> Task<bool>
 

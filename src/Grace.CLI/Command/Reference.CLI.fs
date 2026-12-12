@@ -759,7 +759,7 @@ module Reference =
                                             let mutable lastDirectoryVersionUpload = newGraceStatus.LastSuccessfulDirectoryVersionUpload
 
                                             if newDirectoryVersions.Count > 0 then
-                                                let saveParameters = SaveDirectoryVersionsParameters()
+                                                let saveParameters = SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
                                                 saveParameters.OwnerId <- graceIds.OwnerIdString
                                                 saveParameters.OwnerName <- graceIds.OwnerName
                                                 saveParameters.OrganizationId <- graceIds.OrganizationIdString
@@ -891,7 +891,7 @@ module Reference =
                             | Ok returnValue -> returnValue.ReturnValue
                             | Error error -> raise (InvalidOperationException($"Error uploading files to object storage: {error.Error}"))
 
-                        let saveParameters = SaveDirectoryVersionsParameters()
+                        let saveParameters = SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
                         saveParameters.OwnerId <- graceIds.OwnerIdString
                         saveParameters.OwnerName <- graceIds.OwnerName
                         saveParameters.OrganizationId <- graceIds.OrganizationIdString

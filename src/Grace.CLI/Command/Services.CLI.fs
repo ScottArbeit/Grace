@@ -2990,7 +2990,7 @@ module Services =
     /// Ensures that the provided directory versions are uploaded to Grace Server.
     /// This will add new directory versions, and ignore existing directory versions, as they are immutable.
     let saveDirectoryVersions (directoryVersions: IEnumerable<DirectoryVersion>) correlationId =
-        let saveParameters = SaveDirectoryVersionsParameters()
+        let saveParameters = SaveDirectoryVersionsParameters(BranchId = string (Current().BranchId))
         saveParameters.OwnerId <- $"{Current().OwnerId}"
         saveParameters.OwnerName <- Current().OwnerName
         saveParameters.OrganizationId <- $"{Current().OrganizationId}"

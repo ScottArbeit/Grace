@@ -564,7 +564,9 @@ module Maintenance =
                                                 (fun (directoryVersionGroup: LocalDirectoryVersion array) (ct: CancellationToken) ->
                                                     ValueTask(
                                                         task {
-                                                            let saveDirectoryVersionsParameters = SaveDirectoryVersionsParameters()
+                                                            let saveDirectoryVersionsParameters =
+                                                                SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
+
                                                             saveDirectoryVersionsParameters.OwnerId <- graceIds.OwnerIdString
                                                             saveDirectoryVersionsParameters.OwnerName <- graceIds.OwnerName
                                                             saveDirectoryVersionsParameters.OrganizationId <- graceIds.OrganizationIdString

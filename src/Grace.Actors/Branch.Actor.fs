@@ -872,6 +872,14 @@ module Branch =
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
+                (this :> IBranchActor)
+                    .HandleWithDirectoryPermissions
+                    command
+                    metadata
+                    None
+
+            /// The server supplies the caller's current paths separately from persisted event metadata.
+            member this.HandleWithDirectoryPermissions command metadata permissions =
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
                     task {
@@ -955,7 +963,56 @@ module Branch =
                             Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
                         ] <- string requiresBrokerAcceptance
 
-                        return! referenceActor.Handle referenceCommand metadata
+                        match permissions with
+                        | None -> return! referenceActor.Handle referenceCommand metadata
+                        | Some (expectedRepository, expectedBranch, grants, denials) ->
+                            let forbidden = Error(GraceError.Create "Reference path permission denied." metadata.CorrelationId)
+
+                            if expectedRepository <> repositoryId
+                               || expectedBranch <> branchId
+                               || branchDto.DeletedAt.IsSome
+                               || Array.isEmpty grants then
+                                return forbidden
+                            elif Array.isEmpty denials
+                                 && Array.contains RootDirectoryPath grants then
+                                return! referenceActor.Handle referenceCommand metadata
+                            else
+                                // A previous Reference can be durable even when its publication failed.
+                                let! destination = updateLatestReferences branchDto metadata.CorrelationId
+
+                                if
+                                    not (BranchDto.IsValidPublicProjection destination)
+                                    || destination.LatestReference.DirectoryId = Guid.Empty
+                                then
+                                    raise (InvalidOperationException "Cannot determine the destination Branch tree.")
+
+                                branchDto <- destination
+                                let mutable missing = None
+
+                                let load id =
+                                    task {
+                                        let actor = DirectoryVersion.CreateActorProxy id repositoryId metadata.CorrelationId
+                                        let! dto = actor.Get metadata.CorrelationId
+
+                                        if dto.DirectoryVersion.DirectoryVersionId = Guid.Empty
+                                           || dto.DeletedAt.IsSome then
+                                            missing <- Some id
+
+                                        return dto.DirectoryVersion
+                                    }
+
+                                let! allowed =
+                                    Authorization.checkDirectoryChanges (grants, denials) repositoryId load destination.LatestReference.DirectoryId directoryId
+
+                                match missing with
+                                | Some id ->
+                                    return
+                                        Error(
+                                            GraceError.Create "DirectoryVersion does not exist." metadata.CorrelationId
+                                            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo [ id ]
+                                        )
+                                | None when allowed -> return! referenceActor.Handle referenceCommand metadata
+                                | None -> return forbidden
                     }
 
                 /// Creates a strict Reference with the identity owned by its producer contract.
