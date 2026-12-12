@@ -642,6 +642,16 @@ module Interfaces =
         abstract member AdjustActiveManifestCount:
             adjust: AdjustContentBlockActiveManifestCount -> eventMetadata: EventMetadata -> Task<GraceResult<ContentBlockMetadataDecision>>
 
+        /// Records that an upload session holds this block's bytes for its unfinished upload. Holding again is a no-op; a
+        /// session that released its hold cannot hold again. Publishes nothing to DedupeIndex.
+        abstract member AcquireUploadHold:
+            repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
+
+        /// Releases an upload session's hold and retires it, even when no hold arrived first. Releasing again is a no-op.
+        /// Publishes nothing to DedupeIndex.
+        abstract member ReleaseUploadHold:
+            repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
+
     /// Defines the operations for the cluster-scoped dedupe discovery index actor.
     [<Interface>]
     type IDedupeIndexActor =
