@@ -20,6 +20,7 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum ClaimReuseRangesError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -30,6 +31,7 @@ pub enum ClaimReuseRangesError {
 #[serde(untagged)]
 pub enum ConfirmContentBlockUploadError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -40,6 +42,7 @@ pub enum ConfirmContentBlockUploadError {
 #[serde(untagged)]
 pub enum DiscoverContentBlocksError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -50,6 +53,7 @@ pub enum DiscoverContentBlocksError {
 #[serde(untagged)]
 pub enum FinalizeManifestUploadError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -60,6 +64,7 @@ pub enum FinalizeManifestUploadError {
 #[serde(untagged)]
 pub enum GetContentBlockDownloadUriError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -70,6 +75,7 @@ pub enum GetContentBlockDownloadUriError {
 #[serde(untagged)]
 pub enum GetContentBlockUploadUriError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -80,6 +86,7 @@ pub enum GetContentBlockUploadUriError {
 #[serde(untagged)]
 pub enum GetDownloadUriError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -98,6 +105,7 @@ pub enum GetOpenApiError {
 #[serde(untagged)]
 pub enum GetUploadMetadataForFilesError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -108,6 +116,7 @@ pub enum GetUploadMetadataForFilesError {
 #[serde(untagged)]
 pub enum GetUploadUriError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -118,6 +127,7 @@ pub enum GetUploadUriError {
 #[serde(untagged)]
 pub enum IssueDedupeDiscoveryError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -128,6 +138,7 @@ pub enum IssueDedupeDiscoveryError {
 #[serde(untagged)]
 pub enum RegisterContentBlockUploadError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -138,6 +149,7 @@ pub enum RegisterContentBlockUploadError {
 #[serde(untagged)]
 pub enum StartManifestUploadSessionError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),

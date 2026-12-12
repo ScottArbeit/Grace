@@ -29,6 +29,7 @@ pub enum CreateOrganizationError {
 #[serde(untagged)]
 pub enum DeleteOrganizationError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -39,6 +40,7 @@ pub enum DeleteOrganizationError {
 #[serde(untagged)]
 pub enum GetOrganizationError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -49,6 +51,7 @@ pub enum GetOrganizationError {
 #[serde(untagged)]
 pub enum ListOrganizationRepositoriesError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -59,6 +62,7 @@ pub enum ListOrganizationRepositoriesError {
 #[serde(untagged)]
 pub enum SetOrganizationDescriptionError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -69,6 +73,7 @@ pub enum SetOrganizationDescriptionError {
 #[serde(untagged)]
 pub enum SetOrganizationNameError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -79,6 +84,7 @@ pub enum SetOrganizationNameError {
 #[serde(untagged)]
 pub enum SetOrganizationSearchVisibilityError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -89,6 +95,7 @@ pub enum SetOrganizationSearchVisibilityError {
 #[serde(untagged)]
 pub enum SetOrganizationTypeError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -99,6 +106,7 @@ pub enum SetOrganizationTypeError {
 #[serde(untagged)]
 pub enum UndeleteOrganizationError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),

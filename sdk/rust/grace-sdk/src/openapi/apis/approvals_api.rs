@@ -20,6 +20,7 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum ApprovalRequestHistoryError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -30,6 +31,7 @@ pub enum ApprovalRequestHistoryError {
 #[serde(untagged)]
 pub enum ApproveApprovalRequestError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -40,6 +42,7 @@ pub enum ApproveApprovalRequestError {
 #[serde(untagged)]
 pub enum CreateApprovalPolicyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -50,6 +53,7 @@ pub enum CreateApprovalPolicyError {
 #[serde(untagged)]
 pub enum DeleteApprovalPolicyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -60,6 +64,7 @@ pub enum DeleteApprovalPolicyError {
 #[serde(untagged)]
 pub enum DisableApprovalPolicyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -70,6 +75,7 @@ pub enum DisableApprovalPolicyError {
 #[serde(untagged)]
 pub enum EnableApprovalPolicyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -80,6 +86,7 @@ pub enum EnableApprovalPolicyError {
 #[serde(untagged)]
 pub enum EvaluateApprovalPolicyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -90,6 +97,7 @@ pub enum EvaluateApprovalPolicyError {
 #[serde(untagged)]
 pub enum ListApprovalPoliciesError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -100,6 +108,7 @@ pub enum ListApprovalPoliciesError {
 #[serde(untagged)]
 pub enum ListApprovalRequestsError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -110,6 +119,7 @@ pub enum ListApprovalRequestsError {
 #[serde(untagged)]
 pub enum RejectApprovalRequestError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -120,6 +130,7 @@ pub enum RejectApprovalRequestError {
 #[serde(untagged)]
 pub enum ShowApprovalPolicyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -130,6 +141,7 @@ pub enum ShowApprovalPolicyError {
 #[serde(untagged)]
 pub enum ShowApprovalRequestError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -140,6 +152,7 @@ pub enum ShowApprovalRequestError {
 #[serde(untagged)]
 pub enum UpdateApprovalPolicyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),

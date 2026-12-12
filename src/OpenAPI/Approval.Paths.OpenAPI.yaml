@@ -33,6 +33,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -54,6 +56,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -75,6 +79,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -96,6 +102,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -117,6 +125,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -138,6 +148,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -159,6 +171,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -180,6 +194,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalPolicyListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -201,6 +217,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -222,6 +240,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -256,6 +276,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -277,6 +299,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':
@@ -298,6 +322,8 @@
         $ref: './Approval.Components.OpenAPI.yaml#/ApprovalRequestListResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
       '500':

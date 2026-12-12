@@ -20,6 +20,7 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum CreateRepositoryError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -30,6 +31,7 @@ pub enum CreateRepositoryError {
 #[serde(untagged)]
 pub enum DeleteRepositoryError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -40,6 +42,7 @@ pub enum DeleteRepositoryError {
 #[serde(untagged)]
 pub enum GetRepositoryError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -50,6 +53,7 @@ pub enum GetRepositoryError {
 #[serde(untagged)]
 pub enum ListRepositoryBranchesError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -60,6 +64,7 @@ pub enum ListRepositoryBranchesError {
 #[serde(untagged)]
 pub enum ListRepositoryBranchesByBranchIdError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -70,6 +75,7 @@ pub enum ListRepositoryBranchesByBranchIdError {
 #[serde(untagged)]
 pub enum ListRepositoryReferencesByReferenceIdError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -80,6 +86,7 @@ pub enum ListRepositoryReferencesByReferenceIdError {
 #[serde(untagged)]
 pub enum RepositoryExistsError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -90,6 +97,7 @@ pub enum RepositoryExistsError {
 #[serde(untagged)]
 pub enum RepositoryIsEmptyError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -100,6 +108,7 @@ pub enum RepositoryIsEmptyError {
 #[serde(untagged)]
 pub enum SetRepositoryCheckpointDaysError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -110,6 +119,7 @@ pub enum SetRepositoryCheckpointDaysError {
 #[serde(untagged)]
 pub enum SetRepositoryDefaultServerApiVersionError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -120,6 +130,7 @@ pub enum SetRepositoryDefaultServerApiVersionError {
 #[serde(untagged)]
 pub enum SetRepositoryDescriptionError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -130,6 +141,7 @@ pub enum SetRepositoryDescriptionError {
 #[serde(untagged)]
 pub enum SetRepositoryNameError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -140,6 +152,7 @@ pub enum SetRepositoryNameError {
 #[serde(untagged)]
 pub enum SetRepositoryRecordSavesError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -150,6 +163,7 @@ pub enum SetRepositoryRecordSavesError {
 #[serde(untagged)]
 pub enum SetRepositorySaveDaysError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -160,6 +174,7 @@ pub enum SetRepositorySaveDaysError {
 #[serde(untagged)]
 pub enum SetRepositoryStatusError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -170,6 +185,7 @@ pub enum SetRepositoryStatusError {
 #[serde(untagged)]
 pub enum SetRepositoryVisibilityError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -180,6 +196,7 @@ pub enum SetRepositoryVisibilityError {
 #[serde(untagged)]
 pub enum UndeleteRepositoryError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),

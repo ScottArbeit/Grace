@@ -100,6 +100,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -169,6 +170,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -238,6 +240,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -284,7 +287,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -380,6 +384,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -449,6 +454,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -518,6 +524,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -564,7 +571,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -660,6 +668,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -729,6 +738,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -798,6 +808,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -844,7 +855,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -940,6 +952,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1009,6 +1022,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1078,6 +1092,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1124,7 +1139,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1220,6 +1236,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject7",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1289,6 +1306,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject7",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1358,6 +1376,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject7",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1404,7 +1423,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1500,6 +1520,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject5",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1569,6 +1590,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject5",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1638,6 +1660,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject5",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1684,7 +1707,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1780,6 +1804,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject6",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1849,6 +1874,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject6",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1918,6 +1944,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject6",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1964,7 +1991,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2060,6 +2088,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2129,6 +2158,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2198,6 +2228,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2244,7 +2275,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2340,6 +2372,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject6",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2409,6 +2442,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject6",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2478,6 +2512,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject6",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2524,7 +2559,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2620,6 +2656,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2689,6 +2726,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2758,6 +2796,7 @@ class WebhooksApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "InlineObject4",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2804,7 +2843,8 @@ class WebhooksApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 

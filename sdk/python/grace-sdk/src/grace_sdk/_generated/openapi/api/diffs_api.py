@@ -97,6 +97,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -167,6 +168,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -237,6 +239,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -283,7 +286,8 @@ class DiffsApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -380,6 +384,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -450,6 +455,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -520,6 +526,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -566,7 +573,8 @@ class DiffsApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -663,6 +671,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -733,6 +742,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -803,6 +813,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -849,7 +860,8 @@ class DiffsApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -946,6 +958,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffPopulateReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1016,6 +1029,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffPopulateReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1086,6 +1100,7 @@ class DiffsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiffPopulateReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1132,7 +1147,8 @@ class DiffsApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 

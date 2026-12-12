@@ -108,6 +108,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -178,6 +179,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -248,6 +250,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -294,7 +297,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -391,6 +395,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -461,6 +466,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -531,6 +537,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -577,7 +584,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -674,6 +682,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiscoverContentBlocksReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -744,6 +753,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiscoverContentBlocksReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -814,6 +824,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DiscoverContentBlocksReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -860,7 +871,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -957,6 +969,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1027,6 +1040,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1097,6 +1111,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1143,7 +1158,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1240,6 +1256,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1310,6 +1327,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1380,6 +1398,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1524,6 +1543,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1594,6 +1614,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1664,6 +1685,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1808,6 +1830,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1878,6 +1901,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -1948,6 +1972,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "str",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2334,6 +2359,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadMetadataArrayReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2404,6 +2430,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadMetadataArrayReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2474,6 +2501,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadMetadataArrayReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2520,7 +2548,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2617,6 +2646,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "Dict[str, str]",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2687,6 +2717,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "Dict[str, str]",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2757,6 +2788,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "Dict[str, str]",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2803,7 +2835,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -2900,6 +2933,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -2970,6 +3004,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3040,6 +3075,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3086,7 +3122,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -3183,6 +3220,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3253,6 +3291,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3323,6 +3362,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3369,7 +3409,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -3466,6 +3507,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3536,6 +3578,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3606,6 +3649,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "UploadSessionDecisionReturnValue",
             '400': "GraceError",
+            '403': "str",
             '404': "GraceError",
             '500': "GraceError",
         }
@@ -3652,7 +3696,8 @@ class DefaultApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 

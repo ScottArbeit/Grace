@@ -20,6 +20,7 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum ClearWorkItemDescriptionError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -30,6 +31,7 @@ pub enum ClearWorkItemDescriptionError {
 #[serde(untagged)]
 pub enum DeleteWorkItemAttachmentError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -40,6 +42,7 @@ pub enum DeleteWorkItemAttachmentError {
 #[serde(untagged)]
 pub enum SetWorkItemDescriptionError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
@@ -50,6 +53,7 @@ pub enum SetWorkItemDescriptionError {
 #[serde(untagged)]
 pub enum UndeleteWorkItemAttachmentError {
     Status400(models::GraceError),
+    Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
