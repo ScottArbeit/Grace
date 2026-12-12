@@ -105,6 +105,29 @@ internal sealed class LocalOperationsDatabase : IValueProvider, IDisposable
         command.ExecuteNonQuery();
     }
 
+    /// <summary>A failed stop may have taken effect. Always attempt deletion and report every failure.</summary>
+    internal static void StopAndDelete(Action stop, Action delete)
+    {
+        try
+        {
+            stop();
+        }
+        catch (Exception stopError)
+        {
+            try
+            {
+                delete();
+            }
+            catch (Exception deleteError)
+            {
+                throw new AggregateException(stopError, deleteError);
+            }
+            throw;
+        }
+
+        delete();
+    }
+
     /// <summary>Own exactly one fresh instance. No caller supplies a database name, path or cleanup target.</summary>
     internal static void RunOwner()
     {
@@ -139,8 +162,7 @@ internal sealed class LocalOperationsDatabase : IValueProvider, IDisposable
         }
         finally
         {
-            LocalDb(name, "stop", "-k");
-            LocalDb(name, "delete");
+            StopAndDelete(() => LocalDb(name, "stop", "-k"), () => LocalDb(name, "delete"));
         }
     }
 }

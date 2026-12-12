@@ -249,6 +249,30 @@ type LocalDbLifetimeTests() =
         Assert.That(names, Is.Not.Empty, "An empty listing cannot establish removal.")
         names |> Array.contains name
 
+    /// A failed stop can leave a stopped instance registered. Try deletion and preserve both errors if it fails too.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.FailedStopStillAttemptsDeletion(deleteFails: bool) =
+        let stopError = InvalidOperationException("stop acknowledgement lost")
+        let deleteError = InvalidOperationException("delete failed")
+        let mutable registeredAfterStop = true
+
+        let error =
+            Assert.Catch (fun () ->
+                LocalOperationsDatabase.StopAndDelete(
+                    (fun () -> raise stopError),
+                    (fun () ->
+                        if deleteFails then raise deleteError
+                        registeredAfterStop <- false)
+                ))
+
+        if deleteFails then
+            Assert.That(error, Is.TypeOf<AggregateException>())
+            Assert.That((error :?> AggregateException).InnerExceptions, Is.EqualTo [ stopError; deleteError ])
+        else
+            Assert.That(registeredAfterStop, Is.False)
+            Assert.That(error, Is.SameAs stopError)
+
     /// Hold another live run open across abrupt termination, application failure and normal shutdown.
     [<Test>]
     member _.OnlyTheExitingAppHostLosesItsDatabase() =
