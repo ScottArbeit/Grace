@@ -67,6 +67,19 @@ module UploadSession =
             CorrelationId = correlationId
         }
 
+    /// The id of an upload session's one cleanup Reminder (#1276), derived and never stored: the same session always
+    /// names the same Reminder, across activations and retries, so moving its deadline rewrites that Reminder in place.
+    /// A client chooses the UploadSessionId, so the id is scoped by repository as the session's own grain key is. It is
+    /// a custom SHA-256 name-based mapping, so it carries the RFC 9562 version 8 bits, which also keep it apart from every
+    /// version 4 `ReminderId.NewGuid()`. It reads no clock and does no I/O.
+    let internal cleanupReminderId (repositoryId: RepositoryId) (uploadSessionId: UploadSessionId) : ReminderId =
+        let preimage = $"grace.upload-session.cleanup-reminder.v1\n{repositoryId:D}\n{uploadSessionId:N}"
+        let value = (Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes preimage))[0..15]
+        value[6] <- (value[6] &&& 0x0Fuy) ||| 0x80uy
+        value[8] <- (value[8] &&& 0x3Fuy) ||| 0x80uy
+        // Read in RFC 9562 byte order, so the version and variant bits land where `Guid.Version` reads them.
+        Guid(ReadOnlySpan<byte>(value), true)
+
     /// Coordinates event operation id logic for the UploadSession actor.
     let private eventOperationId uploadSessionEvent =
         match uploadSessionEvent.Event with
@@ -1561,6 +1574,24 @@ module UploadSession =
           | UploadSessionLifecycleState.ClaimingRanges),
           Some deadline -> now >= deadline
         | _ -> false
+
+    /// Where one accepted decision moves the session's single cleanup Reminder (#1276): the Reminder's derived id
+    /// (`cleanupReminderId`, from the session's Start) and its new inactivity deadline when `decidedEvents` record
+    /// genuine progress, so the caller makes exactly one Reminder write, to that id at that instant; or None, so it makes
+    /// none. A replay or a read decides no events and never moves it; neither do a repeated confirmation, discovery, an
+    /// upload intent, Abandon or Expire. Progress stamped no later than earlier progress leaves the deadline, so it moves
+    /// nothing. It reads no clock and does no I/O.
+    let internal inactivityReminderMove (recordedEvents: seq<UploadSessionEvent>) (decidedEvents: UploadSessionEvent list) =
+        let events = Seq.append recordedEvents decidedEvents
+
+        match inactivityDeadline recordedEvents, inactivityDeadline events with
+        | before, Some after when before <> Some after ->
+            events
+            |> Seq.tryPick (fun uploadSessionEvent ->
+                match uploadSessionEvent.Event with
+                | UploadSessionEventType.Started start -> Some(cleanupReminderId start.RepositoryId start.UploadSessionId, after)
+                | _ -> None)
+        | _ -> None
 
     /// Implements the Orleans grain for session actor.
     type UploadSessionActor([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
