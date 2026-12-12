@@ -197,14 +197,21 @@ function Get-JavaCommand {
     throw 'OpenAPI Generator needs Java 11 or later. Set JAVA_HOME or put java on PATH.'
 }
 
-function Get-OpenApiGeneratorJar {
+# Validate caches this exact file before the harness verifies it.
+function Get-OpenApiGeneratorJarPath {
     $cacheBase = [Environment]::GetFolderPath('LocalApplicationData')
     if ([string]::IsNullOrWhiteSpace($cacheBase)) {
         $cacheBase = [IO.Path]::GetTempPath()
     }
 
     $cacheDirectory = Join-Path $cacheBase "Grace/sdk-tools/openapi-generator-cli/$OpenApiGeneratorVersion"
-    $jarPath = Join-Path $cacheDirectory "openapi-generator-cli-$OpenApiGeneratorVersion.jar"
+    return Join-Path $cacheDirectory "openapi-generator-cli-$OpenApiGeneratorVersion.jar"
+}
+
+# Verify both cached and downloaded bytes before handing the JAR to Java.
+function Get-OpenApiGeneratorJar {
+    $jarPath = Get-OpenApiGeneratorJarPath
+    $cacheDirectory = Split-Path -Parent $jarPath
 
     if (Test-Path -LiteralPath $jarPath -PathType Leaf) {
         $cachedSha256 = Get-FileSha256 $jarPath
@@ -833,7 +840,7 @@ internal static class GraceRawClientMetadata
     )
 }
 
-# Dot-sourcing loads only the functions above, for sdk/scripts/test-generate-sdk-clients.ps1.
+# Validate and the helper tests dot-source the pins and functions without running generation.
 if ($MyInvocation.InvocationName -eq '.') {
     return
 }
