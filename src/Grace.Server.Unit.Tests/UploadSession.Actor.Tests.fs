@@ -833,6 +833,145 @@ type UploadSessionActorTests() =
         for expectedState, recorded in openSessions do
             Assert.That(isDueAt openClock recorded, Is.True, $"A {expectedState} session is due at its deadline.")
 
+    /// #1276, Reminder decision A: one cleanup Reminder per session, moved only by genuine progress. Each Start, first
+    /// block confirmation, new reuse range and first finalize moves it once, to one hour after itself. A replayed or
+    /// repeated confirmation, a read, an intent, discovery and replays move nothing, so a caller makes no Reminder write
+    /// for them. Expire moves nothing, and a closed session refuses progress, so it never reopens. Every move names the
+    /// session's one derived cleanup Reminder id.
+    [<Test>]
+    member _.OnlyGenuineProgressMovesTheCleanupReminder() =
+        // Stated apart from UploadSessionActor.inactivityWindow, so a changed window fails these assertions.
+        let hour = Duration.FromMinutes 60L
+        let clock = UploadSessionInactivityClock(timestamp)
+        let fileBytes = Text.Encoding.UTF8.GetBytes("a block an upload confirms and finalizes")
+        let block = encodedBlock fileBytes
+        let manifest = manifestFor fileBytes [| block |]
+        let moves = ResizeArray<string * (ReminderId * Instant) option>()
+        let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
+
+        // Decides `command` now, records where it moves the Reminder, and returns the session with its events.
+        let step name (session: UploadSessionDto, events: UploadSessionEvent list) command =
+            let decision =
+                UploadSessionActor.decideCommand events session command { metadata $"corr-{name}" with Timestamp = clock.Read() }
+                |> decisionOrFail $"Expected {name} to be accepted"
+
+            moves.Add((name, UploadSessionActor.inactivityReminderMove events decision.Events))
+            decision.Session, events @ decision.Events
+
+        let confirmCommand operationId = UploadSessionCommand.ConfirmBlockUploaded(confirm operationId block.Address block.Payload)
+        let claimCommand = claim "op-claim" reuseHint (reuseMetadata 7L [| reusableMetadataRange |])
+        let finalizeCommand = finalize "op-finalize" manifest [| payloadFor block |]
+        let startedAt = clock.Read()
+        let started = step "start" (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
+        // Each non-progress step runs after the last progress, so a step wrongly counted as progress would move the deadline.
+        clock.Advance(Duration.FromMinutes 1L)
+        let registered = step "intent" started (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
+        clock.Advance(Duration.FromMinutes 50L)
+        let confirmedAt = clock.Read()
+        let confirmed = step "first confirmation" registered (confirmCommand "op-block-confirm")
+        clock.Advance(Duration.FromMinutes 10L)
+        let replayed = step "replayed confirmation" confirmed (confirmCommand "op-block-confirm")
+        let reconfirmed = step "repeated confirmation" replayed (confirmCommand "op-block-confirm-again")
+        // A status read or upload-URI read decides nothing: it records no events.
+        moves.Add(("read", UploadSessionActor.inactivityReminderMove (snd reconfirmed) []))
+        clock.Advance(Duration.FromMinutes 10L)
+
+        let discovered =
+            step
+                "discovery"
+                reconfirmed
+                (UploadSessionCommand.IssueDedupeDiscovery
+                    {
+                        OperationId = "op-discovery"
+                        ExpiresAt = clock.Read().Plus(Duration.FromMinutes 10L)
+                        MinimumReuseRunLength = minimumReuseRunLength
+                        Hints = [| reuseHint |]
+                    })
+
+        clock.Advance(Duration.FromMinutes 5L)
+        let claimedAt = clock.Read()
+        let claimed = step "new reuse range" discovered claimCommand
+        clock.Advance(Duration.FromMinutes 1L)
+        let claimReplayed = step "replayed claim" claimed claimCommand
+        clock.Advance(Duration.FromMinutes 30L)
+        let finalizedAt = clock.Read()
+        let finalized = step "first finalize" claimReplayed finalizeCommand
+        clock.Advance(Duration.FromMinutes 10L)
+
+        step "replayed finalize" finalized finalizeCommand
+        |> ignore
+
+        Assert.That(
+            moves |> Seq.toArray,
+            Is.EqualTo [| "start", Some(reminderId, startedAt.Plus hour)
+                          "intent", None
+                          "first confirmation", Some(reminderId, confirmedAt.Plus hour)
+                          "replayed confirmation", None
+                          "repeated confirmation", None
+                          "read", None
+                          "discovery", None
+                          "new reuse range", Some(reminderId, claimedAt.Plus hour)
+                          "replayed claim", None
+                          "first finalize", Some(reminderId, finalizedAt.Plus hour)
+                          "replayed finalize", None |],
+            "Each genuine progress moves the same Reminder once, to one hour after itself; nothing else moves it."
+        )
+
+        // Expire moves nothing, and the closed session refuses the progress that would.
+        moves.Clear()
+        let openSession = step "start" (UploadSessionDto.Default, []) (UploadSessionCommand.Start(startForManifest "op-start" fileBytes))
+        let openSession = step "intent" openSession (UploadSessionCommand.RegisterBlockUploadIntent(intentForBlock "op-block-intent" block 0L))
+        clock.Advance(Duration.FromHours 2.0)
+        let expired = step "expire" openSession (UploadSessionCommand.Expire "op-expire")
+        Assert.That(moves[2], Is.EqualTo(("expire", (None: (ReminderId * Instant) option))), "Expire moves nothing.")
+
+        let afterExpire =
+            UploadSessionActor.decideCommand
+                (snd expired)
+                (fst expired)
+                (confirmCommand "op-late-confirm")
+                { metadata "corr-late" with Timestamp = clock.Read() }
+
+        Assert.That(Result.isError afterExpire, Is.True, "A closed session refuses progress, so nothing reopens it.")
+
+    /// #1276, Reminder decision A: a session's cleanup Reminder id is derived from its repository and UploadSessionId and
+    /// never stored. The same session always derives the same id; another session, or the same UploadSessionId in
+    /// another repository, derives another. It is an RFC 9562 version 8 id, so it never equals a version 4
+    /// `ReminderId.NewGuid()`.
+    [<Test>]
+    member _.TheCleanupReminderIdIsDerivedFromTheSession() =
+        let otherSessionId = Guid.Parse("0b5f7e3a-9c1d-4e2f-8a6b-5c4d3e2f1276")
+        let otherRepositoryId = Guid.Parse("7c2e9a41-3b5d-4f60-a8e1-9d0c2b4f1276")
+        let reminderId = UploadSessionActor.cleanupReminderId repositoryId sessionId
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId sessionId, Is.EqualTo reminderId, "The same session derives the same id.")
+
+                Assert.That(UploadSessionActor.cleanupReminderId repositoryId otherSessionId, Is.Not.EqualTo reminderId, "Another session derives another id.")
+
+                Assert.That(
+                    UploadSessionActor.cleanupReminderId otherRepositoryId sessionId,
+                    Is.Not.EqualTo reminderId,
+                    "The same UploadSessionId in another repository derives another id."
+                )
+
+                Assert.That(reminderId, Is.Not.EqualTo sessionId, "The id is not the UploadSessionId itself.")
+                Assert.That(reminderId.Version, Is.EqualTo 8, "A version 8 id, never a version 4 NewGuid.")
+                Assert.That(reminderId.Variant >>> 2, Is.EqualTo 0b10, "The RFC 9562 variant.")
+                Assert.That(ReminderId.NewGuid().Version, Is.EqualTo 4, "NewGuid mints version 4 ids."))
+        )
+
+    /// #1276: the cleanup Reminder id is pinned to its exact value, derived independently of the helper, so a changed
+    /// namespace, input layout, byte order, version or variant fails here. Inputs: RepositoryId
+    /// 75ce5e36-25f6-4da0-afdd-ad4ad56540d5 and UploadSessionId ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0.
+    [<Test>]
+    member _.TheCleanupReminderIdHasItsKnownValue() =
+        Assert.That(
+            UploadSessionActor.cleanupReminderId (Guid.Parse "75ce5e36-25f6-4da0-afdd-ad4ad56540d5") (Guid.Parse "ab6fd828-87a3-4b7a-9c2e-5a83f5e8b1b0"),
+            Is.EqualTo(Guid.Parse "05dbfee6-835a-8b68-a419-0d3ca2704e7f")
+        )
+
     /// Verifies that finalized Session Rejects Lifecycle Mutation.
     [<Test>]
     member _.FinalizedSessionRejectsLifecycleMutation() =

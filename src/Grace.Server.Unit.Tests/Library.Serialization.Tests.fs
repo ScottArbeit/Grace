@@ -152,7 +152,6 @@ type LibrarySerializationTests() =
                 Size = content.Size
                 AuthorizedScope = $"Library/{uploadSessionId:D}"
                 StoragePoolId = "pool-serializer"
-                ExpiresAt = timestamp + Duration.FromMinutes(15L)
             }
 
         let read = { DownloadPath = "/libraries/content/download?token=material"; Content = content; ExpiresAt = timestamp + Duration.FromMinutes(5L) }

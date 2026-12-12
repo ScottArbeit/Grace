@@ -5,7 +5,7 @@
   "generatorPinned": true,
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
-  "sourceProjectionSha256": "4adfe2a19a52483ca5dc6515ef906ed835034ffae69474320e8db9d67d29baaf",
+  "sourceProjectionSha256": "6ed4ee7add5bbd24534cfac3f24bb6cb79d9ae70f1a460ac8df190cfbdd89f70",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
   "pathCount": 133,
@@ -94,6 +94,33 @@
         "configuration.py",
         "exceptions.py",
         "rest.py"
+      ]
+    },
+    {
+      "path": "sdk/rust/grace-sdk/src/openapi",
+      "kind": "rust-generated-client",
+      "generator": "openapi-generator-cli",
+      "generatorVersion": "7.22.0",
+      "generatorJarSha256": "3f1e6ce5c6ad4f15242c6170ab43aad4bad771622617eeece4a7d4f72ffaf329",
+      "generatorOptions": [
+        "-g",
+        "rust",
+        "--global-property",
+        "apiDocs=false,modelDocs=false,apiTests=false,modelTests=false",
+        "--additional-properties",
+        "packageName=grace_sdk_openapi,library=reqwest,supportAsync=true",
+        "--type-mappings",
+        "null=()",
+        "--language-specific-primitives",
+        "()"
+      ],
+      "sourceEntries": [
+        "src/apis",
+        "src/models",
+        "src/lib.rs"
+      ],
+      "projectionTransforms": [
+        "TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto"
       ]
     }
   ]

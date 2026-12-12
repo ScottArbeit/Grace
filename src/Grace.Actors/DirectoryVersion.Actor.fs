@@ -323,23 +323,26 @@ module DirectoryVersion =
     let validateDirectoryVersionHashesWithChildren correlationId (directoryVersion: DirectoryVersion) (childDirectoryVersions: seq<DirectoryVersion>) =
         validateDirectoryVersionHashesWithChildrenAndPreviousFiles correlationId directoryVersion childDirectoryVersions Array.empty<FileVersion>
 
-    /// Returns child directory versions for validation data from the DirectoryVersion actor state or related storage.
-    let private getChildDirectoryVersionsForValidation repositoryId correlationId (directoryVersion: DirectoryVersion) =
+    /// Reads each child a new DirectoryVersion names, through `tryGetChild`, for save-boundary validation.
+    ///
+    /// `tryGetChild` returns None when the child's actor holds no state. An absent child and a condemned child (DeletedAt
+    /// set) are both missing: the answer lists every one in `MissingDirectoryVersionIds`, so the CLI can rebuild them all
+    /// before its single retry.
+    let collectChildDirectoryVersionsForValidation
+        (tryGetChild: DirectoryVersionId -> Task<DirectoryVersionDto option>)
+        correlationId
+        (directoryVersion: DirectoryVersion)
+        =
         task {
             let childDirectoryVersions = ResizeArray<DirectoryVersion>()
-            let mutable error: GraceError option = None
-            let mutable childIndex = 0
+            let missingChildDirectoryIds = ResizeArray<DirectoryVersionId>()
 
-            while childIndex < directoryVersion.Directories.Count
-                  && error.IsNone do
-                let childDirectoryId = directoryVersion.Directories[childIndex]
-                let childDirectoryActor = DirectoryVersion.CreateActorProxy childDirectoryId repositoryId correlationId
-                let! exists = childDirectoryActor.Exists correlationId
-
-                if not exists then
-                    error <- Some(directoryVersionHashError correlationId directoryVersion $"references missing child DirectoryVersionId '{childDirectoryId}'.")
-                else
-                    let! childDirectoryDto = childDirectoryActor.Get correlationId
+            for childDirectoryId in directoryVersion.Directories do
+                match! tryGetChild childDirectoryId with
+                | None -> missingChildDirectoryIds.Add childDirectoryId
+                | Some childDirectoryDto when MissingDirectoryVersionChecks.isMissingOrCondemned childDirectoryDto ->
+                    missingChildDirectoryIds.Add childDirectoryId
+                | Some childDirectoryDto ->
                     let childDirectoryVersion = normalizeDirectoryVersionForSaveBoundary childDirectoryDto.DirectoryVersion
 
                     if
@@ -352,12 +355,38 @@ module DirectoryVersion =
 
                     childDirectoryVersions.Add childDirectoryVersion
 
-                childIndex <- childIndex + 1
+            if missingChildDirectoryIds.Count = 0 then
+                return Ok(childDirectoryVersions.ToArray())
+            else
+                let missingIdsText =
+                    String.Join(
+                        ", ",
+                        missingChildDirectoryIds
+                        |> Seq.map (fun id -> $"'{id}'")
+                    )
 
-            match error with
-            | Some error -> return Error error
-            | None -> return Ok(childDirectoryVersions.ToArray())
+                return
+                    directoryVersionHashError correlationId directoryVersion $"references missing child DirectoryVersionIds {missingIdsText}."
+                    |> MissingDirectoryVersions.addTo missingChildDirectoryIds
+                    |> Error
         }
+
+    /// Returns child directory versions for validation data from the DirectoryVersion actor state or related storage.
+    let private getChildDirectoryVersionsForValidation repositoryId correlationId (directoryVersion: DirectoryVersion) =
+        /// Reads one child's state, returning None when its actor holds none.
+        let tryGetChild childDirectoryId =
+            task {
+                let childDirectoryActor = DirectoryVersion.CreateActorProxy childDirectoryId repositoryId correlationId
+                let! exists = childDirectoryActor.Exists correlationId
+
+                if not exists then
+                    return None
+                else
+                    let! childDirectoryDto = childDirectoryActor.Get correlationId
+                    return Some childDirectoryDto
+            }
+
+        collectChildDirectoryVersionsForValidation tryGetChild correlationId directoryVersion
 
     /// Coordinates manifest validation error logic for the DirectoryVersion actor.
     let private manifestValidationError correlationId (fileVersion: FileVersion) message =

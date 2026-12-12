@@ -649,6 +649,73 @@ module internal LibraryLocalState =
         if changed <> 1 then
             invalidOp "Library rejected rename changed before retirement."
 
+    /// #1145: retires a save rejected as preparedContentExpired and inserts its replacement (LibraryOperation.replaceExpired)
+    /// in one transaction, so a crash leaves either the rejected save or its replacement live, never both or neither.
+    /// `afterRetire` and `afterInsert` run inside the transaction after each write; tests stop there. Returns the retired
+    /// save.
+    let replaceExpiredSaveWith afterRetire afterInsert dbPath (repositoryId: Guid) (operation: PendingOperation) replacementId =
+        if
+            operation.Direction <> "local"
+            || operation.Terminal
+            || operation.Prepared
+            || operation.Accepted.IsSome
+            || operation.SourceObject.IsNone
+            || not
+                (
+                    operation.Receipt
+                    |> Option.exists (fun receipt ->
+                        receipt.OperationId = operation.OperationId
+                        && receipt.Outcome = OutcomeKind.Rejected
+                        && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
+                        && receipt.Change.IsNone)
+                )
+        then
+            invalidOp "Only a saved file rejected as preparedContentExpired is replaced."
+
+        let retired, replacement = LibraryOperation.replaceExpired replacementId operation
+        use connection = openConnection dbPath
+        use transaction = connection.BeginTransaction()
+
+        let changed =
+            execute
+                connection
+                (Some transaction)
+                "UPDATE library_operations SET direction=$direction,terminal=$terminal,echo_pending=$echo,created_at_ticks=$created,operation_json=$json WHERE repository_id=$repository AND operation_id=$operation AND terminal=0 AND operation_json=$expected;"
+                (operationColumns retired
+                 @ [
+                     "$repository", box (repositoryId.ToString("D"))
+                     "$operation", box (operation.OperationId.ToString("D"))
+                     "$expected", box (serialize operation)
+                 ])
+
+        if changed <> 1 then
+            invalidOp "Library expired save changed before its replacement."
+
+        afterRetire connection transaction
+
+        execute
+            connection
+            (Some transaction)
+            "INSERT INTO library_operations(repository_id,operation_id,direction,terminal,echo_pending,created_at_ticks,operation_json) VALUES($repository,$operation,$direction,$terminal,$echo,$created,$json);"
+            [
+                "$repository", box (repositoryId.ToString("D"))
+                "$operation", box (replacement.OperationId.ToString("D"))
+                "$direction", box replacement.Direction
+                "$terminal", box (if replacement.Terminal then 1 else 0)
+                "$echo", box (if replacement.EchoPending then 1 else 0)
+                "$created", box replacement.CreatedAtTicks
+                "$json", box (serialize replacement)
+            ]
+        |> ignore
+
+        afterInsert connection transaction
+        transaction.Commit()
+        retired
+
+    /// Replaces a save rejected as preparedContentExpired without injected interruption.
+    let replaceExpiredSave dbPath repositoryId operation replacementId =
+        replaceExpiredSaveWith (fun _ _ -> ()) (fun _ _ -> ()) dbPath repositoryId operation replacementId
+
     /// Sets a derived synchronization status without advancing applied progress.
     let setState dbPath (expected: RepositoryState) state =
         use connection = openConnection dbPath
@@ -787,6 +854,42 @@ module internal LibraryLocalState =
     /// Completes one verified application without injected transaction failures.
     let complete dbPath state operation = completeWith (fun _ _ -> ()) dbPath state operation
 
+    /// #1148: records a conflict-copy move after its rename. The moved operation and each pending save chained on it get
+    /// the conflict-copy path as SourcePath, in one transaction (LibraryConflictCopyMove.sourcePathRewrite gives the
+    /// rows). Each row must still be exactly as read and change only SourcePath, so an interruption or another writer
+    /// leaves every row as it was or every row moved. afterRow runs after each row is written, before the commit.
+    let recordConflictCopyMoveWith afterRow dbPath (repositoryId: Guid) (rows: (PendingOperation * PendingOperation) array) =
+        if rows.Length = 0
+           || rows
+              |> Array.exists (fun (expected, updated) -> not (LibraryConflictCopyMove.onlySourcePathChanged expected updated)) then
+            invalidOp "A conflict-copy move record changes only SourcePath."
+
+        use connection = openConnection dbPath
+        use transaction = connection.BeginTransaction()
+
+        for expected, updated in rows do
+            let changed =
+                execute
+                    connection
+                    (Some transaction)
+                    "UPDATE library_operations SET operation_json=$json WHERE repository_id=$repository AND operation_id=$operation AND operation_json=$expected AND terminal=0;"
+                    [
+                        "$repository", box (repositoryId.ToString("D"))
+                        "$operation", box (expected.OperationId.ToString("D"))
+                        "$expected", box (serialize expected)
+                        "$json", box (serialize updated)
+                    ]
+
+            if changed <> 1 then
+                invalidOp "Library pending operation changed before persistence."
+
+            afterRow expected.OperationId
+
+        transaction.Commit()
+
+    /// #1148: records a conflict-copy move, without an interruption.
+    let recordConflictCopyMove dbPath repositoryId rows = recordConflictCopyMoveWith ignore dbPath repositoryId rows
+
     /// Consumes the observable completed publication once; completion has already retired superseded echoes.
     let consumeEcho dbPath repositoryId relativePath fingerprint =
         let matches =
@@ -821,10 +924,15 @@ module internal LibraryLocalState =
         let current = readRepository dbPath repositoryId |> Option.get
         let operations = readOperations dbPath repositoryId
 
+        // A pending save chained on an expired save that was replaced finds its predecessor through that save, so the
+        // whole replacement chain stays (#1145).
         let origins =
             operations
             |> Array.filter (fun operation -> not operation.Terminal)
             |> Array.choose (fun operation -> operation.PredecessorId)
+            |> Array.collect (fun id ->
+                LibraryOperation.replacementChain operations id
+                |> List.toArray)
             |> Set.ofArray
 
         let terminal =

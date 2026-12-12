@@ -804,6 +804,8 @@ components:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceReturnValue'
     GraceError:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+    MissingDirectoryVersionsError:
+      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/MissingDirectoryVersionsError'
     GraceResult:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceResult'
     FileSystemEntryType:

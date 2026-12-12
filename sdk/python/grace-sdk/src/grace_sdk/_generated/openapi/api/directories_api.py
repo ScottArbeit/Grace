@@ -381,7 +381,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -450,7 +450,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -519,7 +519,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1501,7 +1501,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1570,7 +1570,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1639,7 +1639,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1781,7 +1781,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1850,7 +1850,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1919,7 +1919,7 @@ class DirectoriesApi:
 
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
-            '400': "GraceError",
+            '400': "MissingDirectoryVersionsError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(

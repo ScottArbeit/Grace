@@ -60,6 +60,33 @@ $PythonProjectionTransforms = @(
     }
 )
 
+# The Rust reqwest client is copied into the private `openapi` module of grace-sdk: src/lib.rs becomes mod.rs and
+# `crate::` paths are rewritten to `crate::openapi::`. The null type mapping turns 3.1 `type: 'null'` properties into
+# `()`, which serde reads and writes as JSON null, instead of a nonexistent Null model. The crate's Cargo.toml and
+# Cargo.lock stay handwritten; the generator's manifest, README, CI files and scripts are not copied.
+$RustGeneratorOptions = @(
+    '-g', 'rust',
+    '--global-property', 'apiDocs=false,modelDocs=false,apiTests=false,modelTests=false',
+    '--additional-properties', 'packageName=grace_sdk_openapi,library=reqwest,supportAsync=true',
+    '--type-mappings', 'null=()',
+    '--language-specific-primitives', '()'
+)
+$RustGeneratedClientRelativePath = 'sdk/rust/grace-sdk/src/openapi'
+$RustGeneratedModuleName = 'openapi'
+$RustGeneratedSourceEntries = @('src/apis', 'src/models', 'src/lib.rs')
+
+# The generated Rust oneOf decoder is serde-untagged and takes the first variant that fits. ReferenceApiDto also
+# accepts the absence sentinel's zero IDs and empty hashes, so for Rust the strict ReferenceDefaultSentinel is listed
+# first. oneOf order carries no meaning in the contract; this only makes an empty latest slot decode as the sentinel
+# variant instead of a Reference.
+$RustProjectionTransforms = @(
+    [pscustomobject]@{
+        name = 'TypedReferenceApiDto.oneOf: ReferenceDefaultSentinel before ReferenceApiDto'
+        find = "    TypedReferenceApiDto:`n      description: A complete real Reference or the canonical absence sentinel for one type-specific latest slot.`n      oneOf:`n        - `$ref: '#/components/schemas/ReferenceApiDto'`n        - `$ref: '#/components/schemas/ReferenceDefaultSentinel'`n"
+        replace = "    TypedReferenceApiDto:`n      description: A complete real Reference or the canonical absence sentinel for one type-specific latest slot.`n      oneOf:`n        - `$ref: '#/components/schemas/ReferenceDefaultSentinel'`n        - `$ref: '#/components/schemas/ReferenceApiDto'`n"
+    }
+)
+
 # Directories under sdk/ that hold installed dependencies, caches or build output, skipped by the Markdown check.
 $SdkScanExcludedDirectoryNames = @(
     'node_modules', 'dist', 'target', 'bin', 'obj', 'build', '__pycache__', '.pytest_cache', '.mypy_cache',
@@ -170,14 +197,21 @@ function Get-JavaCommand {
     throw 'OpenAPI Generator needs Java 11 or later. Set JAVA_HOME or put java on PATH.'
 }
 
-function Get-OpenApiGeneratorJar {
+# Validate caches this exact file before the harness verifies it.
+function Get-OpenApiGeneratorJarPath {
     $cacheBase = [Environment]::GetFolderPath('LocalApplicationData')
     if ([string]::IsNullOrWhiteSpace($cacheBase)) {
         $cacheBase = [IO.Path]::GetTempPath()
     }
 
     $cacheDirectory = Join-Path $cacheBase "Grace/sdk-tools/openapi-generator-cli/$OpenApiGeneratorVersion"
-    $jarPath = Join-Path $cacheDirectory "openapi-generator-cli-$OpenApiGeneratorVersion.jar"
+    return Join-Path $cacheDirectory "openapi-generator-cli-$OpenApiGeneratorVersion.jar"
+}
+
+# Verify both cached and downloaded bytes before handing the JAR to Java.
+function Get-OpenApiGeneratorJar {
+    $jarPath = Get-OpenApiGeneratorJarPath
+    $cacheDirectory = Split-Path -Parent $jarPath
 
     if (Test-Path -LiteralPath $jarPath -PathType Leaf) {
         $cachedSha256 = Get-FileSha256 $jarPath
@@ -333,6 +367,75 @@ function Invoke-PythonClientGeneration {
             }
 
             $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
+            $files[$relative] = $text.TrimEnd("`n") + "`n"
+        }
+    }
+
+    return , $files
+}
+
+# Generates the Rust reqwest client outside the checkout from a Rust-only transformed copy of the projection and
+# returns the module's source files, keyed by their path relative to the generated module directory.
+function Invoke-RustClientGeneration {
+    param(
+        [string] $ProjectionPath,
+        [string] $StagingDirectory
+    )
+
+    $projectionText = ([IO.File]::ReadAllText($ProjectionPath)) -replace "`r`n", "`n"
+    foreach ($transform in $RustProjectionTransforms) {
+        $matchCount = ([regex]::Matches($projectionText, [regex]::Escape($transform.find))).Count
+        if ($matchCount -ne 1) {
+            throw "Rust projection transform '$($transform.name)' expected 1 match, found $matchCount. Update the transform with the OpenAPI change."
+        }
+
+        $projectionText = $projectionText.Replace($transform.find, $transform.replace)
+    }
+
+    $rustProjectionPath = Join-Path $StagingDirectory 'rust-projection.yaml'
+    Write-Utf8NoBomLfFile $rustProjectionPath $projectionText
+
+    $java = Get-JavaCommand
+    $jar = Get-OpenApiGeneratorJar
+    $rawOutput = Join-Path $StagingDirectory 'rust'
+    $generatorArguments = @('-jar', $jar, 'generate', '-i', $rustProjectionPath, '-o', $rawOutput) + $RustGeneratorOptions
+
+    Write-Host "Generating Rust client with OpenAPI Generator $OpenApiGeneratorVersion."
+    $output = & $java @generatorArguments 2>&1
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        $output | ForEach-Object { Write-Host $_ }
+        throw "OpenAPI Generator failed for rust with exit code $exitCode."
+    }
+
+    $output | Where-Object { $_ -match '\bERROR\b' } | ForEach-Object { Write-Host "  $_" }
+
+    $files = [System.Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $RustGeneratedSourceEntries) {
+        $entryPath = Join-Path $rawOutput $entry
+        if (-not (Test-Path -LiteralPath $entryPath)) {
+            throw "OpenAPI Generator did not produce $entry for rust."
+        }
+
+        $entryFiles = if (Test-Path -LiteralPath $entryPath -PathType Leaf) {
+            @(Get-Item -LiteralPath $entryPath)
+        }
+        else {
+            @(Get-ChildItem -LiteralPath $entryPath -Recurse -File)
+        }
+
+        foreach ($file in $entryFiles) {
+            $relative = [IO.Path]::GetRelativePath((Join-Path $rawOutput 'src'), $file.FullName).Replace('\', '/')
+            if ($file.Extension -ne '.rs') {
+                throw "OpenAPI Generator produced a non-Rust file in the required source: src/$relative"
+            }
+
+            if ($relative -ceq 'lib.rs') {
+                $relative = 'mod.rs'
+            }
+
+            $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
+            $text = $text -creplace '\bcrate::', "crate::$($RustGeneratedModuleName)::"
             $files[$relative] = $text.TrimEnd("`n") + "`n"
         }
     }
@@ -737,7 +840,7 @@ internal static class GraceRawClientMetadata
     )
 }
 
-# Dot-sourcing loads only the functions above, for sdk/scripts/test-generate-sdk-clients.ps1.
+# Validate and the helper tests dot-source the pins and functions without running generation.
 if ($MyInvocation.InvocationName -eq '.') {
     return
 }
@@ -804,6 +907,16 @@ $report = [ordered]@{
             generatorOptions = $PythonGeneratorOptions
             projectionTransforms = @($PythonProjectionTransforms | ForEach-Object { $_.name })
             sourceEntries = $PythonGeneratedSourceEntries
+        },
+        [ordered]@{
+            path = $RustGeneratedClientRelativePath
+            kind = 'rust-generated-client'
+            generator = 'openapi-generator-cli'
+            generatorVersion = $OpenApiGeneratorVersion
+            generatorJarSha256 = $OpenApiGeneratorJarSha256
+            generatorOptions = $RustGeneratorOptions
+            sourceEntries = $RustGeneratedSourceEntries
+            projectionTransforms = @($RustProjectionTransforms | ForEach-Object { $_.name })
         }
     )
 }
@@ -814,11 +927,13 @@ Write-ToolVersionDiagnostics $toolVersions
 
 $typeScriptClientDirectory = Join-Path $repoRoot $TypeScriptGeneratedClientRelativePath
 $pythonClientDirectory = Join-Path $repoRoot $PythonGeneratedClientRelativePath
+$rustClientDirectory = Join-Path $repoRoot $RustGeneratedClientRelativePath
 $stagingDirectory = New-StagingDirectory $repoRoot
 try {
     # Generation finishes outside the checkout before anything is written, so a failure leaves the last good client.
     $typeScriptClientFiles = Invoke-TypeScriptClientGeneration $projectionPath $stagingDirectory
     $pythonClientFiles = Invoke-PythonClientGeneration $projectionPath $stagingDirectory
+    $rustClientFiles = Invoke-RustClientGeneration $projectionPath $stagingDirectory
 }
 finally {
     Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction SilentlyContinue
@@ -827,7 +942,8 @@ finally {
 # Every generated client, published together with the metadata files as one rollback scope. Add a language here.
 $generatedClients = @(
     [pscustomobject]@{ directory = $typeScriptClientDirectory; files = $typeScriptClientFiles },
-    [pscustomobject]@{ directory = $pythonClientDirectory; files = $pythonClientFiles }
+    [pscustomobject]@{ directory = $pythonClientDirectory; files = $pythonClientFiles },
+    [pscustomobject]@{ directory = $rustClientDirectory; files = $rustClientFiles }
 )
 
 if ($Mode -eq 'Generate') {
@@ -846,6 +962,7 @@ if ($Mode -eq 'Generate') {
 
     Write-Host "Generated $TypeScriptGeneratedClientRelativePath ($($typeScriptClientFiles.Count) files)."
     Write-Host "Generated $PythonGeneratedClientRelativePath ($($pythonClientFiles.Count) files)."
+    Write-Host "Generated $RustGeneratedClientRelativePath ($($rustClientFiles.Count) files)."
 }
 else {
     $mismatches = New-Object System.Collections.Generic.List[string]
@@ -887,6 +1004,26 @@ else {
     foreach ($relative in @($trackedPythonClientFiles.Keys | Sort-Object -CaseSensitive)) {
         if (-not $pythonClientFiles.ContainsKey($relative)) {
             $mismatches.Add("Unexpected $PythonGeneratedClientRelativePath/$relative.")
+        }
+    }
+
+    $trackedRustClientFiles = Get-TrackedGeneratedClientFiles $rustClientDirectory
+    foreach ($relative in $rustClientFiles.Keys) {
+        $displayPath = "$RustGeneratedClientRelativePath/$relative"
+        if (-not $trackedRustClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Missing $displayPath.")
+            continue
+        }
+
+        $actual = ([IO.File]::ReadAllText($trackedRustClientFiles[$relative])) -replace "`r`n", "`n"
+        if ($actual -cne $rustClientFiles[$relative]) {
+            $mismatches.Add("Stale $displayPath.")
+        }
+    }
+
+    foreach ($relative in @($trackedRustClientFiles.Keys | Sort-Object -CaseSensitive)) {
+        if (-not $rustClientFiles.ContainsKey($relative)) {
+            $mismatches.Add("Unexpected $RustGeneratedClientRelativePath/$relative.")
         }
     }
 

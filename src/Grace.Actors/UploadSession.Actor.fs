@@ -67,6 +67,19 @@ module UploadSession =
             CorrelationId = correlationId
         }
 
+    /// The id of an upload session's one cleanup Reminder (#1276), derived and never stored: the same session always
+    /// names the same Reminder, across activations and retries, so moving its deadline rewrites that Reminder in place.
+    /// A client chooses the UploadSessionId, so the id is scoped by repository as the session's own grain key is. It is
+    /// a custom SHA-256 name-based mapping, so it carries the RFC 9562 version 8 bits, which also keep it apart from every
+    /// version 4 `ReminderId.NewGuid()`. It reads no clock and does no I/O.
+    let internal cleanupReminderId (repositoryId: RepositoryId) (uploadSessionId: UploadSessionId) : ReminderId =
+        let preimage = $"grace.upload-session.cleanup-reminder.v1\n{repositoryId:D}\n{uploadSessionId:N}"
+        let value = (Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes preimage))[0..15]
+        value[6] <- (value[6] &&& 0x0Fuy) ||| 0x80uy
+        value[8] <- (value[8] &&& 0x3Fuy) ||| 0x80uy
+        // Read in RFC 9562 byte order, so the version and variant bits land where `Guid.Version` reads them.
+        Guid(ReadOnlySpan<byte>(value), true)
+
     /// Coordinates event operation id logic for the UploadSession actor.
     let private eventOperationId uploadSessionEvent =
         match uploadSessionEvent.Event with
@@ -1562,12 +1575,48 @@ module UploadSession =
           Some deadline -> now >= deadline
         | _ -> false
 
+    /// Where one accepted decision moves the session's single cleanup Reminder (#1276): the Reminder's derived id
+    /// (`cleanupReminderId`, from the session's Start) and its new inactivity deadline when `decidedEvents` record
+    /// genuine progress, so the caller makes exactly one Reminder write, to that id at that instant; or None, so it makes
+    /// none. A replay or a read decides no events and never moves it; neither do a repeated confirmation, discovery, an
+    /// upload intent, Abandon or Expire. Progress stamped no later than earlier progress leaves the deadline, so it moves
+    /// nothing. It reads no clock and does no I/O.
+    let internal inactivityReminderMove (recordedEvents: seq<UploadSessionEvent>) (decidedEvents: UploadSessionEvent list) =
+        let events = Seq.append recordedEvents decidedEvents
+
+        match inactivityDeadline recordedEvents, inactivityDeadline events with
+        | before, Some after when before <> Some after ->
+            events
+            |> Seq.tryPick (fun uploadSessionEvent ->
+                match uploadSessionEvent.Event with
+                | UploadSessionEventType.Started start -> Some(cleanupReminderId start.RepositoryId start.UploadSessionId, after)
+                | _ -> None)
+        | _ -> None
+
     /// Implements the Orleans grain for session actor.
     type UploadSessionActor([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("UploadSession.Actor")
         let mutable uploadSessionDto = UploadSessionDto.Default
+        let mutable needsReload = false
+
+        /// Rebuild the snapshot from the events loaded with the current storage version.
+        let rebuildSnapshot () =
+            uploadSessionDto <-
+                state.State
+                |> Seq.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
+
+            needsReload <- false
+
+        /// A failed write may have committed. Leave the flag set until both the read and the fold succeed.
+        let ensureLoaded () =
+            task {
+                if needsReload then
+                    do! state.ReadStateAsync()
+                    rebuildSnapshot ()
+            }
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
@@ -1579,21 +1628,21 @@ module UploadSession =
 
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
-            uploadSessionDto <-
-                state.State
-                |> Seq.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
-
+            rebuildSnapshot ()
             Task.CompletedTask
 
-        /// Replays persisted UploadSession events into an in-memory state snapshot.
+        /// Until storage acknowledges the append and the snapshot advances, neither view is safe for another turn.
         member private this.ApplyEvents(events: UploadSessionEvent list) =
             task {
+                needsReload <- true
+
                 for uploadSessionEvent in events do
                     state.State.Add(uploadSessionEvent)
 
                 do! state.WriteStateAsync()
 
                 uploadSessionDto <- applyEvents events uploadSessionDto
+                needsReload <- false
             }
 
         /// Coordinates compact physical state events logic for the UploadSession actor.
@@ -1604,6 +1653,7 @@ module UploadSession =
                     |> compactEventsForPhysicalStateCleanup
                     |> List.toArray
 
+                needsReload <- true
                 state.State.Clear()
 
                 let mutable index = 0
@@ -1614,9 +1664,7 @@ module UploadSession =
 
                 do! state.WriteStateAsync()
 
-                uploadSessionDto <-
-                    state.State
-                    |> Seq.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
+                rebuildSnapshot ()
             }
 
         /// Coordinates prevalidate finalized content block metadata logic for the UploadSession actor.
@@ -1929,13 +1977,18 @@ module UploadSession =
         interface IGraceReminderWithGuidKey with
             /// Schedules schedule reminder async work for the UploadSession actor.
             member this.ScheduleReminderAsync reminderType delay reminderState correlationId =
-                this.CreateReminderAt reminderType (getFutureInstant delay) reminderState correlationId :> Task
+                task {
+                    do! ensureLoaded ()
+                    do! this.CreateReminderAt reminderType (getFutureInstant delay) reminderState correlationId
+                }
+                :> Task
 
             /// Handles receive reminder async callbacks for the UploadSession actor.
             /// Cleanup reminders delete only temporary upload coordination state after finalization, abandon or expiration.
             /// They must not delete accepted manifests, content blocks, block metadata or contribution accounting.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
+                    do! ensureLoaded ()
                     this.correlationId <- reminder.CorrelationId
 
                     match reminder.ReminderType, reminder.State with
@@ -1968,27 +2021,35 @@ module UploadSession =
         interface IUploadSessionActor with
             /// Reports whether this UploadSession actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
+                task {
+                    this.correlationId <- correlationId
+                    do! ensureLoaded ()
 
-                (uploadSessionDto.UploadSessionId
-                 <> UploadSessionId.Empty)
-                |> returnTask
+                    return
+                        uploadSessionDto.UploadSessionId
+                        <> UploadSessionId.Empty
+                }
 
             /// Returns the current UploadSession actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-                uploadSessionDto |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! ensureLoaded ()
+                    return uploadSessionDto
+                }
 
             /// Returns the persisted UploadSession event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
-                (state.State :> IReadOnlyList<UploadSessionEvent>)
-                |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! ensureLoaded ()
+                    return state.State :> IReadOnlyList<UploadSessionEvent>
+                }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
                 task {
+                    do! ensureLoaded ()
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, commandName command)
 
