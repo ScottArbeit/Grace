@@ -406,7 +406,7 @@ type UploadSessionProgressActorTests() =
         cluster.Run(fun () -> body (UploadSessionProgressFixture()) cluster :> Task)
 
     /// Retry only from a due wakeup, with no command or read to the session after the interruption.
-    [<TestCase("expiry"); TestCase("release")>]
+    [<TestCase("expiry"); TestCase("release"); TestCase("abandon"); TestCase("abandon lost reply")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.DueReminderRetiresHold(failure: string) =
         withExpiry (fun fixture cluster ->
@@ -421,20 +421,44 @@ type UploadSessionProgressActorTests() =
                 let block = cluster.BlockDocument address
                 let deadline = fixture.Started.Plus(Duration.FromMinutes 70L)
                 let first = deadline.Plus(Duration.FromSeconds 1L)
-                fixture.AdvanceTo first
                 let fail () = raise (System.IO.IOException failure)
+                let abandonAt = fixture.Started.Plus(Duration.FromMinutes 30L)
 
-                if failure = "expiry" then
-                    fixture.Storage.BeforeCommit <- fun _ -> fail ()
+                let abandoning =
+                    failure = "abandon"
+                    || failure = "abandon lost reply"
+
+                if abandoning then
+                    if failure = "abandon" then
+                        fixture.Storage.BeforeCommit <- fun _ -> fail ()
+                    else
+                        fixture.Storage.AfterCommit <- fun _ -> fail ()
+
+                    do! expectFailure failure (fun () -> fixture.Handle "abandon" (UploadSessionCommand.Abandon "stop") abandonAt)
+
+                    let expected =
+                        if failure = "abandon" then
+                            session.LifecycleState
+                        else
+                            UploadSessionLifecycleState.Abandoned
+
+                    Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo expected)
                 else
-                    block.BeforeCommit <- fun _ -> fail ()
+                    fixture.AdvanceTo first
 
-                do! expectFailure failure (fun () -> fixture.Deliver cluster.PendingReminder)
+                    if failure = "expiry" then
+                        fixture.Storage.BeforeCommit <- fun _ -> fail ()
+                    else
+                        block.BeforeCommit <- fun _ -> fail ()
+
+                    do! expectFailure failure (fun () -> fixture.Deliver cluster.PendingReminder)
+
                 fixture.Storage.BeforeCommit <- ignore
+                fixture.Storage.AfterCommit <- ignore
                 block.BeforeCommit <- ignore
                 cluster.RestartBlocks()
                 do! fixture.Activate()
-                let retry = first.Plus(Duration.FromMinutes 1L)
+                let retry = if abandoning then deadline else first.Plus(Duration.FromMinutes 1L)
                 fixture.AdvanceTo retry
                 Assert.That(cluster.PendingReminder.ReminderTime, Is.EqualTo deadline)
                 let! delivered = fixture.Deliver cluster.PendingReminder
@@ -447,8 +471,14 @@ type UploadSessionProgressActorTests() =
 
                 Assert.That(saved.UploadHolds, Is.EqualTo(Set.singleton (session.RepositoryId, sibling)))
                 Assert.That(saved.RetiredUploadHolds.Contains(session.RepositoryId, session.UploadSessionId), Is.True)
-                let expiredAt = if failure = "expiry" then retry else first
-                let due = expiredAt.Plus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
+
+                let closedAt =
+                    match failure with
+                    | "abandon lost reply" -> abandonAt
+                    | "release" -> first
+                    | _ -> retry
+
+                let due = closedAt.Plus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
                 Assert.That(fixture.StoredSession.CleanupReminderScheduledAt, Is.EqualTo(Some due))
                 Assert.That(cluster.PendingReminder.ReminderTime, Is.EqualTo due)
             })

@@ -1707,9 +1707,8 @@ module UploadSession =
                 | _ -> ()
             }
 
-        /// Keep the inactivity wakeup due until Expired and all hold releases have committed. If the
-        /// session predates scheduling, establish a due wakeup first. A lost reply resumes at the
-        /// original terminal timestamp, even if the retention Reminder was already written.
+        /// Keep the inactivity wakeup until abandonment or expiry and all hold releases have committed.
+        /// A lost reply resumes at the original terminal timestamp, even if retention was already scheduled.
         member private this.CloseSession(terminal: UploadSessionEvent, recorded: bool) =
             task {
                 let session = uploadSessionDto
@@ -1717,30 +1716,25 @@ module UploadSession =
                 let operationId = eventOperationId terminal
                 let due = metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration)
 
-                let! scheduleRetention =
-                    task {
-                        match terminal.Event with
-                        | UploadSessionEventType.Expired _ ->
-                            let id = cleanupReminderId session.RepositoryId session.UploadSessionId
+                let id = cleanupReminderId session.RepositoryId session.UploadSessionId
 
-                            let! pending =
-                                (Reminder.CreateActorProxy id metadata.CorrelationId)
-                                    .Get metadata.CorrelationId
+                let! pending =
+                    (Reminder.CreateActorProxy id metadata.CorrelationId)
+                        .Get metadata.CorrelationId
 
-                            if recorded && pending.ReminderTime = due then
-                                return false
-                            else
-                                if pending.ReminderId = ReminderId.Empty
-                                   || pending.ReminderTime > metadata.Timestamp then
-                                    do! this.ScheduleCleanup(session, operationId, metadata.Timestamp, metadata.CorrelationId)
+                let retentionScheduled = recorded && pending.ReminderTime = due
 
-                                return true
-                        | _ ->
-                            if not recorded then
-                                do! this.ScheduleCleanup(session, operationId, due, metadata.CorrelationId)
+                // Abandon can arrive before the last hour of inactivity has elapsed. Repair a missing
+                // or late wakeup from stored progress without moving an earlier delivery forward.
+                let wakeup =
+                    match terminal.Event with
+                    | UploadSessionEventType.Abandoned _ -> defaultArg progress.Deadline metadata.Timestamp
+                    | _ -> metadata.Timestamp
 
-                            return false
-                    }
+                if not retentionScheduled
+                   && (pending.ReminderId = ReminderId.Empty
+                       || pending.ReminderTime > wakeup) then
+                    do! this.ScheduleCleanup(session, operationId, wakeup, metadata.CorrelationId)
 
                 if not recorded then do! this.ApplyEvents [ terminal ]
 
@@ -1754,7 +1748,7 @@ module UploadSession =
                     | Error error -> invalidOp error.Error
                     | Ok () -> ()
 
-                if scheduleRetention then
+                if not retentionScheduled then
                     do! this.ScheduleCleanup(session, operationId, due, metadata.CorrelationId)
 
                 do! this.ApplyEvents(cleanupEvents session operationId metadata)
