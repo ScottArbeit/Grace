@@ -54,9 +54,13 @@ type PathPermissionsTests() =
         for path in
             [
                 "."
+                "/"
                 "src"
                 "src/client"
                 "src/client/lib"
+                "/src/"
+                "/src/client/"
+                "/src/client/lib/"
             ] do
             Assert.That(canStageDirectory policy path, Is.True, path)
 
@@ -67,6 +71,11 @@ type PathPermissionsTests() =
                 "src/client/private"
                 "src/client/../server"
                 "/src/client"
+                "//"
+                "/src/client/private/"
+                "/src/server/"
+                "/src/client/../server/"
+                "//src/client//"
             ] do
             Assert.That(canStageDirectory policy path, Is.False, path)
 
@@ -108,6 +117,24 @@ type PathPermissionsTests() =
 
         let proposed = root [ client "new"; server ] "old"
         Assert.That(compare policy old proposed, Is.True)
+        // The two accepted root spellings must give the same decision in either direction.
+        nodes[proposed].RelativePath <- "/"
+        Assert.That(compare policy old proposed, Is.True)
+        Assert.That(compare policy proposed old, Is.True)
+        let slashClient = directory "/src/client/" [] [ "src/client/app.fs", "new" ]
+
+        let slashTree =
+            directory
+                "/"
+                [
+                    directory "/src/" [ slashClient; server ] []
+                ]
+                [ "README.md", "old" ]
+
+        Assert.That(compare policy old slashTree, Is.True)
+        Assert.That(compare policy slashTree old, Is.True)
+        Assert.That(compare policy slashTree (root [ client "new" ] "old"), Is.False)
+        Assert.That(compare policy proposed (root [ client "new"; server ] "changed"), Is.False)
         Assert.That(compare policy old (root [ client "new"; server ] "changed"), Is.False)
         Assert.That(compare policy old (root [ client "new" ] "old"), Is.False)
 

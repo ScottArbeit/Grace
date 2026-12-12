@@ -436,8 +436,26 @@ module Authorization =
         && grants
            |> Array.exists (fun g -> containsPath g path)
 
+    /// Compare "/" and "/src/" as "." and "src" without changing stored paths or hashes.
+    /// Remove only one pair of delimiters so malformed paths still fail validation.
+    let private directoryPermissionPath (path: string) =
+        if path = "/" then
+            Constants.RootDirectoryPath
+        elif
+            not (isNull path)
+            && path.Length > 2
+            && path <> "/./"
+            && path.StartsWith('/')
+            && path.EndsWith('/')
+        then
+            path.Substring(1, path.Length - 2)
+        else
+            path
+
     /// A candidate may link an accessible descendant, but it cannot reopen a denied ancestor.
     let canStageDirectory ((grants, _) as policy) path =
+        let path = directoryPermissionPath path
+
         writable policy path
         || (validPath path
             && grants
@@ -500,14 +518,16 @@ module Authorization =
                     match node with
                     | None -> ()
                     | Some directory ->
-                        if directory.RelativePath <> path then valid <- false
+                        if directoryPermissionPath directory.RelativePath
+                           <> path then
+                            valid <- false
 
                         for file in directory.Files do
                             add file.RelativePath (Choice1Of2 file)
 
                         for id in directory.Directories do
                             let! child = read id
-                            add child.RelativePath (Choice2Of2 child)
+                            add (directoryPermissionPath child.RelativePath) (Choice2Of2 child)
 
                     return result
                 }
