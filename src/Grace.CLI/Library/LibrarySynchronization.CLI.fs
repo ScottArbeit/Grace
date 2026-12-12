@@ -1625,7 +1625,9 @@ module internal LibrarySynchronization =
     /// Submits, in capture order, each unsubmitted local operation whose edit base is ready, and returns whether it
     /// submitted any. Readiness is decided from the operations already read plus each acceptance a submit in this pass
     /// returned, so a save chained on a save submitted earlier in the pass goes in the same pass, with no extra read of
-    /// local or server state.
+    /// local or server state. A save whose submit expired is replaced (recordReceipt), and its replacement is submitted
+    /// right after it, once, so the save is accepted before this run pulls a later change to its file (#1145). If the
+    /// replacement expires too, its own replacement waits for the run's next pass.
     let internal submitReady
         (cancellationToken: CancellationToken)
         (submit: PendingOperation -> Tasks.Task<PendingOperation>)
@@ -1635,22 +1637,38 @@ module internal LibrarySynchronization =
             let mutable known = pending
             let mutable submitted = false
 
+            let record (received: PendingOperation) =
+                known <-
+                    if known
+                       |> Array.exists (fun value -> value.OperationId = received.OperationId) then
+                        known
+                        |> Array.map (fun value -> if value.OperationId = received.OperationId then received else value)
+                    else
+                        Array.append known [| received |]
+
+            let ready (operation: PendingOperation) =
+                operation.Direction = "local"
+                && not operation.Terminal
+                && operation.Accepted.IsNone
+                && Result.isOk (editBase known operation)
+
             for operation in pending do
                 cancellationToken.ThrowIfCancellationRequested()
 
-                if
-                    operation.Direction = "local"
-                    && not operation.Terminal
-                    && operation.Accepted.IsNone
-                    && Result.isOk (editBase known operation)
-                then
+                if ready operation then
                     let! received = submit operation
-
-                    known <-
-                        known
-                        |> Array.map (fun value -> if value.OperationId = received.OperationId then received else value)
-
+                    record received
                     submitted <- true
+
+                    match LibraryOperation.replacementFrom received with
+                    | Some replacement ->
+                        record replacement
+
+                        if ready replacement then
+                            cancellationToken.ThrowIfCancellationRequested()
+                            let! replaced = submit replacement
+                            record replaced
+                    | None -> ()
 
             return submitted
         }

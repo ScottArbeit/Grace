@@ -90,6 +90,10 @@ module AspireTestHost =
     /// a test can prove an expired save is prepared again and syncs without waiting 15 minutes (#1145).
     let libraryUploadExpiredRepositoryId = Guid.Parse("7d3a9e21-5c4b-4f86-b0d2-9e1f6a3c8b57")
 
+    /// The one repository where the hosted server finds the second finished Library upload it checks past its window, so
+    /// a test can expire an edit of a file the first upload created (#1145).
+    let libraryUploadSecondExpiredRepositoryId = Guid.Parse("c4e81f36-29ad-4b70-9e5c-71f0a2d8b3e9")
+
     let private sharedStateLock = new SemaphoreSlim(1, 1)
     let mutable private sharedState: TestHostState option = None
     let mutable private sharedDescriptionClearPreAppendTestGate: (int * TcpListener) option = None
@@ -1601,7 +1605,10 @@ module AspireTestHost =
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
-                .WithEnvironment(Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable, libraryUploadExpiredRepositoryId.ToString("D"))
+                .WithEnvironment(
+                    Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable,
+                    $"{libraryUploadExpiredRepositoryId:D};{libraryUploadSecondExpiredRepositoryId:D}@2"
+                )
             |> ignore
 
             let! app = builder.BuildAsync()

@@ -8,7 +8,6 @@ open Grace.Types.UploadSession
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Threading
 open System.Threading.Tasks
 
 /// Maps accepted Library content onto the existing counter and manifest-workflow protocol.
@@ -33,35 +32,49 @@ module LibraryTransfer =
     /// (UploadSessionDto.CompletedAt), not from when it was prepared, so an upload of any length can submit (#1145).
     let preparedContentWindow = Duration.FromMinutes 15L
 
-    /// Names the test-only setting that makes the first finished-upload check for one repository in this server process
-    /// see its window as passed, so a hosted test can expire an upload without waiting (#1145). It applies only while
+    /// Names the test-only setting that makes one finished-upload check for each named repository in this server process
+    /// see its window as passed, so a hosted test can expire an upload without waiting (#1145). Its value is a
+    /// ';'-separated list of "repositoryId" (the first check) or "repositoryId@n" (the nth check). It applies only while
     /// GRACE_TESTING is "1".
     [<Literal>]
     let ExpiredWindowRepositoryIdVariable = "GRACE_TEST_LIBRARY_UPLOAD_EXPIRED_REPOSITORY_ID"
 
-    /// Returns the repository a hosted test named, if any.
-    let private expiredWindowRepositoryId =
+    /// Returns, for each repository a hosted test named, the check that finds its window passed.
+    let private expiredWindowChecks =
         lazy
             (if Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting) = "1" then
-                 match Guid.TryParse(Environment.GetEnvironmentVariable ExpiredWindowRepositoryIdVariable) with
-                 | true, repositoryId -> Some repositoryId
-                 | _ -> None
+                 (Environment.GetEnvironmentVariable ExpiredWindowRepositoryIdVariable
+                  |> Option.ofObj
+                  |> Option.defaultValue String.Empty)
+                     .Split(
+                         ';',
+                         StringSplitOptions.RemoveEmptyEntries
+                         ||| StringSplitOptions.TrimEntries
+                     )
+                 |> Array.choose (fun entry ->
+                     let repository, check =
+                         match entry.Split('@') with
+                         | [| repository; check |] -> repository, check
+                         | _ -> entry, "1"
+
+                     match Guid.TryParse repository, Int32.TryParse check with
+                     | (true, repositoryId), (true, check) when check > 0 -> Some(repositoryId, check)
+                     | _ -> None)
+                 |> Map.ofArray
              else
-                 None)
+                 Map.empty)
 
-    /// Becomes 1 once this process has used its one expired window.
-    let private expiredWindowUsed = [| 0 |]
+    /// Counts the finished-upload checks seen so far in each named repository.
+    let private expiredWindowCounts = System.Collections.Concurrent.ConcurrentDictionary<Guid, int>()
 
-    /// The instant a finished upload in this repository is checked against: the clock, or, for the first check in the
-    /// repository a hosted test named, one window later, so that check finds the window passed and later ones don't.
+    /// The instant a finished upload in this repository is checked against: the clock, or, for the one check a hosted
+    /// test named in this repository, one window later, so that check finds the window passed and the others don't.
     let uploadCheckInstant (repositoryId: Guid) =
         let now = SystemClock.Instance.GetCurrentInstant()
 
-        if expiredWindowRepositoryId.Value = Some repositoryId
-           && Interlocked.Exchange(&expiredWindowUsed[0], 1) = 0 then
-            now + preparedContentWindow
-        else
-            now
+        match expiredWindowChecks.Value.TryFind repositoryId with
+        | Some expiredCheck when expiredWindowCounts.AddOrUpdate(repositoryId, 1, (fun _ count -> count + 1)) = expiredCheck -> now + preparedContentWindow
+        | _ -> now
 
     /// The upload session a Library operation's prepare derives (Library.Server.fs PrepareContent), so each operation
     /// has its own.

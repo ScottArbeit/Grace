@@ -622,15 +622,22 @@ module internal LibraryOperation =
             { operation with Work = OperationWork.ExplicitRename(intent, RenameProgress.Retired(request, receipt)) }
         | _ -> invalidOp "Only a rejected explicit rename can retire."
 
-    /// #1145: retires a save rejected as preparedContentExpired and returns it with its replacement: the same intent,
-    /// saved object and base included, captured again under `replacementId`, keeping the save's place in capture order.
+    /// #1145: the replacement a retired expired save handed its intent to, as it was stored: the same intent, saved
+    /// object and base included, captured again under the replacement's id, keeping the save's place in capture order.
+    let replacementFrom operation =
+        match operation.Work with
+        | OperationWork.SavedFile (intent, SavedFileProgress.Retired (_, _, replacementId)) ->
+            Some { OperationId = replacementId; CreatedAtTicks = operation.CreatedAtTicks; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+        | _ -> None
+
+    /// #1145: retires a save rejected as preparedContentExpired and returns it with its replacement (replacementFrom).
     let replaceExpired replacementId operation =
         match operation.Work with
         | OperationWork.SavedFile (intent, SavedFileProgress.Rejected (request, ({ ReasonCode = RejectionCode.PreparedContentExpired } as receipt))) when
             replacementId <> operation.OperationId
             ->
-            { operation with Work = OperationWork.SavedFile(intent, SavedFileProgress.Retired(request, receipt, replacementId)) },
-            { OperationId = replacementId; CreatedAtTicks = operation.CreatedAtTicks; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+            let retired = { operation with Work = OperationWork.SavedFile(intent, SavedFileProgress.Retired(request, receipt, replacementId)) }
+            retired, (replacementFrom retired).Value
         | _ -> invalidOp "Only a saved file rejected as preparedContentExpired is replaced."
 
     /// The operation a retired expired save handed its intent to, if it was one.

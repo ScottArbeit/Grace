@@ -5737,3 +5737,79 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             Assert.That(File.ReadAllBytes(Path.Combine(copyB, "Library", "expired.bin")), Is.EqualTo bytes, "The other copy got the bytes.")
         }
+
+    /// #1145, found in review: A's saved edit of `plan.txt` is uploaded, and before A submits it, B renames the file to
+    /// `renamed.txt` with `grace library rename`. A's submit then reaches the server after its window (the hosted server's
+    /// test-only clock offset, AspireTestHost.libraryUploadSecondExpiredRepositoryId, expires the repository's second
+    /// upload check, so the file's create isn't affected). A's one run replaces the expired save, submits the
+    /// replacement, and then pulls B's rename with that accepted save holding the edited bytes. The run exits 0 and both
+    /// copies end with A's bytes at `renamed.txt`. Before the fix, the replacement waited until after the pull, so the
+    /// rename found no accepted save of A's bytes and A's run stopped.
+    [<Test>]
+    let ``an expired save of a file renamed before its replacement submits still syncs in one run`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy =
+                enableCopiesWithRepositoryAsync "expired-then-renamed" AspireTestHost.libraryUploadSecondExpiredRepositoryId
+
+            use proxy = createdProxy
+            File.WriteAllText(Path.Combine(copyA, "Library", "plan.txt"), "first version")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", "plan.txt")), Is.EqualTo "first version")
+
+            File.WriteAllText(Path.Combine(copyA, "Library", "plan.txt"), "edited on A")
+
+            proxy.BeforeNextSubmit (fun () ->
+                task {
+                    let! _ =
+                        requireGraceSuccessAsync
+                            copyB
+                            proxy.BaseAddress
+                            [|
+                                "library"
+                                "rename"
+                                "Library/plan.txt"
+                                "renamed.txt"
+                                "--output"
+                                "Json"
+                            |]
+
+                    ()
+                }
+                :> Task)
+
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let saves =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
+                |> Array.filter (fun operation ->
+                    operation.Direction = "local"
+                    && operation.SourceObject.IsSome)
+
+            let retired =
+                saves
+                |> Array.filter (fun operation ->
+                    (Grace.CLI.LibraryOperation.replacementOf operation)
+                        .IsSome)
+                |> Array.exactlyOne
+
+            let replacement =
+                Grace.CLI.LibraryOperation.carrying saves retired.OperationId
+                |> Option.get
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(retired.Receipt.Value.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+                    Assert.That(replacement.Accepted.IsSome, Is.True, "The replacement is accepted.")
+                    Assert.That(replacement.Terminal, Is.True, "The replacement applied."))
+            )
+
+            let! status = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "status")
+            Assert.That(status, Does.Contain("\"State\": \"current\""))
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| "renamed.txt", "edited on A" |] [||]
+        }
