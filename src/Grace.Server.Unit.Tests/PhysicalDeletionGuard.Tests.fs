@@ -218,6 +218,9 @@ type PhysicalDeletionTestState<'TEvent>(durable: seq<'TEvent>, failWrites: bool)
     let mutable activationEvents = List<'TEvent>(durableEvents)
     let mutable clearCount = 0
 
+    /// Simulates storage committing a clear and losing its reply.
+    member val LoseClearReply = false with get, set
+
     /// The number of times the actor cleared its state.
     member _.ClearCount = clearCount
 
@@ -247,11 +250,15 @@ type PhysicalDeletionTestState<'TEvent>(durable: seq<'TEvent>, failWrites: bool)
                 durableEvents.AddRange activationEvents
                 Task.CompletedTask
 
-        member _.ClearStateAsync() =
+        member this.ClearStateAsync() =
             clearCount <- clearCount + 1
             durableEvents.Clear()
-            activationEvents.Clear()
-            Task.CompletedTask
+
+            if this.LoseClearReply then
+                Task.FromException(TimeoutException("lost clear reply"))
+            else
+                activationEvents.Clear()
+                Task.CompletedTask
 
 /// One actor kind under test: how to build it over a state and what its delete-related events and reminder look like.
 type PhysicalDeletionTestKind<'TEvent> =
@@ -336,11 +343,19 @@ type PhysicalDeletionTestGrainFactoryProxy() =
 
     member val Reminders = PhysicalDeletionTestReminders() with get, set
 
+    /// Supplies one BranchName actor per Orleans key for Branch deletion cases.
+    member val BranchName: string -> IBranchNameActor = fun key -> failwith key with get, set
+
     /// Directly constructed actors, by grain key.
     member val Grains = Dictionary<Guid, Grain>() with get, set
 
     override this.Invoke(methodInfo, arguments) =
         match methodInfo.Name, arguments with
+        | "GetGrain", [| :? string as key; _ |] when
+            methodInfo.IsGenericMethod
+            && methodInfo.GetGenericArguments()[0] = typeof<IBranchNameActor>
+            ->
+            box (this.BranchName key)
         | "GetGrain", [| :? Guid as key; _ |] when
             methodInfo.IsGenericMethod
             && this.Grains.ContainsKey key
@@ -1203,6 +1218,131 @@ module PhysicalDeletionActorChild =
                 + $"goneBranchDeleted={goneDeleted} recordsUnchanged={recordsUnchanged} liveBranchFound={liveBranchFound}"
         }
 
+    /// Resolve the same mixed-case names on both cache tiers before erasing the renamed Branch.
+    let private eraseBranchAsync (scenario: string) =
+        task {
+            let repo, other, id, sibling = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let created = branchCreated (Guid.NewGuid()) (Guid.NewGuid()) id repo Reference.ReferenceDto.Default
+            let original = $"branch-{id}"
+            let renamed = "Feature"
+
+            let state =
+                PhysicalDeletionTestState<Branch.BranchEvent>(
+                    [
+                        created
+                        { Event = Branch.BranchEventType.NameSet renamed; Metadata = metadata "rename" }
+                    ],
+                    false
+                )
+
+            state.LoseClearReply <- scenario.EndsWith("-lost", StringComparison.Ordinal)
+            let branch = Grace.Actors.Branch.BranchActor(state) :> Grain
+            let deactivations = attach branch id
+            do! branch.OnActivateAsync Threading.CancellationToken.None
+            let factory = DispatchProxy.Create<IGrainFactory, PhysicalDeletionTestGrainFactoryProxy>()
+            let names = Dictionary<string, IBranchNameActor>()
+
+            /// Keep live name actors separate by the keys requested by production code.
+            let resolveNameActor key =
+                if not (names.ContainsKey key) then
+                    let grain = Grace.Actors.BranchName.BranchNameActor()
+                    attach grain (Guid.NewGuid()) |> ignore
+                    names.Add(key, grain)
+
+                names[key]
+
+            (factory :?> PhysicalDeletionTestGrainFactoryProxy).BranchName <- resolveNameActor
+            Grace.Actors.Context.setOrleansClient factory
+
+            /// Use the same Orleans key construction for warming and checking the mapping.
+            let proxy repository name = Grace.Actors.Extensions.ActorProxy.BranchName.CreateActorProxy repository name "lookup"
+
+            let spellings =
+                [
+                    original.ToUpperInvariant()
+                    "FeAtUrE"
+                ]
+
+            let mutable warmed = true
+
+            for name in spellings do
+                do! (proxy repo name).SetBranchId id "warm"
+                let! resolved = Grace.Actors.Services.resolveBranchId Guid.Empty Guid.Empty repo "" name "warm"
+                warmed <- warmed && resolved = Some id
+
+            memoryCache.CreateDeletedBranchIdEntry id MemoryCache.Exists
+            memoryCache.CreateBranchNameEntry(other, renamed, sibling)
+            do! (proxy other renamed).SetBranchId sibling "other"
+
+            if scenario.StartsWith("command", StringComparison.Ordinal) then
+                let! result = (box branch :?> IBranchActor).Handle Branch.BranchCommand.DeletePhysical (metadata "erase")
+
+                match result with
+                | Error _ when state.LoseClearReply -> ()
+                | Error error -> failwith error.Error
+                | Ok _ when state.LoseClearReply -> failwith "command swallowed clear failure"
+                | Ok _ -> ()
+            else
+                let notice =
+                    { ReminderDto.Default with
+                        ReminderType = ReminderTypes.PhysicalDeletion
+                        State =
+                            ReminderState.BranchPhysicalDeletion
+                                {
+                                    RepositoryId = repo
+                                    BranchId = id
+                                    BranchName = renamed
+                                    ParentBranchId = Guid.Empty
+                                    DeleteReason = "test"
+                                    CorrelationId = "erase"
+                                }
+                    }
+
+                try
+                    let! result =
+                        (box branch :?> IGraceReminderWithGuidKey)
+                            .ReceiveReminderAsync notice
+
+                    match result with
+                    | Error error -> failwith error.Error
+                    | Ok _ when state.LoseClearReply -> failwith "reminder swallowed clear failure"
+                    | Ok _ -> ()
+                with
+                | :? TimeoutException when state.LoseClearReply -> ()
+
+            // Orleans routes the next lookup to a fresh activation only if the previous one retired.
+            let! receiver =
+                if deactivations.Requests > 0 then
+                    activateWithKeyAsync (Grace.Actors.Branch.BranchActor(state.Reactivated())) id
+                else
+                    Task.FromResult branch
+
+            (factory :?> PhysicalDeletionTestGrainFactoryProxy).Grains[ id ] <- receiver
+            let! resolved = Grace.Actors.Services.resolveBranchId Guid.Empty Guid.Empty repo (string id) "" "after-clear"
+
+            let mutable released = true
+
+            for name in spellings do
+                let! cached = (proxy repo name).GetBranchId "check"
+
+                released <-
+                    released
+                    && cached.IsNone
+                    && memoryCache.GetBranchNameEntry(repo, name).IsNone
+
+            let! kept = (proxy other renamed).GetBranchId "check"
+
+            let isolated =
+                kept = Some sibling
+                && memoryCache.GetBranchNameEntry(other, renamed) = Some sibling
+
+            let idsGone =
+                memoryCache.GetBranchIdEntry(id).IsNone
+                && memoryCache.GetDeletedBranchIdEntry(id).IsNone
+
+            return $"warmed={warmed} isolated={isolated} released={released} idsGone={idsGone} missing={resolved.IsNone} rows={state.DurableEvents.Count}"
+        }
+
     /// Runs one scenario for one actor kind and prints its outcome on one line. Returns the process exit code.
     let run (kindName: string) (scenario: string) =
         try
@@ -1225,6 +1365,7 @@ module PhysicalDeletionActorChild =
 
             let outcome =
                 match kindName, scenario with
+                | "branch", _ -> eraseBranchAsync scenario
                 | "repository", DeliveredBeforeDeadline -> deliveredBeforeDeadlineAsync ()
                 | "repository", DeliveredAfterDeadline -> deliveredAfterDeadlineAsync ()
                 | "repository", ReplacedDeletionAfterDeadline -> replacedDeletionAfterDeadlineAsync ()
@@ -1332,6 +1473,27 @@ type PhysicalDeletionFailedWriteTests() =
         Assert.That(Boolean.Parse outcome["goneAfterDelete"], Is.True, $"{kind}: a delete drops the cached not-deleted answer.")
         Assert.That(Boolean.Parse outcome["goneAfterUndelete"], Is.True, $"{kind}: an undelete drops the cached deleted answer.")
         Assert.That(Boolean.Parse outcome["goneAfterErase"], Is.True, $"{kind}: an erase drops the cached answer.")
+
+    /// A physical erase must remove both spellings, both ID answers and the durable record.
+    [<TestCase("reminder")>]
+    [<TestCase("command")>]
+    [<TestCase("command-lost")>]
+    [<TestCase("reminder-lost")>]
+    member _.BranchIdentityIsReleasedAfterPhysicalDeletion(scenario: string) =
+        let result = runChild "branch" scenario
+
+        Assert.Multiple (fun () ->
+            for key in
+                [
+                    "warmed"
+                    "isolated"
+                    "released"
+                    "idsGone"
+                    "missing"
+                ] do
+                Assert.That(Boolean.Parse result[key], Is.True, key)
+
+            Assert.That(Int32.Parse result["rows"], Is.Zero))
 
     [<Test>]
     member _.``an owner whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "owner"
