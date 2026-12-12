@@ -538,7 +538,7 @@ module LibraryBaselineTests =
                 |> Array.filter (fun op -> op.EchoPending)
                 |> Array.map (fun op -> Path.Combine(fixture.Configuration.RootDirectory, op.TargetPath.Replace('/', Path.DirectorySeparatorChar)))
 
-            do! LibrarySynchronization.classifyWatchObservations fixture.Configuration paths CancellationToken.None
+            do! LibrarySynchronization.classifyWatchObservations ignore fixture.Configuration paths CancellationToken.None
 
             Assert.That(
                 operations fixture
@@ -806,6 +806,49 @@ module LibraryBaselineTests =
             if not stopped.Value then invalidOp "The loopback Library server didn't stop."
 
             if serve.IsFaulted then raise serve.Exception
+        }
+
+    /// Even an unchanged file can't be declared current until capture can read it again.
+    [<Test>]
+    let ``a locked file is reported until a later sync reads it`` () =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+            let page: LibraryChangePageDto = { Changes = [||]; LastCursor = (state fixture).AppliedCursor; HasMore = false }
+            let run () = LibrarySynchronization.run configuration "lock-test" CancellationToken.None
+
+            let relative =
+                Path
+                    .GetRelativePath(configuration.RootDirectory, target fixture)
+                    .Replace('\\', '/')
+
+            do!
+                withLibraryServer
+                    (fun line ->
+                        if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
+                            Some(serialize (GraceReturnValue.Create fixture.Catalog.Value "lock-test"))
+                        elif line.StartsWith("POST /libraries/changes/get ", StringComparison.Ordinal) then
+                            Some(serialize (GraceReturnValue.Create page "lock-test"))
+                        else
+                            None)
+                    (fun () ->
+                        task {
+                            use held = File.Open(target fixture, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                            let! partial = run ()
+                            Assert.That(partial.State, Is.EqualTo("catchingUp"))
+                            Assert.That(partial.LastErrorPath, Is.EqualTo(Some relative))
+                            let! status = LibrarySynchronization.status configuration
+                            Assert.That(status.LastError.Value, Does.Contain("locked"))
+                            Assert.That(status.LastErrorPath, Is.EqualTo(Some relative))
+                            held.Dispose()
+                            let! current = run ()
+                            Assert.That(current.State, Is.EqualTo("current"))
+                            Assert.That(current.LastError, Is.EqualTo(None))
+                            Assert.That(current.LastErrorPath, Is.EqualTo(None))
+                        })
         }
 
     /// Answers the one route a Library apply calls, the catalog read, so apply runs here without a server.

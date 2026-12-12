@@ -419,8 +419,8 @@ module internal LibrarySynchronization =
             return value result
         }
 
-    /// Classifies actual Watch observations against terminal publication evidence under shared exclusion.
-    let classifyWatchObservations (configuration: GraceConfiguration) (paths: string array) cancellationToken =
+    /// Classifies Watch observations under the root lease. A locked path stays queued with its echo untouched.
+    let classifyWatchObservations retry (configuration: GraceConfiguration) (paths: string array) cancellationToken =
         task {
             let scope =
                 WorkingDirectoryUpdateCoordination.Scope.create configuration.RepositoryId configuration.RootDirectory
@@ -440,8 +440,13 @@ module internal LibrarySynchronization =
 
                     if current.Catalog.Libraries
                        |> Array.exists (fun root -> relative.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase)) then
-                        consumeEcho configuration.GraceStatusFile configuration.RepositoryId relative (LibraryFilesystem.fingerprint path)
-                        |> ignore
+                        try
+                            let observed = LibraryFilesystem.watchFingerprint path
+
+                            consumeEcho configuration.GraceStatusFile configuration.RepositoryId relative observed
+                            |> ignore
+                        with
+                        | LibraryFilesystem.CaptureSourceLocked -> retry path
 
                 pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
         }
@@ -982,11 +987,8 @@ module internal LibrarySynchronization =
         with
         | :? DirectoryNotFoundException -> None
 
-    /// What one capture did: whether it recorded new work, and whether it left a decomposed name that turned up after
-    /// composing ran for the next capture (#1133). That's a folder or a file with content, which the next capture
-    /// composes, or an empty file beside the other spelling, which the next capture stops on. Either way, the copy isn't
-    /// current yet.
-    type internal CaptureOutcome = { Captured: bool; LeftForNextCapture: bool }
+    /// A late decomposed name (#1133) or a locked file leaves work for the next scan, so this copy isn't current yet.
+    type internal CaptureOutcome = { Captured: bool; LeftForNextCapture: bool; LockedPaths: string list }
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
@@ -1001,6 +1003,7 @@ module internal LibrarySynchronization =
         let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
         let mutable captured = false
         let mutable leftForNextCapture = false
+        let mutable lockedPaths = []
 
         // A directory move can reach the filesystem before its SQLite completion. Resolve observations
         // through that exact prepared placement while continuing to capture the original materialized item as the edit base.
@@ -1170,9 +1173,8 @@ module internal LibrarySynchronization =
                             && pathsEqual (observedPath item) parentRelative)
                         |> Option.map (fun item -> { Kind = "item"; LibraryPath = None; ItemId = Some item.ItemId })
 
-                match parent with
-                | None -> ()
-                | Some parent ->
+                /// A locked file has no observation, so it must never enter the directory or saved-file logic as None.
+                let captureEntry (parent: LibraryParentDto) =
                     let prior =
                         items
                         |> Array.tryFind (fun item ->
@@ -1210,7 +1212,7 @@ module internal LibrarySynchronization =
 
                     let observed =
                         if itemKind = Grace.Types.Common.ItemKind.File then
-                            Some(LibraryFilesystem.stableIdentity path)
+                            Some(LibraryFilesystem.captureIdentity path)
                         else
                             None
 
@@ -1331,7 +1333,15 @@ module internal LibrarySynchronization =
                         operations <- Array.append operations [| operation |]
                         captured <- true
 
-        { Captured = captured; LeftForNextCapture = leftForNextCapture }
+                match parent with
+                | None -> ()
+                | Some parent ->
+                    try
+                        captureEntry parent
+                    with
+                    | LibraryFilesystem.CaptureSourceLocked -> lockedPaths <- relative :: lockedPaths
+
+        { Captured = captured; LeftForNextCapture = leftForNextCapture || not lockedPaths.IsEmpty; LockedPaths = List.rev lockedPaths }
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
     /// anything for the next capture.
@@ -2346,7 +2356,7 @@ module internal LibrarySynchronization =
 
                 let mutable again = true
                 let mutable caughtUp = false
-                let mutable leftForNextCapture = false
+                let mutable lastCapture = { Captured = false; LeftForNextCapture = false; LockedPaths = [] }
                 let pagesLeft = ref MaximumPagesPerRun
                 let mutable catalogSwitches = 0
 
@@ -2381,9 +2391,7 @@ module internal LibrarySynchronization =
                            && (state configuration).Baseline.IsSome then
                             finishOnboarding configuration.GraceStatusFile (state configuration)
 
-                        let outcome = captureSavedOutcome configuration
-                        let captured = outcome.Captured
-                        leftForNextCapture <- outcome.LeftForNextCapture
+                        lastCapture <- captureSavedOutcome configuration
 
                         let remaining =
                             readOperations configuration.GraceStatusFile configuration.RepositoryId
@@ -2394,7 +2402,7 @@ module internal LibrarySynchronization =
                             && pagesLeft.Value > 0
                             && remaining.Length > 0
                             && (submitted
-                                || captured
+                                || lastCapture.Captured
                                 || before.AppliedCursor
                                    <> (state configuration).AppliedCursor)
                     with
@@ -2414,19 +2422,41 @@ module internal LibrarySynchronization =
                     |> Array.filter (fun operation -> not operation.Terminal)
                     |> Array.length
 
-                // A name the last capture left for the next one is work this run didn't record, so the copy isn't current.
+                // Only the last scan tells us which files still need another pass.
                 setState
                     configuration.GraceStatusFile
                     current
                     (if caughtUp
                         && pendingCount = 0
-                        && not leftForNextCapture then
+                        && not lastCapture.LeftForNextCapture then
                          "current"
                      else
                          "catchingUp")
 
                 pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
-                recordSyncSuccess configuration.GraceStatusFile configuration.RepositoryId (getCurrentInstant().ToUnixTimeTicks())
+
+                match lastCapture.LockedPaths with
+                | [] -> recordSyncSuccess configuration.GraceStatusFile configuration.RepositoryId (getCurrentInstant().ToUnixTimeTicks())
+                | first :: others ->
+                    let message =
+                        match others with
+                        | [] -> "Grace couldn't read this file because another program has it locked."
+                        | _ ->
+                            "Grace couldn't read these locked files: "
+                            + String.concat ", " lastCapture.LockedPaths
+
+                    recordFailure
+                        configuration.GraceStatusFile
+                        configuration.RepositoryId
+                        {
+                            Source = SyncFailureSource.Sync
+                            Message = message
+                            Path = Some first
+                            OperationId = None
+                            NextStep = "Close the file in the other program. Grace will retry on the next Library sync."
+                            AtUnixTicks = getCurrentInstant().ToUnixTimeTicks()
+                        }
+
                 let! current = status configuration
                 return current, pagesLeft.Value = 0 && not caughtUp
             with

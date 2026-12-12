@@ -320,6 +320,25 @@ module Watch =
     /// Coalesces advisory Library callbacks until the existing timer can classify their terminal echoes.
     let private libraryObservedPaths = ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
 
+    /// Requeues locked paths for the next tick. Other failures keep the whole batch for the existing retry.
+    let internal classifyLibraryObservations configuration (pending: ConcurrentDictionary<string, unit>) cancellationToken =
+        task {
+            let observations = pending.Keys |> Seq.toArray
+
+            /// Coalesce retries with any new observation of the same path.
+            let retry path = pending[path] <- ()
+
+            observations
+            |> Array.iter (fun path -> pending.TryRemove(path) |> ignore)
+
+            try
+                do! LibrarySynchronization.classifyWatchObservations retry configuration observations cancellationToken
+            with
+            | ex ->
+                observations |> Array.iter retry
+                return raise ex
+        }
+
     /// Coalesces content-free Library hints without accepting their advertised cursor as local progress.
     let mutable private libraryWakePending = 0
 
@@ -10426,25 +10445,7 @@ module Watch =
                                             |> ignore
                                     }
                                     :> Task
-                            Classify =
-                                fun () ->
-                                    let observations = libraryObservedPaths.Keys |> Seq.toArray
-
-                                    observations
-                                    |> Array.iter (fun path -> libraryObservedPaths.TryRemove(path) |> ignore)
-
-                                    task {
-                                        try
-                                            do! LibrarySynchronization.classifyWatchObservations cachedOperationalConfiguration observations cancellationToken
-                                        with
-                                        | ex ->
-                                            // Keep the observations for the next attempt.
-                                            observations
-                                            |> Array.iter (fun path -> libraryObservedPaths[path] <- ())
-
-                                            return raise ex
-                                    }
-                                    :> Task
+                            Classify = fun () -> classifyLibraryObservations cachedOperationalConfiguration libraryObservedPaths cancellationToken :> Task
                             Run =
                                 fun () ->
                                     LibrarySynchronization.runFromWatch cachedOperationalConfiguration (getCorrelationId parseResult) cancellationToken :> Task
