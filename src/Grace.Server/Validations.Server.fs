@@ -620,6 +620,29 @@ module Validations =
             }
             |> ValidationResult
 
+        /// Reports whether a DirectoryVersion actor read is the requested DirectoryVersion and records the given Repository.
+        let isDirectoryVersionInRepository
+            (repositoryId: RepositoryId)
+            (directoryId: DirectoryVersionId)
+            (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
+            =
+            directoryVersionDto.DirectoryVersion.DirectoryVersionId = directoryId
+            && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
+
+        /// Passes only when the DirectoryVersion exists and belongs to the given Repository. It reads the actor every time,
+        /// because the existence cache that directoryIdExists uses is keyed by DirectoryVersionId alone.
+        let directoryIdExistsInRepository<'T> (directoryId: DirectoryVersionId) (repositoryId: RepositoryId) correlationId (error: 'T) =
+            task {
+                let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
+                let! directoryVersionDto = directoryVersionActorProxy.Get correlationId
+
+                if isDirectoryVersionInRepository repositoryId directoryId directoryVersionDto then
+                    return Ok()
+                else
+                    return Error error
+            }
+            |> ValidationResult
+
         /// Implements directory ids exist for the server request pipeline.
         let directoryIdsExist<'T> (directoryIds: List<DirectoryVersionId>) repositoryId correlationId (error: 'T) =
             task {

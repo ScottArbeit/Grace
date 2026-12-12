@@ -914,7 +914,7 @@ module Repository =
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
-    /// Gets a list of references, given a list of reference IDs.
+    /// Looks up References in the resolved Repository. Startup requires RepositoryRead once for the batch.
     let GetReferencesByReferenceId: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {

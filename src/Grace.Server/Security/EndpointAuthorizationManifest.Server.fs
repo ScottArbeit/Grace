@@ -199,10 +199,10 @@ module EndpointAuthorizationManifest =
                 (AnyOf [ Authorized(RepositoryAdmin, Repository)
                          Authorized(RepositoryWrite, Repository) ])
             endpoint "GET" "/artifact/%O/download-uri" (Authorized(RepositoryRead, Repository))
-            endpoint "POST" "/diff/getDiff" Authenticated
-            endpoint "POST" "/diff/getDiffBySha256Hash" Authenticated
-            endpoint "POST" "/diff/getDiffByBlake3Hash" Authenticated
-            endpoint "POST" "/diff/populate" Authenticated
+            endpoint "POST" "/diff/getDiff" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/diff/getDiffBySha256Hash" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/diff/getDiffByBlake3Hash" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/diff/populate" (Authorized(RepositoryRead, Repository))
             endpoint
                 "POST"
                 "/directory/create"
@@ -287,7 +287,7 @@ module EndpointAuthorizationManifest =
             |> openWhenRepositoryDeleted
             endpoint "POST" "/repository/getBranches" Authenticated
             endpoint "POST" "/repository/getBranchesByBranchId" Authenticated
-            endpoint "POST" "/repository/getReferencesByReferenceId" Authenticated
+            endpoint "POST" "/repository/getReferencesByReferenceId" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/isEmpty" Authenticated
             endpoint "POST" "/repository/setAllowsLargeFiles" Authenticated
             endpoint "POST" "/repository/setAnonymousAccess" Authenticated

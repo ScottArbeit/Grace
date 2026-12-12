@@ -1438,16 +1438,16 @@ module Application =
                 subRoute
                     "/diff"
                     [
-                        POST [ route "/getDiff" Diff.GetDiff
+                        POST [ route "/getDiff" (composeHandlers requireRepositoryRead Diff.GetDiff)
                                |> addMetadata typeof<Diff.GetDiffParameters>
 
-                               route "/getDiffBySha256Hash" Diff.GetDiffBySha256Hash
+                               route "/getDiffBySha256Hash" (composeHandlers requireRepositoryRead Diff.GetDiffBySha256Hash)
                                |> addMetadata typeof<Diff.GetDiffBySha256HashParameters>
 
-                               route "/getDiffByBlake3Hash" Diff.GetDiffByBlake3Hash
+                               route "/getDiffByBlake3Hash" (composeHandlers requireRepositoryRead Diff.GetDiffByBlake3Hash)
                                |> addMetadata typeof<Diff.GetDiffByBlake3HashParameters>
 
-                               route "/populate" Diff.Populate
+                               route "/populate" (composeHandlers requireRepositoryRead Diff.Populate)
                                |> addMetadata typeof<Diff.PopulateParameters> ]
                     ]
                 subRoute
@@ -1813,7 +1813,7 @@ module Application =
                                route "/getBranchesByBranchId" Repository.GetBranchesByBranchId
                                |> addMetadata typeof<Repository.GetBranchesByBranchIdParameters>
 
-                               route "/getReferencesByReferenceId" Repository.GetReferencesByReferenceId
+                               route "/getReferencesByReferenceId" (composeHandlers requireRepositoryRead Repository.GetReferencesByReferenceId)
                                |> addMetadata typeof<Repository.GetReferencesByReferenceIdParameters>
 
                                route "/isEmpty" Repository.IsEmpty
