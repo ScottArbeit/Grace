@@ -908,6 +908,52 @@ module ManifestContributionRepair =
                 return completed
         }
 
+    /// The Repository one repair mutation changes.
+    let internal mutationRepositoryId (mutation: RepairMutation) =
+        match mutation.Target with
+        | RepairMutationTarget.Relationship (ExactRelationship.ReferenceRoot relationship) -> relationship.RepositoryId
+        | RepairMutationTarget.Relationship (ExactRelationship.ParentChild relationship) -> relationship.RepositoryId
+        | RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) -> relationship.RepositoryId
+        | RepairMutationTarget.Counter (counterTuple, _) -> counterTuple.RepositoryId
+
+    /// Refuses a repair while a Repository its signed plan changes is deleted (#1220), before the repair reads or changes
+    /// anything else, so nothing reaches RepositoryContentCounter. Returns the deleted-Repository error message, or the
+    /// repair report. A plan that doesn't build names no Repository; repairWith refuses it without writing. The check admits
+    /// the repair once: a repair admitted while its Repository is live can still finish after a concurrent deletion.
+    let internal repairUnlessRepositoryDeletedWith
+        (repositoryIsDeleted: RepositoryId -> Task<bool>)
+        (dependencies: RepairDependencies)
+        generatedAt
+        (correlationId: string)
+        (cancellationToken: CancellationToken)
+        (bound: ExactRelationshipReadBound)
+        (report: ManifestContributionDiagnosisReport)
+        execute
+        =
+        task {
+            let repositoryIds =
+                match buildPlan report with
+                | Ok proposed ->
+                    proposed
+                    |> Array.map mutationRepositoryId
+                    |> Array.distinct
+                | Error _ -> Array.empty
+
+            let mutable deleted = false
+            let mutable index = 0
+
+            while not deleted && index < repositoryIds.Length do
+                let! isDeleted = repositoryIsDeleted repositoryIds[index]
+                deleted <- isDeleted
+                index <- index + 1
+
+            if deleted then
+                return Error(Grace.Shared.Validation.Errors.RepositoryError.getErrorMessage Grace.Shared.Validation.Errors.RepositoryError.RepositoryIsDeleted)
+            else
+                let! repairReport = repairWith dependencies generatedAt correlationId cancellationToken bound report execute
+                return Ok repairReport
+        }
+
     /// Creates the production bounded reads and the five approved repair-only mutations.
     let private productionDependencies (context: HttpContext) (bound: ExactRelationshipReadBound) =
         let store = ManifestContributionAccounting.CosmosExactRelationshipStore(cosmosContainer) :> IExactRelationshipStore
@@ -1040,17 +1086,31 @@ module ManifestContributionRepair =
                         match validateRequest parameters.ReportJson parameters.ExpectedReportSha256 parameters.Execute with
                         | Error error -> return! RequestErrors.BAD_REQUEST error next context
                         | Ok (report, _, bound, execute) ->
-                            let! repairReport =
-                                repairWith
+                            let correlationId = getCorrelationId context
+
+                            /// Asks the Repository actor whether the Repository is deleted.
+                            let repositoryIsDeleted (repositoryId: RepositoryId) =
+                                task {
+                                    let! deleted = Grace.Actors.Services.repositoryIsDeleted $"{repositoryId}" correlationId
+                                    return deleted.IsSome
+                                }
+
+                            match!
+                                repairUnlessRepositoryDeletedWith
+                                    repositoryIsDeleted
                                     (productionDependencies context bound)
                                     (getCurrentInstantExtended ())
-                                    (getCorrelationId context)
+                                    correlationId
                                     context.RequestAborted
                                     bound
                                     report
                                     execute
-
-                            return! context.WriteJsonAsync repairReport
+                                with
+                            | Error error ->
+                                return!
+                                    (context
+                                     |> result400BadRequest (GraceError.Create error correlationId))
+                            | Ok repairReport -> return! context.WriteJsonAsync repairReport
                 with
                 | RelationshipBoundExceeded error -> return! RequestErrors.BAD_REQUEST error next context
                 | :? JsonException -> return! RequestErrors.BAD_REQUEST "The repair request body must be valid JSON." next context

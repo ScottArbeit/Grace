@@ -27,12 +27,10 @@ pub struct LibraryContentPreparationDto {
     pub authorized_scope: String,
     #[serde(rename = "StoragePoolId")]
     pub storage_pool_id: String,
-    #[serde(rename = "ExpiresAt")]
-    pub expires_at: chrono::DateTime<chrono::FixedOffset>,
 }
 
 impl LibraryContentPreparationDto {
-    pub fn new(upload_session_id: uuid::Uuid, blake3_hash: String, sha256_hash: String, size: i64, authorized_scope: String, storage_pool_id: String, expires_at: chrono::DateTime<chrono::FixedOffset>) -> LibraryContentPreparationDto {
+    pub fn new(upload_session_id: uuid::Uuid, blake3_hash: String, sha256_hash: String, size: i64, authorized_scope: String, storage_pool_id: String) -> LibraryContentPreparationDto {
         LibraryContentPreparationDto {
             upload_session_id,
             blake3_hash,
@@ -40,7 +38,6 @@ impl LibraryContentPreparationDto {
             size,
             authorized_scope,
             storage_pool_id,
-            expires_at,
         }
     }
 }

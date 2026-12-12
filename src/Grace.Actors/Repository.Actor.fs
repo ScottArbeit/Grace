@@ -97,6 +97,81 @@ module Repository =
         && persisted.Files.SequenceEqual(expected.Files)
         && persisted.Size = expected.Size
 
+    /// The LogicalDeleted metadata property that names the one physical-deletion reminder that may erase the repository.
+    [<Literal>]
+    let PhysicalDeletionReminderIdProperty = "PhysicalDeletionReminderId"
+
+    /// The LogicalDeleted metadata property that holds the deletion's recovery deadline, before which nothing erases it.
+    [<Literal>]
+    let PhysicalDeletionDeadlineProperty = "PhysicalDeletionDeadline"
+
+    /// What a committed LogicalDeleted recorded about its physical deletion (#1220).
+    type internal RecordedPhysicalDeletion =
+        /// The reminder that may erase the repository, and the deadline before which it may not.
+        | Recorded of reminderId: ReminderId * deadline: Instant
+        /// A deletion written before reminders were recorded: the #1162 correlation check alone decides, as it did then.
+        | NotRecorded
+        /// A record that names a reminder or deadline it can't be read back from. Nothing erases on it.
+        | Unreadable
+
+    /// Records the physical-deletion reminder and deadline on the LogicalDeleted event's metadata.
+    let internal recordPhysicalDeletion (metadata: EventMetadata) (reminderId: ReminderId) (deadline: Instant) =
+        metadata.Properties[ PhysicalDeletionReminderIdProperty ] <- $"{reminderId}"
+        metadata.Properties[ PhysicalDeletionDeadlineProperty ] <- NodaTime.Text.InstantPattern.ExtendedIso.Format(deadline)
+
+    /// Reads back what a committed LogicalDeleted's metadata recorded about its physical deletion.
+    let internal recordedPhysicalDeletion (metadata: EventMetadata) =
+        let reminderId =
+            match metadata.Properties.TryGetValue PhysicalDeletionReminderIdProperty with
+            | true, value -> Some value
+            | false, _ -> None
+
+        let deadline =
+            match metadata.Properties.TryGetValue PhysicalDeletionDeadlineProperty with
+            | true, value -> Some value
+            | false, _ -> None
+
+        match reminderId, deadline with
+        | None, None -> NotRecorded
+        | Some reminderId, Some deadline ->
+            let parsedDeadline = NodaTime.Text.InstantPattern.ExtendedIso.Parse(deadline)
+
+            match Guid.TryParse reminderId with
+            | true, reminderId when parsedDeadline.Success -> Recorded(reminderId, parsedDeadline.Value)
+            | _ -> Unreadable
+        | _ -> Unreadable
+
+    /// Reads what the last committed LogicalDeleted recorded about its physical deletion. The #1162 check has already
+    /// found that deletion current, so the last LogicalDeleted is the one the delivered reminder must answer to.
+    let internal committedPhysicalDeletion (events: RepositoryEvent seq) =
+        events
+        |> Seq.tryFindBack (fun repositoryEvent ->
+            match repositoryEvent.Event with
+            | LogicalDeleted _ -> true
+            | _ -> false)
+        |> Option.map (fun repositoryEvent -> recordedPhysicalDeletion repositoryEvent.Metadata)
+        |> Option.defaultValue NotRecorded
+
+    /// Decides a delete without Force from the live-Branch query (#1220). It proceeds only when the query completes and
+    /// finds no live Branch. A live Branch refuses with RepositoryContainsBranches. A query that fails, times out or is
+    /// cancelled refuses with its error, so it never counts as an empty result.
+    let internal decideDeleteWithoutForce (hasLiveBranch: unit -> Task<bool>) (command: RepositoryCommand) (correlationId: CorrelationId) =
+        task {
+            let! hasLiveBranch =
+                task {
+                    try
+                        let! hasLiveBranch = hasLiveBranch ()
+                        return Ok hasLiveBranch
+                    with
+                    | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" correlationId)
+                }
+
+            match hasLiveBranch with
+            | Ok true -> return Error(GraceError.Create (getErrorMessage RepositoryError.RepositoryContainsBranches) correlationId)
+            | Ok false -> return Ok command
+            | Error error -> return Error error
+        }
+
     /// Implements the Orleans grain for repository actor.
     type RepositoryActor
         (
@@ -125,7 +200,7 @@ module Repository =
 
         /// Drops this process's cached deleted state for this repository, so the next delete or undelete check asks the actor
         /// instead of a cached answer from before this repository was deleted, undeleted or erased (#1162).
-        member private this.ForgetCachedDeletedState() = memoryCache.RemoveDeletedRepositoryIdEntry(this.GetPrimaryKey())
+        member private this.ForgetCachedDeletedState() = deletedRepositoryGeneration.Forget(memoryCache, this.GetPrimaryKey())
 
         /// Erases this repository's stored record, after dropping this process's cached names for it and clearing the
         /// RepositoryName actors that hold its ID, so neither can hand the erased ID back. Its created name (which the
@@ -396,55 +471,10 @@ module Repository =
                     return Error graceError
             }
 
-        /// Deletes all of the branches provided, by sending a DeleteLogical command to each branch.
-        member private this.LogicalDeleteBranches(branches: BranchDto array, metadata: EventMetadata, deleteReason: DeleteReason) =
-            task {
-                let results = ConcurrentQueue<GraceResult<string>>()
-
-                // Loop through each branch and send a DeleteLogical command to it.
-                do!
-                    Parallel.ForEachAsync(
-                        branches,
-                        Constants.ParallelOptions,
-                        (fun branch ct ->
-                            ValueTask(
-                                task {
-                                    if branch.DeletedAt |> Option.isNone then
-                                        let branchActor = Branch.CreateActorProxy branch.BranchId branch.RepositoryId this.correlationId
-
-                                        let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
-                                        childMetadata.Properties[ nameof RepositoryId ] <- $"{repositoryDto.RepositoryId}"
-
-                                        childMetadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
-                                            repositoryDto.LogicalDeleteDays.ToString("F", CultureInfo.InvariantCulture)
-
-                                        let! result =
-                                            branchActor.Handle
-                                                (BranchCommand.DeleteLogical(
-                                                    true,
-                                                    $"Cascaded from deleting repository. ownerId: {repositoryDto.OwnerId}; organizationId: {repositoryDto.OrganizationId}; repositoryId: {repositoryDto.RepositoryId}; repositoryName: {repositoryDto.RepositoryName}; deleteReason: {deleteReason}",
-                                                    false,
-                                                    None
-                                                ))
-                                                childMetadata
-
-                                        results.Enqueue(result)
-                                }
-                            ))
-                    )
-
-                // Check if any of the results were errors, and take the first one if so.
-                let overallResult =
-                    results
-                    |> Seq.tryPick (fun result ->
-                        match result with
-                        | Ok _ -> None
-                        | Error error -> Some(error))
-
-                match overallResult with
-                | None -> return Ok()
-                | Some error -> return Error error
-            }
+        /// Reports whether the repository has a branch that isn't deleted. Deleting a repository with one needs Force
+        /// (#1219 decision 5). Reads at most one document from the repository's partition, and raises when the read fails.
+        member private this.HasLiveBranch(correlationId: CorrelationId) =
+            repositoryHasLiveBranch repositoryDto.OwnerId repositoryDto.OrganizationId repositoryDto.RepositoryId correlationId
 
         interface IHasRepositoryId with
             /// Returns the repository id recorded in this Repository actor state.
@@ -497,23 +527,55 @@ module Repository =
 
                             return Ok()
                         else
-                            do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId
-                            this.ForgetCachedDeletedState()
+                            match committedPhysicalDeletion state.State with
+                            | Recorded (recordedReminderId, _) when recordedReminderId <> reminder.ReminderId ->
+                                // A failed delete attempt's reminder: the committed deletion recorded another one. Answer
+                                // Ok so the reminder is cleared, and write nothing (#1220).
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Ignored physical-deletion reminder for repository; the deletion recorded another reminder; RepositoryId: {repositoryId}; ReminderId: {reminderId}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    physicalDeletionReminderState.CorrelationId,
+                                    repositoryDto.RepositoryId,
+                                    reminder.ReminderId
+                                )
 
-                            log.LogInformation(
-                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
-                                getCurrentInstantExtended (),
-                                getMachineName,
-                                physicalDeletionReminderState.CorrelationId,
-                                repositoryDto.RepositoryId,
-                                repositoryDto.RepositoryName,
-                                repositoryDto.OrganizationId,
-                                repositoryDto.OwnerId,
-                                physicalDeletionReminderState.DeleteReason
-                            )
+                                return Ok()
+                            | Recorded (_, deadline) when getCurrentInstant () < deadline ->
+                                // The recorded reminder, delivered before the deadline its deletion recorded. Answer an
+                                // error so the reminder is kept and delivered again, and write nothing (#1220).
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            $"Repository {repositoryDto.RepositoryId} can't be erased before its deletion's recorded deadline {deadline}."
+                                            physicalDeletionReminderState.CorrelationId
+                                    )
+                            | Unreadable ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            $"Repository {repositoryDto.RepositoryId}'s deletion records a reminder or deadline that can't be read; nothing is erased."
+                                            physicalDeletionReminderState.CorrelationId
+                                    )
+                            | Recorded _
+                            | NotRecorded ->
+                                do! this.ReleaseNamesThenErase physicalDeletionReminderState.CorrelationId
+                                this.ForgetCachedDeletedState()
 
-                            this.DeactivateActorOnIdle()
-                            return Ok()
+                                log.LogInformation(
+                                    "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for repository; RepositoryId: {}; RepositoryName: {}; OrganizationId: {organizationId}; OwnerId: {ownerId}; deleteReason: {deleteReason}.",
+                                    getCurrentInstantExtended (),
+                                    getMachineName,
+                                    physicalDeletionReminderState.CorrelationId,
+                                    repositoryDto.RepositoryId,
+                                    repositoryDto.RepositoryName,
+                                    repositoryDto.OrganizationId,
+                                    repositoryDto.OwnerId,
+                                    physicalDeletionReminderState.DeleteReason
+                                )
+
+                                this.DeactivateActorOnIdle()
+                                return Ok()
                     | reminderType, state ->
                         return
                             Error(
@@ -674,6 +736,10 @@ module Repository =
                                 | Some _ when matchingCreateRetry -> return Ok command
                                 | Some _ -> return Error(GraceError.Create (getErrorMessage RepositoryError.RepositoryIdAlreadyExists) metadata.CorrelationId)
                                 | None -> return Ok command
+                            | RepositoryCommand.DeleteLogical (false, _) when repositoryDto.UpdatedAt.IsSome ->
+                                // Without Force, only a repository the read shows has no live branch can be deleted. A failed
+                                // read refuses the delete.
+                                return! decideDeleteWithoutForce (fun () -> this.HasLiveBranch metadata.CorrelationId) command metadata.CorrelationId
                             | _ ->
                                 match repositoryDto.UpdatedAt with
                                 | Some _ -> return Ok command
@@ -722,39 +788,35 @@ module Repository =
                                     | SetDescription description -> return DescriptionSet description
                                     | SetConflictResolutionPolicy policy -> return ConflictResolutionPolicySet policy
                                     | DeleteLogical (force, deleteReason) ->
-                                        // Get the list of branches that aren't already deleted.
-                                        let! branches =
-                                            getBranches
+                                        // isValid refused a delete without Force while a branch is live. The repository's
+                                        // branches and References get no event: the request gate hides them while the
+                                        // repository is deleted, and undelete brings them back as they were (#1220).
+                                        // Each attempt stores its own reminder, with a fresh ID, before the event, due at
+                                        // this attempt's event time plus the retention. The event records that reminder's ID
+                                        // and deadline, so only the reminder of the deletion that commits may erase, and only
+                                        // after its deadline. A failed attempt's reminder stays inert until it's cleared.
+                                        let physicalDeletionReminderState = { DeleteReason = deleteReason; CorrelationId = metadata.CorrelationId }
+                                        let reminderId = ReminderId.NewGuid()
+                                        let deadline = metadata.Timestamp.Plus(Duration.FromDays(float repositoryDto.LogicalDeleteDays))
+                                        recordPhysicalDeletion metadata reminderId deadline
+
+                                        let reminder =
+                                            ReminderDto.CreateWithId
+                                                reminderId
+                                                actorName
+                                                $"{this.IdentityString}"
                                                 repositoryDto.OwnerId
                                                 repositoryDto.OrganizationId
                                                 repositoryDto.RepositoryId
-                                                Int32.MaxValue
-                                                false
+                                                ReminderTypes.PhysicalDeletion
+                                                deadline
+                                                (ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState)
                                                 metadata.CorrelationId
 
-                                        // If any branches are not already deleted, and we're not forcing the deletion, then throw an exception.
-                                        if not <| force
-                                           && branches.Length > 0
-                                           && branches.Any(fun branch -> branch.DeletedAt |> Option.isNone) then
-                                            return LogicalDeleted(force, deleteReason)
-                                        else
-                                            // We have --force specified, so delete the branches that aren't already deleted.
-                                            match! this.LogicalDeleteBranches(branches, metadata, deleteReason) with
-                                            | Ok _ ->
-                                                let physicalDeletionReminderState = { DeleteReason = deleteReason; CorrelationId = metadata.CorrelationId }
+                                        let reminderActor = Reminder.CreateActorProxy reminderId metadata.CorrelationId
+                                        do! reminderActor.Create reminder metadata.CorrelationId
 
-                                                do!
-                                                    (this :> IGraceReminderWithGuidKey)
-                                                        .ScheduleReminderAsync
-                                                        ReminderTypes.PhysicalDeletion
-                                                        (Duration.FromDays(float repositoryDto.LogicalDeleteDays))
-                                                        (ReminderState.RepositoryPhysicalDeletion physicalDeletionReminderState)
-                                                        metadata.CorrelationId
-
-                                                ()
-                                            | Error error -> raise (ApplicationException($"{error}"))
-
-                                            return LogicalDeleted(force, deleteReason)
+                                        return LogicalDeleted(force, deleteReason)
                                     | DeletePhysical ->
                                         // Delete the state from storage, and deactivate the actor.
                                         do! this.ReleaseNamesThenErase metadata.CorrelationId

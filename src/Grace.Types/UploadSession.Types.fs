@@ -42,8 +42,6 @@ module UploadSession =
             PrincipalId: PrincipalId
             [<Id(2u)>]
             ExpectedSha256: string
-            [<Id(3u)>]
-            ExpiresAt: Instant
         }
 
     /// Represents start upload session.

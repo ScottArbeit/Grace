@@ -502,3 +502,23 @@ type EndpointAuthorizationManifestTests() =
             "POST", "/work/attachments/download"
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
+
+    /// Verifies that only `get` and `undelete` on the repository itself keep answering when the repository a request
+    /// names is deleted; every other route that names one answers RepositoryIsDeleted (#1220).
+    [<Test>]
+    member _.OnlyRepositoryGetAndUndeleteStayOpenOnADeletedRepository() =
+        let openRoutes =
+            definitions
+            |> List.filter (fun definition -> definition.OpenWhenRepositoryDeleted)
+            |> List.map (fun definition -> definition.Method, definition.Path)
+
+        Assert.That(
+            openRoutes,
+            Is.EquivalentTo [ "POST", "/repository/get"
+                              "POST", "/repository/undelete" ]
+        )
+
+        for method_, path in openRoutes do
+            Assert.That(isOpenWhenRepositoryDeleted method_ path, Is.True, $"{method_} {path}")
+
+        Assert.That(isOpenWhenRepositoryDeleted "POST" "/branch/get", Is.False)

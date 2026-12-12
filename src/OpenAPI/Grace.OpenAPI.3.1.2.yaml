@@ -6117,8 +6117,6 @@ components:
           type: string
         StoragePoolId:
           type: string
-        ExpiresAt:
-          $ref: '#/components/schemas/Instant'
       required:
         - UploadSessionId
         - Blake3Hash
@@ -6126,7 +6124,6 @@ components:
         - Size
         - AuthorizedScope
         - StoragePoolId
-        - ExpiresAt
     LibraryContentReadDto:
       type: object
       properties:
