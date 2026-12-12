@@ -1175,11 +1175,12 @@ type UploadSessionRestartActorTests() =
                     Utilities.memoryCache.Remove containerKey
             })
 
-    /// A claimed block can also have an unused upload intent. Cleanup must finish the contribution
-    /// after restart without a client replay, even if the original merge committed and lost its reply.
-    [<TestCase(false); TestCase(true)>]
+    /// Reuse contributes the block once. Only a session that registered an upload intent retires a hold,
+    /// including when cleanup has to finish the contribution after a restart without a client replay.
+    [<TestCase("reuse only"); TestCase("rejected merge"); TestCase("lost reply")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member this.CleanupRecoversClaimedIntentAfterRestart(lostReply: bool) =
+    member this.ClaimedBlockSurvivesCleanupAndReplay(scenario: string) =
+        let hasIntent = scenario <> "reuse only"
         let stored = storedEvents ()
 
         this.WithUploadSession stored false (fun activate ->
@@ -1194,7 +1195,10 @@ type UploadSessionRestartActorTests() =
                 let! actor = activate ()
                 let! started = handle actor start (metadata "start" now)
                 let session = started.Session
-                let! _ = handle actor intent (metadata "intent" now)
+
+                if hasIntent then
+                    let! _ = handle actor intent (metadata "intent" now)
+                    ()
 
                 let route =
                     match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId storagePoolId "route" with
@@ -1204,9 +1208,8 @@ type UploadSessionRestartActorTests() =
                 let placement = StoragePoolRouting.storagePlacementForObjectKey route.Shard (StorageKeys.contentBlockObjectKey block.Address) (Some "existing")
                 let staging = Grace.Actors.Services.getContentBlockStagingPlacement route repositoryId session.UploadSessionId block.Address None
 
-                let storage =
-                    InMemoryStagingStore [ placement.ObjectKey
-                                           staging.ObjectKey ]
+                let stagingKeys = if hasIntent then [| staging.ObjectKey |] else Array.empty
+                let storage = InMemoryStagingStore(Seq.append [ placement.ObjectKey ] stagingKeys)
 
                 storage.Read <-
                     fun key ->
@@ -1288,14 +1291,20 @@ type UploadSessionRestartActorTests() =
                                 | _ -> false) then
                             failwith "interrupted claimed merge"
 
-                    if lostReply then
-                        this.BlockEvents.AfterCommit <- interrupt
-                    else
-                        this.BlockEvents.BeforeCommit <- interrupt
+                    let expectedStatus, mergeCommitted =
+                        match scenario with
+                        | "reuse only" -> 200, true
+                        | "rejected merge" ->
+                            this.BlockEvents.BeforeCommit <- interrupt
+                            500, false
+                        | "lost reply" ->
+                            this.BlockEvents.AfterCommit <- interrupt
+                            500, true
+                        | _ -> failwith $"Unexpected claim scenario {scenario}."
 
                     let request = Parameters.Storage.FinalizeManifestUploadParameters(OperationId = "finish", Manifest = manifest)
                     let! status, body = invokeUpload session request Grace.Server.Storage.FinalizeManifestUpload
-                    Assert.That(status, Is.EqualTo 500, body)
+                    Assert.That(status, Is.EqualTo expectedStatus, body)
                     this.BlockEvents.BeforeCommit <- ignore
                     this.BlockEvents.AfterCommit <- ignore
                     let reminder = this.Reminders |> Seq.exactlyOne
@@ -1306,17 +1315,18 @@ type UploadSessionRestartActorTests() =
                     let! pending = restarted.Get "pending"
                     Assert.That(pending.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
                     Assert.That(pending.ConfirmedBlockUploads, Is.Empty)
-                    Assert.That(pending.BlockUploadIntents, Has.Length.EqualTo 1)
+                    Assert.That(pending.BlockUploadIntents, Has.Length.EqualTo(if hasIntent then 1 else 0))
                     Assert.That(pending.ClaimedReuseRanges, Has.Length.EqualTo 1)
 
-                    // The claimed contribution and retirement of its unconfirmed intent commit together.
-                    Assert.That(
-                        this
-                            .StoredBlock()
-                            .RetiredUploadHolds.Contains(repositoryId, session.UploadSessionId),
-                        Is.EqualTo lostReply
-                    )
+                    /// Inspect both collections in the committed document, including after cleanup and replay.
+                    let checkHolds (retired: bool) =
+                        let saved = this.StoredBlock()
+                        let owner = repositoryId, session.UploadSessionId
+                        Assert.That(saved.UploadHolds.Contains owner, Is.False)
+                        Assert.That(saved.RetiredUploadHolds.Contains owner, Is.EqualTo retired, "Only an upload intent can be retired.")
+                        Assert.That(saved.UploadHolds.Contains(repositoryId, sibling), Is.True)
 
+                    /// Count this session's persisted contributions independently of the shared block's seed.
                     let merges () =
                         unbox<ContentBlockMetadataEvent array> this.BlockEvents.Document.Value
                         |> Array.sumBy (fun recorded ->
@@ -1324,7 +1334,8 @@ type UploadSessionRestartActorTests() =
                             | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) when id = mergeId -> 1
                             | _ -> 0)
 
-                    Assert.That(merges (), Is.EqualTo(if lostReply then 1 else 0))
+                    Assert.That(merges (), Is.EqualTo(if mergeCommitted then 1 else 0))
+                    checkHolds (hasIntent && mergeCommitted)
 
                     for attempt in 1..2 do
                         let! current = activate ()
@@ -1344,14 +1355,14 @@ type UploadSessionRestartActorTests() =
                         Assert.That(this.BlockEvents.Writes - beforeMerge, Is.EqualTo 1)
                         let after = this.StoredBlock()
                         Assert.That(after.Metadata.Value.Ranges, Is.EqualTo existing.Ranges)
-                        Assert.That(after.UploadHolds.Contains(repositoryId, sibling), Is.True)
-                        Assert.That(after.RetiredUploadHolds.Contains(repositoryId, session.UploadSessionId), Is.True)
+                        checkHolds hasIntent
 
-                    Assert.That(storage.Deletes, Is.EqualTo [| staging.ObjectKey |])
+                    Assert.That(storage.Deletes, Is.EqualTo stagingKeys)
                     Assert.That(storage.Existing.Contains placement.ObjectKey, Is.True)
                     let! replay, replayBody = invokeUpload session request Grace.Server.Storage.FinalizeManifestUpload
                     Assert.That(replay, Is.EqualTo 200, replayBody)
                     Assert.That(merges (), Is.EqualTo 1)
+                    checkHolds hasIntent
                 finally
                     Utilities.memoryCache.Remove key
             })
