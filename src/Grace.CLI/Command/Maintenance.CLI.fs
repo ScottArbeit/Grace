@@ -335,7 +335,7 @@ module Maintenance =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
-                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let! graceIds = getDirectoryWriteIds parseResult
 
                 if parseResult |> json then
                     let! previousGraceStatus = readGraceStatusFile ()
@@ -565,15 +565,7 @@ module Maintenance =
                                                     ValueTask(
                                                         task {
                                                             let saveDirectoryVersionsParameters =
-                                                                SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
-
-                                                            saveDirectoryVersionsParameters.OwnerId <- graceIds.OwnerIdString
-                                                            saveDirectoryVersionsParameters.OwnerName <- graceIds.OwnerName
-                                                            saveDirectoryVersionsParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                            saveDirectoryVersionsParameters.OrganizationName <- graceIds.OrganizationName
-                                                            saveDirectoryVersionsParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                            saveDirectoryVersionsParameters.RepositoryName <- graceIds.RepositoryName
-                                                            saveDirectoryVersionsParameters.CorrelationId <- getCorrelationId parseResult
+                                                                directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                             saveDirectoryVersionsParameters.DirectoryVersions <-
                                                                 directoryVersionGroup

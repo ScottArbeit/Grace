@@ -1422,14 +1422,7 @@ module Branch =
             SaveDirectoryVersions =
                 fun directoryVersions ->
                     task {
-                        let saveParameters = SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
-                        saveParameters.OwnerId <- graceIds.OwnerIdString
-                        saveParameters.OwnerName <- graceIds.OwnerName
-                        saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                        saveParameters.OrganizationName <- graceIds.OrganizationName
-                        saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                        saveParameters.RepositoryName <- graceIds.RepositoryName
-                        saveParameters.CorrelationId <- correlationId
+                        let saveParameters = directoryWriteParameters graceIds correlationId
                         saveParameters.DirectoryVersions <- directoryVersions
 
                         match! DirectoryVersion.SaveDirectoryVersions saveParameters with
@@ -1567,7 +1560,7 @@ module Branch =
 
                 match (validateIncomingParameters, referenceMessage) with
                 | Ok _, Ok referenceMessage ->
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
+                    let! graceIds = getDirectoryWriteIds parseResult
 
                     let! libraries =
                         getCurrentLibraries

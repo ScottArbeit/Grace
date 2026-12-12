@@ -593,7 +593,7 @@ module MissingDirectoryVersionRecoveryTests =
         }
 
     /// Runs an action with a temporary repository configuration, because the watch path reads repository ids from it.
-    let private withTemporaryConfiguration (action: unit -> 'T) =
+    let internal withTemporaryConfiguration (action: unit -> 'T) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-missing-directory-versions-{Guid.NewGuid():N}")
         let previousDirectory = Environment.CurrentDirectory
         let previousConfiguration = if configurationFileExists () then Some(Current()) else None
@@ -605,6 +605,7 @@ module MissingDirectoryVersionRecoveryTests =
             configuration.OwnerId <- Guid.NewGuid()
             configuration.OrganizationId <- Guid.NewGuid()
             configuration.RepositoryId <- Guid.NewGuid()
+            configuration.BranchId <- Guid.NewGuid()
             configuration.RootDirectory <- root
             configuration.StandardizedRootDirectory <- Grace.Shared.Utilities.normalizeFilePath root
             configuration.GraceDirectory <- Path.Combine(root, Constants.GraceConfigDirectory)
@@ -2120,6 +2121,91 @@ module MissingDirectoryVersionSdkTests =
         )
 
         Assert.That(request, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{branchId}\""))
+
+    /// The parsed command selects the target for every batch, even without a literal Branch id.
+    [<TestCase("maintenance", "update-index", false)>]
+    [<TestCase("branch", "save", true)>]
+    [<TestCase("diff", "sha", false)>]
+    [<TestCase("diff", "commit", true)>]
+    let ``Staging sends the configured or explicitly named Branch`` (command: string) (verb: string) named =
+        MissingDirectoryVersionRecoveryTests.withTemporaryConfiguration (fun () ->
+            let config = Current()
+            let target = if named then Guid.NewGuid() else config.BranchId
+
+            let args =
+                [|
+                    command
+                    verb
+                    "--owner-id"
+                    string config.OwnerId
+                    "--organization-id"
+                    string config.OrganizationId
+                    "--repository-id"
+                    string config.RepositoryId
+                    if named then yield! [| "--branch-name"; "feature-a" |]
+                    if verb = "sha" then
+                        yield!
+                            [|
+                                "--sha256-hash-1"
+                                String.replicate 64 "a"
+                            |]
+                |]
+
+            let parsed = Grace.CLI.GraceCommand.fullRootCommand.Value.Parse(args)
+            Assert.That(parsed.Errors.Count, Is.Zero)
+            let branch = { BranchDto.Default with BranchId = target; BranchName = "feature-a"; RepositoryId = config.RepositoryId }
+            let mutable lookup = ""
+            let mutable ids = GraceIds.Default
+
+            withCapturedRequest
+                (fun value -> lookup <- value)
+                200
+                "OK"
+                (serialize (GraceReturnValue.Create branch correlationId))
+                (fun () ->
+                    ids <-
+                        (getDirectoryWriteIds parsed)
+                            .GetAwaiter()
+                            .GetResult())
+
+            let mutable batch = ""
+
+            withCapturedRequest
+                (fun value -> batch <- value)
+                400
+                "Bad Request"
+                (serialize (GraceError.Create "Rejected" correlationId))
+                (fun () ->
+                    if command = "branch" then
+                        let recovery = Grace.CLI.Command.Branch.saveRecoveryOperations ids correlationId
+
+                        recovery
+                            .SaveDirectoryVersions(List<_>())
+                            .GetAwaiter()
+                            .GetResult()
+                        |> ignore
+                    else
+                        DirectoryVersion
+                            .SaveDirectoryVersions(directoryWriteParameters ids correlationId)
+                            .GetAwaiter()
+                            .GetResult()
+                        |> ignore)
+
+            Assert.That(
+                batch,
+                Does
+                    .Contain(
+                        "/directory/SaveDirectoryVersions"
+                    )
+                    .IgnoreCase
+            )
+
+            Assert.That(batch, Does.Match($"(?i)\"branchId\"\\s*:\\s*\"{target}\""))
+
+            if named then
+                Assert.That(lookup, Does.Contain("feature-a"))
+            else
+                Assert.That(lookup, Is.Empty))
 
     /// The single-create SDK must preserve the caller's Branch when forwarding a JSON request.
     [<Test>]

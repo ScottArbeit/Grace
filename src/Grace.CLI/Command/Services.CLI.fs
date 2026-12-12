@@ -5496,3 +5496,50 @@ module Services =
                 }
 
         graceIds
+
+    /// Resolve the Branch once before staging a command's DirectoryVersions.
+    let internal getDirectoryWriteIds parseResult =
+        task {
+            let ids = getNormalizedIdsAndNames parseResult
+
+            if ids.BranchId <> Guid.Empty then
+                return ids
+            elif not ids.HasBranch then
+                // update-index and diff sha operate on the configured working tree.
+                let branchId = Current().BranchId
+                return { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
+            elif String.IsNullOrWhiteSpace ids.BranchName then
+                return raise (InvalidOperationException "A destination Branch is required.")
+            else
+                let parameters =
+                    GetBranchParameters(
+                        OwnerId = ids.OwnerIdString,
+                        OwnerName = ids.OwnerName,
+                        OrganizationId = ids.OrganizationIdString,
+                        OrganizationName = ids.OrganizationName,
+                        RepositoryId = ids.RepositoryIdString,
+                        RepositoryName = ids.RepositoryName,
+                        BranchName = ids.BranchName,
+                        CorrelationId = resolveCorrelationId parseResult
+                    )
+
+                match! Grace.SDK.Branch.Get parameters with
+                | Ok result when result.ReturnValue.BranchId <> Guid.Empty ->
+                    let branchId = result.ReturnValue.BranchId
+                    return { ids with BranchId = branchId; BranchIdString = string branchId }
+                | Ok _ -> return raise (InvalidOperationException "The destination Branch has no ID.")
+                | Error error -> return raise (InvalidOperationException error.Error)
+        }
+
+    /// Use the same destination for every batch, including retries of missing children.
+    let internal directoryWriteParameters (ids: GraceIds) correlationId =
+        SaveDirectoryVersionsParameters(
+            BranchId = ids.BranchIdString,
+            OwnerId = ids.OwnerIdString,
+            OwnerName = ids.OwnerName,
+            OrganizationId = ids.OrganizationIdString,
+            OrganizationName = ids.OrganizationName,
+            RepositoryId = ids.RepositoryIdString,
+            RepositoryName = ids.RepositoryName,
+            CorrelationId = correlationId
+        )

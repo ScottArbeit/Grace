@@ -296,7 +296,7 @@ module Diff =
 
             match validateIncomingParameters with
             | Ok _ ->
-                let graceIds = getNormalizedIdsAndNames parseResult
+                let! graceIds = getDirectoryWriteIds parseResult
 
                 if parseResult |> hasOutput then
                     do!
@@ -389,14 +389,7 @@ module Diff =
 
                                         if (newDirectoryVersions.Count > 0) then
                                             (task {
-                                                let saveParameters = SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
-                                                saveParameters.OwnerId <- graceIds.OwnerIdString
-                                                saveParameters.OwnerName <- graceIds.OwnerName
-                                                saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                saveParameters.OrganizationName <- graceIds.OrganizationName
-                                                saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                saveParameters.RepositoryName <- graceIds.RepositoryName
-                                                saveParameters.CorrelationId <- getCorrelationId parseResult
+                                                let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                 let! savedDirectoryVersionsResult =
                                                     getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId (getCorrelationId parseResult)
@@ -634,7 +627,7 @@ module Diff =
 
                 match validateIncomingParameters with
                 | Ok _ ->
-                    let graceIds = getNormalizedIdsAndNames parseResult
+                    let! graceIds = getDirectoryWriteIds parseResult
 
                     if parseResult |> hasOutput then
                         do!
@@ -723,14 +716,7 @@ module Diff =
 
                                             if (newDirectoryVersions.Count > 0) then
                                                 (task {
-                                                    let saveParameters = SaveDirectoryVersionsParameters(BranchId = graceIds.BranchIdString)
-                                                    saveParameters.OwnerId <- graceIds.OwnerIdString
-                                                    saveParameters.OwnerName <- graceIds.OwnerName
-                                                    saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                    saveParameters.OrganizationName <- graceIds.OrganizationName
-                                                    saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                    saveParameters.RepositoryName <- graceIds.RepositoryName
-                                                    saveParameters.CorrelationId <- getCorrelationId parseResult
+                                                    let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                     let! savedDirectoryVersionsResult =
                                                         getSavedDirectoryVersionsForRootDirectory
