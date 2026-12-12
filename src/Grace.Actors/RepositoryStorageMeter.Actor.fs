@@ -21,7 +21,7 @@ open System.Threading.Tasks
 /// Groups the storage meter's keys and its sweep: the per-repository running total of retained manifest bytes.
 ///
 /// The counter is the outbox: it commits a meter change in the same snapshot write as a zero crossing. A sweep collects
-/// pending changes from the live counters, applies the ones it has not applied, and saves the total with their ids in one
+/// pending changes from the live counters, retains the new batch in Operations SQL, and saves the total with their ids in one
 /// write (the meter's commit point). It then asks each counter to release them durably and forgets the released ids.
 /// A crash or lost response at any step leaves a state the next sweep finishes without losing or repeating a change.
 module RepositoryStorageMeter =
@@ -50,11 +50,19 @@ module RepositoryStorageMeter =
     /// One counter that may hold pending meter changes.
     type CounterTarget = StoragePoolId * ManifestAddress
 
-    /// The effects a sweep needs. Tests inject failures here; the actor wires them to counters and its own state.
+    /// The changes selected for one repository in a sweep.
+    type ChangeBatch = (RepositoryStorageMeterChangeId * RepositoryStorageMeterChange) list
+
+    /// Grace Server supplies the Operations SQL writer and the sweep supplies its deadline.
+    type RecordChanges = CancellationToken -> RepositoryId -> ChangeBatch -> Task
+
+    /// The effects a sweep needs. Tests inject failures here; the actor wires them to counters, SQL and its own state.
     type SweepDependencies =
         {
             /// Reads the live counter's pending changes; the counter is the authority.
             Collect: CounterTarget -> Task<RepositoryStorageMeterChange list>
+            /// Retains one batch in Operations SQL before the meter applies it.
+            Record: RepositoryId -> ChangeBatch -> Task
             /// Asks the counter to durably remove the given revisions.
             Release: CounterTarget -> int64 list -> Task
             /// Saves the meter's whole state in one write.
@@ -164,8 +172,8 @@ module RepositoryStorageMeter =
     /// the next write. Only then does it collect: a collection taken before the release would still hold the released
     /// ids after the meter forgot them, and would apply them twice. It applies only as many new changes as fit under
     /// the cap; the rest stay pending in their counters, which are reported unreached so a read does not answer without
-    /// them. A failed persist of the applied changes throws and leaves the meter unchanged; every other failure is
-    /// retried by a later sweep.
+    /// them. SQL must acknowledge the batch before the meter saves it. If either write loses its response, the next
+    /// sweep retries from the stored meter and the counters, using the same change ids.
     let sweepWithLimit (maxApplied: int) (dependencies: SweepDependencies) (meter: RepositoryStorageMeterDto) (targets: CounterTarget list) =
         task {
             let! cleaned = releaseApplied dependencies meter
@@ -191,7 +199,7 @@ module RepositoryStorageMeter =
                     | Ok (target, changes) ->
                         Some(
                             changes
-                            |> List.map (fun change -> changeId target change, change.LogicalBytesDelta)
+                            |> List.map (fun change -> changeId target change, change)
                         )
                     | Error _ -> None)
                 |> List.concat
@@ -214,12 +222,14 @@ module RepositoryStorageMeter =
                     { cleaned with
                         RetainedManifestBytes =
                             cleaned.RetainedManifestBytes
-                            + (applying |> List.sumBy snd)
+                            + (applying
+                               |> List.sumBy (fun (_, change) -> change.LogicalBytesDelta))
                         AppliedChanges =
                             cleaned.AppliedChanges
                             @ (applying |> List.map fst)
                     }
 
+                do! dependencies.Record cleaned.RepositoryId applying
                 do! dependencies.Persist afterApply
 
                 let! afterRelease = releaseApplied dependencies afterApply
@@ -269,7 +279,7 @@ module RepositoryStorageMeter =
     /// Drains pending changes before a read answers. Each counter is tried at most once per read, so one that stays
     /// unavailable fails the read promptly instead of holding the meter. Every counter one query finds is swept, in
     /// batches, before the next query looks for counters that appeared meanwhile. The deadline reaches the query and the
-    /// sweep's counter calls, and a drain the deadline interrupted never reports success.
+    /// sweep's SQL and counter calls, and a drain the deadline interrupted never reports success.
     let drainForRead
         (query: CancellationToken -> Task<CounterTarget list>)
         (sweep: CancellationToken -> CounterTarget list -> Task<SweepResult>)
@@ -328,7 +338,8 @@ module RepositoryStorageMeter =
     type RepositoryStorageMeterActor
         (
             [<PersistentState(StateName.RepositoryStorageMeter, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryStorageMeterDto>,
-            services: IServiceProvider
+            services: IServiceProvider,
+            recordChanges: RecordChanges
         ) =
         inherit Grain()
 
@@ -437,6 +448,7 @@ module RepositoryStorageMeter =
                     fun target revisions ->
                         ((counter target).ReleaseMeterChanges revisions this.correlationId)
                             .WaitAsync(deadline)
+                Record = recordChanges deadline
                 Persist = fun next -> this.Persist next
                 ReportUnreached =
                     fun (storagePoolId, manifestAddress) ex ->

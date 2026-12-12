@@ -292,12 +292,34 @@ public partial class Program
         }
     }
 
+    /// <summary>Use an Aspire-assigned port and session storage so parallel local stacks cannot share a ledger.</summary>
+    internal static IResourceBuilder<SqlServerDatabaseResource> AddOperationsDatabase(IDistributedApplicationBuilder builder, string? runSuffix) =>
+        builder.AddSqlServer("operations-sql")
+            .WithContainerName(runSuffix is null ? "operations-sql" : $"operations-sql-{runSuffix}")
+            .WithLifetime(ContainerLifetime.Session)
+            .AddDatabase("operations", "GraceOperations");
+
     /// <summary>Starts the AppHost and returns its exit code. It returns rather than calling Environment.Exit, because
     /// Aspire's test builder runs Main inside the test process, where Environment.Exit would end the test run.</summary>
     private static int Main(string[] args)
     {
         try
         {
+            if (args is [LocalOperationsDatabase.OwnerArgument] && LocalOperationsDatabase.UseLocalDb)
+            {
+                try
+                {
+                    LocalOperationsDatabase.RunOwner();
+                    return 0;
+                }
+                catch (Exception error)
+                {
+                    // Standard output carries only the connection string.
+                    Console.Error.WriteLine($"LocalDB owner failed: {error.Message}");
+                    return 1;
+                }
+            }
+
             var environmentName = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? "Development";
 
             var configuration = new ConfigurationBuilder()
@@ -312,7 +334,7 @@ public partial class Program
             IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(CreateBuilderOptions(args));
 
             // Run-mode switch:
-            //   - Local (default): Azurite, Cosmos emulator, and Redis with Azure Service Bus
+            //   - Local (default): Azurite, Cosmos emulator, Redis and Operations SQL with Azure Service Bus
             //   - Azure: debug locally, but use real Azure resources (connection strings from config/env/user-secrets)
             var resourceMode =
                 Environment.GetEnvironmentVariable(AspireResourceModeEnvVar)
@@ -368,6 +390,7 @@ public partial class Program
                 redis.WithLifetime(ContainerLifetime.Session);
             }
 
+            using var localDb = new LocalOperationsDatabase();
             if (!isPublishMode)
             {
                 // =========================
@@ -519,6 +542,22 @@ public partial class Program
                     // DebugLocal (default): containers/emulators
                     // -------------------------
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
+                    // Like the Cosmos emulator, SQL belongs to this session. Grace.Server creates the ops schema.
+                    if (LocalOperationsDatabase.UseLocalDb)
+                    {
+                        graceServer.WithEnvironment(context =>
+                        {
+                            context.EnvironmentVariables[OperationsSqlConnectionStringSettingName] = localDb;
+                        });
+                    }
+                    else
+                    {
+                        var operations = AddOperationsDatabase(builder, runSuffix);
+                        graceServer
+                            .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
+                            .WaitFor(operations);
+                    }
+
                     graceServer.WithEnvironment(async context =>
                     {
                         var endpoint = await redisEndpoint.GetValueAsync(context.CancellationToken);

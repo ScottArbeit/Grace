@@ -434,6 +434,7 @@ module AspireTestHost =
                 "cosmosdb-emulator"
                 "azurite"
                 "redis"
+                "operations-sql"
             ]
 
         /// The test host that owns a run. A process id means something only in the process-id space it came from, and

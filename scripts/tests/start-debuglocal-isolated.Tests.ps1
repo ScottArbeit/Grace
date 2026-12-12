@@ -69,7 +69,9 @@ $planB = New-IsolatedDebugLocalPlan -RepoRoot $rootB -LaunchSettingsPath $launch
 
 Assert-That 'each plan names its own run' ($planA.RunId -eq $idA -and $planB.RunId -eq $idB)
 Assert-That 'the two stacks share no container name' (@($planA.ContainerNames | Where-Object { $planB.ContainerNames -contains $_ }).Count -eq 0)
-Assert-That 'container names are the AppHost''s run-suffixed names' (($planA.ContainerNames -join ',') -ceq "cosmosdb-emulator-$idA,azurite-$idA,redis-$idA")
+$expectedNames = @("cosmosdb-emulator-$idA", "azurite-$idA", "redis-$idA")
+if (-not ($IsWindows -and [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64')) { $expectedNames += "operations-sql-$idA" }
+Assert-That 'container names are the AppHost''s run-suffixed names' (($planA.ContainerNames -join ',') -ceq ($expectedNames -join ','))
 foreach ($name in 'StateRoot', 'AzuriteData', 'AddressFile', 'LauncherState', 'LauncherLock', 'CliEnvironment', 'CliEnvironmentSh', 'LogDirectory') {
   Assert-That "the two stacks keep $name apart" ($planA.Paths.$name -ne $planB.Paths.$name -and $planA.Paths.$name.Contains($idA) -and $planB.Paths.$name.Contains($idB))
 }
@@ -353,7 +355,7 @@ Assert-That 'MSBuild nodes and compiler servers are shared build servers; Aspire
 function Invoke-FakeStop([string] $Script, [scriptblock] $DeleteTopic, $State = $stateA, [scriptblock] $ListContainers = $null) {
   $table = New-ProcessTable
   $context = [pscustomobject]@{ Stopped = [Collections.Generic.List[int]]::new(); Removed = [Collections.Generic.List[string]]::new(); Waits = 0; Looks = 0; Recreated = $false }
-  $containers = [Collections.Generic.List[string]]::new([string[]] @("cosmosdb-emulator-$idA", "azurite-$idA", "redis-$idA", "redis-$idB", "azurite-$idB", 'redis-0123456789abcdef0123456789abcdef', 'azurite', 'lmstudio-helper', "redis-${idA}x"))
+  $containers = [Collections.Generic.List[string]]::new([string[]] @("cosmosdb-emulator-$idA", "azurite-$idA", "redis-$idA", "operations-sql-$idA", "operations-sql-$idB", "redis-$idB", "azurite-$idB", 'redis-0123456789abcdef0123456789abcdef', 'azurite', 'lmstudio-helper', "redis-${idA}x"))
   $getTable = {
     $context.Looks++
     if ($Script -eq 'late-child' -and $context.Looks -eq 2) { $table.Add((New-Process 108 104 6 'git.exe' 'git.exe fetch')) }
@@ -386,7 +388,7 @@ $deleteTopic = { param($Topic, $Namespace) $deleted.Add("$Topic@$Namespace"); 'd
 $clean = Invoke-FakeStop -Script 'orchestrator' -DeleteTopic $deleteTopic
 Assert-That 'a stop stops the marked launcher and AppHost, and lets Aspire stop the rest' (($clean.Stopped -join ',') -eq '100,102') "stopped: $($clean.Stopped -join ',')"
 Assert-That 'a stop reports only the processes it stopped as stopped' (($clean.Result.Actions -match '^stopped process') -join '|' -eq 'stopped process 100 (dotnet.exe)|stopped process 102 (Grace.Aspire.AppHost.exe)') "actions: $($clean.Result.Actions -join '|')"
-Assert-That 'a stop removes exactly its own three containers' ((($clean.Removed | Sort-Object) -join ',') -ceq ((@("azurite-$idA", "cosmosdb-emulator-$idA", "redis-$idA") | Sort-Object) -join ',')) "removed: $($clean.Removed -join ',')"
+Assert-That 'a stop removes exactly its own containers' ((($clean.Removed | Sort-Object) -join ',') -ceq (($expectedNames | Sort-Object) -join ',')) "removed: $($clean.Removed -join ',')"
 Assert-That 'a stop deletes its own topic from the namespace it was created in' (($deleted -join ',') -eq "$($planA.ServiceBusTopic)@$fakeNamespace")
 Assert-That 'a clean stop is complete and leaves nothing to retry' ($clean.Result.Complete -and $clean.Result.TopicCleared -and @($clean.Result.RemainingProcesses).Count -eq 0)
 Assert-That 'a clean stop saw none of its containers left' ($clean.Result.ContainersVerified -eq $true)
@@ -406,13 +408,13 @@ $refused = Invoke-FakeStop -Script 'kill-refused' -DeleteTopic $deleteTopic
 Assert-That 'a refused stop reports the OS''s reason' (-not $refused.Result.Complete -and @($refused.Result.Actions | Where-Object { $_ -eq 'could not stop process 104 (Grace.Server.exe): Access is denied.' }).Count -eq 1) "actions: $($refused.Result.Actions -join '|')"
 
 $containerStays = Invoke-FakeStop -Script 'container-stays' -DeleteTopic $deleteTopic
-Assert-That 'a container docker didn''t remove is reported, not claimed' (-not $containerStays.Result.Complete -and @($containerStays.Result.Actions | Where-Object { $_ -match '^could not remove container' }).Count -eq 3 -and @($containerStays.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq 0)
-Assert-That 'a stop tries a container that stays a bounded number of times and doesn''t verify it gone' ($containerStays.Result.ContainersVerified -eq $false -and $containerStays.Removed.Count -eq 9) "removals: $($containerStays.Removed.Count); verified: $($containerStays.Result.ContainersVerified)"
+Assert-That 'a container docker didn''t remove is reported, not claimed' (-not $containerStays.Result.Complete -and @($containerStays.Result.Actions | Where-Object { $_ -match '^could not remove container' }).Count -eq $expectedNames.Count -and @($containerStays.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq 0)
+Assert-That 'a stop tries a container that stays a bounded number of times and doesn''t verify it gone' ($containerStays.Result.ContainersVerified -eq $false -and $containerStays.Removed.Count -eq (3 * $planA.ContainerNames.Count)) "removals: $($containerStays.Removed.Count); verified: $($containerStays.Result.ContainersVerified)"
 $noDocker = Invoke-FakeStop -Script 'orchestrator' -DeleteTopic $deleteTopic -ListContainers { throw 'docker ps exited with code 1.' }
 Assert-That 'a stop that can''t list containers says so and isn''t complete' (-not $noDocker.Result.Complete -and @($noDocker.Result.Actions | Where-Object { $_ -match '^could not check this stack''s containers: docker ps exited' }).Count -eq 1)
 Assert-That 'a stop that can''t list containers doesn''t verify them gone' ($noDocker.Result.ContainersVerified -eq $false)
 $lateContainer = Invoke-FakeStop -Script 'late-container' -DeleteTopic $deleteTopic
-Assert-That 'a container that comes back during a stop is removed again, and the stop is complete only once none is left' ($lateContainer.Result.Complete -and $lateContainer.Result.ContainersVerified -eq $true -and @($lateContainer.Removed | Where-Object { $_ -ceq "redis-$idA" }).Count -eq 2 -and @($lateContainer.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq 3) "removed: $($lateContainer.Removed -join ','); actions: $($lateContainer.Result.Actions -join '|')"
+Assert-That 'a container that comes back during a stop is removed again, and the stop is complete only once none is left' ($lateContainer.Result.Complete -and $lateContainer.Result.ContainersVerified -eq $true -and @($lateContainer.Removed | Where-Object { $_ -ceq "redis-$idA" }).Count -eq 2 -and @($lateContainer.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq $expectedNames.Count) "removed: $($lateContainer.Removed -join ','); actions: $($lateContainer.Result.Actions -join '|')"
 
 # ----- A new launch waits for a stop that didn't finish -----
 
@@ -436,7 +438,7 @@ Assert-That 'a blocked launch names the container Docker lists' ((Get-IsolatedSt
 
 $mismatch = Invoke-FakeStop -Script 'orchestrator' -DeleteTopic { param($Topic, $Namespace) throw "Topic $Topic was created in $Namespace, but GRACE_TEST_SERVICEBUS_CONNECTION_STRING names other.servicebus.windows.net; nothing was deleted." }
 Assert-That 'a topic a stop couldn''t delete stays recorded, with the reason' (-not $mismatch.Result.Complete -and -not $mismatch.Result.TopicCleared -and @($mismatch.Result.Actions | Where-Object { $_ -match '^could not delete Service Bus topic .*nothing was deleted' }).Count -eq 1)
-Assert-That 'a stop still finishes its other steps when the topic delete fails' (@($mismatch.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq 3)
+Assert-That 'a stop still finishes its other steps when the topic delete fails' (@($mismatch.Result.Actions | Where-Object { $_ -match '^removed container' }).Count -eq $expectedNames.Count)
 
 foreach ($other in 101, 107, 200, 202, 203, 300, 301, 400, 500, 600, 700) {
   Assert-That "a stop never touches process $other" (($clean.Stopped + $stubborn.Stopped + $late.Stopped + $ignored.Stopped) -notcontains $other)

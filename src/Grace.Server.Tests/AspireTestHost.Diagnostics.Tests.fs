@@ -1054,6 +1054,42 @@ type TestRunIsolationTests() =
                 Assert.That(AspireTestHost.TestRunResources.isProcessAlive Int32.MaxValue, Is.False))
         )
 
+    /// Both local launch modes must give Grace.Server a database from this AppHost, even with an ambient setting.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.LocalServerUsesThisRunsOperationsDatabase(hosted: bool) =
+        task {
+            let key = Constants.EnvironmentVariables.OperationsSqlConnectionString
+
+            let environment =
+                [
+                    "GRACE_TESTING", (if hosted then "1" else null)
+                    "GRACE_TEST_RUN_ID", (if hosted then liveRunId else null)
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    key, "Server=ambient.invalid;Database=unrelated"
+                ]
+
+            let! settings = graceServerLaunchEnvironmentAsync environment [ key ]
+            Assert.That(settings[key].IsSome, Is.True, "Missing Operations SQL on Grace.Server")
+            let! names, ports = containerNamesAndHostPortsAsync [||] environment
+            let expected = if hosted then $"operations-sql-{liveRunId}" else "operations-sql"
+
+            if OperatingSystem.IsWindows()
+               && Runtime.InteropServices.RuntimeInformation.OSArchitecture = Runtime.InteropServices.Architecture.Arm64 then
+                Assert.That(names, Does.Not.Contain expected)
+            else
+                Assert.That(names, Does.Contain expected)
+
+            Assert.That(
+                ports
+                |> List.exists (fun (name, _) -> name.StartsWith("operations-sql/")),
+                Is.False
+            )
+
+            Assert.That(settings[key].Value, Is.Not.EqualTo "Server=ambient.invalid;Database=unrelated")
+        }
+
     /// A test run lets Aspire choose every emulator's host port, so it can't collide with another run or DebugLocal.
     [<Test>]
     member _.TestRunEmulatorsUseAspireAssignedHostPorts() =

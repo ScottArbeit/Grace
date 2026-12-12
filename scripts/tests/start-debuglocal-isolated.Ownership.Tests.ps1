@@ -1506,11 +1506,11 @@ $malformedReason = "${cosmosB}: query failed, docker printed a record that does 
 Assert-Holds '16a: a successful query with no record for any name is gone' {
   $reads = Read-FakeContainers
   $gone = Get-GateContainersGone $reads
-  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 3 -and $gone.Gone -and $gone.Detail -eq ''
+  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq $namesB.Count -and $gone.Gone -and $gone.Detail -eq ''
 }
 Assert-Holds '16a: only valid containers with other names, which the name filter can also match, are gone' {
   $reads = Read-FakeContainers @{ $cosmosB = @((New-ContainerRow "$cosmosB-old"), (New-ContainerRow "x$cosmosB" 'exited')) }
-  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 3 -and (Get-GateContainersGone $reads).Gone
+  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq $namesB.Count -and (Get-GateContainersGone $reads).Gone
 }
 foreach ($state in 'running', 'exited', 'created', 'paused', 'dead') {
   Assert-Holds "16b: a container present under its exact name, $state, isn't gone, and the detail gives only its id and state" {
@@ -1539,11 +1539,11 @@ Assert-Holds '16c: a bool exit code with no record is a failed read, not absent'
 }
 Assert-Holds '16c: a result with no ExitCode property is a failed read, without throwing' {
   $reads = @(Read-GateContainers -Names $namesB -Query { param($Name) [pscustomobject]@{ Lines = @() } })
-  @($reads | Where-Object Outcome -ceq 'QueryFailed').Count -eq 3 -and (Get-GateContainersGone $reads).Detail.StartsWith("${cosmosB}: query failed, docker gave no exit code")
+  @($reads | Where-Object Outcome -ceq 'QueryFailed').Count -eq $namesB.Count -and (Get-GateContainersGone $reads).Detail.StartsWith("${cosmosB}: query failed, docker gave no exit code")
 }
 Assert-Holds '16c: a Docker that cannot be run is a failed read, not gone' {
   $reads = Read-FakeContainers -Throw $namesB
-  @($reads | Where-Object Outcome -ceq 'QueryFailed').Count -eq 3 -and -not (Get-GateContainersGone $reads).Gone
+  @($reads | Where-Object Outcome -ceq 'QueryFailed').Count -eq $namesB.Count -and -not (Get-GateContainersGone $reads).Gone
 }
 # Malformed records, each carrying a marker that must never reach the detail.
 $marker = 'ROWTEXT-1258'
@@ -1583,7 +1583,7 @@ Assert-Holds '16c: two containers under the same exact name are a failed read' {
 }
 Assert-Holds '16c: one failed read keeps the rest from being gone, even when they are absent' {
   $reads = Read-FakeContainers -ExitCodes @{ $namesB[2] = 125 }
-  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq 2 -and -not (Get-GateContainersGone $reads).Gone
+  @($reads | Where-Object Outcome -ceq 'Absent').Count -eq ($namesB.Count - 1) -and -not (Get-GateContainersGone $reads).Gone
 }
 Assert-Holds '16c: no reads at all are not gone' { -not (Get-GateContainersGone @()).Gone }
 Assert-Holds '16d: the default query lists stopped containers too, by an anchored name, with only the id, names, and state, and reads Docker''s exit code' {

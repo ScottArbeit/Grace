@@ -274,7 +274,7 @@ try {
   Assert-That 'both stacks are healthy' ((Test-Healthy $accessA.Uri) -and (Test-Healthy $accessB.Uri))
   $containersA = Get-ContainerIds $a
   $containersB = Get-ContainerIds $b
-  Assert-That 'each stack runs its own three containers' (@($containersA.Values + $containersB.Values | Where-Object { $_ -ne '' }).Count -eq 6)
+  Assert-That 'each stack runs all its own containers' (@($containersA.Values + $containersB.Values | Where-Object { $_ -ne '' }).Count -eq ($containersA.Count + $containersB.Count))
   Assert-NoSecretInFiles 'once both stacks start'
 
   # 2. Each stack takes a distinct owner through the real CLI and sees only its own.
@@ -320,7 +320,7 @@ try {
   Assert-That 'stack A stays healthy after B stops' (Test-Healthy $accessA2.Uri)
   Assert-That 'stack A still reads its owner after B stops' ((Invoke-Grace $a $accessA2 @('owner', 'get', '--owner-name', $ownerA2) 'get-a2-a2').ExitCode -eq 0)
   $containersA2 = Get-ContainerIds $a
-  Assert-That 'stack A''s containers survive B''s stop' (@($containersA2.Values | Where-Object { $_ -ne '' }).Count -eq 3)
+  Assert-That 'stack A''s containers survive B''s stop' (@($containersA2.Values | Where-Object { $_ -ne '' }).Count -eq $containersA.Count)
 } finally {
   # Each stack's files have their last check right after the gate stops it, before the next stop: once stopped, the
   # stack is free to be launched again from its worktree, and that launch's files aren't this run's.
