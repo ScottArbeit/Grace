@@ -1329,6 +1329,85 @@ module private StorageManifestUploadHelpers =
             return deserialize<GraceReturnValue<Parameters.Storage.DiscoverContentBlocksResult>> body
         }
 
+    /// Discovers `block` until `isReady` holds. Index upkeep runs after Finalize and Save return, so discovery can lag
+    /// them briefly.
+    let discoverContentBlocksUntil
+        repositoryId
+        (block: ContentBlockFormat.EncodedContentBlock)
+        (isReady: Parameters.Storage.DiscoverContentBlocksResult -> bool)
+        =
+        task {
+            let timeoutAt = DateTime.UtcNow.AddSeconds(30.0)
+            let! first = discoverContentBlocks repositoryId block
+            let mutable discovery = first
+
+            while not (isReady discovery.ReturnValue)
+                  && DateTime.UtcNow < timeoutAt do
+                do! Threading.Tasks.Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                let! next = discoverContentBlocks repositoryId block
+                discovery <- next
+
+            return discovery
+        }
+
+    /// The stored size of every Cosmos item in one partition. Each dedupe index record is its own partition, so this is a
+    /// single-partition read. `cancellationToken` cancels the query, and each page's await stops when it cancels, even
+    /// while the fresh client is still initializing.
+    let partitionItemSizesAsync (state: TestHostState) (partitionKey: string) (cancellationToken: Threading.CancellationToken) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            use iterator =
+                container.GetItemQueryIterator<JsonElement>(
+                    QueryDefinition("SELECT * FROM c"),
+                    requestOptions = QueryRequestOptions(PartitionKey = PartitionKey partitionKey)
+                )
+
+            let sizes = ResizeArray<int>()
+
+            while iterator.HasMoreResults do
+                let! page =
+                    iterator
+                        .ReadNextAsync(cancellationToken)
+                        .WaitAsync(cancellationToken)
+
+                for document in page do
+                    sizes.Add(Encoding.UTF8.GetByteCount(document.GetRawText()))
+
+            return sizes.ToArray()
+        }
+
+    /// Waits up to 30 seconds until one partition holds exactly one item, written after the request returned, and returns
+    /// its size. A check that answers after the deadline is a timeout.
+    let waitForPartitionItemSizeAsync state partitionKey (description: string) =
+        task {
+            let sizes = ref Array.empty<int>
+
+            let! found =
+                Measurement.DedupeIndexMeasurement.pollUntilAsync (TimeSpan.FromSeconds(30.0)) (fun cancellationToken ->
+                    task {
+                        let! next = partitionItemSizesAsync state partitionKey cancellationToken
+                        sizes.Value <- next
+                        return next.Length > 0
+                    })
+
+            Assert.That(found, Is.True, $"Expected a stored {description} in partition {partitionKey} within 30 seconds.")
+            Assert.That(sizes.Value, Has.Length.EqualTo(1), $"Expected one stored {description} in partition {partitionKey}.")
+            return sizes.Value[0]
+        }
+
+    /// Writes one line naming the checks a #1175 hosted test passed. Each test calls it as its last statement, so it is
+    /// written only when every assertion before it held; Validate's console otherwise lists only failed and skipped
+    /// tests. Like AspireTestHost's logProgress, it also writes to standard error, which the default console logger shows
+    /// for a passing test. Callers pass only fixed text, never names, identifiers, sizes or process output.
+    let writeReceipt (testCase: string) (checks: string) =
+        let receipt = $"Grace.Server.Tests progress: #1175 receipt {testCase}: {checks}"
+        TestContext.Progress.WriteLine(receipt)
+        TestContext.Progress.Flush()
+        Console.Error.WriteLine(receipt)
+        Console.Error.Flush()
+
     /// Defines query parameter behavior for the surrounding tests used by the server integration storage scenario.
     let queryParameter (name: string) (uri: Uri) =
         uri
@@ -2033,7 +2112,11 @@ type StorageManifestUploadSessionRoutes() =
                             DirectoryVersionId = firstRoot.DirectoryVersionId
                         })
 
-            let! discovery = discoverContentBlocks secondRepositoryId block
+            let! discovery =
+                discoverContentBlocksUntil secondRepositoryId block (fun result ->
+                    result.CandidateContentBlocks
+                    |> Array.exists (fun candidate -> candidate.ContentBlockAddress = block.Address))
+
             let candidates = discovery.ReturnValue.CandidateContentBlocks
 
             Assert.That(candidates, Has.Length.GreaterThanOrEqualTo(1))
@@ -2187,6 +2270,10 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(wrongPoolResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), wrongPoolBody)
             Assert.That(wrongPoolBody, Does.Contain("storage pool"))
             Assert.That(wrongPoolBody, Does.Not.Contain(firstPlacement.ObjectKey))
+
+            writeReceipt
+                "same-pool discovery through the Storage routes"
+                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a repository-scoped pool was refused"
         }
 
     /// Verifies the large binary save lifecycle requires finalized manifest and downloads after route change scenario.
@@ -3046,6 +3133,638 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(deniedBody, Does.Not.Contain("cas/content/"))
         }
 
+    /// No dedupe index item grows with the number of finalized manifests (#1175). Every manifest shares one block, so the
+    /// shared block's block-window record and its chunk's posting are the items the singleton's growth would show in.
+    [<Test>]
+    member _.DedupeIndexItemsStayBoundedAsFinalizedManifestsAccumulate() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = repositoryIds[0]
+            let tag = Guid.NewGuid().ToString("N")
+            let sharedPayload = pseudoRandomBytes 4096
+            let sharedBlock = encodeBlock sharedPayload
+            let manifestCount = 12
+            let manifestRecordSizes = ResizeArray<int>()
+            let sharedBlockWindowSizes = ResizeArray<int>()
+            let mutable lastSaved = None
+
+            for index in 1..manifestCount do
+                let correlationId = generateCorrelationId ()
+                let sessionId = Guid.NewGuid()
+                let scope = exactUploadScope sessionId
+                let ownPayload = Encoding.UTF8.GetBytes $"dedupe-bound-{tag}-own-block-{index}"
+                let ownBlock = encodeBlock ownPayload
+                let payload = Array.append sharedPayload ownPayload
+
+                let blocks =
+                    [|
+                        sharedBlock, 0L, int64 sharedPayload.Length
+                        ownBlock, int64 sharedPayload.Length, int64 ownPayload.Length
+                    |]
+
+                let! start =
+                    startManifestUploadSession
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        $"start-dedupe-bound-{index}"
+                        (manifestForBlocks (StoragePoolId Constants.DefaultStoragePoolId) payload blocks)
+                        "sdk-dedupe-bound"
+
+                let storagePoolId = start.ReturnValue.Session.StoragePoolId
+                let manifest = manifestForBlocks storagePoolId payload blocks
+
+                let! _ =
+                    confirmUploadedBlock
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        sharedBlock
+                        0L
+                        (int64 sharedPayload.Length)
+                        "register-dedupe-bound-0"
+                        "confirm-dedupe-bound-0"
+
+                let! _ =
+                    confirmUploadedBlock
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        ownBlock
+                        (int64 sharedPayload.Length)
+                        (int64 ownPayload.Length)
+                        "register-dedupe-bound-1"
+                        "confirm-dedupe-bound-1"
+
+                let! finalized = finalizeManifestUpload repositoryId correlationId sessionId scope $"finalize-dedupe-bound-{index}" manifest
+                Assert.That(finalized.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
+
+                let! manifestRecordSize =
+                    waitForPartitionItemSizeAsync
+                        state
+                        (DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) manifest.ManifestAddress)
+                        "manifest record"
+
+                let! sharedBlockWindowSize =
+                    waitForPartitionItemSizeAsync state (DedupeIndex.blockWindowsKey storagePoolId sharedBlock.Address) "block-window record"
+
+                manifestRecordSizes.Add manifestRecordSize
+                sharedBlockWindowSizes.Add sharedBlockWindowSize
+                lastSaved <- Some(scope, payload, manifest)
+
+            // Save the last manifest so the shared block's range is active and its chunk gets a posting.
+            let scope, payload, manifest = lastSaved.Value
+            let fileVersion = manifestBackedFileVersion (RelativePath scope) payload manifest
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DedupeBound{tag}"
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+
+            let! discovery =
+                discoverContentBlocksUntil repositoryIds[1] sharedBlock (fun result ->
+                    result.CandidateContentBlocks
+                    |> Array.exists (fun candidate -> candidate.ContentBlockAddress = sharedBlock.Address))
+
+            Assert.That(
+                discovery.ReturnValue.CandidateContentBlocks
+                |> Array.exists (fun candidate -> candidate.ContentBlockAddress = sharedBlock.Address),
+                Is.True,
+                "Discovery finds the shared block from another repository in the same storage pool."
+            )
+
+            let sharedToken = DedupeIndex.protectedChunkToken manifest.StoragePoolId sharedBlock.Chunks[0].Address
+            let! postingSize = waitForPartitionItemSizeAsync state (DedupeIndex.tokenPostingKey manifest.StoragePoolId sharedToken) "token posting"
+
+            let! finalBlockWindowSize =
+                waitForPartitionItemSizeAsync state (DedupeIndex.blockWindowsKey manifest.StoragePoolId sharedBlock.Address) "block-window record"
+
+            TestContext.Out.WriteLine(
+                $"MEASURE {manifestCount} manifests sharing one block: manifest records {Seq.min manifestRecordSizes}-{Seq.max manifestRecordSizes} B; "
+                + $"shared block-window {sharedBlockWindowSizes[0]} B after the first, {sharedBlockWindowSizes[manifestCount - 1]} B after the last, {finalBlockWindowSize} B after Save; "
+                + $"shared posting {postingSize} B"
+            )
+
+            Assert.That(Seq.max manifestRecordSizes, Is.LessThan(4096), "Each manifest record holds only its own manifest's blocks.")
+
+            Assert.That(
+                Seq.max manifestRecordSizes
+                - Seq.min manifestRecordSizes,
+                Is.LessThanOrEqualTo(16),
+                "Manifest records do not grow."
+            )
+
+            Assert.That(
+                sharedBlockWindowSizes[manifestCount - 1]
+                - sharedBlockWindowSizes[0],
+                Is.LessThanOrEqualTo(16),
+                "The shared block-window record does not grow with the manifests that contain the block."
+            )
+
+            Assert.That(finalBlockWindowSize, Is.LessThan(4096))
+            Assert.That(postingSize, Is.LessThan(4096))
+
+            writeReceipt
+                "bounded index items across finalized manifests"
+                "every manifest record stayed under 4096 B and within 16 B of the others; the shared block-window record grew by at most 16 B across the manifests that contain its block; the block-window record after Save and the shared posting stayed under 4096 B"
+        }
+
+    /// Measures the Cosmos request units the dedupe index spends on one large finalization and one discovery of
+    /// MaxDiscoveryKeyChunkAddresses key chunks (#1175). Orleans' Cosmos grain storage doesn't report request charges,
+    /// so this test charges each index request again through its own Cosmos client, on scratch copies in the same
+    /// partition (the same indexing policy):
+    /// - A read is a point read of the stored item.
+    /// - A grain activation that finds no record is a point read of an id that does not exist in the record's partition.
+    /// - An insert is a create of a copy of the item under a scratch id; the create's charge is counted.
+    /// - A replacement is a create of the copy in its before shape, as setup, then a replace with its after shape,
+    ///   matching the ETag that create returned; only the replace's charge is counted.
+    /// Not counted: the queries that find each item's id, the reads that copy it, setup creates, and the scratch deletes.
+    /// Each scratch item is deleted by its exact generated id after its measurement, even when the measurement throws;
+    /// nothing else is ever deleted. A scratch item already gone counts as deleted. A failed cleanup never hides the
+    /// measurement's own failure, and fails the test, naming the scratch id and partition key, when the measurement passed.
+    ///
+    /// Which writes are inserts and which are replacements follows grain storage. Its WriteStateAsync creates the item
+    /// when the grain state has no ETag, which is the case until the first write of a record that did not exist, and
+    /// replaces it, matching the ETag, after that. Each record grain reads its persistent state once when it activates,
+    /// and in this test every record starts missing, so each activation's read finds no item. So:
+    /// - Finalize: one manifest record activation read that finds no item, then one manifest record create.
+    /// - Upkeep, per block: one block-window record activation read that finds no item; one block-window record create,
+    ///   with the block's chunk addresses and no windows, because no saved manifest has made its range active yet; then
+    ///   two replaces once Save opens the window. The first stores the window unposted; the second stores it posted after
+    ///   its posting is written.
+    /// - Upkeep, per distinct key chunk: one posting activation read that finds no item, then one posting create, holding
+    ///   one reference.
+    /// With 256 blocks that is 1 activation miss awaited by Finalize and 512 during upkeep.
+    /// The before and after shapes come from the stored item. The manifest record and posting creates use it as stored.
+    /// The block-window create and the first replace's before shape use it with no windows; the first replace's after
+    /// shape and the second's before shape use it with every window unposted; the second replace's after shape is the
+    /// item as stored, which must have every window's Posted present, a JSON Boolean, and true, or the test fails.
+    ///
+    /// RUN PROCEDURE. Nothing runs this test today: it is Explicit, and `Validate` runs `validate.ps1 -Full` with no
+    /// filter. It runs under the same Aspire test host as the rest of this class. Which sanctioned path may run it is
+    /// still being decided for #1175. Once one is, the selection is, from the repository root:
+    ///
+    ///     dotnet build src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release
+    ///     dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build --filter "FullyQualifiedName=Grace.Server.Tests.StorageManifestUploadSessionRoutes.MeasureDedupeIndexRequestUnits" --logger "console;verbosity=detailed"
+    ///
+    /// Inputs: one file of N = MaxDiscoveryKeyChunkAddresses = 256 single-chunk blocks of 64 B each, finalized and saved
+    /// under one scope in repository 0. Then one discovery from repository 1 with all 256 key chunks: 256 distinct
+    /// protected tokens whose postings name 256 distinct blocks.
+    ///
+    /// Output: a Markdown table between the MEASURE-TABLE-BEGIN and MEASURE-TABLE-END lines, ready to paste. Each row is
+    /// one kind of index request:
+    /// - Requests: how many requests of that kind the operation makes.
+    /// - Total RU, Max RU: the sum and the largest of their request charges.
+    /// - Largest item or payload: for reads, the largest stored item read; for creates and replaces, the largest payload
+    ///   sent, in UTF-8 bytes. A replace row's label also gives its largest before payload.
+    /// - Asserted thresholds: the checks the row must pass.
+    /// - Proposed budget: an advisory figure Scott has not confirmed.
+    /// - Verdict: PASS or FAIL against the asserted thresholds, and "within" or "over" the budget.
+    /// The table ends with the Finalize, upkeep, and discovery totals and the posting fan-out.
+    ///
+    /// Thresholds. The test fails only on an asserted threshold; budgets are printed, never asserted.
+    /// - Item size: every index item must be under 2,097,152 B, the Cosmos item size limit.
+    /// - Posting fan-out: every stored posting is read at `State.References` of its grain document. A missing or
+    ///   mistyped array fails. Each posting must hold 1 to DedupeIndex.MaxPostingReferences (8) references, and exactly
+    ///   one here, because each distinct token comes from one block.
+    /// - RU per request: under 10,000 RU. This is a test threshold, not a Cosmos per-request limit. Cosmos documents
+    ///   10,000 RU/s as a physical partition's throughput, and the test borrows that figure as a ceiling no single
+    ///   request should approach.
+    /// - Proposed budgets, print-only ("within" or "over"): at most 10 RU per point read, at most 20 RU per
+    ///   block-window or posting write, and at most 200 RU for the one manifest write that Finalize awaits.
+    ///
+    /// Waits. Each Cosmos query and the delays between polls carry the poll's deadline token, and a check that answers
+    /// after its deadline is a timeout:
+    /// - The manifest record must be stored within 30 s.
+    /// - Every posting must be stored within 120 s of Save; that 120 s includes the manifest wait.
+    /// Discovery and the request-unit replay run after both waits and are outside those bounds. Each of their requests is
+    /// bounded only by the test clients' own request timeouts.
+    ///
+    /// Charges are what the Cosmos endpoint this run connects to reports. Which RU target to measure against is still
+    /// pending, and this test makes no claim that charges from one endpoint match another's.
+    ///
+    /// Modelling assumptions. The test charges a modelled sequence of writes; it does not observe the index's own writes:
+    /// - Ordering: indexing finishes before Save, so each block-window record is written as one create and two replaces.
+    ///   When Save comes first it is one create, with the window unposted, and one replace per block.
+    /// - Fresh keys and successful operations: every record starts missing, and no write fails or retries.
+    /// - Each activation miss reads a new id in the record's partition, which by then holds the record, rather than the
+    ///   record's own id before it was written. Either read finds no item and returns no document.
+    /// - The no-windows shape keeps the stored MetadataVersion, a later value than the real create wrote.
+    /// - Each payload has a scratch id instead of the record's id and is compact JSON written by this test, so its bytes
+    ///   can differ from what grain storage sent.
+    [<Test; Explicit("Measurement: run only by selecting MeasureDedupeIndexRequestUnits.")>]
+    member _.MeasureDedupeIndexRequestUnits() =
+        task {
+            let! state = AspireTestHost.startAsync testUserId
+            let repositoryId = repositoryIds[0]
+            let correlationId = generateCorrelationId ()
+            let sessionId = Guid.NewGuid()
+            let scope = exactUploadScope sessionId
+            let tag = Guid.NewGuid().ToString("N")
+            let blockCount = Parameters.Storage.MaxDiscoveryKeyChunkAddresses
+
+            let blockPayloads = Array.init blockCount (fun index -> Encoding.UTF8.GetBytes $"dedupe-request-units-{tag}-block-{index:D4}")
+
+            let encodedBlocks = blockPayloads |> Array.map encodeBlock
+            let payload = Array.concat blockPayloads
+
+            let offsets =
+                blockPayloads
+                |> Array.scan (fun offset bytes -> offset + int64 bytes.Length) 0L
+
+            let blocks = Array.init blockCount (fun index -> encodedBlocks[index], offsets[index], int64 blockPayloads[index].Length)
+
+            let! start =
+                startManifestUploadSession
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    $"start-dedupe-request-units-{tag}"
+                    (manifestForBlocks (StoragePoolId Constants.DefaultStoragePoolId) payload blocks)
+                    "sdk-dedupe-request-units"
+
+            let storagePoolId = start.ReturnValue.Session.StoragePoolId
+            let manifest = manifestForBlocks storagePoolId payload blocks
+
+            for index in 0 .. blockCount - 1 do
+                let block, offset, length = blocks[index]
+
+                let! _ =
+                    confirmUploadedBlock
+                        repositoryId
+                        correlationId
+                        sessionId
+                        scope
+                        block
+                        offset
+                        length
+                        $"register-dedupe-request-units-{index}"
+                        $"confirm-dedupe-request-units-{index}"
+
+                ()
+
+            let! finalized = finalizeManifestUpload repositoryId correlationId sessionId scope $"finalize-dedupe-request-units-{tag}" manifest
+            Assert.That(finalized.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
+
+            // Save the manifest so every block's range is active and each block's one chunk gets a posting.
+            let fileVersion = manifestBackedFileVersion (RelativePath scope) payload manifest
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DedupeRequestUnits{tag}"
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            // The posting budget counts from the moment Save's response arrives, by the monotonic clock.
+            let saveReturnedAt = TimeProvider.System.GetTimestamp()
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+
+            let manifestKey = DedupeIndex.manifestRecordKey storagePoolId (Guid.Parse repositoryId) manifest.ManifestAddress
+
+            let blockWindowKeys =
+                encodedBlocks
+                |> Array.map (fun block -> DedupeIndex.blockWindowsKey storagePoolId block.Address)
+
+            let keyChunkAddresses =
+                encodedBlocks
+                |> Array.map (fun block -> block.Chunks[0].Address)
+
+            let postingKeys =
+                keyChunkAddresses
+                |> Array.map (fun chunkAddress -> DedupeIndex.tokenPostingKey storagePoolId (DedupeIndex.protectedChunkToken storagePoolId chunkAddress))
+
+            let! _ = waitForPartitionItemSizeAsync state manifestKey "manifest record"
+
+            // Upkeep runs after Save returns. Every posting must be stored within 120 s of Save: the deadline counts from
+            // Save, so the manifest wait above spends part of it. Its token cancels the queries and delays themselves, and
+            // a check that answers after it is a timeout.
+            let missingPostings = HashSet<string>(postingKeys)
+
+            let! postingsStored =
+                Measurement.DedupeIndexMeasurement.pollUntilWithinAsync
+                    TimeProvider.System
+                    saveReturnedAt
+                    (TimeSpan.FromSeconds(120.0))
+                    (fun cancellationToken ->
+                        task {
+                            for postingKey in Seq.toArray missingPostings do
+                                let! sizes = partitionItemSizesAsync state postingKey cancellationToken
+
+                                if sizes.Length = 1 then missingPostings.Remove postingKey |> ignore
+
+                            return missingPostings.Count = 0
+                        })
+
+            Assert.That(postingsStored, Is.True, $"Every block's posting is stored within 120 seconds of Save; {missingPostings.Count} were not.")
+
+            let! discoveryResponse = postDiscoveryAsync Client repositoryIds[1] keyChunkAddresses
+            let! discoveryBody = discoveryResponse.Content.ReadAsStringAsync()
+            Assert.That(discoveryResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), discoveryBody)
+
+            let discovery = deserialize<GraceReturnValue<Parameters.Storage.DiscoverContentBlocksResult>> discoveryBody
+
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
+
+            let itemIdAsync (partitionKey: string) =
+                task {
+                    use iterator =
+                        container.GetItemQueryIterator<string>(
+                            QueryDefinition("SELECT VALUE c.id FROM c"),
+                            requestOptions = QueryRequestOptions(PartitionKey = PartitionKey partitionKey)
+                        )
+
+                    let ids = ResizeArray<string>()
+
+                    while iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync()
+                        ids.AddRange page
+
+                    Assert.That(ids, Has.Count.EqualTo(1), $"Expected one stored item in partition {partitionKey}.")
+                    return ids[0]
+                }
+
+            /// One point read: its request charge, the item's stored bytes, and the item.
+            let readChargeAsync (partitionKey: string) =
+                task {
+                    let! id = itemIdAsync partitionKey
+                    use! response = container.ReadItemStreamAsync(id, PartitionKey partitionKey)
+                    Assert.That(response.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {response.StatusCode}.")
+                    use reader = new StreamReader(response.Content)
+                    let! json = reader.ReadToEndAsync()
+
+                    return
+                        Measurement.DedupeIndexMeasurement.requireRequestCharge $"Point read of {partitionKey}" response.Headers,
+                        int64 (Encoding.UTF8.GetByteCount json),
+                        Nodes.JsonNode.Parse json
+                }
+
+            /// One grain activation that finds no record: a point read of an id that does not exist in the record's
+            /// partition. Its request charge, 0 stored bytes, and no item. Nothing is written, so nothing is deleted.
+            let missingChargeAsync (partitionKey: string) =
+                task {
+                    let missingId = $"activation-miss-{Guid.NewGuid():N}"
+                    let! charge = Measurement.DedupeIndexMeasurement.missingPointReadChargeAsync container partitionKey missingId
+                    return charge, 0L, (null: Nodes.JsonNode)
+                }
+
+            /// The stored item in a partition, without Cosmos system properties, and its id. Setup; not charged.
+            let storedItemAsync (partitionKey: string) =
+                task {
+                    let! id = itemIdAsync partitionKey
+                    use! stored = container.ReadItemStreamAsync(id, PartitionKey partitionKey)
+                    Assert.That(stored.IsSuccessStatusCode, Is.True, $"Point read of {partitionKey} returned {stored.StatusCode}.")
+                    let item = Nodes.JsonNode.Parse(stored.Content).AsObject()
+
+                    for systemProperty in
+                        [
+                            "_rid"
+                            "_self"
+                            "_etag"
+                            "_attachments"
+                            "_ts"
+                        ] do
+                        item.Remove systemProperty |> ignore
+
+                    return id, item
+                }
+
+            /// A copy of a stored item in `shape` under a scratch id, the JSON payload sent for it, and that payload's bytes.
+            let scratchCopy (shape: string -> Nodes.JsonObject -> unit) (partitionKey: string) (item: Nodes.JsonObject) (scratchId: string) =
+                let copy = item.DeepClone().AsObject()
+                shape partitionKey copy
+                copy["id"] <- Nodes.JsonValue.Create scratchId
+                let payload = Encoding.UTF8.GetBytes(copy.ToJsonString())
+                copy, payload, int64 payload.Length
+
+            /// One insert, charged as a create of a scratch copy of the stored item in `shape`: the create's request
+            /// charge, the bytes of the payload it sent, and the copy. The read that finds the item and the scratch delete
+            /// are not charged; the shared helper deletes the exact scratch id even when the create throws.
+            let createChargeAsync (shape: string -> Nodes.JsonObject -> unit) (partitionKey: string) =
+                task {
+                    let! id, item = storedItemAsync partitionKey
+                    let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
+                    let copy, payload, payloadBytes = scratchCopy shape partitionKey item scratchId
+                    let! charge = Measurement.DedupeIndexMeasurement.createScratchChargeAsync container partitionKey scratchId payload
+                    return charge, payloadBytes, (copy :> Nodes.JsonNode)
+                }
+
+            /// One replacement, charged as a replace of a scratch item: a create of the stored item in the `before` shape,
+            /// as setup, then a replace with the stored item in the `after` shape, matching the ETag that create returned.
+            /// Returns the replace's request charge, the bytes of the `after` payload it sent, and that copy; adds the
+            /// `before` payload's bytes to `beforeBytes`. The read that finds the item, the setup create, and the scratch
+            /// delete are not charged; the shared helper deletes the exact scratch id even when either request throws.
+            let replaceChargeAsync
+                (beforeBytes: ResizeArray<int64>)
+                (before: string -> Nodes.JsonObject -> unit)
+                (after: string -> Nodes.JsonObject -> unit)
+                (partitionKey: string)
+                =
+                task {
+                    let! id, item = storedItemAsync partitionKey
+                    let scratchId = $"{id}-request-units-{Guid.NewGuid():N}"
+                    let _, beforePayload, beforePayloadBytes = scratchCopy before partitionKey item scratchId
+                    let afterCopy, afterPayload, afterPayloadBytes = scratchCopy after partitionKey item scratchId
+                    beforeBytes.Add beforePayloadBytes
+
+                    let! charge = Measurement.DedupeIndexMeasurement.replaceScratchChargeAsync container partitionKey scratchId beforePayload afterPayload
+
+                    return charge, afterPayloadBytes, (afterCopy :> Nodes.JsonNode)
+                }
+
+            /// The stored item as written.
+            let asStored (_: string) (_: Nodes.JsonObject) = ()
+
+            /// The block-window record's grain state, `State` in the stored item; its `Windows` array must be present.
+            let blockWindowWindows (partitionKey: string) (item: Nodes.JsonObject) =
+                match item["State"] with
+                | :? Nodes.JsonObject as state ->
+                    match state["Windows"] with
+                    | :? Nodes.JsonArray as windows -> state, windows
+                    | _ -> failwith $"The stored block-window record in {partitionKey} has no State.Windows array."
+                | _ -> failwith $"The stored block-window record in {partitionKey} has no State object."
+
+            /// The stored block-window record must have every window posted: it is the after shape of the replace that marks
+            /// the window posted. A window whose Posted is missing, not a JSON Boolean, or false fails the test.
+            let requirePosted (partitionKey: string) (windows: Nodes.JsonArray) =
+                Assert.That(windows, Is.Not.Empty, $"The stored block-window record in {partitionKey} has the window Save opened.")
+
+                for window in windows do
+                    let posted =
+                        match window with
+                        | :? Nodes.JsonObject as window ->
+                            match window["Posted"] with
+                            | :? Nodes.JsonValue as value when value.GetValueKind() = Text.Json.JsonValueKind.True -> Ok()
+                            | :? Nodes.JsonValue as value when value.GetValueKind() = Text.Json.JsonValueKind.False -> Error "false"
+                            | null -> Error "missing"
+                            | other -> Error $"a JSON {other.GetValueKind()}, not a Boolean"
+                        | _ -> Error "on a window that is not a JSON object"
+
+                    match posted with
+                    | Ok () -> ()
+                    | Error problem ->
+                        Assert.Fail $"The stored block-window record in {partitionKey} has a window whose Posted is {problem}; every window must be posted."
+
+            /// A block-window record as Finalize's upkeep first stores it: its chunk addresses and no windows, because no
+            /// saved manifest has made its range active yet. Its MetadataVersion keeps the stored, later value.
+            let indexedNoWindows (partitionKey: string) (item: Nodes.JsonObject) =
+                let state, windows = blockWindowWindows partitionKey item
+                requirePosted partitionKey windows
+                state["Windows"] <- Nodes.JsonArray()
+
+            /// A block-window record as Save's upkeep first stores it: the stored windows, not yet posted. The stored
+            /// windows must be posted before they are copied unposted.
+            let windowsUnposted (partitionKey: string) (item: Nodes.JsonObject) =
+                let _, windows = blockWindowWindows partitionKey item
+                requirePosted partitionKey windows
+
+                for window in windows do
+                    window.AsObject()["Posted"] <- Nodes.JsonValue.Create false
+
+            /// Charges `request` once per partition key, in order: each charge, the largest item, and each item.
+            let measureAsync (request: string -> Threading.Tasks.Task<float * int64 * Nodes.JsonNode>) (partitionKeys: string array) =
+                task {
+                    let charges = ResizeArray<float>()
+                    let items = ResizeArray<Nodes.JsonNode>()
+                    let mutable largest = 0L
+
+                    for partitionKey in partitionKeys do
+                        let! charge, bytes, item = request partitionKey
+                        charges.Add charge
+                        items.Add item
+                        largest <- max largest bytes
+
+                    return charges.ToArray(), largest, items.ToArray()
+                }
+
+            // Every record starts missing, so each record grain's activation read finds no item.
+            let activationMisses = Measurement.DedupeIndexMeasurement.freshKeyActivationMisses blockWindowKeys.Length (Array.distinct postingKeys).Length
+
+            // Finalize: the manifest grain's activation read, which finds no record yet, and its one awaited write.
+            let! manifestMiss, manifestMissBytes, _ = measureAsync missingChargeAsync [| manifestKey |]
+            let! manifestCreate, manifestCreateBytes, _ = measureAsync (createChargeAsync asStored) [| manifestKey |]
+
+            // Upkeep after Finalize returns. Each block-window grain activates and finds no record, then its record is
+            // created with no windows, replaced when Save opens its window, and replaced again once its posting is
+            // written. Each posting grain activates and finds no record, then its posting is created once.
+            let! blockWindowMiss, blockWindowMissBytes, _ = measureAsync missingChargeAsync blockWindowKeys
+            let! blockWindowCreate, blockWindowCreateBytes, _ = measureAsync (createChargeAsync indexedNoWindows) blockWindowKeys
+            let blockWindowOpenBefore = ResizeArray<int64>()
+            let blockWindowPostedBefore = ResizeArray<int64>()
+
+            let! blockWindowOpen, blockWindowOpenBytes, _ =
+                measureAsync (replaceChargeAsync blockWindowOpenBefore indexedNoWindows windowsUnposted) blockWindowKeys
+
+            let! blockWindowPosted, blockWindowPostedBytes, _ =
+                measureAsync (replaceChargeAsync blockWindowPostedBefore windowsUnposted asStored) blockWindowKeys
+
+            let! postingMiss, postingMissBytes, _ = measureAsync missingChargeAsync postingKeys
+            let! postingCreate, postingCreateBytes, _ = measureAsync (createChargeAsync asStored) postingKeys
+
+            Assert.That(manifestMiss.Length, Is.EqualTo activationMisses.Manifest, "One manifest record activation miss.")
+            Assert.That(blockWindowMiss.Length, Is.EqualTo activationMisses.BlockWindows, "One activation miss per block-window record.")
+            Assert.That(postingMiss.Length, Is.EqualTo activationMisses.Postings, "One activation miss per posting.")
+
+            // Discovery: one posting read per distinct token, one block-window read per distinct block its postings name.
+            let! postingRead, postingBytes, postings = measureAsync readChargeAsync postingKeys
+            let! blockWindowRead, blockWindowBytes, _ = measureAsync readChargeAsync blockWindowKeys
+
+            let itemLimit = 2L * 1024L * 1024L
+            let requestLimit = 10000.0
+            let hardLimit = "item < 2,097,152 B (Cosmos item limit); request < 10,000 RU (test threshold)"
+            let failures = ResizeArray<string>()
+
+            let row (operation: string) (multiplier: int) (charges: float array) (largest: int64) (budget: float) =
+                let maxCharge = Array.max charges
+                let passes = largest < itemLimit && maxCharge < requestLimit
+                let withinBudget = if maxCharge <= budget then "within budget" else "over budget"
+                let verdict = if passes then "PASS" else "FAIL"
+
+                if not passes then failures.Add operation
+
+                $"| {operation} | {multiplier * charges.Length} | {float multiplier * Array.sum charges:F2} | {maxCharge:F2} | {largest} | {hardLimit} | {budget:F0} RU per request | {verdict}, {withinBudget} |"
+
+            let total (charges: float array) multiplier = float multiplier * Array.sum charges
+
+            let upkeep =
+                [
+                    blockWindowMiss
+                    blockWindowCreate
+                    blockWindowOpen
+                    blockWindowPosted
+                    postingMiss
+                    postingCreate
+                ]
+
+            let upkeepRequests = upkeep |> List.sumBy Array.length
+
+            let upkeepCharge =
+                upkeep
+                |> List.sumBy (fun charges -> total charges 1)
+
+            // Each distinct token comes from one block, so every posting must hold exactly one reference, read at
+            // State.References. A posting that can't be read that way fails rather than counting as zero.
+            let postingCheck =
+                Measurement.DedupeIndexMeasurement.checkPostingReferences DedupeIndex.MaxPostingReferences (Some 1) (Array.zip postingKeys postings)
+
+            let fanOutVerdict =
+                match postingCheck with
+                | Ok largest -> $"PASS, {largest} max"
+                | Error problems ->
+                    failures.Add "Posting fan-out"
+                    let firstProblems = problems |> List.truncate 3 |> String.concat "; "
+                    $"FAIL, {problems.Length} postings: {firstProblems}"
+
+            let rows =
+                [
+                    "MEASURE-TABLE-BEGIN"
+                    $"Dedupe index request units: one manifest of {blockCount} one-chunk blocks; discovery of {keyChunkAddresses.Length} key chunks from another repository; {discovery.ReturnValue.CandidateContentBlocks.Length} candidates."
+                    ""
+                    "| Operation | Requests | Total RU | Max RU per request | Largest item or payload (B) | Asserted thresholds | Proposed budget (print-only) | Verdict |"
+                    "|---|---|---|---|---|---|---|---|"
+                    row "Finalize: manifest record activation read, no record yet (awaited)" 1 manifestMiss manifestMissBytes 10.0
+                    row "Finalize: manifest record create (awaited)" 1 manifestCreate manifestCreateBytes 200.0
+                    row "Upkeep: block-window record activation read, no record yet" 1 blockWindowMiss blockWindowMissBytes 10.0
+                    row "Upkeep: block-window record create, 1 per block (no windows yet)" 1 blockWindowCreate blockWindowCreateBytes 20.0
+                    row
+                        $"Upkeep: block-window record replace 1 of 2 per block, Save opens the window (no windows to unposted window; before payload up to {Seq.max blockWindowOpenBefore} B)"
+                        1
+                        blockWindowOpen
+                        blockWindowOpenBytes
+                        20.0
+                    row
+                        $"Upkeep: block-window record replace 2 of 2 per block, window marked posted (unposted to posted; before payload up to {Seq.max blockWindowPostedBefore} B)"
+                        1
+                        blockWindowPosted
+                        blockWindowPostedBytes
+                        20.0
+                    row "Upkeep: posting activation read, no record yet" 1 postingMiss postingMissBytes 10.0
+                    row "Upkeep: posting create, 1 per posting" 1 postingCreate postingCreateBytes 20.0
+                    row "Discovery: posting point reads" 1 postingRead postingBytes 10.0
+                    row "Discovery: block-window point reads" 1 blockWindowRead blockWindowBytes 10.0
+                    $"| Total: Finalize, awaited | 2 | {total manifestMiss 1 + total manifestCreate 1:F2} | | | | | |"
+                    $"| Total: upkeep, after Finalize and Save return | {upkeepRequests} | {upkeepCharge:F2} | | | | | |"
+                    $"| Total: one discovery | {postingRead.Length + blockWindowRead.Length} | {total postingRead 1 + total blockWindowRead 1:F2} | | | | | |"
+                    $"| Posting fan-out: references per posting | {postings.Length} postings | | | | 1 to {DedupeIndex.MaxPostingReferences} references at State.References; exactly 1 here | | {fanOutVerdict} |"
+                    "MEASURE-TABLE-END"
+                ]
+
+            for line in rows do
+                TestContext.Out.WriteLine line
+
+            Assert.That(discovery.ReturnValue.CandidateContentBlocks, Is.Not.Empty, "Discovery finds the saved manifest's blocks.")
+            Assert.That(failures, Is.Empty, "Every dedupe index request passes the asserted thresholds in the table.")
+
+            match postingCheck with
+            | Ok _ -> ()
+            | Error problems -> Assert.Fail(String.concat Environment.NewLine problems)
+        }
+
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.
     [<Test>]
     member _.ContentBlockDownloadUriRejectsManifestFinalizedForDifferentAuthorizedScope() =
@@ -3140,6 +3859,36 @@ type StorageManifestUploadSessionRoutes() =
             assertJsonContent downloadUriResponse
             Assert.That(downloadUriBody, Does.Contain("authorized scope"))
             Assert.That(downloadUriBody, Does.Not.Contain("cas/content/"))
+
+            // The manifest's own repository and scope still authorize the block, so the refusals above and below come
+            // from the scope and repository, not from a missing record.
+            let ownScopeParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
+            setStorageParameters ownScopeParameters repositoryId correlationId
+            ownScopeParameters.AuthorizedScope <- pathB
+            ownScopeParameters.ContentBlockAddress <- block.Address
+            ownScopeParameters.StoragePoolId <- manifest.StoragePoolId
+            ownScopeParameters.ManifestAddress <- manifest.ManifestAddress
+
+            let! ownScopeResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent ownScopeParameters)
+            let! ownScopeBody = ownScopeResponse.Content.ReadAsStringAsync()
+            Assert.That(ownScopeResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), ownScopeBody)
+
+            let otherRepositoryParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
+            setStorageParameters otherRepositoryParameters repositoryIds[1] correlationId
+            otherRepositoryParameters.AuthorizedScope <- pathB
+            otherRepositoryParameters.ContentBlockAddress <- block.Address
+            otherRepositoryParameters.StoragePoolId <- manifest.StoragePoolId
+            otherRepositoryParameters.ManifestAddress <- manifest.ManifestAddress
+
+            let! otherRepositoryResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent otherRepositoryParameters)
+            let! otherRepositoryBody = otherRepositoryResponse.Content.ReadAsStringAsync()
+            Assert.That(otherRepositoryResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), otherRepositoryBody)
+            Assert.That(otherRepositoryBody, Does.Contain("authorized scope"))
+            Assert.That(otherRepositoryBody, Does.Not.Contain("cas/content/"))
+
+            writeReceipt
+                "scoped download refusal"
+                "a download under another authorized scope and one from another repository were refused without a content URI; the manifest's own repository and scope were answered 200"
         }
 
     /// Verifies the storage routes lock raw and JSON response contracts scenario.

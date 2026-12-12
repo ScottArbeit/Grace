@@ -519,40 +519,24 @@ module internal NormalFileMaterialization =
         _
         =
         task {
-            let dedupeIndexActor = DedupeIndexActor.CreateActorProxy correlationId
-            let metadata = ResizeArray<ContentBlockMetadata>()
-            let mutable firstError = None
-            let mutable index = 0
+            let! found =
+                DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadatas
+                    correlationId
+                    manifest.StoragePoolId
+                    repositoryDto.RepositoryId
+                    authorizedScope
+                    manifest.ManifestAddress
+                    contentBlockAddresses
 
-            while index < contentBlockAddresses.Length
-                  && Option.isNone firstError do
-                let contentBlockAddress = contentBlockAddresses[index]
-
-                match!
-                    dedupeIndexActor.TryGetFinalizedScopedContentBlockMetadata
-                        (
-                            manifest.StoragePoolId,
-                            repositoryDto.RepositoryId,
-                            authorizedScope,
-                            manifest.ManifestAddress,
-                            contentBlockAddress,
+            match Array.tryFindIndex Option.isNone found with
+            | Some index ->
+                return
+                    Error(
+                        error
                             correlationId
-                        )
-                    with
-                | Some record -> metadata.Add record
-                | None ->
-                    firstError <-
-                        Some(
-                            error
-                                correlationId
-                                $"Normal file download has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddress}."
-                        )
-
-                index <- index + 1
-
-            match firstError with
-            | Some error -> return Error error
-            | None -> return Ok(metadata.ToArray())
+                            $"Normal file download has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddresses[index]}."
+                    )
+            | None -> return Ok(found |> Array.choose id)
         }
 
     /// Implements materialize for download for the server request pipeline.

@@ -2252,35 +2252,20 @@ module UploadSession =
                     return Ok(Array.empty)
             }
 
-        /// Adds register finalized manifest in dedupe data to the UploadSession actor workflow or state.
-        member private this.RegisterFinalizedManifestInDedupe
-            decision
-            (finalize: FinalizeManifest)
-            (mergedMetadata: ContentBlockMetadata array)
-            (metadata: EventMetadata)
-            =
+        /// Writes the manifest record that Save and downloads read, then hints each finalized block to the dedupe index.
+        /// The record write is awaited; the hints are one-way, so block-window and posting upkeep runs after Finalize
+        /// returns. Both repeat safely, so a replay repeats them.
+        member private this.RegisterFinalizedManifestInDedupe decision (finalize: FinalizeManifest) (metadata: EventMetadata) =
             task {
                 if not (isNull (box finalize)) then
-                    let dedupeIndexActor = DedupeIndexActor.CreateActorProxy metadata.CorrelationId
+                    do! DedupeIndexActor.registerFinalizedManifest metadata.CorrelationId decision.Session.StoragePoolId decision.Session finalize.Manifest
 
                     do!
-                        dedupeIndexActor.RegisterFinalizedManifest
-                            {
-                                StoragePoolId = decision.Session.StoragePoolId
-                                Session = decision.Session
-                                Manifest = finalize.Manifest
-                                BlockPayloads = finalize.BlockPayloads
-                            }
+                        DedupeIndexActor.hintFinalizedBlocks
                             metadata.CorrelationId
-                        :> Task
-
-                    let metadataToRefresh = if isNull mergedMetadata then Array.empty else mergedMetadata
-
-                    let mutable metadataIndex = 0
-
-                    while metadataIndex < metadataToRefresh.Length do
-                        do! dedupeIndexActor.WriteAfterAuthoritativeMetadata metadataToRefresh[metadataIndex] metadata.CorrelationId :> Task
-                        metadataIndex <- metadataIndex + 1
+                            decision.Session.StoragePoolId
+                            finalize.Manifest.ManifestAddress
+                            finalize.BlockPayloads
             }
 
         /// Completion switches directly to retention, with no intermediate inactivity write.
@@ -2504,10 +2489,10 @@ module UploadSession =
 
                                     match replayMetadataResult with
                                     | Error error -> return Error error
-                                    | Ok replayMetadata ->
+                                    | Ok _ ->
                                         do! this.EnsureFinalizeCleanupReminder decision finalize metadata
                                         do! this.RetireFinalizedHolds metadata
-                                        do! this.RegisterFinalizedManifestInDedupe decision finalize replayMetadata metadata
+                                        do! this.RegisterFinalizedManifestInDedupe decision finalize metadata
 
                                         let returnValue =
                                             (GraceReturnValue.Create decision metadata.CorrelationId)
@@ -2551,8 +2536,7 @@ module UploadSession =
                                         | Error error -> return Error error
                                         | Ok _ ->
                                             do! this.RetireFinalizedHolds metadata
-                                            // ContentBlockMetadata.HandleCommand already wrote each merged record to DedupeIndex.
-                                            do! this.RegisterFinalizedManifestInDedupe decision finalize Array.empty metadata
+                                            do! this.RegisterFinalizedManifestInDedupe decision finalize metadata
 
                                             let returnValue =
                                                 (GraceReturnValue.Create decision metadata.CorrelationId)

@@ -73,13 +73,13 @@ type ContentBlockMetadataPersistenceActorTests() =
             | _ -> None)
         |> Array.toList
 
-    /// A DedupeIndex double that records the metadata the grain publishes after each accepted command.
+    /// Records the metadata hints the grain sends to the block-window actor.
     let dedupeDouble (publications: List<ContentBlockMetadata>) =
-        ActorTestHarness.dispatchProxy<IDedupeIndexActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IDedupeBlockWindowsActor> (fun methodInfo arguments ->
             match methodInfo.Name with
-            | "WriteAfterAuthoritativeMetadata" ->
+            | "MetadataChanged" ->
                 publications.Add(arguments[0] :?> ContentBlockMetadata)
-                box (Task.FromResult(Array.empty<DedupeIndex.DedupeIndexRecord>))
+                box Task.CompletedTask
             | name -> failwith $"Unexpected DedupeIndex call {name}.")
 
     /// Runs `body` with one activation of the real grain over `document`; the activation stays active between calls.
@@ -92,7 +92,7 @@ type ContentBlockMetadataPersistenceActorTests() =
 
         let factory =
             ActorTestHarness.grainFactory (fun grainInterface _ ->
-                if grainInterface = typeof<IDedupeIndexActor> then
+                if grainInterface = typeof<IDedupeBlockWindowsActor> then
                     box dedupe
                 else
                     failwith $"Unexpected grain {grainInterface.Name}.")

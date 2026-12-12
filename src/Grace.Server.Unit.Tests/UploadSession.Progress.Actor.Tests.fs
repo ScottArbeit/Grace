@@ -401,8 +401,8 @@ type UploadSessionProgressActorTests() =
         }
 
     /// Run expiry against the real session and block actors with a separate Reminder double.
-    let withExpiry (body: UploadSessionProgressFixture -> DedupeWritesCluster -> Task<unit>) =
-        let cluster = DedupeWritesCluster(StoragePoolId "pool-session-progress")
+    let withExpiry (body: UploadSessionProgressFixture -> DedupeIndexCluster -> Task<unit>) =
+        let cluster = DedupeIndexCluster(StoragePoolId "pool-session-progress")
         cluster.Run(fun () -> body (UploadSessionProgressFixture()) cluster :> Task)
 
     /// Retry only from a due wakeup, with no command or read to the session after the interruption.

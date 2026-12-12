@@ -320,12 +320,18 @@ type UploadSessionRestartActorTests() =
 
                 methodInfo.Invoke(contentBlockMetadata, arguments))
 
-        let dedupe =
-            ActorTestHarness.dispatchProxy<IDedupeIndexActor> (fun methodInfo _ ->
+        let dedupeManifest =
+            ActorTestHarness.dispatchProxy<IDedupeManifestActor> (fun methodInfo _ ->
                 match methodInfo.Name with
-                | "RegisterFinalizedManifest"
-                | "WriteAfterAuthoritativeMetadata" -> box (Task.FromResult(Array.empty<DedupeIndex.DedupeIndexRecord>))
-                | name -> failwith $"Unexpected dedupe call {name}.")
+                | "Register" -> box Task.CompletedTask
+                | name -> failwith $"Unexpected dedupe manifest call {name}.")
+
+        let dedupeBlockWindows =
+            ActorTestHarness.dispatchProxy<IDedupeBlockWindowsActor> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "IndexBlock"
+                | "MetadataChanged" -> box Task.CompletedTask
+                | name -> failwith $"Unexpected dedupe block-window call {name}.")
 
         let mutable current = Unchecked.defaultof<IUploadSessionActor>
 
@@ -338,11 +344,18 @@ type UploadSessionRestartActorTests() =
 
         let factory =
             ActorTestHarness.grainFactory (fun grainInterface _ ->
-                if grainInterface = typeof<IUploadSessionActor> then box reference
-                elif grainInterface = typeof<IContentBlockMetadataActor> then box evidence
-                elif grainInterface = typeof<IReminderActor> then box reminder
-                elif grainInterface = typeof<IDedupeIndexActor> then box dedupe
-                else failwith $"Unexpected grain {grainInterface.Name}.")
+                if grainInterface = typeof<IUploadSessionActor> then
+                    box reference
+                elif grainInterface = typeof<IContentBlockMetadataActor> then
+                    box evidence
+                elif grainInterface = typeof<IReminderActor> then
+                    box reminder
+                elif grainInterface = typeof<IDedupeManifestActor> then
+                    box dedupeManifest
+                elif grainInterface = typeof<IDedupeBlockWindowsActor> then
+                    box dedupeBlockWindows
+                else
+                    failwith $"Unexpected grain {grainInterface.Name}.")
 
         let activate () =
             task {

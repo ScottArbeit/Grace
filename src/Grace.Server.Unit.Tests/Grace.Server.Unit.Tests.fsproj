@@ -67,7 +67,9 @@
     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
     <Compile Include="ContentBlockMetadata.Persistence.Actor.Tests.fs" />
     <Compile Include="UploadSession.Restart.Actor.Tests.fs" />
-    <Compile Include="UploadSession.DedupeWrites.Actor.Tests.fs" />
+    <Compile Include="DedupeIndexMeasurement.fs" />
+    <Compile Include="DedupeIndex.Actor.Tests.fs" />
+    <Compile Include="DedupeIndexLocalRequestUnits.Tests.fs" />
     <Compile Include="ReminderDelivery.Server.Tests.fs" />
     <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
     <Compile Include="UploadSession.CleanupReminder.Actor.Tests.fs" />
