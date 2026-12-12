@@ -1645,6 +1645,21 @@ module UploadSession =
                 needsReload <- false
             }
 
+        /// Record an expiry refusal before answering it. A later effective deadline cannot reopen the session.
+        /// The caller supplies the check instant in this turn. False only rules out expiry, not other refusals.
+        /// Keep the block evidence intact until hold release and cleanup can be scheduled safely.
+        member internal this.IsExpiredOrRecordExpiry(effectiveDeadline: Instant option, check: EventMetadata) =
+            task {
+                do! ensureLoaded ()
+
+                if isDueForInactivityExpiry uploadSessionDto effectiveDeadline check.Timestamp then
+                    // Expiry has its own operation id so the refused request cannot replay as a success.
+                    let expiry = UploadSessionEventType.Expired(Guid.NewGuid().ToString("N"))
+                    do! this.ApplyEvents [ { Event = expiry; Metadata = check } ]
+
+                return uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired
+            }
+
         /// Coordinates compact physical state events logic for the UploadSession actor.
         member private this.CompactPhysicalStateEvents() =
             task {
