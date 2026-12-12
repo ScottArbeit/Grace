@@ -281,7 +281,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/getBranches" Authenticated
             endpoint "POST" "/repository/getBranchesByBranchId" Authenticated
-            endpoint "POST" "/repository/getReferencesByReferenceId" Authenticated
+            endpoint "POST" "/repository/getReferencesByReferenceId" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/isEmpty" Authenticated
             endpoint "POST" "/repository/setAllowsLargeFiles" Authenticated
             endpoint "POST" "/repository/setAnonymousAccess" Authenticated

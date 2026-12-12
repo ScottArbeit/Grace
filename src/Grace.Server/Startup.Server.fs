@@ -1813,7 +1813,7 @@ module Application =
                                route "/getBranchesByBranchId" Repository.GetBranchesByBranchId
                                |> addMetadata typeof<Repository.GetBranchesByBranchIdParameters>
 
-                               route "/getReferencesByReferenceId" Repository.GetReferencesByReferenceId
+                               route "/getReferencesByReferenceId" (composeHandlers requireRepositoryRead Repository.GetReferencesByReferenceId)
                                |> addMetadata typeof<Repository.GetReferencesByReferenceIdParameters>
 
                                route "/isEmpty" Repository.IsEmpty

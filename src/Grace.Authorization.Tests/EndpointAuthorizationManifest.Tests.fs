@@ -491,16 +491,16 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (Authorized(Operation.PathWrite, ResourceKind.Path))
 
-    /// Verifies that every /diff route requires RepositoryRead in the manifest and in the Startup route it describes
-    /// (#1243).
+    /// Verifies RepositoryRead for the batch Reference lookup and all Diff routes in the manifest and Startup.
+    [<TestCase("/repository/getReferencesByReferenceId", "Repository.GetReferencesByReferenceId")>]
     [<TestCase("/diff/getDiff", "Diff.GetDiff")>]
     [<TestCase("/diff/getDiffBySha256Hash", "Diff.GetDiffBySha256Hash")>]
     [<TestCase("/diff/getDiffByBlake3Hash", "Diff.GetDiffByBlake3Hash")>]
     [<TestCase("/diff/populate", "Diff.Populate")>]
-    member _.DiffRouteRequiresRepositoryRead(path: string, handler: string) =
+    member _.DiffAndBatchReferenceRoutesRequireRepositoryRead(path: string, handler: string) =
         assertRouteSecurity "POST" path (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
 
-        // Every live POST registration of the path, from comment-free code, across all /diff groups and line breaks.
+        // Check every POST registration of this path across route groups and line breaks.
         let registeredHandlers =
             parseStartupRouteRegistrations ()
             |> List.filter (fun (method_, routePath, _) -> method_ = "POST" && routePath = path)

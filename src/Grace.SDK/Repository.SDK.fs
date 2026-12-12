@@ -144,7 +144,7 @@ type Repository() =
             $"repository/{nameof (Repository.GetBranchesByBranchId)}"
         )
 
-    /// Gets a list of references in a repository, which may be in different branches.
+    /// Gets References across Branches in the requested Repository. The batch requires RepositoryRead.
     static member public GetReferencesByReferenceId(parameters: GetReferencesByReferenceIdParameters) =
         postServer<GetReferencesByReferenceIdParameters, IEnumerable<ReferenceDto>> (
             parameters |> ensureCorrelationIdIsSet,
