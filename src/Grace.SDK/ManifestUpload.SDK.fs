@@ -172,15 +172,14 @@ module ManifestUpload =
         parameters.AuthorizedScope <- request.AuthorizedScope
         parameters
 
-    /// Builds the request that confirms object-storage placement after a ContentBlock payload upload.
-    let private buildConfirmParameters request uploadSessionId operationIndex (block: ContentBlockFormat.EncodedContentBlock) placement =
+    /// Send only the address and placement. Grace reads and verifies the payload from staged storage.
+    let private buildConfirmParameters request uploadSessionId operationIndex contentBlockAddress placement =
         let parameters = ConfirmContentBlockUploadParameters()
         setStorageParameters request parameters |> ignore
         parameters.UploadSessionId <- uploadSessionId
         parameters.AuthorizedScope <- request.AuthorizedScope
         parameters.OperationId <- $"manifest-upload-{uploadSessionId:N}-confirm-{operationIndex}"
-        parameters.ContentBlockAddress <- block.Address
-        parameters.Payload <- block.Payload
+        parameters.ContentBlockAddress <- contentBlockAddress
         parameters.StoragePlacement <- placement
         parameters
 
@@ -394,7 +393,7 @@ module ManifestUpload =
                                     | Ok placementResult ->
                                         match!
                                             client.ConfirmBlockUploaded
-                                                (buildConfirmParameters request uploadSessionId index encodedBlock placementResult.ReturnValue)
+                                                (buildConfirmParameters request uploadSessionId index encodedBlock.Address placementResult.ReturnValue)
                                             with
                                         | Error error -> errors.Add error
                                         | Ok _ -> uploadedBlockCount <- uploadedBlockCount + 1

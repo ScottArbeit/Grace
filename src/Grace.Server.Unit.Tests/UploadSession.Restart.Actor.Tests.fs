@@ -1257,15 +1257,15 @@ type UploadSessionRestartActorTests() =
                 let! _ = handle actor discovery (metadata "discovery" now)
                 now <- now.Plus(Duration.FromMinutes 3L)
                 let claim = Parameters.Storage.ClaimReuseRangesParameters(OperationId = "claim", DiscoveryOperationId = "discovery", Hints = [| hint |])
+                let original = this.Reminders |> Seq.exactlyOne
                 let! claimStatus, claimBody = invokeUpload session claim Grace.Server.Storage.ClaimReuseRanges
                 Assert.That(claimStatus, Is.EqualTo 200, claimBody)
-                let moved = this.Reminders |> Seq.exactlyOne
-                Assert.That(moved.ReminderTime, Is.EqualTo(now.Plus(Duration.FromMinutes 60L)))
-                Assert.That(this.ReminderWrites, Is.EqualTo 2, "Start and the first claim")
+                Assert.That(this.Reminders |> Seq.exactlyOne, Is.EqualTo original)
+                Assert.That(this.ReminderWrites, Is.EqualTo 1, "Only Start writes a Reminder")
                 now <- now.Plus(Duration.FromMinutes 1L)
                 let! repeated, _ = invokeUpload session claim Grace.Server.Storage.ClaimReuseRanges
                 Assert.That(repeated, Is.EqualTo 200)
-                Assert.That(this.ReminderWrites, Is.EqualTo 2, "Claim replay")
+                Assert.That(this.ReminderWrites, Is.EqualTo 1, "Claim replay")
                 let key = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
 
                 Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
@@ -1276,10 +1276,17 @@ type UploadSessionRestartActorTests() =
                 |> ignore
 
                 try
+                    let beforeMerge = this.BlockEvents.Writes
+                    let mergeId = $"finish:repository:{repositoryId:N}:upload-session:{session.UploadSessionId:N}:content-block-metadata:{block.Address}"
+
+                    /// The retirement event follows the merge in the same document.
                     let interrupt (events: List<ContentBlockMetadataEvent>) =
-                        match events[events.Count - 1].Event with
-                        | ContentBlockMetadataEventType.PhysicalRangesMerged _ -> failwith "interrupted claimed merge"
-                        | _ -> ()
+                        if
+                            events.Exists (fun e ->
+                                match e.Event with
+                                | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) -> id = mergeId
+                                | _ -> false) then
+                            failwith "interrupted claimed merge"
 
                     if lostReply then
                         this.BlockEvents.AfterCommit <- interrupt
@@ -1292,8 +1299,8 @@ type UploadSessionRestartActorTests() =
                     this.BlockEvents.BeforeCommit <- ignore
                     this.BlockEvents.AfterCommit <- ignore
                     let reminder = this.Reminders |> Seq.exactlyOne
-                    Assert.That(reminder.ReminderId, Is.EqualTo moved.ReminderId)
-                    Assert.That(this.ReminderWrites, Is.EqualTo 3, "Completion replaces inactivity with retention once")
+                    Assert.That(reminder.ReminderId, Is.EqualTo original.ReminderId)
+                    Assert.That(this.ReminderWrites, Is.EqualTo 2, "Completion replaces inactivity with retention once")
                     now <- reminder.ReminderTime.Plus(Duration.FromSeconds 1L)
                     let! restarted = activate ()
                     let! pending = restarted.Get "pending"
@@ -1302,8 +1309,13 @@ type UploadSessionRestartActorTests() =
                     Assert.That(pending.BlockUploadIntents, Has.Length.EqualTo 1)
                     Assert.That(pending.ClaimedReuseRanges, Has.Length.EqualTo 1)
 
-                    // Finalize contributes physical evidence. Save alone changes active manifest counts.
-                    let mergeId = $"finish:repository:{repositoryId:N}:upload-session:{session.UploadSessionId:N}:content-block-metadata:{block.Address}"
+                    // The claimed contribution and retirement of its unconfirmed intent commit together.
+                    Assert.That(
+                        this
+                            .StoredBlock()
+                            .RetiredUploadHolds.Contains(repositoryId, session.UploadSessionId),
+                        Is.EqualTo lostReply
+                    )
 
                     let merges () =
                         unbox<ContentBlockMetadataEvent array> this.BlockEvents.Document.Value
@@ -1329,6 +1341,7 @@ type UploadSessionRestartActorTests() =
                         Assert.That(saved.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
                         Assert.That(saved.FinalizedManifestAddress, Is.EqualTo pending.FinalizedManifestAddress)
                         Assert.That(merges (), Is.EqualTo 1)
+                        Assert.That(this.BlockEvents.Writes - beforeMerge, Is.EqualTo 1)
                         let after = this.StoredBlock()
                         Assert.That(after.Metadata.Value.Ranges, Is.EqualTo existing.Ranges)
                         Assert.That(after.UploadHolds.Contains(repositoryId, sibling), Is.True)

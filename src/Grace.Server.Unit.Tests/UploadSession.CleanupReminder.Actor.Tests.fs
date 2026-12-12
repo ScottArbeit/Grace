@@ -22,10 +22,10 @@ type UploadSessionCleanupReminderTests() =
         let read () = unbox<ReminderDto> document.Document.Value
         document, read
 
-    /// Only the first confirmation moves the hour. Queries, retries and a second operation for the same block do nothing.
+    /// Confirmations update only the session. Even after restart, the original wakeup remains available.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.GenuineProgressMovesTheSessionsOneDerivedCleanupReminder() =
+    member _.ConfirmationAdvancesTheDeadlineWithoutWritingTheReminder() =
         let progress = UploadSessionProgressFixture()
 
         ActorTestHarness.withActorContext progress.Factory (fun () ->
@@ -38,12 +38,9 @@ type UploadSessionCleanupReminderTests() =
                 Assert.That(progress.Writes, Is.EqualTo 2)
                 progress.Reminders.ClearCalls()
                 let! confirmed = progress.RequireNewBlockConfirmed()
-                let moved = read ()
                 Assert.That(confirmed.CommittedWrites, Is.EqualTo 1)
-                Assert.That(moved.ReminderId, Is.EqualTo first.ReminderId)
-                Assert.That(moved.ReminderTime, Is.EqualTo(progress.Started.Plus(Duration.FromMinutes 70L)))
-                Assert.That(progress.Reminders.Calls, Is.EqualTo [| "Reminder.Create" |])
-                progress.Reminders.ClearCalls()
+                Assert.That(read (), Is.EqualTo first)
+                Assert.That(progress.Reminders.Calls, Is.Empty)
                 let! _ = progress.Poll()
                 let! _ = progress.ReadSessionAsTheUploadUriRouteDoes()
                 let! _ = progress.ReplayConfirmation()
@@ -54,14 +51,14 @@ type UploadSessionCleanupReminderTests() =
                 Assert.That(replay.Outcome, Is.EqualTo(Ok(Some true): Result<bool option, string>))
                 Assert.That(progress.Reminders.Calls, Is.Empty)
                 Assert.That(progress.Reminders.ReminderDocuments.Count, Is.EqualTo 1)
-                Assert.That(document.Writes, Is.EqualTo 2)
-                Assert.That(read (), Is.EqualTo moved)
+                Assert.That(document.Writes, Is.EqualTo 1)
+                Assert.That(read (), Is.EqualTo first)
             })
 
-    /// A missed move must be repairable by the old delivery without a client retry or a fresh hour.
+    /// Losing a replacement or its reply must leave a usable wakeup. Redelivery cannot grant a fresh hour.
     [<TestCase(false); TestCase(true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.InterruptedProgressReminder(lostReply: bool) =
+    member _.InterruptedEarlyDelivery(lostReply: bool) =
         let progress = UploadSessionProgressFixture()
 
         ActorTestHarness.withActorContext progress.Factory (fun () ->
@@ -69,6 +66,9 @@ type UploadSessionCleanupReminderTests() =
                 do! progress.StartAndRegister()
                 let document, read = scheduled progress
                 let original = read ()
+                let! _ = progress.RequireNewBlockConfirmed()
+                do! progress.Activate()
+                progress.AdvanceTo(original.ReminderTime)
                 let fail _ = raise (IO.IOException "move")
 
                 if lostReply then
@@ -77,7 +77,7 @@ type UploadSessionCleanupReminderTests() =
                     document.BeforeCommit <- fail
 
                 try
-                    let! _ = progress.ConfirmNewBlock()
+                    let! _ = progress.Deliver original
                     Assert.Fail "Expected interrupted move"
                 with
                 | :? IO.IOException as error -> Assert.That(error.Message, Is.EqualTo "move")
@@ -87,6 +87,7 @@ type UploadSessionCleanupReminderTests() =
                 Assert.That(progress.StoredSession.ConfirmedBlockUploads, Has.Length.EqualTo 1)
                 do! progress.Activate()
                 let before = document.Writes
+                Assert.That(before, Is.EqualTo(if lostReply then 2 else 1))
                 let! _ = progress.ReplayConfirmation()
                 let! _ = progress.Poll()
                 Assert.That(document.Writes, Is.EqualTo before)

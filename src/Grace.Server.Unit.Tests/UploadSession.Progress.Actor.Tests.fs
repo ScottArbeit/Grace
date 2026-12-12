@@ -460,7 +460,7 @@ type UploadSessionProgressActorTests() =
                 do! fixture.Activate()
                 let retry = if abandoning then deadline else first.Plus(Duration.FromMinutes 1L)
                 fixture.AdvanceTo retry
-                Assert.That(cluster.PendingReminder.ReminderTime, Is.EqualTo deadline)
+                Assert.That(cluster.PendingReminder.ReminderTime, Is.EqualTo(fixture.Started.Plus(Duration.FromMinutes 60L)))
                 let! delivered = fixture.Deliver cluster.PendingReminder
                 Assert.That(Result.isOk delivered, Is.True)
                 let events = ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> block.Document.Value)
