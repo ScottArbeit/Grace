@@ -133,6 +133,9 @@ module internal LibraryOperation =
         | RequestFrozen of string
         | Uploaded of string
         | Rejected of string * RejectedReceipt
+        /// #1145: a save rejected as preparedContentExpired, retired with its request and receipt. `replacement` carries
+        /// the same intent, saved object included, under a new operation, and the save's chained saves follow it.
+        | Retired of request: string * receipt: RejectedReceipt * replacement: Guid
         | Accepted of string * AcceptedReceipt * ApplicationProgress
 
     /// Records namespace-only creation without file-upload states or terminal rejection retirement.
@@ -253,6 +256,7 @@ module internal LibraryOperation =
     let rejection operation =
         match operation.Work with
         | OperationWork.SavedFile (_, SavedFileProgress.Rejected (_, receipt))
+        | OperationWork.SavedFile (_, SavedFileProgress.Retired (_, receipt, _))
         | OperationWork.DirectoryCreate (_, DirectoryProgress.Rejected (_, receipt))
         | OperationWork.ExplicitRename (_, RenameProgress.Rejected (_, receipt))
         | OperationWork.ExplicitRename (_, RenameProgress.Retired (_, receipt)) -> Some receipt
@@ -413,6 +417,7 @@ module internal LibraryOperation =
         member this.Terminal =
             match this.Work, application this with
             | OperationWork.ExplicitRename (_, RenameProgress.Retired _), _
+            | OperationWork.SavedFile (_, SavedFileProgress.Retired _), _
             | OperationWork.BaselineLive (_, BaselineInstallation.Installed _), _
             | OperationWork.BaselineTombstone (_, TombstoneInstallation.Installed), _
             | _, Some (ApplicationProgress.Completed _) -> true
@@ -424,6 +429,7 @@ module internal LibraryOperation =
             match this.Work with
             | OperationWork.SavedFile (_, SavedFileProgress.Uploaded _)
             | OperationWork.SavedFile (_, SavedFileProgress.Rejected _)
+            | OperationWork.SavedFile (_, SavedFileProgress.Retired _)
             | OperationWork.SavedFile (_, SavedFileProgress.Accepted _) -> true
             | _ -> false
 
@@ -434,6 +440,7 @@ module internal LibraryOperation =
             | OperationWork.SavedFile (_, SavedFileProgress.RequestFrozen request)
             | OperationWork.SavedFile (_, SavedFileProgress.Uploaded request)
             | OperationWork.SavedFile (_, SavedFileProgress.Rejected (request, _))
+            | OperationWork.SavedFile (_, SavedFileProgress.Retired (request, _, _))
             | OperationWork.SavedFile (_, SavedFileProgress.Accepted (request, _, _))
             | OperationWork.DirectoryCreate (_, DirectoryProgress.RequestFrozen request)
             | OperationWork.DirectoryCreate (_, DirectoryProgress.Rejected (request, _))
@@ -498,8 +505,11 @@ module internal LibraryOperation =
             { operation with Work = OperationWork.SavedFile(intent, SavedFileProgress.Uploaded request) }
         | _ -> invalidOp "Library file upload has no frozen request."
 
-    /// Validates genuine receipt metadata and stores exactly one acceptance or rejection fact.
-    let receive (receipt: LibraryOperationReceiptDto) operation =
+    /// Validates genuine receipt metadata and stores exactly one acceptance or rejection fact. `uploadExpired` is true
+    /// only when this copy submitted a save's frozen request without uploading, because Prepare answered that the
+    /// save's upload expired (#1145). Grace can then reject the save without this copy having recorded the upload, for
+    /// that expiry or for whatever else it finds first, and that rejection is kept as it is.
+    let receiveWith (uploadExpired: bool) (receipt: LibraryOperationReceiptDto) operation =
         if receipt.OperationId <> operation.OperationId then
             invalidOp "Library receipt identity changed."
 
@@ -526,7 +536,7 @@ module internal LibraryOperation =
             match operation.Work, accepted, rejected with
             | OperationWork.SavedFile (intent, _), Some value, _ when operation.Uploaded ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
-            | OperationWork.SavedFile (intent, _), _, Some value when operation.Uploaded ->
+            | OperationWork.SavedFile (intent, _), _, Some value when operation.Uploaded || uploadExpired ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Rejected(request, value))
             | OperationWork.DirectoryCreate (intent, _), Some value, _ ->
                 OperationWork.DirectoryCreate(intent, DirectoryProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
@@ -540,6 +550,9 @@ module internal LibraryOperation =
         | Some retained when retained = receipt -> operation
         | Some _ -> invalidOp "Library receipt cannot replace retained acceptance or rejection."
         | None -> { operation with Work = work }
+
+    /// Validates genuine receipt metadata and stores exactly one acceptance or rejection fact (receiveWith).
+    let receive receipt operation = receiveWith false receipt operation
 
     /// Replaces only the application stage of already accepted or incoming work.
     let private mapApplication transform operation =
@@ -614,3 +627,56 @@ module internal LibraryOperation =
         | OperationWork.ExplicitRename (intent, RenameProgress.Rejected (request, receipt)) ->
             { operation with Work = OperationWork.ExplicitRename(intent, RenameProgress.Retired(request, receipt)) }
         | _ -> invalidOp "Only a rejected explicit rename can retire."
+
+    /// #1145: the replacement a retired expired save handed its intent to, as it was stored: the same intent, saved
+    /// object and base included, captured again under the replacement's id, keeping the save's place in capture order.
+    let replacementFrom operation =
+        match operation.Work with
+        | OperationWork.SavedFile (intent, SavedFileProgress.Retired (_, _, replacementId)) ->
+            Some { OperationId = replacementId; CreatedAtTicks = operation.CreatedAtTicks; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+        | _ -> None
+
+    /// #1145: retires a save rejected as preparedContentExpired and returns it with its replacement (replacementFrom).
+    let replaceExpired replacementId operation =
+        match operation.Work with
+        | OperationWork.SavedFile (intent, SavedFileProgress.Rejected (request, ({ ReasonCode = RejectionCode.PreparedContentExpired } as receipt))) when
+            replacementId <> operation.OperationId
+            ->
+            let retired = { operation with Work = OperationWork.SavedFile(intent, SavedFileProgress.Retired(request, receipt, replacementId)) }
+            retired, (replacementFrom retired).Value
+        | _ -> invalidOp "Only a saved file rejected as preparedContentExpired is replaced."
+
+    /// The operation a retired expired save handed its intent to, if it was one.
+    let replacementOf operation =
+        match operation.Work with
+        | OperationWork.SavedFile (_, SavedFileProgress.Retired (_, _, replacement)) -> Some replacement
+        | _ -> None
+
+    /// The operation that now carries `id`'s intent, among `operations`: `id`'s own, or, when it was an expired save
+    /// that was replaced, its replacement's, followed through every replacement since (#1145).
+    let carrying (operations: Operation array) (id: Guid) =
+        let rec follow seen id =
+            operations
+            |> Array.tryFind (fun value -> value.OperationId = id)
+            |> Option.bind (fun operation ->
+                match replacementOf operation with
+                | Some next when not (Set.contains next seen) -> follow (Set.add next seen) next
+                | Some _ -> invalidOp "Library save replacements form a cycle."
+                | None -> Some operation)
+
+        follow (Set.singleton id) id
+
+    /// The ids that carry `id`'s intent among `operations`: `id`, then each replacement after it (#1145).
+    let replacementChain (operations: Operation array) (id: Guid) =
+        let rec follow seen id =
+            let next =
+                operations
+                |> Array.tryFind (fun value -> value.OperationId = id)
+                |> Option.bind replacementOf
+                |> Option.filter (fun next -> not (List.contains next seen))
+
+            match next with
+            | Some next -> follow (next :: seen) next
+            | None -> List.rev seen
+
+        follow [ id ] id

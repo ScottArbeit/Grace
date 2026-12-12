@@ -194,6 +194,9 @@ module Authorization =
                   LibraryRead
                   LibraryWrite ]
 
+        /// Creating DirectoryVersions only; Branch writes and Repository writes are separate grants.
+        let private directoryVersionWriterOperations = set [ DirectoryVersionWrite ]
+
         let private branchAdminOperations =
             set [ BranchAdmin
                   BranchWrite
@@ -226,6 +229,7 @@ module Authorization =
                 { RoleId = "RepositoryReader"; AllowedOperations = repositoryReaderOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "LibraryReader"; AllowedOperations = libraryReaderOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "LibraryWriter"; AllowedOperations = libraryWriterOperations; AppliesTo = Set.ofList [ scopeRepository ] }
+                { RoleId = "DirectoryVersionWriter"; AllowedOperations = directoryVersionWriterOperations; AppliesTo = Set.ofList [ scopeRepository ] }
                 { RoleId = "BranchAdmin"; AllowedOperations = branchAdminOperations; AppliesTo = Set.ofList [ scopeBranch ] }
                 { RoleId = "BranchWriter"; AllowedOperations = branchWriterOperations; AppliesTo = Set.ofList [ scopeBranch ] }
                 { RoleId = "BranchReader"; AllowedOperations = branchReaderOperations; AppliesTo = Set.ofList [ scopeBranch ] }
@@ -325,7 +329,20 @@ module Authorization =
         |> List.collect (fun role -> role.AllowedOperations |> Set.toList)
         |> Set.ofList
 
-    /// Checks path permission.
+    /// Matches the directory itself and descendants at a path segment boundary.
+    let private appliesToPath (target: string) (rule: PathPermission) =
+        let directory = normalizeFilePath rule.Path
+
+        directory = target
+        || (directory = Constants.RootDirectoryPath
+            && not (String.IsNullOrWhiteSpace target))
+        || (directory.Length > 0
+            && target.Length > directory.Length
+            && target.StartsWith(directory, StringComparison.Ordinal)
+            && (directory.EndsWith('/')
+                || target[directory.Length] = '/'))
+
+    /// Consider all matching ancestors together so a deeper grant cannot override NoAccess.
     let checkPathPermission (pathPermissions: PathPermission list) (effectiveClaims: Set<string>) (targetPath: RelativePath) (operation: Operation) =
         match operation with
         | PathRead
@@ -334,7 +351,7 @@ module Authorization =
 
             let matchingClaimPermissions =
                 pathPermissions
-                |> List.filter (fun pathPermission -> normalizeFilePath pathPermission.Path = normalizedTarget)
+                |> List.filter (appliesToPath normalizedTarget)
                 |> List.collect (fun pathPermission -> pathPermission.Permissions |> Seq.toList)
                 |> List.filter (fun permission -> effectiveClaims.Contains permission.Claim)
 

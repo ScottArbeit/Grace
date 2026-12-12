@@ -64,6 +64,51 @@ public partial class Program
     internal static string GetGraceServerListenAddressFile(string runId) =>
         Path.Combine(GetTestRunStateRoot(runId), "grace-server.address");
 
+    /// <summary>The argument `start-debuglocal.ps1 -Isolated` passes, with the run id after it, to mark a worktree's
+    /// isolated DebugLocal stack.</summary>
+    internal const string IsolatedRunArgumentPrefix = "--grace-isolated-run-id=";
+
+    /// <summary>Returns the run id an isolated DebugLocal launch passed, or null for every other launch.</summary>
+    internal static string? GetIsolatedRunId(string[] args) =>
+        args.LastOrDefault(argument => argument.StartsWith(IsolatedRunArgumentPrefix, StringComparison.Ordinal)) is { } marked
+        && marked.Length > IsolatedRunArgumentPrefix.Length
+            ? marked[IsolatedRunArgumentPrefix.Length..]
+            : null;
+
+    /// <summary>Builds the AppHost's options. An isolated DebugLocal stack runs without the Aspire dashboard: Grace.Server
+    /// gets the test namespace's Service Bus connection string, and the dashboard would show it among Grace.Server's
+    /// environment variables.</summary>
+    internal static DistributedApplicationOptions CreateBuilderOptions(string[] args) =>
+        new() { Args = args, DisableDashboard = GetIsolatedRunId(args) is not null };
+
+    /// <summary>The names under which an isolated stack's launcher can hand this process the test namespace's Service
+    /// Bus connection string.</summary>
+    private static readonly string[] IsolatedServiceBusConnectionStringSettings =
+        [EnvironmentVariables.AzureServiceBusConnectionString, "GRACE_TEST_SERVICEBUS_CONNECTION_STRING"];
+
+    /// <summary>Returns the Service Bus connection string an isolated stack's launcher handed this process, and removes
+    /// every name it could have used from this process's environment. Aspire's orchestrator copies that environment to
+    /// every process it starts, the build it coordinates for Grace.Server and the container runtime's commands included,
+    /// so the string reaches Grace.Server only as Grace.Server's own setting.</summary>
+    internal static string? TakeIsolatedServiceBusConnectionString()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusConnectionString);
+
+        foreach (var name in IsolatedServiceBusConnectionStringSettings)
+        {
+            Environment.SetEnvironmentVariable(name, null);
+        }
+
+        return connectionString;
+    }
+
+    /// <summary>Holds an isolated DebugLocal stack's TEMP folder, where its Grace.Server writes its request logs.</summary>
+    internal static string GetIsolatedRunTempDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "temp");
+
+    /// <summary>A value Grace.Server reads as unset. Windows drops an empty environment variable, and the process would
+    /// then inherit the developer's own value.</summary>
+    internal const string UnsetValue = " ";
+
     /// <summary>Gives a test run's Grace.Server port 0 at its first launch, and the port that launch bound at every
     /// later launch, so a restart keeps the address the test host already uses.</summary>
     internal static string GetGraceServerTestListenUrl(string listenAddressFile)
@@ -71,6 +116,48 @@ public partial class Program
         var recorded = Shared::Grace.Shared.Utilities.tryReadListenAddress(listenAddressFile);
         var port = FSharpOption<Uri>.get_IsSome(recorded) ? recorded.Value.Port : 0;
         return "http://127.0.0.1:" + port;
+    }
+
+    /// <summary>Chooses the hosted Grace.Cache's database path and managed root. A test run keeps them in its own state
+    /// folder, so it never shares a cache with DebugLocal or another run. DebugLocal uses both configured paths, or with
+    /// neither a Grace/Cache/DebugLocal folder under local application data, which must be an absolute path. That
+    /// folder is apart from a standalone `dotnet run`'s, so both can run at once. One path without the other is refused,
+    /// because the database records which ZIPs the managed root holds.</summary>
+    internal static (string DatabasePath, string ManagedRoot) GetGraceCacheStoragePaths(
+        string? testRunId,
+        string? configuredDatabasePath,
+        string? configuredManagedRoot,
+        string localApplicationData)
+    {
+        if (testRunId is not null)
+        {
+            var runCacheRoot = Path.Combine(GetTestRunStateRoot(testRunId), "cache");
+            return (Path.Combine(runCacheRoot, "cache.db"), Path.Combine(runCacheRoot, "managed"));
+        }
+
+        var hasDatabasePath = !string.IsNullOrWhiteSpace(configuredDatabasePath);
+        var hasManagedRoot = !string.IsNullOrWhiteSpace(configuredManagedRoot);
+
+        if (hasDatabasePath && hasManagedRoot)
+        {
+            return (configuredDatabasePath!, configuredManagedRoot!);
+        }
+
+        if (hasDatabasePath || hasManagedRoot)
+        {
+            throw new InvalidOperationException(
+                "Set both Cache__DatabasePath and Cache__ManagedRoot, or neither: the database and its managed root stay paired.");
+        }
+
+        if (string.IsNullOrWhiteSpace(localApplicationData) || !Path.IsPathFullyQualified(localApplicationData))
+        {
+            throw new InvalidOperationException(
+                "Grace.Cache needs Cache__DatabasePath and Cache__ManagedRoot: the local application data folder is "
+                + "unavailable, so there is no default.");
+        }
+
+        var localRoot = Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal");
+        return (Path.Combine(localRoot, "cache.db"), Path.Combine(localRoot, "managed"));
     }
 
     /// <summary>A range of Orleans silo and gateway port pairs: pair i is silo port SiloPortBase + i and gateway port
@@ -220,7 +307,9 @@ public partial class Program
                 .AddEnvironmentVariables()
                 .Build();
 
-            IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(args);
+            var isolatedRunId = GetIsolatedRunId(args);
+            var isolatedServiceBusConnectionString = isolatedRunId is null ? null : TakeIsolatedServiceBusConnectionString();
+            IDistributedApplicationBuilder builder = DistributedApplication.CreateBuilder(CreateBuilderOptions(args));
 
             // Run-mode switch:
             //   - Local (default): Azurite, Cosmos emulator, and Redis with Azure Service Bus
@@ -254,6 +343,12 @@ public partial class Program
                     || value.Equals("true", StringComparison.OrdinalIgnoreCase)
                     || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
             var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestFixedPorts));
+            if (isolatedRunId is not null && (isPublishMode || isAzureDebugRun || testRunId != isolatedRunId || useFixedTestPorts))
+            {
+                throw new InvalidOperationException(
+                    $"An isolated DebugLocal stack runs only in Local mode with GRACE_TESTING=1, GRACE_TEST_RUN_ID={isolatedRunId}, and no GRACE_TEST_FIXED_PORTS. Start it with: pwsh ./scripts/start-debuglocal.ps1 -Isolated");
+            }
+
             const string pubSubSystem = "AzureServiceBus";
 
             // A test run lets Aspire pick each emulator's host port, so runs from other worktrees, and DebugLocal, can
@@ -289,8 +384,8 @@ public partial class Program
                 Directory.CreateDirectory(logDirectory);
 
                 // Hosted test runs don't host Grace.Cache: no test uses it, and the tests that need a cache start their
-                // own on port 0. Without Cache__DatabasePath it would exit at startup, and with it, runs from separate
-                // worktrees would share one cache database. A GRACE_TEST_FIXED_PORTS run keeps it, as before.
+                // own on port 0. A GRACE_TEST_FIXED_PORTS run keeps it, with its storage in the run's own folder, so no
+                // test run shares a cache database with DebugLocal or with another run.
                 IResourceBuilder<Aspire.Hosting.Dotnet.DotnetProjectResource>? graceCache = null;
                 if (testRunId is null || useFixedTestPorts)
                 {
@@ -300,8 +395,13 @@ public partial class Program
                         .WithEnvironment("ASPNETCORE_URLS", cacheUrl)
                         .WithHttpEndpoint(targetPort: cacheTargetPort, name: "http");
                     var forwardedCacheKeys = new List<string>();
-                    AddOptionalEnvironment(graceCache, configuration, "Cache__DatabasePath", forwardedCacheKeys);
-                    AddOptionalEnvironment(graceCache, configuration, "Cache__ManagedRoot", forwardedCacheKeys);
+                    var (cacheDatabasePath, cacheManagedRoot) = GetGraceCacheStoragePaths(
+                        testRunId,
+                        ResolveSetting(configuration, "Cache__DatabasePath"),
+                        ResolveSetting(configuration, "Cache__ManagedRoot"),
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify));
+                    AddOptionalEnvironment(graceCache, "Cache__DatabasePath", cacheDatabasePath, forwardedCacheKeys);
+                    AddOptionalEnvironment(graceCache, "Cache__ManagedRoot", cacheManagedRoot, forwardedCacheKeys);
                     AddOptionalEnvironment(graceCache, configuration, "GRACE_CACHE_MAX_CONCURRENT_FILLS", forwardedCacheKeys);
                     LogForwardedSettings("Grace.Cache local settings", forwardedCacheKeys);
                 }
@@ -343,6 +443,23 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.OrleansSiloPort, orleansPorts.SiloPort.ToString(System.Globalization.CultureInfo.InvariantCulture))
                         .WithEnvironment(EnvironmentVariables.OrleansGatewayPort, orleansPorts.GatewayPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     Console.WriteLine($"Using Orleans silo port {orleansPorts.SiloPort} and gateway port {orleansPorts.GatewayPort}.");
+                }
+
+                if (isolatedRunId is not null)
+                {
+                    // An isolated stack shares no telemetry sink with another stack: no dashboard collects its traces,
+                    // it sends none to Azure Monitor, and it writes its request logs under its own TEMP folder.
+                    // Grace.Server falls back to its configuration, user secrets included, for an unset Application
+                    // Insights connection string; the Azure Monitor off switch is read from the process environment only.
+                    var runTemp = GetIsolatedRunTempDirectory(isolatedRunId);
+                    Directory.CreateDirectory(runTemp);
+                    graceServer
+                        .WithEnvironment("OTLP_ENDPOINT_URL", UnsetValue)
+                        .WithEnvironment(EnvironmentVariables.ApplicationInsightsConnectionString, UnsetValue)
+                        .WithEnvironment(EnvironmentVariables.AzureMonitorDisabled, "true")
+                        .WithEnvironment("TEMP", runTemp)
+                        .WithEnvironment("TMP", runTemp);
+                    otlpEndpoint = "none: an isolated stack exports no traces";
                 }
 
                 graceCache?
@@ -505,11 +622,27 @@ public partial class Program
                         .WithEnvironment(EnvironmentVariables.GraceLogDirectory, logDirectory)
                         .WithEnvironment(EnvironmentVariables.DebugEnvironment, "Local");
 
-                    graceServer
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusConnectionString))
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
-                        .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
+                    if (testRunId is not null && !useFixedTestPorts)
+                    {
+                        // A run with its own run id, a hosted test run or an isolated DebugLocal stack, takes Service
+                        // Bus only from its launcher: a topic only that run uses, and the test namespace's connection
+                        // string. It never falls back to user secrets, a default topic, or the developer's namespace,
+                        // so two stacks on one machine can't receive each other's events. The connection string is a
+                        // setting of Grace.Server alone: the hosted harness adds it to Grace.Server itself, and an
+                        // isolated stack's Grace.Server gets the one its launcher handed this process.
+                        graceServer.WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, string.Empty);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusConnectionString, isolatedServiceBusConnectionString, null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusTopic, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic), null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.AzureServiceBusSubscription, Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusSubscription), null);
+                    }
+                    else
+                    {
+                        graceServer
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusConnectionString, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusConnectionString))
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
+                            .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
+                    }
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
                     var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
                     Console.WriteLine(fixedPorts ? "  - Azurite at http://localhost:10000-10002" : "  - Azurite and Cosmos on Aspire-assigned host ports");
@@ -518,8 +651,10 @@ public partial class Program
                     {
                         Console.WriteLine("  - Cosmos emulator at http://localhost:8081");
                     }
-                    Console.WriteLine("  - Service Bus: Azure.");
-                    Console.WriteLine("  - Aspire dashboard at http://localhost:18888");
+                    Console.WriteLine(testRunId is not null && !useFixedTestPorts
+                        ? $"  - Service Bus: Azure, this run's topic '{Environment.GetEnvironmentVariable(EnvironmentVariables.AzureServiceBusTopic) ?? "<none supplied>"}'."
+                        : "  - Service Bus: Azure.");
+                    Console.WriteLine(isolatedRunId is null ? "  - Aspire dashboard at http://localhost:18888" : "  - No Aspire dashboard: an isolated stack runs without one.");
                     Console.WriteLine($"  - OTLP endpoint {otlpEndpoint}");
                 }
                 else
@@ -786,7 +921,7 @@ public partial class Program
         IResourceBuilder<T> resource,
         string name,
         string? value,
-        IList<string> forwardedKeys)
+        IList<string>? forwardedKeys)
         where T : IResourceWithEnvironment
     {
         if (!string.IsNullOrWhiteSpace(value))
