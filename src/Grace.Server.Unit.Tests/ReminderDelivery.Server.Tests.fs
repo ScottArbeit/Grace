@@ -26,6 +26,13 @@ type IRecordedUploadSessionActor =
 /// when the UploadSession grain was entered.
 type ReminderDeliveryFixture() =
 
+    let mutable now = Instant.FromUtc(2026, 12, 7, 9, 0)
+
+    let clock =
+        { new IClock with
+            member _.GetCurrentInstant() = now
+        }
+
     let sessionKey = Guid.Parse("8d3c1f4e-6a2b-4c9d-8e7f-1a2b3c4d1276")
     let sessionGrainId = GrainId.Create(GrainType.Create("uploadsession"), GrainIdKeyExtensions.CreateGuidKey(sessionKey))
     let calls = ResizeArray<string>()
@@ -161,7 +168,7 @@ type ReminderDeliveryFixture() =
 
     let metadata correlationId =
         {
-            Timestamp = SystemClock.Instance.GetCurrentInstant()
+            Timestamp = now
             CorrelationId = correlationId
             Principal = "tester"
             ClientType = Microsoft.FSharp.Core.Option.None
@@ -206,13 +213,31 @@ type ReminderDeliveryFixture() =
         document.EnforceEtag <- true
         document.Version <- document.Version + 1L
 
-    /// Activates the real UploadSession grain and starts a session with no block intents, so its cleanup makes no
-    /// blob request.
-    member _.Start() =
+    /// Storage failure boundaries for the session event document.
+    member _.SessionDocument = sessionEvents
+
+    /// Allow storage faults on a Reminder before its first activation.
+    member _.Document id = reminderDocument id
+
+    /// Discard both actors and read the committed documents on their next turns.
+    member _.Restart() =
         task {
-            sessionGrain <- Grace.Actors.UploadSession.UploadSessionActor(sessionEvents.Activate())
+            reminderGrains.Clear()
+            sessionGrain <- Grace.Actors.UploadSession.UploadSessionActor(sessionEvents.Activate(), clock)
             ActorTestHarness.attachGrain sessionGrain sessionGrainId factory.Value ignore
             do! sessionGrain.OnActivateAsync(CancellationToken.None)
+        }
+
+    /// Set the actor clock without moving stored timestamps.
+    member _.AdvanceTo at = now <- at
+
+    /// The ordinary actor read used to establish upload scope.
+    member _.Read() = (sessionGrain :> IUploadSessionActor).Get "scope"
+
+    /// Start a session with no block intents, so its cleanup makes no blob request.
+    member this.Start() =
+        task {
+            do! this.Restart()
 
             let start =
                 UploadSessionCommand.Start
@@ -270,6 +295,153 @@ type ReminderDeliveryTests() =
     let inActorContext (body: ReminderDeliveryFixture -> Task<unit>) =
         let fixture = ReminderDeliveryFixture()
         ActorTestHarness.withActorContext fixture.Factory (fun () -> body fixture :> Task)
+
+    /// No client retries. An overdue delivery starts expiry, loses the session write acknowledgement and
+    /// resumes from the replacement Reminder after restart. Neither the outage nor delivery adds an hour.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OverdueReminderResumesExpiryAfterRestart(loseReply: bool) =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.Start()
+                let session = fixture.StoredSession
+                let deadline = session.StartedAt.Plus(Duration.FromMinutes 60L)
+                let id = Grace.Actors.UploadSession.cleanupReminderId session.RepositoryId session.UploadSessionId
+                let state = Grace.Actors.UploadSession.createCleanupReminderState session.UploadSessionId session.RepositoryId "start" "prior"
+
+                let! _ =
+                    fixture.StoreReminder(
+                        ReminderDto.CreateWithId
+                            id
+                            ActorName.UploadSession
+                            fixture.SessionActorId
+                            session.OwnerId
+                            session.OrganizationId
+                            session.RepositoryId
+                            ReminderTypes.PhysicalDeletion
+                            deadline
+                            (ReminderState.UploadSessionPhysicalDeletion state)
+                            "prior"
+                    )
+
+                let deliver () = Grace.Server.ReminderService.deliverDueReminder id "overdue"
+                do! fixture.Restart()
+                fixture.AdvanceTo(deadline.Minus(Duration.FromTicks 1L))
+                let! early = deliver ()
+                Assert.That(Result.isError early, Is.True)
+                Assert.That(fixture.SessionWrites, Is.EqualTo 1)
+                let at = deadline.Plus(Duration.FromHours 24)
+                fixture.AdvanceTo at
+                do! fixture.Restart()
+
+                if loseReply then
+                    fixture.SessionDocument.AfterCommit <- fun _ -> raise (System.IO.IOException "expiry response")
+
+                    try
+                        let! _ = deliver ()
+                        Assert.Fail "Expected lost expiry response"
+                    with
+                    | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "expiry response")
+
+                    fixture.SessionDocument.AfterCommit <- ignore
+                    Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.Expired)
+                else
+                    let! moved = deliver ()
+                    Assert.That(Result.isOk moved, Is.True, "A replaced Reminder was handled successfully.")
+
+                let document = fixture.Document id
+                let replacement = unbox<ReminderDto> document.Document.Value
+                let due = at.Plus(DefaultPhysicalDeletionReminderDuration)
+                Assert.That(fixture.StoredSession.CompletedAt, Is.EqualTo(Some at))
+                Assert.That(replacement.ReminderTime, Is.EqualTo due)
+                Assert.That(fixture.ReminderDocuments.Count, Is.EqualTo 1)
+                do! fixture.Restart()
+                fixture.AdvanceTo due
+                let! cleaned = deliver ()
+                Assert.That(Result.isOk cleaned, Is.True)
+                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
+                Assert.That(document.Document.IsNone, Is.True)
+                Assert.That(document.Writes, Is.EqualTo 2)
+                Assert.That(fixture.SessionWrites, Is.EqualTo 5)
+            })
+
+    /// Interrupt the Reminder write before closing the session. Either an old delivery or a retry must restore the
+    /// original deadline. A duplicate delivery cannot discard the replacement or run cleanup early.
+    [<TestCase(false, false); TestCase(false, true); TestCase(true, false); TestCase(true, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.InterruptedExpiryScheduling(prior: bool, lostReply: bool) =
+        inActorContext (fun fixture ->
+            task {
+                do! fixture.Start()
+                let session = fixture.StoredSession
+                let id = Grace.Actors.UploadSession.cleanupReminderId session.RepositoryId session.UploadSessionId
+                let document = fixture.Document id
+                document.EnforceEtag <- true
+                let at = session.StartedAt.Plus(Duration.FromMinutes 61L)
+                fixture.AdvanceTo at
+                let due = at.Plus(DefaultPhysicalDeletionReminderDuration)
+
+                if prior then
+                    let state = Grace.Actors.UploadSession.createCleanupReminderState session.UploadSessionId session.RepositoryId "progress" "prior"
+
+                    let! _ =
+                        fixture.StoreReminder(
+                            ReminderDto.CreateWithId
+                                id
+                                ActorName.UploadSession
+                                fixture.SessionActorId
+                                session.OwnerId
+                                session.OrganizationId
+                                session.RepositoryId
+                                ReminderTypes.PhysicalDeletion
+                                (at.Minus(Duration.FromMinutes 1L))
+                                (ReminderState.UploadSessionPhysicalDeletion state)
+                                "prior"
+                        )
+
+                    ()
+
+                let fail _ = raise (System.IO.IOException "schedule")
+
+                if lostReply then
+                    document.AfterCommit <- fail
+                else
+                    document.BeforeCommit <- fail
+
+                try
+                    let! _ = fixture.Read()
+                    Assert.Fail "Expected a failed Reminder write"
+                with
+                | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "schedule")
+
+                document.BeforeCommit <- ignore
+                document.AfterCommit <- ignore
+                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.Started)
+                Assert.That(document.Document.IsSome, Is.EqualTo(prior || lostReply))
+                let deliver () = Grace.Server.ReminderService.deliverDueReminder id "deliver"
+
+                if prior then
+                    let! _ = deliver ()
+                    ()
+                else
+                    let! retry = fixture.Read()
+                    Assert.That(retry.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+
+                Assert.That(fixture.StoredSession.CleanupReminderScheduledAt, Is.EqualTo(Some due))
+                let stored = unbox<ReminderDto> document.Document.Value
+                Assert.That(stored.ReminderTime, Is.EqualTo due)
+                do! fixture.Restart()
+                let! _ = deliver ()
+                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                Assert.That(document.Document.IsSome, Is.True)
+                Assert.That(fixture.SessionWrites, Is.EqualTo 3)
+                Assert.That(document.RejectedWrites, Is.Zero)
+                fixture.AdvanceTo due
+                let! cleaned = deliver ()
+                Assert.That(Result.isOk cleaned, Is.True)
+                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
+                Assert.That(document.Document.IsNone, Is.True)
+            })
 
     /// An abandoned session's cleanup Reminder is read, handed to the session with no Reminder call running, and deleted
     /// once the session answers Ok. The delivery writes no Reminder and makes the session's usual two writes: the

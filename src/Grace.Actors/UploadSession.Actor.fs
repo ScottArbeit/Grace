@@ -1523,14 +1523,15 @@ module UploadSession =
     /// events show. Genuine progress is the Start, the first confirmation of each ContentBlock address, a claim that
     /// adds a reuse range not claimed before, and the first Finalized. Confirming an already-confirmed address again,
     /// under any operation ID, is not progress. None when no Start is recorded. It reads no clock and does no I/O.
-    let internal inactivityDeadline (events: seq<UploadSessionEvent>) =
+    type private InactivityProgress() =
         let confirmedAddresses = HashSet<ContentBlockAddress>(StringComparer.Ordinal)
         let claimedRangeKeys = HashSet<string>(StringComparer.Ordinal)
         let mutable started = false
         let mutable finalized = false
         let mutable latestProgress: Instant option = None
 
-        for uploadSessionEvent in events do
+        /// Apply a committed event once, including when rebuilding after a restart.
+        member _.Record(uploadSessionEvent: UploadSessionEvent) =
             let isProgress =
                 match uploadSessionEvent.Event with
                 | UploadSessionEventType.Started _ when not started ->
@@ -1556,11 +1557,19 @@ module UploadSession =
                 | Some latest when latest >= progressAt -> ()
                 | _ -> latestProgress <- Some progressAt
 
-        if started then
-            latestProgress
-            |> Option.map (fun latest -> latest.Plus(inactivityWindow))
-        else
-            None
+        /// Activation time, retries and outage duration never enter this calculation.
+        member _.Deadline =
+            if started then
+                latestProgress
+                |> Option.map (fun latest -> latest.Plus(inactivityWindow))
+            else
+                None
+
+    /// Reconstruct the same deadline from the event document without an actor or a clock.
+    let internal inactivityDeadline (events: seq<UploadSessionEvent>) =
+        let progress = InactivityProgress()
+        Seq.iter progress.Record events
+        progress.Deadline
 
     /// Whether an upload session may expire for inactivity at `now`: only a started session that is still open, at or
     /// after `effectiveDeadline`. A session that never started, or that already finalized, expired, was abandoned, or
@@ -1594,18 +1603,25 @@ module UploadSession =
         | _ -> None
 
     /// Implements the Orleans grain for session actor.
-    type UploadSessionActor([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
+    type UploadSessionActor internal (state: IPersistentState<List<UploadSessionEvent>>, clock: IClock) =
         inherit Grain()
 
         let log = loggerFactory.CreateLogger("UploadSession.Actor")
         let mutable uploadSessionDto = UploadSessionDto.Default
         let mutable needsReload = false
+        let mutable progress = InactivityProgress()
 
         /// Rebuild the snapshot from the events loaded with the current storage version.
         let rebuildSnapshot () =
+            progress <- InactivityProgress()
+
             uploadSessionDto <-
                 state.State
-                |> Seq.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
+                |> Seq.fold
+                    (fun dto event ->
+                        progress.Record event
+                        UploadSessionDto.UpdateDto event dto)
+                    UploadSessionDto.Default
 
             needsReload <- false
 
@@ -1616,6 +1632,10 @@ module UploadSession =
                     do! state.ReadStateAsync()
                     rebuildSnapshot ()
             }
+
+        /// Orleans activates the session with the silo clock. Request timestamps do not determine expiry.
+        new([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
+            UploadSessionActor(state, SystemClock.Instance)
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -1641,23 +1661,99 @@ module UploadSession =
 
                 do! state.WriteStateAsync()
 
+                List.iter progress.Record events
                 uploadSessionDto <- applyEvents events uploadSessionDto
                 needsReload <- false
             }
 
-        /// Record an expiry refusal before answering it. A later effective deadline cannot reopen the session.
-        /// The caller supplies the check instant in this turn. False only rules out expiry, not other refusals.
-        /// Keep the block evidence intact until hold release and cleanup can be scheduled safely.
-        member internal this.IsExpiredOrRecordExpiry(effectiveDeadline: Instant option, check: EventMetadata) =
+        /// Write the one cleanup Reminder before committing expiry. A failed first write cannot leave a
+        /// closed session with no way to resume. An unknown outcome retries under the same derived id.
+        member private this.BeginExpiry(expired: UploadSessionEvent) =
             task {
-                do! ensureLoaded ()
+                let session = uploadSessionDto
+                let metadata = expired.Metadata
+                let cleanup = createCleanupReminderState session.UploadSessionId session.RepositoryId (eventOperationId expired) metadata.CorrelationId
 
-                if isDueForInactivityExpiry uploadSessionDto effectiveDeadline check.Timestamp then
-                    // Expiry has its own operation id so the refused request cannot replay as a success.
-                    let expiry = UploadSessionEventType.Expired(Guid.NewGuid().ToString("N"))
-                    do! this.ApplyEvents [ { Event = expiry; Metadata = check } ]
+                let reminder =
+                    ReminderDto.CreateWithId
+                        (cleanupReminderId session.RepositoryId session.UploadSessionId)
+                        actorName
+                        this.IdentityString
+                        session.OwnerId
+                        session.OrganizationId
+                        session.RepositoryId
+                        ReminderTypes.PhysicalDeletion
+                        (metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration))
+                        (ReminderState.UploadSessionPhysicalDeletion cleanup)
+                        metadata.CorrelationId
 
-                return uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired
+                do! createReminder reminder
+                do! this.ApplyEvents [ expired ]
+            }
+
+        /// A command, scope read or delivery resumes an interrupted expiry from the original event.
+        /// Do not authorize cleanup until each distinct block has retired this session, including unused intents.
+        member private this.FinishExpiry() =
+            task {
+                if uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired then
+                    let session = uploadSessionDto
+                    let expired = state.State[state.State.Count - 1]
+                    let metadata = expired.Metadata
+
+                    for intent in
+                        session.BlockUploadIntents
+                        |> Array.distinctBy (fun intent -> intent.ContentBlockAddress) do
+                        let key = ContentBlockMetadataActorKey.Create session.StoragePoolId intent.ContentBlockAddress
+                        let block = orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(key, metadata.CorrelationId)
+
+                        match! block.ReleaseUploadHold session.RepositoryId session.UploadSessionId metadata with
+                        | Error error -> invalidOp error.Error
+                        | Ok () -> ()
+
+                    do! this.ApplyEvents(cleanupEvents session (eventOperationId expired) metadata)
+            }
+
+        /// The persisted progress alone sets the deadline. Return true only when this turn replaced the
+        /// inactivity Reminder. The expiry operation has its own id, so a refused command cannot replay as a success.
+        member private this.CheckExpiry(now, correlationId) =
+            task {
+                let due = isDueForInactivityExpiry uploadSessionDto progress.Deadline now
+
+                if due then
+                    let metadata =
+                        { Timestamp = now; CorrelationId = correlationId; Principal = "system"; ClientType = None; Properties = Dictionary<string, string>() }
+
+                    let expire = UploadSessionCommand.Expire(Guid.NewGuid().ToString("N"))
+
+                    match decideCommand state.State uploadSessionDto expire metadata with
+                    | Ok decision -> do! this.BeginExpiry decision.Events.Head
+                    | Error error -> invalidOp error.Error
+
+                do! this.FinishExpiry()
+                return due
+            }
+
+        /// A previously due delivery can reach this turn after expiry replaced its Reminder. Honor retention
+        /// and keep the same staging-delete prerequisite for direct and delivered expiry cleanup.
+        member private this.PrepareDeletion(now, correlationId, delivered) =
+            task {
+                let expired =
+                    uploadSessionDto.LifecycleState = UploadSessionLifecycleState.RetentionPending
+                    && state.State.Exists (fun recorded ->
+                        match recorded.Event with
+                        | UploadSessionEventType.Expired _ -> true
+                        | _ -> false)
+
+                if expired
+                   && (uploadSessionDto.CleanupReminderScheduledAt
+                       |> Option.exists (fun due -> now < due)) then
+                    return Error(graceError correlationId "UploadSession expiry cleanup is not due yet.")
+                elif delivered || expired then
+                    match! deleteUploadSessionStagingPayloads uploadSessionDto correlationId with
+                    | Error error -> return Error error
+                    | Ok _ -> return Ok()
+                else
+                    return Ok()
             }
 
         /// Coordinates compact physical state events logic for the UploadSession actor.
@@ -2098,20 +2194,35 @@ module UploadSession =
                     | ReminderTypes.PhysicalDeletion, ReminderState.UploadSessionPhysicalDeletion reminderState ->
                         this.correlationId <- reminderState.CorrelationId
 
-                        let metadata = EventMetadata.New reminderState.CorrelationId "system"
-                        let command = UploadSessionCommand.DeletePhysicalState reminderState.OperationId
+                        let now = clock.GetCurrentInstant()
+                        let! replaced = this.CheckExpiry(now, reminderState.CorrelationId)
 
-                        match decideCommand state.State uploadSessionDto command metadata with
-                        | Ok decision ->
-                            match! deleteUploadSessionStagingPayloads uploadSessionDto metadata.CorrelationId with
+                        if replaced then
+                            // DeleteIfUnchanged keeps the replacement for the end of retention.
+                            return Ok()
+                        else
+                            let metadata =
+                                {
+                                    Timestamp = now
+                                    CorrelationId = reminderState.CorrelationId
+                                    Principal = "system"
+                                    ClientType = None
+                                    Properties = Dictionary<string, string>()
+                                }
+
+                            let command = UploadSessionCommand.DeletePhysicalState reminderState.OperationId
+
+                            match decideCommand state.State uploadSessionDto command metadata with
+                            | Ok decision ->
+                                match! this.PrepareDeletion(now, metadata.CorrelationId, true) with
+                                | Error error -> return Error error
+                                | Ok _ ->
+                                    if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+
+                                    do! this.CompactPhysicalStateEvents()
+                                    this.DeactivateActorOnIdle()
+                                    return Ok()
                             | Error error -> return Error error
-                            | Ok _ ->
-                                if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
-
-                                do! this.CompactPhysicalStateEvents()
-                                this.DeactivateActorOnIdle()
-                                return Ok()
-                        | Error error -> return Error error
                     | reminderType, reminderState ->
                         return
                             Error(
@@ -2133,11 +2244,12 @@ module UploadSession =
                         <> UploadSessionId.Empty
                 }
 
-            /// Returns the current UploadSession actor state snapshot.
+            /// Resolve overdue or interrupted expiry before callers use this snapshot to authorize an upload.
             member this.Get correlationId =
                 task {
                     this.correlationId <- correlationId
                     do! ensureLoaded ()
+                    let! _ = this.CheckExpiry(clock.GetCurrentInstant(), correlationId)
                     return uploadSessionDto
                 }
 
@@ -2156,7 +2268,30 @@ module UploadSession =
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, commandName command)
 
-                    match decideCommand state.State uploadSessionDto command metadata with
+                    let now = clock.GetCurrentInstant()
+
+                    match command with
+                    | UploadSessionCommand.Expire _ -> do! this.FinishExpiry()
+                    | _ -> do! this.CheckExpiry(now, metadata.CorrelationId) :> Task
+
+                    // The silo stamps progress when it admits the command, even if a queued request has an old clock.
+                    let metadata =
+                        match command with
+                        | UploadSessionCommand.Start _
+                        | UploadSessionCommand.ConfirmBlockUploaded _
+                        | UploadSessionCommand.ClaimReuseRanges _ -> { metadata with Timestamp = now }
+                        | _ -> metadata
+
+                    let! result =
+                        task {
+                            match decideCommand state.State uploadSessionDto command metadata, command with
+                            | Ok decision, UploadSessionCommand.DeletePhysicalState _ ->
+                                let! prepared = this.PrepareDeletion(now, metadata.CorrelationId, false)
+                                return prepared |> Result.map (fun () -> decision)
+                            | result, _ -> return result
+                        }
+
+                    match result with
                     | Ok decision ->
                         match command with
                         | UploadSessionCommand.FinalizeManifest finalize ->
@@ -2191,11 +2326,17 @@ module UploadSession =
                                 | Error error -> return Error error
                                 | Ok prevalidatedMerges ->
                                     let! revalidationResult = this.RevalidatePrevalidatedContentBlockMetadata prevalidatedMerges metadata
+                                    // Evidence reads can span the rest of the hour. Use the same instant for
+                                    // the final deadline check and the progress event that would advance it.
+                                    let verifiedAt = clock.GetCurrentInstant()
 
                                     match revalidationResult with
                                     | Error error -> return Error error
+                                    | Ok () when isDueForInactivityExpiry uploadSessionDto progress.Deadline verifiedAt ->
+                                        let! _ = this.CheckExpiry(verifiedAt, metadata.CorrelationId)
+                                        return Error(graceError metadata.CorrelationId "UploadSession expired before manifest verification completed.")
                                     | Ok () ->
-                                        let decision = stampFinalizeAtVerification uploadSessionDto decision (getCurrentInstant ())
+                                        let decision = stampFinalizeAtVerification uploadSessionDto decision verifiedAt
 
                                         /// Coordinates finalization events logic for the UploadSession actor.
                                         let finalizationEvents, retentionEvents = splitFinalizeEvents decision.Events
@@ -2223,21 +2364,16 @@ module UploadSession =
 
                                             return Ok returnValue
                         | _ ->
-                            if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+                            if not decision.Events.IsEmpty then
+                                match command with
+                                | UploadSessionCommand.Expire _ ->
+                                    // The decision also describes retention. Record that only after the effects succeed.
+                                    do! this.BeginExpiry decision.Events.Head
+                                    do! this.FinishExpiry()
+                                | _ -> do! this.ApplyEvents decision.Events
 
                             match command with
                             | UploadSessionCommand.Abandon operationId when not decision.WasIdempotentReplay ->
-                                let reminderState =
-                                    createCleanupReminderState decision.Session.UploadSessionId decision.Session.RepositoryId operationId metadata.CorrelationId
-
-                                do!
-                                    (this :> IGraceReminderWithGuidKey)
-                                        .ScheduleReminderAsync
-                                        ReminderTypes.PhysicalDeletion
-                                        DefaultPhysicalDeletionReminderDuration
-                                        (ReminderState.UploadSessionPhysicalDeletion reminderState)
-                                        metadata.CorrelationId
-                            | UploadSessionCommand.Expire operationId when not decision.WasIdempotentReplay ->
                                 let reminderState =
                                     createCleanupReminderState decision.Session.UploadSessionId decision.Session.RepositoryId operationId metadata.CorrelationId
 

@@ -71,14 +71,14 @@ module Reminder =
 
         let log = loggerFactory.CreateLogger("Reminder.Actor")
 
-        /// True after a deferral write whose outcome is unknown, until a reload of the persisted state succeeds. Storage
+        /// True after a deferral or UploadSession replacement of unknown outcome, until a reload succeeds. Storage
         /// may have committed that write without its reply, so this activation's ETag may be stale.
         let mutable persistedStateIsUncertain = false
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
-        /// Reloads the persisted reminder and its ETag when a deferral write's outcome is unknown, so no delivery, write or
+        /// Reloads the persisted reminder and its ETag when a write's outcome is unknown, so no delivery, write or
         /// clear runs on stale metadata. A failed reload is logged, keeps the state uncertain, and propagates, so the
         /// caller reports failure and writes and clears nothing; the stored reminder stays as it is and the next delivery
         /// tries the reload again.
@@ -101,7 +101,7 @@ module Reminder =
 
                         log.LogWarning(
                             reloadFailure.SourceException,
-                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload reminder {ReminderId} after its deferral's outcome was lost. It answers no delivery and writes and clears nothing until a reload succeeds. Actor {ActorName}||{ActorId}.",
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload reminder {ReminderId} after its write's outcome was lost. It answers no delivery and writes and clears nothing until a reload succeeds. Actor {ActorName}||{ActorId}.",
                             getCurrentInstantExtended (),
                             getMachineName,
                             this.correlationId,
@@ -216,7 +216,11 @@ module Reminder =
                             (fun () ->
                                 task {
                                     do! this.EnsurePersistedStateIsCurrentAsync()
-                                    return! persistCreateWith (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder
+                                    // Expiry retries overwrite the same id. A lost reply leaves its ETag stale.
+                                    persistedStateIsUncertain <- reminder.ActorName = ActorName.UploadSession
+                                    let! saved = persistCreateWith (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder
+                                    persistedStateIsUncertain <- false
+                                    return saved
                                 }),
                             reminder,
                             correlationId
@@ -362,8 +366,11 @@ module Reminder =
 
             /// Returns the current Reminder actor state snapshot.
             member this.Get(correlationId: CorrelationId) =
-                this.correlationId <- correlationId
-                reminderState.State.Reminder |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
+                    return reminderState.State.Reminder
+                }
 
             /// Coordinates remind logic for the Reminder actor.
             member this.Remind(correlationId: CorrelationId) : Task<Result<unit, GraceError>> =

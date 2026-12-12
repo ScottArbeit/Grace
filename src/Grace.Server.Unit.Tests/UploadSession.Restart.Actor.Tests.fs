@@ -165,6 +165,9 @@ type UploadSessionRestartActorTests() =
     /// Runs on every block evidence read, after the request's own decision; a scenario sets it to act mid-finalize.
     member val private OnEvidenceRead: unit -> unit = ignore with get, set
 
+    /// The activation clock can cross the deadline while a block read is in progress.
+    member val private Clock: IClock = SystemClock.Instance with get, set
+
     /// Runs `body` with a real UploadSession grain over `stored`, a real ContentBlockMetadata grain, and doubles for
     /// the reminder and dedupe grains. The first reminder Create fails when `stopBeforeReminder` is set.
     member private this.WithUploadSession
@@ -182,6 +185,7 @@ type UploadSessionRestartActorTests() =
         this.Reminders.Clear()
         this.LastEvidenceRead <- Instant.MinValue
         this.OnEvidenceRead <- ignore
+        this.Clock <- SystemClock.Instance
         let mutable contentBlockMetadata = Unchecked.defaultof<IContentBlockMetadataActor>
         let mutable reminderCreates = 0
 
@@ -228,7 +232,7 @@ type UploadSessionRestartActorTests() =
 
         let activate () =
             task {
-                let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate())
+                let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate(), this.Clock)
                 ActorTestHarness.attachGrain grain (GrainId.Create("uploadsession", "upload-session-restart")) factory ignore
                 do! grain.OnActivateAsync(CancellationToken.None)
                 return grain :> IUploadSessionActor
@@ -428,6 +432,39 @@ type UploadSessionRestartActorTests() =
                 )
             })
 
+    /// A finalize request is not progress until its evidence has been verified. It cannot restart the hour.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.ExpiryDuringFinalizeEvidenceRead() =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let started = Instant.FromUtc(2026, 12, 7, 9, 0)
+                let mutable now = started
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! first = activate ()
+                do! this.Upload first
+                let deadline = started.Plus(Duration.FromMinutes 60L)
+                now <- deadline.Minus(Duration.FromTicks 1L)
+                this.OnEvidenceRead <- fun () -> now <- deadline
+                let! result = first.Handle finalize (metadata "finalize" now)
+                Assert.That(now, Is.EqualTo deadline)
+                Assert.That(Result.isError result, Is.True, "Verification reached the deadline before Finalized.")
+                let! restarted = activate ()
+                let! retry = restarted.Handle finalize (metadata "retry" now)
+                Assert.That(Result.isError retry, Is.True)
+                let! session = restarted.Get "check"
+                Assert.That(session.FinalizedManifestAddress.IsNone, Is.True)
+                Assert.That(session.CompletedAt, Is.EqualTo(Some deadline))
+                Assert.That(this.Reminders.Count, Is.EqualTo 1)
+            })
+
     /// A first finalize validates its manifest and bytes once, when Handle decides it, and never again after the block
     /// evidence reads that follow. Its payload is corrupted once those reads begin, as a second validation would see
     /// it; the finalize still succeeds with one Finalized event, because nothing reads the bytes again.
@@ -570,7 +607,13 @@ type UploadSessionRestartActorTests() =
 
                 try
                     let! first = activate ()
-                    let now = SystemClock.Instance.GetCurrentInstant()
+                    // Deliver a due expiry Reminder, after the full retention interval.
+                    let now =
+                        SystemClock
+                            .Instance
+                            .GetCurrentInstant()
+                            .Minus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
+
                     let! _ = handle first startExpiring (metadata "start" now)
                     let! _ = handle first (intentFor "intent-first" block.Address block.Payload (int64 fileBytes.Length)) (metadata "intent-first" now)
 

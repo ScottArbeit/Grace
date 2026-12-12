@@ -44,14 +44,17 @@ module UploadSessionProgressEvents =
             kind, operationId, stored.Metadata.Timestamp)
 
 /// Drives one real UploadSession grain, over a stored event document, through the requests an upload makes, and records
-/// what each request leaves. Main has no inactivity deadline yet; #1276 keys its deadline off the progress these steps
-/// record or don't. Each test runs only the requests it needs, so one refused request fails only the tests that send it.
-///
-/// Current-main assumption, which a deadline implementation may change: these paths call no other grain, so any grain
-/// call fails the step. A deadline reminder could make one.
+/// what each request leaves. The default grain factory rejects unexpected calls before expiry.
 type UploadSessionProgressFixture() =
 
     let started = Instant.FromUtc(2026, 12, 7, 9, 0)
+    let mutable now = started
+
+    let clock =
+        { new IClock with
+            member _.GetCurrentInstant() = now
+        }
+
     let fileBytes = Text.Encoding.UTF8.GetBytes("a block confirmed once and replayed")
 
     let block =
@@ -94,11 +97,6 @@ type UploadSessionProgressFixture() =
 
     /// Controls failures independently of the current activation.
     member _.Storage = stored
-
-    /// Run the internal expiry check at the supplied instant, without a Reminder or a grant store.
-    member _.CheckExpiry deadline now =
-        (actor :?> Grace.Actors.UploadSession.UploadSessionActor)
-            .IsExpiredOrRecordExpiry(Some deadline, metadata "expiry" now)
 
     /// Reads the last committed document without calling the actor.
     member _.StoredEvents = committedEvents ()
@@ -164,6 +162,9 @@ type UploadSessionProgressFixture() =
     /// The instant the session started.
     member _.Started = started
 
+    /// Advance the silo clock independently of the timestamp on a queued request.
+    member _.AdvanceTo instant = now <- instant
+
     /// The block the upload confirms.
     member _.Block = block
 
@@ -179,7 +180,7 @@ type UploadSessionProgressFixture() =
     /// Starts one activation of the real grain over the stored document.
     member _.Activate() =
         task {
-            let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate())
+            let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate(), clock)
             ActorTestHarness.attachGrain grain (GrainId.Create("uploadsession", "upload-session-progress")) factory ignore
             do! grain.OnActivateAsync(CancellationToken.None)
             actor <- grain :> IUploadSessionActor
@@ -209,6 +210,8 @@ type UploadSessionProgressFixture() =
 
     /// Sends one command through the real Handle and records whether it was accepted.
     member this.Handle name command (timestamp: Instant) =
+        now <- max now timestamp
+
         this.Record name (fun grain ->
             task {
                 match! grain.Handle command (metadata name timestamp) with
@@ -238,19 +241,17 @@ type UploadSessionProgressFixture() =
                 return Ok None, Some session
             })
 
-    /// The actor reads GetContentBlockUploadUri makes for an active session: loadSessionForScope
-    /// (Storage.Server.fs:384-396) calls Get, and GetEvents only when Get returns an empty session. This substitute
-    /// skips the route's DTO reconstruction, its validation (Storage.Server.fs:1322-1370) and URI signing
-    /// (Storage.Server.fs:1582-1616), so it pins the session reads, not the route.
+    /// Invoke the server scope lookup used before issuing an upload URI, without signing or fetching blobs.
     member this.ReadSessionAsTheUploadUriRouteDoes() =
         this.Record "upload-URI route session reads" (fun grain ->
             task {
-                let! session = grain.Get "upload-uri"
+                let server =
+                    Assembly
+                        .Load("Grace.Server")
+                        .GetType("Grace.Server.Storage", true)
 
-                if session.UploadSessionId = UploadSessionId.Empty then
-                    let! _ = grain.GetEvents "upload-uri"
-                    ()
-
+                let lookup = server.GetMethod("loadSessionForScope", BindingFlags.NonPublic ||| BindingFlags.Static)
+                let! session = lookup.Invoke(null, [| box grain; box "upload-uri" |]) :?> Task<UploadSessionDto>
                 return Ok None, Some session
             })
 
@@ -320,8 +321,8 @@ type UploadSessionProgressFixture() =
     /// The same confirmation sent again ten minutes later.
     member this.ReplayConfirmation() = this.Handle "replay confirmation" (this.Confirm "confirm") (started.Plus(Duration.FromMinutes 20L))
 
-/// #1276, "A slow upload can finish": the progress and no-progress facts its deadline will key off, as main records them
-/// today. Main has no inactivity deadline; these tests pin what each request leaves so the deadline can build on it.
+/// #1276, "A slow upload can finish": the progress and no-progress facts its deadline will key off, as the grain records them,
+/// including the first request or scope lookup after the hour passes.
 [<Parallelizable(ParallelScope.Self)>]
 type UploadSessionProgressActorTests() =
 
@@ -379,52 +380,111 @@ type UploadSessionProgressActorTests() =
             Assert.That((confirmations fixture).Length, Is.EqualTo(if committed then 1 else 0))
         }
 
-    /// A later deadline could admit this retry on time alone. Only the saved refusal keeps the upload closed.
-    [<Test>]
+    /// Run expiry against the real session and block actors with a separate Reminder double.
+    let withExpiry (body: UploadSessionProgressFixture -> DedupeWritesCluster -> Task<unit>) =
+        let cluster = DedupeWritesCluster(StoragePoolId "pool-session-progress")
+        cluster.Run(fun () -> body (UploadSessionProgressFixture()) cluster :> Task)
+
+    /// A queued confirmation arrives at +30s with a pre-deadline request stamp. Retry at +200s after restart.
+    [<TestCase(false); TestCase(true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ExpiryRefusalSurvivesALaterDeadline() =
-        inActorContext (fun fixture ->
+    member _.ExpiryRefusalSurvivesRestart(interruptRelease: bool) =
+        withExpiry (fun fixture cluster ->
             task {
                 do! fixture.StartAndRegister()
                 let! invalid = fixture.Handle "invalid operation" (fixture.Confirm String.Empty) fixture.Started
-                Assert.That(Result.isError invalid.Outcome, Is.True, "An unrelated refusal must still allow a valid confirmation.")
+                Assert.That(Result.isError invalid.Outcome, Is.True)
                 let! _ = fixture.RequireNewBlockConfirmed()
                 let original = fixture.StoredSession
+                let address = fixture.Block.Address
+                let block = cluster.MetadataGrain address
+                let sibling = Guid.NewGuid()
+                let acquire sessionId = block.AcquireUploadHold original.RepositoryId sessionId (EventMetadata.New "hold" "tester")
+                let! held = acquire original.UploadSessionId
+                let! other = acquire sibling
+                Assert.That(Result.isOk held && Result.isOk other, Is.True)
+                let document = cluster.BlockDocument address
                 let deadline = fixture.Started.Plus(Duration.FromMinutes 70L)
                 let refusedAt = deadline.Plus(Duration.FromSeconds 30L)
                 let retryAt = deadline.Plus(Duration.FromSeconds 200L)
-                let later = deadline.Plus(Duration.FromSeconds 300L)
+                fixture.AdvanceTo refusedAt
                 let before = fixture.Writes
-                let! early = fixture.CheckExpiry deadline (deadline.Minus(Duration.FromTicks 1L))
-                Assert.That(early, Is.False)
-                Assert.That(fixture.Writes, Is.EqualTo before)
-                let! refused = fixture.CheckExpiry deadline refusedAt
-                Assert.That(refused, Is.True)
+                let expire () = fixture.Handle "confirm after deadline" (fixture.Confirm "new") fixture.Started
+
+                if interruptRelease then
+                    document.BeforeCommit <- fun _ -> raise (System.IO.IOException "release")
+                    do! expectFailure "release" (fun () -> expire ())
+                    document.BeforeCommit <- ignore
+                    Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.Expired)
+                    Assert.That(fixture.StoredSession.CleanupReminderScheduledAt.IsNone, Is.True)
+                else
+                    let! result = expire ()
+                    Assert.That(Result.isError result.Outcome, Is.True)
+
                 let saved = fixture.StoredSession
-                Assert.That(saved.LifecycleState, Is.EqualTo UploadSessionLifecycleState.Expired)
                 Assert.That(saved.CompletedAt, Is.EqualTo(Some refusedAt))
                 Assert.That(saved.ConfirmedBlockUploads, Is.EqualTo original.ConfirmedBlockUploads)
                 Assert.That(saved.BlockUploadIntents, Is.EqualTo original.BlockUploadIntents)
-                Assert.That(saved.CleanupReminderScheduledAt.IsNone, Is.True)
+                cluster.RestartBlocks()
                 do! fixture.Activate()
-                let! retry = fixture.CheckExpiry later retryAt
-                Assert.That(retry, Is.True, "A later deadline cannot undo a saved expiry refusal.")
+                Assert.That(Grace.Actors.UploadSession.inactivityDeadline fixture.StoredEvents, Is.EqualTo(Some deadline))
                 let! mutation = fixture.Handle "new confirmation" (fixture.Confirm "new") retryAt
-                let! cleanup = fixture.Handle "cleanup" (UploadSessionCommand.DeletePhysicalState "delete") retryAt
+                Assert.That(Result.isError mutation.Outcome, Is.True)
+                Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
 
-                Assert.That(Result.isError mutation.Outcome, Is.True, "No new confirmation after expiry.")
-                Assert.That(Result.isError cleanup.Outcome, Is.True, "Expiry alone cannot authorize physical deletion.")
+                Assert.That(
+                    fixture.StoredSession.CleanupReminderScheduledAt,
+                    Is.EqualTo(Some(refusedAt.Plus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)))
+                )
 
-                Assert.That(fixture.StoredSession, Is.EqualTo saved)
-                Assert.That(fixture.Writes - before, Is.EqualTo 1)
-                Assert.That(fixture.OtherGrainCalls, Is.Empty)
+                let! cleanup = fixture.Handle "early cleanup" (UploadSessionCommand.DeletePhysicalState "delete") retryAt
+                Assert.That(Result.isError cleanup.Outcome, Is.True)
+                Assert.That(fixture.Writes - before, Is.EqualTo 2)
+                let! late = (cluster.MetadataGrain address).AcquireUploadHold original.RepositoryId original.UploadSessionId (EventMetadata.New "late" "tester")
+                Assert.That(Result.isError late, Is.True)
+                let events = ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> document.Document.Value)
+
+                let dto =
+                    events
+                    |> Seq.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty
+
+                Assert.That(dto.UploadHolds, Is.EqualTo(Set.singleton (original.RepositoryId, sibling)))
+                Assert.That(document.Writes, Is.EqualTo 3)
+            })
+
+    /// Repeated confirmation and reactivation cannot move the deadline. Status and URI reads must not
+    /// present a session as active after the hour, even when there was no delivery during an outage.
+    [<TestCase(0L); TestCase(86400L)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExpiryOnFirstReadAfterOutage(seconds: int64) =
+        withExpiry (fun fixture _ ->
+            task {
+                do! fixture.StartAndRegister()
+                let! _ = fixture.RequireNewBlockConfirmed()
+                let deadline = fixture.Started.Plus(Duration.FromMinutes 70L)
+                let! _ = fixture.Handle "same block" (fixture.Confirm "again") (deadline.Minus(Duration.FromMinutes 1L))
+                let before = fixture.Writes
+                do! fixture.Activate()
+                fixture.AdvanceTo(deadline.Minus(Duration.FromTicks 1L))
+                let! openSession = fixture.LiveSession()
+                Assert.That(openSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.UploadingBlocks)
+                Assert.That(fixture.Writes, Is.EqualTo before)
+                fixture.AdvanceTo(deadline.Plus(Duration.FromSeconds seconds))
+                do! fixture.Activate()
+                let! read = fixture.ReadSessionAsTheUploadUriRouteDoes()
+                Assert.That(read.Reply.Value.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                Assert.That(Grace.Actors.UploadSession.inactivityDeadline fixture.StoredEvents, Is.EqualTo(Some deadline))
+                do! fixture.Activate()
+                let! retry = fixture.AnotherIntent()
+                Assert.That(Result.isError retry.Outcome, Is.True)
+                Assert.That(fixture.Writes - before, Is.EqualTo 2)
             })
 
     /// Neither a failed write nor an unreadable outcome can answer expired. Only a committed refusal survives.
     [<TestCase(false, false); TestCase(true, false); TestCase(false, true); TestCase(true, true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ExpiryRefusalWriteFailure(committed: bool, restart: bool) =
-        inActorContext (fun fixture ->
+        withExpiry (fun fixture cluster ->
             task {
                 let store = fixture.Storage
                 store.EnforceEtag <- true
@@ -432,29 +492,32 @@ type UploadSessionProgressActorTests() =
                 let deadline = fixture.Started.Plus(Duration.FromMinutes 60L)
                 let refusedAt = deadline.Plus(Duration.FromSeconds 30L)
                 let retryAt = deadline.Plus(Duration.FromSeconds 200L)
-                let later = deadline.Plus(Duration.FromSeconds 300L)
                 let before = store.Writes
                 let fail _ = raise (System.IO.IOException "expiry write")
                 if committed then store.AfterCommit <- fail else store.BeforeCommit <- fail
-                do! expectFailure "expiry write" (fun () -> fixture.CheckExpiry deadline refusedAt)
+                do! expectFailure "expiry write" (fun () -> fixture.Handle "confirm" (fixture.Confirm "confirm") refusedAt)
+                Assert.That(store.Writes - before, Is.EqualTo(if committed then 1 else 0))
                 store.BeforeCommit <- ignore
                 store.AfterCommit <- ignore
+                let retry () = fixture.Handle "confirm" (fixture.Confirm "confirm") retryAt
 
                 if restart then
                     do! fixture.Activate()
                 else
                     store.BeforeRead <- fun () -> raise (System.IO.IOException "expiry reload")
-                    do! expectFailure "expiry reload" (fun () -> fixture.CheckExpiry later retryAt)
+                    do! expectFailure "expiry reload" (fun () -> retry ())
                     store.BeforeRead <- ignore
 
-                let! refused = fixture.CheckExpiry later retryAt
-                Assert.That(refused, Is.EqualTo committed)
-                Assert.That(store.Writes - before, Is.EqualTo(if committed then 1 else 0))
-                let! confirmation = fixture.Handle "confirm" (fixture.Confirm "confirm") retryAt
-                Assert.That(Result.isError confirmation.Outcome, Is.EqualTo committed)
-                Assert.That(fixture.StoredSession.CompletedAt, Is.EqualTo(if committed then Some refusedAt else None))
-                Assert.That(fixture.Writes - before, Is.EqualTo 1)
-                Assert.That(fixture.OtherGrainCalls, Is.Empty)
+                let! confirmation = retry ()
+                Assert.That(Result.isError confirmation.Outcome, Is.True)
+                Assert.That(fixture.StoredSession.CompletedAt, Is.EqualTo(Some(if committed then refusedAt else retryAt)))
+                Assert.That(fixture.Writes - before, Is.EqualTo 2)
+
+                Assert.That(
+                    (cluster.BlockDocument fixture.Block.Address)
+                        .Writes,
+                    Is.EqualTo 1
+                )
             })
 
     /// Issue #1325. The first successful response must already have exactly one durable confirmation.
