@@ -4699,6 +4699,426 @@ module LibrarySynchronizationWindowsServerTests =
                     [| "Photos" |]
         }
 
+    /// #1148, file first: A creates the file Photos, and B creates the folder Photos holding a.txt, before either syncs.
+    /// Runs on A, B, A all succeed. Both copies end with A's file at Photos and B's folder, with a.txt, under the
+    /// conflict-copy name of B's create.
+    [<Test>]
+    let ``a file and a folder created with the same name on two copies both survive`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "file-first-folder"
+            use proxy = createdProxy
+            File.WriteAllText(Path.Combine(copyA, "Library", "Photos"), "file from A")
+            let photosB = Path.Combine(copyB, "Library", "Photos")
+            Directory.CreateDirectory(photosB) |> ignore
+            File.WriteAllText(Path.Combine(photosB, "a.txt"), "a.txt from B")
+
+            // The issue's own sequence (#1148, File first), kept on purpose with no extra run. If hosted CI shows B needs
+            // another pass to bring a.txt along, that's a finding against the clause, not something to add here.
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            // B's folder create, the one local folder create whose receipt is a conflict copy of A's file. Its
+            // SourcePath follows the move, so it's found by its receipt, not by the path it was created at.
+            let fileA =
+                Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
+                |> Array.filter (fun item ->
+                    item.Tombstone.IsNone
+                    && item.Namespace
+                       |> Option.exists (fun ns -> ns.Name = "Photos"))
+
+            Assert.That(fileA, Has.Length.EqualTo(1), "A holds one live item named Photos.")
+
+            let createB =
+                let creates =
+                    Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                    |> Array.filter (fun operation ->
+                        operation.Direction = "local"
+                        && operation.Kind = Grace.Types.Common.ItemKind.Directory
+                        && operation.Accepted
+                           |> Option.exists (fun change ->
+                               change.OperationId = operation.OperationId
+                               && change.Conflict
+                                  |> Option.exists (fun conflict -> conflict.OriginalItemId = fileA[0].ItemId)))
+
+                if creates.Length <> 1 then
+                    Assert.Fail($"Expected exactly one folder create on B kept as a conflict copy of A's Photos; found {creates.Length}.")
+
+                creates[0].OperationId
+
+            let copy = conflictCopyName "Photos" createB
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        "Photos", "file from A"
+                        copy + "/a.txt", "a.txt from B"
+                    |]
+                    [| copy |]
+
+            // The exact bytes each copy wrote: File.WriteAllText without an encoding writes UTF-8 with no BOM. Comparing
+            // whole byte arrays fails a BOM or another encoding that decodes to the same text.
+            let written (text: string) = Text.UTF8Encoding(false).GetBytes(text)
+
+            for library in
+                [
+                    Path.Combine(copyA, "Library")
+                    Path.Combine(copyB, "Library")
+                ] do
+                Assert.That(File.ReadAllBytes(Path.Combine(library, "Photos")), Is.EqualTo(written "file from A"), library)
+                Assert.That(File.ReadAllBytes(Path.Combine(library, copy, "a.txt")), Is.EqualTo(written "a.txt from B"), library)
+        }
+
+    /// #1148: a copy's one live item with this name in the Library folder.
+    let private liveItemNamed copy repositoryId (name: string) =
+        let items =
+            Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+            |> Array.filter (fun item ->
+                item.Tombstone.IsNone
+                && item.Namespace
+                   |> Option.exists (fun ns -> ns.Name = name))
+
+        Assert.That(items, Has.Length.EqualTo(1), $"{copy} holds one live item named {name}.")
+        items[0]
+
+    /// #1148: the one local create of this kind on a copy whose receipt is a conflict copy of the given item. Its
+    /// SourcePath follows the move, so it's found by its receipt, not by the path it was created at.
+    let private conflictCopyCreate copy repositoryId (kind: Grace.Types.Common.ItemKind) (originalItemId: Guid) =
+        let creates =
+            Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
+            |> Array.filter (fun operation ->
+                operation.Direction = "local"
+                && operation.Kind = kind
+                && operation.Accepted
+                   |> Option.exists (fun change ->
+                       change.OperationId = operation.OperationId
+                       && change.Conflict
+                          |> Option.exists (fun conflict -> conflict.OriginalItemId = originalItemId)))
+
+        if creates.Length <> 1 then
+            Assert.Fail($"Expected exactly one {kind} create on {copy} kept as a conflict copy of {originalItemId}; found {creates.Length}.")
+
+        creates[0]
+
+    /// #1148, folder first: A creates the folder Photos holding a.txt, and B creates the file Photos, before either syncs.
+    /// Runs on A, B, A all succeed. Both copies end with A's folder at Photos and B's file under the conflict-copy name of
+    /// B's create. On main, B stops at apply: the incoming folder create meets B's own file at Photos.
+    [<Test>]
+    let ``a folder accepted first and a file created with its name on another copy both survive`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "folder-first-file"
+            use proxy = createdProxy
+            let photosA = Path.Combine(copyA, "Library", "Photos")
+            Directory.CreateDirectory(photosA) |> ignore
+            File.WriteAllText(Path.Combine(photosA, "a.txt"), "a.txt from A")
+            File.WriteAllText(Path.Combine(copyB, "Library", "Photos"), "file from B")
+
+            // The issue's own sequence (#1148, Folder first), as for File first.
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let folderA = liveItemNamed copyA repositoryId "Photos"
+            Assert.That(folderA.ItemKind, Is.EqualTo(ItemKind.Directory))
+            let createB = conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.File folderA.ItemId
+            let copy = conflictCopyName "Photos" createB.OperationId
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        "Photos/a.txt", "a.txt from A"
+                        copy, "file from B"
+                    |]
+                    [| "Photos" |]
+        }
+
+    /// #1148, files saved inside meanwhile: as File first, and B saves b.txt into its Photos folder after its folder
+    /// create came back as a conflict copy and before sync moves the folder to that name. b.txt ends up in the
+    /// conflict-copy folder on both copies, with a.txt.
+    [<Test>]
+    let ``a file saved into a folder before it moves to its conflict copy moves with it`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "file-first-save-during-move"
+            use proxy = createdProxy
+            File.WriteAllText(Path.Combine(copyA, "Library", "Photos"), "file from A")
+            let photosB = Path.Combine(copyB, "Library", "Photos")
+            Directory.CreateDirectory(photosB) |> ignore
+            File.WriteAllText(Path.Combine(photosB, "a.txt"), "a.txt from B")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let fileA = liveItemNamed copyA repositoryId "Photos"
+
+            // B's run submits before it pulls. At its first pull, B's folder create is accepted as a conflict copy and the
+            // folder is still at Photos, so the save lands in the window the issue names.
+            let beforeMove = ref None
+
+            proxy.BeforeNextChangesGet (fun () ->
+                let accepted =
+                    Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                    |> Array.exists (fun operation ->
+                        operation.Direction = "local"
+                        && operation.Kind = Grace.Types.Common.ItemKind.Directory
+                        && operation.Accepted
+                           |> Option.exists (fun change ->
+                               change.Conflict
+                               |> Option.exists (fun conflict -> conflict.OriginalItemId = fileA.ItemId)))
+
+                beforeMove.Value <- Some(accepted, Directory.Exists(photosB))
+                File.WriteAllText(Path.Combine(photosB, "b.txt"), "b.txt from B"))
+
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            match beforeMove.Value with
+            | Some (accepted, folderInPlace) ->
+                Assert.That(accepted, Is.True, "B's folder create wasn't accepted as a conflict copy before the save.")
+                Assert.That(folderInPlace, Is.True, "B's folder had already moved before the save.")
+            | None -> Assert.Fail("B didn't pull.")
+
+            let createB = conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.Directory fileA.ItemId
+            let copy = conflictCopyName "Photos" createB.OperationId
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        "Photos", "file from A"
+                        copy + "/a.txt", "a.txt from B"
+                        copy + "/b.txt", "b.txt from B"
+                    |]
+                    [| copy |]
+        }
+
+    /// #1148, a folder replaces a file someone is editing (review of PR #1150): A deletes notes.txt and creates the folder
+    /// notes.txt at the freed name, while B edits the file. The server brings B's edit back under the conflict-copy name
+    /// of B's save. Runs on B and A succeed, and both copies end with the folder notes.txt and B's bytes beside it. On
+    /// main, the server rejects B's edit with itemTombstoned and B stops on every run.
+    [<Test>]
+    let ``a folder that replaces a file another copy edits keeps the edit beside it`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "folder-replaces-edited-file"
+            use proxy = createdProxy
+            let pathA, pathB = Path.Combine(copyA, "Library", "notes.txt"), Path.Combine(copyB, "Library", "notes.txt")
+            File.WriteAllText(pathA, "original notes")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let original = liveItemNamed copyB repositoryId "notes.txt"
+
+            // A deletes the file, then creates a folder at the freed name. Sync captures no local delete, so the delete
+            // reaches the server over HTTP, as in #1143's tests, and A's run applies it.
+            let! _ = changeNamespaceAsync repositoryId original true
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.Exists(pathA), Is.False, "A didn't apply the delete.")
+            Directory.CreateDirectory(pathA) |> ignore
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            Assert.That(
+                (liveItemNamed copyA repositoryId "notes.txt")
+                    .ItemKind,
+                Is.EqualTo(ItemKind.Directory)
+            )
+
+            File.WriteAllText(pathB, "edited on B")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let save =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.find (fun operation ->
+                    operation.Direction = "local"
+                    && (operation.MaterializedBase
+                        |> Option.exists (fun item -> item.ItemId = original.ItemId)))
+
+            Assert.That(save.Receipt.Value.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy))
+            let copy = conflictCopyName "notes.txt" save.OperationId
+
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| copy, "edited on B" |] [| "notes.txt" |]
+
+            for library in
+                [
+                    Path.Combine(copyA, "Library")
+                    Path.Combine(copyB, "Library")
+                ] do
+                Assert.That(File.ReadAllBytes(Path.Combine(library, copy)), Is.EqualTo(Text.UTF8Encoding(false).GetBytes("edited on B")), library)
+        }
+
+    /// #1148, review of ace74f72: as above, and B's run stops after A's delete applied and B moved its edit to the
+    /// conflict-copy name and recorded the move, before A's folder is published there (a SQLite trigger fails the
+    /// folder's preparation). An editor then saves notes.txt again on B. That save is captured as its own edit and kept
+    /// under its own receipt's name, not taken for the moved edit, and both copies end with the folder notes.txt and both
+    /// of B's versions.
+    [<Test>]
+    let ``a save at a replaced file's name after its edit moved away is kept too`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "folder-replaces-edited-file-saved-again"
+            use proxy = createdProxy
+            let pathA, pathB = Path.Combine(copyA, "Library", "notes.txt"), Path.Combine(copyB, "Library", "notes.txt")
+            File.WriteAllText(pathA, "original notes")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let original = liveItemNamed copyB repositoryId "notes.txt"
+            // As above: the delete reaches the server over HTTP, A applies it, then A creates the folder.
+            let! _ = changeNamespaceAsync repositoryId original true
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.Exists(pathA), Is.False, "A didn't apply the delete.")
+            Directory.CreateDirectory(pathA) |> ignore
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let folder = liveItemNamed copyA repositoryId "notes.txt"
+            Assert.That(folder.ItemKind, Is.EqualTo(ItemKind.Directory))
+
+            File.WriteAllText(pathB, "edited on B")
+
+            // Only the stored row of A's folder arriving carries its item id; its preparation comes after the move's
+            // record and before the folder is made.
+            localSql
+                copyB
+                $"CREATE TRIGGER fail_folder_preparation BEFORE UPDATE OF operation_json ON library_operations WHEN OLD.direction = 'remote' AND instr(OLD.operation_json, '{folder.ItemId}') > 0 BEGIN SELECT RAISE(ABORT,'folder preparation interrupted'); END;"
+            |> ignore
+
+            let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+
+            Assert.That(
+                interrupted.ExitCode,
+                Is.Not.Zero,
+                interrupted.StandardOutput
+                + interrupted.StandardError
+            )
+
+            let edit =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.find (fun operation ->
+                    operation.Direction = "local"
+                    && (operation.MaterializedBase
+                        |> Option.exists (fun item -> item.ItemId = original.ItemId)))
+
+            let copy = conflictCopyName "notes.txt" edit.OperationId
+            let movedTo: string = edit.SourcePath
+
+            // The edit moved and its move is recorded; A's folder isn't made yet, so nothing is at notes.txt.
+            Assert.That(movedTo, Is.EqualTo("Library/" + copy))
+            Assert.That(Path.Exists(pathB), Is.False, "B's edit or A's folder is at notes.txt.")
+            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", copy)), Is.EqualTo("edited on B"))
+
+            localSql copyB "DROP TRIGGER fail_folder_preparation;"
+            |> ignore
+
+            File.WriteAllText(pathB, "saved again on B")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let again =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun operation ->
+                    operation.Direction = "local"
+                    && operation.OperationId <> edit.OperationId
+                    && operation.Kind = Grace.Types.Common.ItemKind.File)
+
+            Assert.That(again, Has.Length.EqualTo(1), "The second save wasn't captured as its own operation.")
+
+            // The second save is its own edit, not chained on the moved one.
+            Assert.That(again[0].PredecessorId, Is.EqualTo(None))
+            Assert.That(again[0].Accepted.IsSome, Is.True)
+
+            let keptAs = again[0].Accepted.Value.Item.Namespace.Value.Name
+
+            Assert.That(keptAs, Is.Not.EqualTo("notes.txt"))
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        copy, "edited on B"
+                        keptAs, "saved again on B"
+                    |]
+                    [| "notes.txt" |]
+        }
+
+    /// #1148, crash during the local move: as File first, and B's run stops after it moves its folder to the conflict-copy
+    /// name and before it records the move. A SQLite trigger fails the transaction that records it, which leaves the
+    /// local state a crash there leaves. B's next run records the move and finishes, and both copies end as File first
+    /// does, with nothing lost.
+    [<Test>]
+    let ``a crash between a conflict-copy move and its record leaves the same final state`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "file-first-move-crash"
+            use proxy = createdProxy
+            File.WriteAllText(Path.Combine(copyA, "Library", "Photos"), "file from A")
+            let photosB = Path.Combine(copyB, "Library", "Photos")
+            Directory.CreateDirectory(photosB) |> ignore
+            File.WriteAllText(Path.Combine(photosB, "a.txt"), "a.txt from B")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let fileA = liveItemNamed copyA repositoryId "Photos"
+
+            // Only the record of the move rewrites a SourcePath to the conflict-copy path.
+            localSql
+                copyB
+                "CREATE TRIGGER fail_conflict_copy_record BEFORE UPDATE OF operation_json ON library_operations WHEN instr(NEW.operation_json, 'Library/Photos.conflict-') > 0 AND instr(OLD.operation_json, 'Library/Photos.conflict-') = 0 BEGIN SELECT RAISE(ABORT,'conflict-copy record interrupted'); END;"
+            |> ignore
+
+            let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+
+            Assert.That(
+                interrupted.ExitCode,
+                Is.Not.Zero,
+                interrupted.StandardOutput
+                + interrupted.StandardError
+            )
+
+            // The folder moved, with a.txt, and the move isn't recorded: the create's SourcePath is still Photos.
+            let createB = conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.Directory fileA.ItemId
+            let copy = conflictCopyName "Photos" createB.OperationId
+            let unrecorded: string = createB.SourcePath
+            Assert.That(unrecorded, Is.EqualTo("Library/Photos"))
+            Assert.That(Path.Exists(photosB), Is.False, "B's folder is still at Photos.")
+            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", copy, "a.txt")), Is.EqualTo("a.txt from B"))
+
+            localSql copyB "DROP TRIGGER fail_conflict_copy_record;"
+            |> ignore
+
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let recorded: string =
+                (conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.Directory fileA.ItemId)
+                    .SourcePath
+
+            Assert.That(recorded, Is.EqualTo("Library/" + copy))
+
+            do!
+                requireConvergedAsync
+                    proxy.BaseAddress
+                    [| copyA; copyB |]
+                    [|
+                        "Photos", "file from A"
+                        copy + "/a.txt", "a.txt from B"
+                    |]
+                    [| copy |]
+        }
+
     /// #1127, and the case PR #1123 couldn't verify: A edits plan.txt, and B and C each keep a late save as sync replaces
     /// it (#1122). Both kept files get the same conflict-copy name, from A's edit. The second to sync keeps both again,
     /// under its own create's conflict-copy name, and all three copies end with all four versions.

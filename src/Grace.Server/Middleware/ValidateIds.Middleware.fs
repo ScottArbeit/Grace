@@ -1,5 +1,6 @@
 namespace Grace.Server.Middleware
 
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Services
 open Grace.Server
 open Grace.Server.Security
@@ -36,6 +37,18 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
 
     /// Holds the property info for each request body type.
     let propertyLookup = ConcurrentDictionary<Type, EntityProperties>()
+
+    /// Reports whether a repository is deleted, from this server's cached answer when it has one; otherwise asks the
+    /// Repository actor, which caches the answer for two minutes.
+    let isRepositoryDeleted (repositoryId: RepositoryId) correlationId =
+        task {
+            match memoryCache.GetDeletedRepositoryIdEntry repositoryId with
+            | Some value when value = Grace.Shared.Constants.MemoryCache.DoesNotExist -> return true
+            | Some value when value = Grace.Shared.Constants.MemoryCache.Exists -> return false
+            | _ ->
+                let! deleted = repositoryIsDeleted $"{repositoryId}" correlationId
+                return deleted.IsSome
+        }
 
     /// Validates route identifiers before protected endpoint handlers read actor state.
     member this.Invoke(context: HttpContext) =
@@ -88,6 +101,13 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             // Cache the property list for this request body type.
                             propertyLookup.TryAdd(requestBodyType, entityProperties)
                             |> ignore
+
+                        // The gate's route decisions use the selected endpoint, not the raw request path (#1220).
+                        let gatePath = ValidateIdsDecisions.endpointPath (context.GetEndpoint()) path
+
+                        // A gate-only path resolves nothing; the deleted-repository gate below still reads its RepositoryId.
+                        let gatedProperties = entityProperties
+                        let entityProperties = ValidateIdsDecisions.resolvablePropertiesForPath gatePath entityProperties
 
                         // Check every Id and Name's format before resolving any of them, so a format error can't depend on
                         // whether an earlier entity exists.
@@ -164,6 +184,24 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                                                 repositoryIdString
                                                 correlationId
                                         )
+
+                        // Block a request that names a deleted repository, before anything under it is resolved (#1220).
+                        if refusal.IsNone
+                           && ValidateIdsDecisions.deletedRepositoryGateApplies gatePath gatedProperties then
+                            let requestedRepositoryId =
+                                match gatedProperties.RepositoryId.Value.GetValue(requestBody) with
+                                | :? string as repositoryId -> repositoryId
+                                | _ -> String.Empty
+
+                            match ValidateIdsDecisions.repositoryIdToGate graceIds requestedRepositoryId with
+                            | Some repositoryId ->
+                                match!
+                                    ValidateIdsDecisions.deletedRepositoryErrorMessage context.Request.Method gatePath (fun () ->
+                                        isRepositoryDeleted repositoryId correlationId)
+                                    with
+                                | Some error -> refusal <- Some(ValidateIdsDecisions.ValidateIdsRefusal.BadRequest(GraceError.Create error correlationId))
+                                | None -> ()
+                            | None -> ()
 
                         // Get branch information.
                         if ValidateIdsDecisions.shouldValidateEntity refusal entityProperties.BranchId entityProperties.BranchName then

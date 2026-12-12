@@ -29,9 +29,85 @@ module internal LibraryWin32 =
     [<Literal>]
     let OpenReparsePoint = 0x00200000u
 
+    /// FILE_LIST_DIRECTORY: read access to a folder, which counts for sharing, so a handle holding it can refuse others
+    /// delete access.
+    [<Literal>]
+    let ListDirectory = 0x00000001u
+
+    [<Literal>]
+    let ReadAttributes = 0x00000080u
+
+    /// FILE_SHARE_READ ||| FILE_SHARE_WRITE, without FILE_SHARE_DELETE: nobody can rename or delete the entry meanwhile.
+    [<Literal>]
+    let ShareReadWrite = 0x00000003u
+
+    [<Literal>]
+    let ShareAll = 0x00000007u
+
+    /// Lets CreateFileW open a folder.
+    [<Literal>]
+    let BackupSemantics = 0x02000000u
+
     /// FILE_INFO_BY_HANDLE_CLASS.FileDispositionInfo.
     [<Literal>]
     let FileDispositionInfo = 4
+
+    /// SYNCHRONIZE, which a handle opened for synchronous I/O needs.
+    [<Literal>]
+    let Synchronize = 0x00100000u
+
+    /// FILE_OPEN: open the entry only if it's there.
+    [<Literal>]
+    let NtOpen = 1u
+
+    /// FILE_SYNCHRONOUS_IO_NONALERT ||| FILE_OPEN_REPARSE_POINT: an ordinary synchronous handle on the entry itself,
+    /// never on what a reparse point leads to.
+    [<Literal>]
+    let NtOpenOptions = 0x00200020u
+
+    /// OBJ_CASE_INSENSITIVE, as Win32 opens names.
+    [<Literal>]
+    let CaseInsensitive = 0x00000040u
+
+    /// FILE_INFORMATION_CLASS.FileRenameInformation.
+    [<Literal>]
+    let FileRenameInformation = 10
+
+    [<Literal>]
+    let StatusObjectNameNotFound = 0xC0000034u
+
+    [<Literal>]
+    let StatusObjectNameCollision = 0xC0000035u
+
+    [<Literal>]
+    let StatusObjectPathNotFound = 0xC000003Au
+
+    /// OBJECT_ATTRIBUTES: a name to open, relative to RootDirectory when that's set.
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type ObjectAttributes =
+        val mutable Length: uint32
+        val mutable RootDirectory: nativeint
+        val mutable ObjectName: nativeint
+        val mutable Attributes: uint32
+        val mutable SecurityDescriptor: nativeint
+        val mutable SecurityQualityOfService: nativeint
+
+    /// IO_STATUS_BLOCK.
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type IoStatusBlock =
+        val mutable Status: nativeint
+        val mutable Information: nativeint
+
+    /// Opens a name relative to a folder handle already open, so nothing above that folder is looked up again.
+    [<DllImport("ntdll.dll")>]
+    extern int NtCreateFile(nativeint& fileHandle, uint32 desiredAccess, ObjectAttributes& objectAttributes, IoStatusBlock& ioStatusBlock, nativeint allocationSize, uint32 fileAttributes, uint32 shareAccess, uint32 createDisposition, uint32 createOptions, nativeint eaBuffer, uint32 eaLength)
+
+    /// Sets file information through an open handle; with FileRenameInformation it renames the entry the handle is on.
+    [<DllImport("ntdll.dll")>]
+    extern int NtSetInformationFile(SafeFileHandle fileHandle, IoStatusBlock& ioStatusBlock, nativeint information, uint32 length, int informationClass)
+
+    [<DllImport("ntdll.dll")>]
+    extern int RtlNtStatusToDosError(int status)
 
     /// Opens a file with the given access and sharing.
     [<DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)>]
@@ -452,3 +528,302 @@ module internal LibraryFilesystem =
                 invalidOp "Library final target verification failed."
         finally
             if File.Exists(staged) then File.Delete(staged)
+
+    /// #1148: runs after the conflict-copy checks, while the folders they checked are held, and just before the probe or
+    /// rename. Tests replace it to try to swap a checked folder for a junction.
+    let mutable internal afterConflictCopyCheck: string -> unit = ignore
+
+    /// #1148: opens one entry itself, never what a reparse point leads to, with this access and sharing. None when it
+    /// isn't there.
+    let private openEntry (path: string) access share =
+        let handle =
+            LibraryWin32.CreateFileW(
+                LibraryWin32.extendedPath path,
+                access,
+                share,
+                0n,
+                LibraryWin32.OpenExisting,
+                LibraryWin32.BackupSemantics
+                ||| LibraryWin32.OpenReparsePoint,
+                0n
+            )
+
+        if handle.IsInvalid then
+            let error = Marshal.GetLastWin32Error()
+            handle.Dispose()
+
+            // ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND.
+            if error = 2 || error = 3 then
+                None
+            else
+                raise (IOException($"Library sync couldn't open '{path}'.", Marshal.GetHRForLastWin32Error()))
+        else
+            Some handle
+
+    /// #1148: the exception a failed NT file call stands for, as .NET raises it for the same Win32 error.
+    let private ntFailure (status: int) (name: string) =
+        let error = LibraryWin32.RtlNtStatusToDosError status
+
+        // ERROR_ACCESS_DENIED.
+        if error = 5 then
+            UnauthorizedAccessException($"Library sync was denied access to '{name}'.") :> exn
+        else
+            IOException($"Library sync couldn't open or rename '{name}'.", int (0x80070000u ||| uint32 error))
+
+    /// #1148: opens one entry by name relative to a folder handle already open, never following a reparse point. The
+    /// lookup starts at that folder, so nothing above it is resolved again. None when the entry isn't there.
+    let private openRelative (folder: SafeFileHandle) (name: string) access share =
+        let buffer = Marshal.StringToHGlobalUni name
+        let objectName = Marshal.AllocHGlobal(2 * IntPtr.Size)
+
+        try
+            // UNICODE_STRING: Length, MaximumLength, then the buffer pointer at pointer alignment.
+            Marshal.WriteInt16(objectName, 0, int16 (2 * name.Length))
+            Marshal.WriteInt16(objectName, 2, int16 (2 * name.Length))
+            Marshal.WriteIntPtr(objectName, IntPtr.Size, buffer)
+
+            let mutable attributes = LibraryWin32.ObjectAttributes()
+            attributes.Length <- uint32 (Marshal.SizeOf<LibraryWin32.ObjectAttributes>())
+            attributes.RootDirectory <- folder.DangerousGetHandle()
+            attributes.ObjectName <- objectName
+            attributes.Attributes <- LibraryWin32.CaseInsensitive
+            let mutable status = LibraryWin32.IoStatusBlock()
+            let mutable handle = 0n
+
+            let result =
+                LibraryWin32.NtCreateFile(
+                    &handle,
+                    access ||| LibraryWin32.Synchronize,
+                    &attributes,
+                    &status,
+                    0n,
+                    0u,
+                    share,
+                    LibraryWin32.NtOpen,
+                    LibraryWin32.NtOpenOptions,
+                    0n,
+                    0u
+                )
+
+            GC.KeepAlive folder
+
+            if result >= 0 then
+                Some(new SafeFileHandle(handle, true))
+            elif uint32 result = LibraryWin32.StatusObjectNameNotFound
+                 || uint32 result = LibraryWin32.StatusObjectPathNotFound then
+                None
+            else
+                raise (ntFailure result name)
+        finally
+            Marshal.FreeHGlobal objectName
+            Marshal.FreeHGlobal buffer
+
+    /// #1148: the kind of an entry, read through a handle on the entry itself. Raises when it's a reparse point.
+    let private kindOf (handle: SafeFileHandle) =
+        let attributes = File.GetAttributes(handle)
+
+        if attributes.HasFlag(FileAttributes.ReparsePoint) then
+            invalidOp "Library synchronization does not follow reparse points."
+        elif attributes.HasFlag(FileAttributes.Directory) then
+            Grace.Types.Common.ItemKind.Directory
+        else
+            Grace.Types.Common.ItemKind.File
+
+    /// #1148: the working root, opened once by its path and held without delete sharing for a whole pass of
+    /// conflict-copy decisions and moves. Every probe and move in the pass looks names up from this one handle, so a
+    /// junction above the root pointed elsewhere between them can't send a later call to another tree. Disposing it
+    /// ends the pass.
+    type ConflictCopyRoot internal (path: string, handle: SafeFileHandle) =
+        member _.Path = path
+        member internal _.Handle = handle
+
+        interface IDisposable with
+            member _.Dispose() = handle.Dispose()
+
+    /// #1148: opens and checks the working root for one pass of conflict-copy decisions and moves. Raises when it's
+    /// gone, isn't a folder or is a reparse point.
+    let holdConflictCopyRoot (root: string) =
+        let path =
+            Path
+                .GetFullPath(root)
+                .TrimEnd(Path.DirectorySeparatorChar)
+
+        match
+            openEntry
+                path
+                (LibraryWin32.ListDirectory
+                 ||| LibraryWin32.ReadAttributes)
+                LibraryWin32.ShareReadWrite
+            with
+        | None -> invalidOp "The Library working root is gone."
+        | Some handle ->
+            try
+                if kindOf handle
+                   <> Grace.Types.Common.ItemKind.Directory then
+                    invalidOp "The Library working root isn't a folder."
+
+                new ConflictCopyRoot(path, handle)
+            with
+            | _ ->
+                handle.Dispose()
+                reraise ()
+
+    /// #1148: holds every folder below the pass's working root down to a Library path's own folder open, without delete
+    /// sharing, so none of them can be renamed, deleted or swapped for a junction until the result is disposed. Each is
+    /// opened by name relative to the folder above, starting from the root the pass holds, so a junction put anywhere on
+    /// the path afterwards, above the root included, can't redirect what's held. Raises when the path isn't inside the
+    /// root, or a folder on the way is a reparse point or isn't a folder: the checks apply makes before publication. The
+    /// second value is the handle on the path's own folder, or None when a folder on the way is gone.
+    let private holdAncestry (root: ConflictCopyRoot) (path: string) =
+        let rootPath = root.Path
+        let path = Path.GetFullPath path
+
+        if not (path.StartsWith(rootPath + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) then
+            invalidOp "A Library path left the working root."
+
+        let below =
+            path
+                .Substring(rootPath.Length + 1)
+                .Split(Path.DirectorySeparatorChar)
+
+        let held = ResizeArray<SafeFileHandle>()
+
+        let release =
+            { new IDisposable with
+                member _.Dispose() = held |> Seq.iter (fun handle -> handle.Dispose())
+            }
+
+        let access =
+            LibraryWin32.ListDirectory
+            ||| LibraryWin32.ReadAttributes
+
+        let checkedFolder (handle: SafeFileHandle) =
+            held.Add handle
+
+            if kindOf handle
+               <> Grace.Types.Common.ItemKind.Directory then
+                invalidOp "Library filesystem ancestry changed before the conflict-copy move."
+
+            handle
+
+        try
+            let mutable folder = Some root.Handle
+
+            for name in below[.. below.Length - 2] do
+                folder <-
+                    folder
+                    |> Option.bind (fun parent -> openRelative parent name access LibraryWin32.ShareReadWrite)
+                    |> Option.map checkedFolder
+
+            release, folder
+        with
+        | _ ->
+            release.Dispose()
+            reraise ()
+
+    /// #1148: the kind of the entry with this name in a held folder, read from the entry itself. Raises when it's a
+    /// reparse point.
+    let private entryKindIn (folder: SafeFileHandle) (name: string) =
+        openRelative folder name LibraryWin32.ReadAttributes LibraryWin32.ShareAll
+        |> Option.map (fun handle ->
+            use handle = handle
+            kindOf handle)
+
+    /// #1148: what kind of entry sits at a Library path, for the conflict-copy move decision. Every folder from the
+    /// pass's working root down is checked and held while the entry itself is read through them, so a junction can't
+    /// make a move look done or still to do. A path whose folder is gone holds nothing.
+    let conflictCopyEntryKind (root: ConflictCopyRoot) (path: string) =
+        let held, folder = holdAncestry root path
+        use _ = held
+
+        folder
+        |> Option.bind (fun folder ->
+            afterConflictCopyCheck path
+            entryKindIn folder (Path.GetFileName path))
+
+    /// #1148: renames the entry an open handle is on to `name` inside a held folder, never over anything there. The
+    /// new name is looked up from that folder, not from a path.
+    let private renameIn (entry: SafeFileHandle) (folder: SafeFileHandle) (name: string) =
+        let nameOffset = 2 * IntPtr.Size + 4
+        let length = nameOffset + 2 * name.Length
+        let information = Marshal.AllocHGlobal(length + 2)
+
+        try
+            // FILE_RENAME_INFORMATION: ReplaceIfExists (false), RootDirectory, FileNameLength, FileName.
+            Marshal.WriteInt32(information, 0, 0)
+            Marshal.WriteIntPtr(information, IntPtr.Size, folder.DangerousGetHandle())
+            Marshal.WriteInt32(information, 2 * IntPtr.Size, 2 * name.Length)
+            Marshal.Copy(name.ToCharArray(), 0, information + nativeint nameOffset, name.Length)
+            let mutable status = LibraryWin32.IoStatusBlock()
+
+            let result = LibraryWin32.NtSetInformationFile(entry, &status, information, uint32 length, LibraryWin32.FileRenameInformation)
+
+            GC.KeepAlive folder
+
+            if result >= 0 then Ok() else Error result
+        finally
+            Marshal.FreeHGlobal information
+
+    /// #1148: moves this copy's own Library file or folder to its conflict-copy name, never over anything already there.
+    /// A rename keeps the entry itself, so its bytes and everything inside a folder go with it, and a save that lands at
+    /// the old name afterwards is a new file there, which capture finds. A program holding the file, or a file inside the
+    /// folder, open without delete sharing blocks the move, as it blocks File.Replace: the run stops and a later run tries
+    /// again once it's closed. Returns false, having changed nothing, when no entry of that kind is at the source. Every
+    /// folder from the working root down to the entry's is checked and held, without delete sharing, from before it looks
+    /// at the source until the rename is done, and the entry and its new name are looked up only from the held folder,
+    /// so a junction swapped in anywhere on the path, above the root included, can't redirect the rename. The root is the
+    /// one the pass's probes used.
+    let moveToConflictCopy (root: ConflictCopyRoot) (kind: Grace.Types.Common.ItemKind) (source: string) (destination: string) =
+        if
+            not
+                (
+                    String.Equals(
+                        Path.GetDirectoryName(Path.GetFullPath source),
+                        Path.GetDirectoryName(Path.GetFullPath destination),
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+        then
+            invalidOp "A conflict-copy move stays beside its entry inside the working root."
+
+        let held, folder = holdAncestry root source
+        use _ = held
+
+        let folder =
+            match folder with
+            | Some folder -> folder
+            | None -> invalidOp "Library filesystem ancestry changed before the conflict-copy move."
+
+        let name = Path.GetFileName source
+        let present () = entryKindIn folder name = Some kind
+
+        if not (present ()) then
+            false
+        else
+            if kind = Grace.Types.Common.ItemKind.File then beforeDisplace source
+
+            // The final check reads the entry through the handle the rename uses, opened with delete access but without
+            // delete sharing, so nobody can rename the checked entry aside or replace it before the rename. An editor
+            // holding the file open without delete sharing still makes this a sharing violation, as it does for File.Move.
+            match
+                openRelative
+                    folder
+                    name
+                    (LibraryWin32.DeleteAccess
+                     ||| LibraryWin32.ReadAttributes)
+                    LibraryWin32.ShareReadWrite
+                with
+            | None -> invalidOp "The Library entry changed just before its conflict-copy move."
+            | Some entry ->
+                use entry = entry
+
+                if kindOf entry <> kind then
+                    invalidOp "The Library entry changed just before its conflict-copy move."
+
+                afterConflictCopyCheck source
+
+                match renameIn entry folder (Path.GetFileName destination) with
+                | Ok () -> true
+                | Error status when uint32 status = LibraryWin32.StatusObjectNameCollision ->
+                    invalidOp $"The conflict-copy name '{Path.GetFileName destination}' is taken; Library sync kept both entries as they are."
+                | Error status -> raise (ntFailure status name)

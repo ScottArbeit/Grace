@@ -4018,11 +4018,11 @@ module LibraryRestartScenarios =
                 /// Expires only persisted upload events while the server is stopped.
                 let offline () =
                     task {
-                        let expiredAt =
-                            NodaTime.SystemClock.Instance.GetCurrentInstant()
-                            - NodaTime.Duration.FromSeconds(1L)
+                        // The window is 15 minutes from when the upload finished (#1145), so moving every recorded
+                        // instant back 16 minutes puts the finish more than a window ago and keeps the events in order.
+                        let shift = NodaTime.Duration.FromMinutes(16L)
 
-                        /// Rewrites the recorded preparation expiry without inventing an upload session.
+                        /// Rewrites the recorded upload instants without inventing an upload session.
                         let expireUpload uploadSessionId =
                             LibraryActorSnapshots.rewriteFrom<List<UploadSessionEvent>>
                                 state
@@ -4034,19 +4034,7 @@ module LibraryRestartScenarios =
                                     |> fun value -> value.UploadSessionId = uploadSessionId)
                                 (fun events ->
                                     events
-                                    |> Seq.map (fun event ->
-                                        match event.Event with
-                                        | UploadSessionEventType.Started start when start.UploadSessionId = uploadSessionId ->
-                                            { event with
-                                                Event =
-                                                    UploadSessionEventType.Started
-                                                        { start with
-                                                            LibraryPreparation =
-                                                                start.LibraryPreparation
-                                                                |> Option.map (fun binding -> { binding with ExpiresAt = expiredAt })
-                                                        }
-                                            }
-                                        | _ -> event)
+                                    |> Seq.map (fun event -> { event with Metadata = { event.Metadata with Timestamp = event.Metadata.Timestamp - shift } })
                                     |> List<UploadSessionEvent>)
                                 $"UploadSession {uploadSessionId:D} preparation expiry"
 

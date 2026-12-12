@@ -250,6 +250,38 @@ module MemoryCache =
             this.GetFromCache<Dictionary<string, obj>> $"{orleansContextPrefix}:{grainId}"
             |> Option.bind (fun orleansContext -> Some(orleansContext :> IReadOnlyDictionary<string, obj>))
 
+    /// Orders publishing a Repository's deleted state in this process's cache against forgetting it (#1220). A lookup
+    ///   reads the generation before it asks the Repository actor, and publishes the answer only if no Forget ran since,
+    ///   so an answer read before a committed delete or undelete never reaches the cache after that change cleared it.
+    ///   The check and the write are one step under the lock, as are the bump and the removal, so a reader never sees an
+    ///   earlier answer. This covers this process's cache only: a caller still returns the answer it received, and other
+    ///   processes keep their own entries until they expire.
+    type internal DeletedStateGeneration() =
+        let gate = obj ()
+        let mutable generation = 0L
+
+        /// The current generation, read before asking the Repository actor.
+        member internal _.Read() = lock gate (fun () -> generation)
+
+        /// Bumps the generation and removes the Repository's cached deleted state, as one step.
+        member internal _.Forget(cache: IMemoryCache, repositoryId: RepositoryId) =
+            lock gate (fun () ->
+                generation <- generation + 1L
+                cache.RemoveDeletedRepositoryIdEntry repositoryId)
+
+        /// Caches the Repository's deleted state only if no Forget ran since `observed` was read, as one step. Returns
+        ///   whether it wrote.
+        member internal _.TryPublish(cache: IMemoryCache, repositoryId: RepositoryId, observed: int64, value: string) =
+            lock gate (fun () ->
+                if generation = observed then
+                    cache.CreateDeletedRepositoryIdEntry repositoryId value
+                    true
+                else
+                    false)
+
+    /// This process's generation for Repository deleted-state entries.
+    let internal deletedRepositoryGeneration = DeletedStateGeneration()
+
     /// Lists the organization-name entries, as (owner, name), that an organization event makes stale: the created name,
     ///   which may be cached as missing; the old and new names on a rename; and the current name on a delete.
     let staleOrganizationNameEntries
