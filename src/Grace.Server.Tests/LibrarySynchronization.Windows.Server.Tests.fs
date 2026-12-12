@@ -1121,8 +1121,8 @@ module LibrarySynchronizationWindowsServerTests =
             use! prepareResponse = contributorClient.PostAsync("/libraries/content/prepare", createJsonContent prepare)
             Assert.That(prepareResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
-            // A caller with no role in the repository is denied the catalog. A nonexistent repository fails ID validation
-            // with 400 before any route's permission check runs; that applies to every repository route, not just this one.
+            // A caller with no role in the repository can't see it, so the catalog route answers not-found, the same answer
+            // a nonexistent repository gets (#1117).
             use outsiderClient = new HttpClient()
             outsiderClient.BaseAddress <- Client.BaseAddress
             outsiderClient.DefaultRequestHeaders.Add("x-grace-user-id", $"{Guid.NewGuid()}")
@@ -1131,7 +1131,7 @@ module LibrarySynchronizationWindowsServerTests =
                 outsiderClient.PostAsync("/libraries/catalog/get", createJsonContent (scopedTo repositoryId (Parameters.Library.GetLibraryCatalogParameters())))
 
             let! outsiderBody = outsiderResponse.Content.ReadAsStringAsync()
-            Assert.That(outsiderResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden), outsiderBody)
+            Assert.That(outsiderResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), outsiderBody)
             Assert.That(outsiderBody, Does.Not.Contain("Library"), "The denial revealed catalog content.")
         }
 

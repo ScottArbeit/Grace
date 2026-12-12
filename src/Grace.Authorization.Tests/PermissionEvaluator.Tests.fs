@@ -169,3 +169,153 @@ type PermissionEvaluatorTests() =
             | CouldNotEvaluate ex -> Assert.That(ex, Is.TypeOf<TimeoutException>())
             | Decided decision -> Assert.Fail($"Expected CouldNotEvaluate but got {decision}")
         }
+
+    /// Builds the resource of one kind, as a route guard would check it.
+    member private _.ResourceOfKind(kind: string) =
+        match kind with
+        | "System" -> Resource.System
+        | "Owner" -> Resource.Owner ownerId
+        | "Organization" -> Resource.Organization(ownerId, organizationId)
+        | "Repository" -> Resource.Repository(ownerId, organizationId, repositoryId)
+        | "Branch" -> Resource.Branch(ownerId, organizationId, repositoryId, branchId)
+        | "Path" -> Resource.Path(ownerId, organizationId, repositoryId, "/docs/readme.md")
+        | other -> invalidArg (nameof kind) other
+
+    /// #1117: with no role, an Organization, Repository, Branch or Path's Repository is hidden; an Owner or the
+    /// System is, because owner names are public.
+    [<TestCase("System", true)>]
+    [<TestCase("Owner", true)>]
+    [<TestCase("Organization", false)>]
+    [<TestCase("Repository", false)>]
+    [<TestCase("Branch", false)>]
+    [<TestCase("Path", false)>]
+    member this.``with no role only an Owner or the System is visible``(kind: string, visible: bool) =
+        task {
+            let evaluator = GracePermissionEvaluator((fun _ -> Task.FromResult []), emptyPathPermissions) :> IGracePermissionEvaluator
+
+            let! evaluation, visibility = evaluator.CheckForRouteAsync([ principal ], Set.empty, Operation.SystemAdmin, this.ResourceOfKind kind)
+
+            match evaluation with
+            | Decided (Denied _) -> ()
+            | other -> Assert.Fail($"Expected Denied but got {other}")
+
+            Assert.That(visibility, Is.EqualTo(if visible then EntityVisibility.Visible else EntityVisibility.Hidden))
+        }
+
+    /// #1117: the read permission at the entity's level makes it visible, even when the requested operation is denied.
+    /// That is the case that keeps its 403.
+    [<TestCase("Organization", "OrganizationReader", "OrganizationWrite")>]
+    [<TestCase("Repository", "RepositoryReader", "RepositoryWrite")>]
+    [<TestCase("Repository", "RepositoryContributor", "LibraryRead")>]
+    [<TestCase("Branch", "BranchReader", "BranchWrite")>]
+    [<TestCase("Path", "LibraryReader", "PathRead")>]
+    member this.``a reader is denied a stronger operation but can see the entity``(kind: string, roleId: string, operationName: string) =
+        task {
+            let resource = this.ResourceOfKind kind
+
+            let readerScope =
+                match resource with
+                | Resource.Organization (o, org) -> Scope.Organization(o, org)
+                | Resource.Branch (o, org, r, b) -> Scope.Branch(o, org, r, b)
+                | _ -> Scope.Repository(ownerId, organizationId, repositoryId)
+
+            let getAssignmentsForScope (scope: Scope, _correlationId: CorrelationId) =
+                Task.FromResult(if scope = readerScope then [ createAssignment scope roleId ] else [])
+
+            let evaluator = GracePermissionEvaluator(getAssignmentsForScope, emptyPathPermissions) :> IGracePermissionEvaluator
+
+            let operation =
+                (discriminatedUnionFromString<Operation> operationName)
+                    .Value
+
+            let! evaluation, visibility = evaluator.CheckForRouteAsync([ principal ], Set.empty, operation, resource)
+
+            match evaluation with
+            | Decided (Denied _) -> ()
+            | other -> Assert.Fail($"Expected Denied but got {other}")
+
+            Assert.That(visibility, Is.EqualTo EntityVisibility.Visible)
+        }
+
+    /// #1117 cost: deciding whether the caller can see the entity reads nothing beyond the permission check's own reads.
+    [<TestCase("Organization")>]
+    [<TestCase("Repository")>]
+    [<TestCase("Branch")>]
+    [<TestCase("Path")>]
+    member this.``seeing the entity costs no read beyond the permission check``(kind: string) =
+        task {
+            let mutable assignmentReads = 0
+            let mutable pathPermissionReads = 0
+
+            let getAssignmentsForScope (_scope: Scope, _correlationId: CorrelationId) =
+                assignmentReads <- assignmentReads + 1
+                Task.FromResult []
+
+            let getPathPermissions (_repositoryId: RepositoryId, _correlationId: CorrelationId) =
+                pathPermissionReads <- pathPermissionReads + 1
+                Task.FromResult []
+
+            let evaluator = GracePermissionEvaluator(getAssignmentsForScope, getPathPermissions) :> IGracePermissionEvaluator
+            let resource = this.ResourceOfKind kind
+
+            let! _ = evaluator.CheckAsync([ principal ], Set.empty, Operation.PathRead, resource)
+            let checkReads = assignmentReads, pathPermissionReads
+            assignmentReads <- 0
+            pathPermissionReads <- 0
+
+            let! _ = evaluator.CheckForRouteAsync([ principal ], Set.empty, Operation.PathRead, resource)
+
+            Assert.That((assignmentReads, pathPermissionReads), Is.EqualTo checkReads)
+            Assert.That(assignmentReads, Is.EqualTo((scopesForResource resource).Length))
+        }
+
+    /// #1117: a check made for the user alone still decides visibility from every principal the caller has. A caller
+    /// whose group reads the repository is denied a permit that needs a direct user grant, but can see the repository,
+    /// so the denial keeps its 403. The same reads as the check alone.
+    [<Test>]
+    member _.``a group reader denied a user-only check can still see the repository``() =
+        task {
+            let group = { PrincipalType = PrincipalType.Group; PrincipalId = "repository-readers" }
+            let repositoryScope = Scope.Repository(ownerId, organizationId, repositoryId)
+            let mutable assignmentReads = 0
+
+            let getAssignmentsForScope (scope: Scope, _correlationId: CorrelationId) =
+                assignmentReads <- assignmentReads + 1
+
+                Task.FromResult(
+                    if scope = repositoryScope then
+                        [
+                            { createAssignment scope "RepositoryReader" with Principal = group }
+                        ]
+                    else
+                        []
+                )
+
+            let evaluator = GracePermissionEvaluator(getAssignmentsForScope, emptyPathPermissions) :> IGracePermissionEvaluator
+            let resource = Resource.Repository(ownerId, organizationId, repositoryId)
+
+            let! userOnly, userOnlyVisibility = evaluator.CheckForRouteAsync([ principal ], Set.empty, Operation.RepositoryRead, resource)
+            let checkReads = assignmentReads
+            assignmentReads <- 0
+
+            let! evaluation, visibility =
+                evaluator.CheckWithCallerVisibilityAsync([ principal ], Set.empty, Operation.RepositoryRead, resource, [ principal; group ])
+
+            match userOnly, evaluation with
+            | Decided (Denied _), Decided (Denied _) -> ()
+            | other -> Assert.Fail($"Expected the user-only check to be denied both ways but got {other}")
+
+            Assert.That(userOnlyVisibility, Is.EqualTo EntityVisibility.Hidden, "Without the group, the repository is hidden.")
+            Assert.That(visibility, Is.EqualTo EntityVisibility.Visible, "The caller's group can read the repository.")
+            Assert.That(assignmentReads, Is.EqualTo checkReads, "Deciding visibility for the caller reads nothing more.")
+        }
+
+    /// #1117: the single point that answers a denial keeps 403 for a visible entity and gives not-found otherwise.
+    [<Test>]
+    member _.``a denial on a visible entity keeps its reason and one on a hidden entity is not-found``() =
+        Assert.That(
+            DenialAnswer.decide EntityVisibility.Visible "Denied: missing permission RepositoryWrite.",
+            Is.EqualTo(DenialAnswer.Forbidden "Denied: missing permission RepositoryWrite.")
+        )
+
+        Assert.That(DenialAnswer.decide EntityVisibility.Hidden "Denied: missing permission RepositoryWrite.", Is.EqualTo DenialAnswer.NotFound)

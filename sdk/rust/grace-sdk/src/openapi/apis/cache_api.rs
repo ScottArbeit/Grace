@@ -30,6 +30,7 @@ pub enum GetCacheArtifactGrantValidationKeyError {
 pub enum PrepareDirectoryVersionZipError {
     Status400(models::GraceError),
     Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }

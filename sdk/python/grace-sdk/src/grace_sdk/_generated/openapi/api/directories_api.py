@@ -102,6 +102,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -171,6 +173,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -240,6 +244,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -285,7 +291,8 @@ class DirectoriesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -382,6 +389,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -451,6 +460,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -520,6 +531,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -565,7 +578,8 @@ class DirectoriesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -662,6 +676,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionHashLookupReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -731,6 +747,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionHashLookupReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -800,6 +818,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionHashLookupReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -845,7 +865,8 @@ class DirectoriesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -942,6 +963,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionSha256HashLookupReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1011,6 +1034,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionSha256HashLookupReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1080,6 +1105,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionSha256HashLookupReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1125,7 +1152,8 @@ class DirectoriesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1222,6 +1250,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1291,6 +1321,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1360,6 +1392,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
             '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1405,7 +1439,8 @@ class DirectoriesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1502,6 +1537,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1571,6 +1608,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1640,6 +1679,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryVersionListReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1685,7 +1726,8 @@ class DirectoriesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
@@ -1782,6 +1824,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1851,6 +1895,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1920,6 +1966,8 @@ class DirectoriesApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "DirectoryCommandReturnValue",
             '400': "MissingDirectoryVersionsError",
+            '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -1965,7 +2013,8 @@ class DirectoriesApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 

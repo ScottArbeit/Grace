@@ -5,7 +5,7 @@
   "generatorPinned": true,
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
-  "sourceProjectionSha256": "6ed4ee7add5bbd24534cfac3f24bb6cb79d9ae70f1a460ac8df190cfbdd89f70",
+  "sourceProjectionSha256": "7f2c43e58d4c5fdc5232aebcd3f06a43248a05a1c000f1288d72cb7b04d02e65",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
   "pathCount": 133,

@@ -14,6 +14,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
   /libraries/list:
@@ -32,6 +33,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
   /libraries/add:
@@ -50,6 +52,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '409': { $ref: './Responses.OpenAPI.yaml#/409' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
@@ -69,6 +72,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '409': { $ref: './Responses.OpenAPI.yaml#/409' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
@@ -88,6 +92,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
   /libraries/bootstrap/continue:
@@ -106,7 +111,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
-        '404': { $ref: './Responses.OpenAPI.yaml#/404' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '410': { $ref: './Responses.OpenAPI.yaml#/410' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
@@ -126,6 +131,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
   /libraries/changes/submit:
@@ -144,6 +150,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '409': { $ref: './Responses.OpenAPI.yaml#/409' }
         '410': { $ref: './Responses.OpenAPI.yaml#/410' }
         '500':
@@ -164,6 +171,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '409': { $ref: './Responses.OpenAPI.yaml#/409' }
         '410': { $ref: './Responses.OpenAPI.yaml#/PreparedContentExpired410' }
         '500':
@@ -184,7 +192,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
-        '404': { $ref: './Responses.OpenAPI.yaml#/404' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/LibraryContentReadNotFound' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
   /libraries/content/{readToken}:
@@ -213,7 +221,7 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
-        '404': { $ref: './Responses.OpenAPI.yaml#/404' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/LibraryContentDownloadNotFound' }
         '410': { $ref: './Responses.OpenAPI.yaml#/410' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
@@ -233,5 +241,6 @@
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403': { $ref: './Responses.OpenAPI.yaml#/403' }
+        '404': { $ref: './Responses.OpenAPI.yaml#/EntityNotFound' }
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'

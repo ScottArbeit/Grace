@@ -73,6 +73,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/policy/list:
@@ -92,6 +96,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/policy/show:
@@ -111,6 +119,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/policy/update:
@@ -130,6 +142,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/policy/enable:
@@ -149,6 +165,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/policy/disable:
@@ -168,6 +188,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/policy/delete:
@@ -187,6 +211,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/policy/evaluate:
@@ -206,6 +234,10 @@ paths:
           $ref: '#/components/responses/ApprovalPolicyListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/request/list:
@@ -225,6 +257,10 @@ paths:
           $ref: '#/components/responses/ApprovalRequestListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/request/show:
@@ -244,6 +280,10 @@ paths:
           $ref: '#/components/responses/ApprovalRequestResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/request/approve:
@@ -276,6 +316,10 @@ paths:
           $ref: '#/components/responses/ApprovalRequestResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/request/reject:
@@ -295,6 +339,10 @@ paths:
           $ref: '#/components/responses/ApprovalRequestResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /approval/request/history:
@@ -314,6 +362,10 @@ paths:
           $ref: '#/components/responses/ApprovalRequestListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/create:
@@ -353,6 +405,10 @@ paths:
           $ref: '#/components/responses/WebhookRuleResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/list:
@@ -372,6 +428,10 @@ paths:
           $ref: '#/components/responses/WebhookRuleListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/show:
@@ -391,6 +451,10 @@ paths:
           $ref: '#/components/responses/WebhookRuleResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/update:
@@ -410,6 +474,10 @@ paths:
           $ref: '#/components/responses/WebhookRuleResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/enable:
@@ -429,6 +497,10 @@ paths:
           $ref: '#/components/responses/WebhookRuleResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/disable:
@@ -448,6 +520,10 @@ paths:
           $ref: '#/components/responses/WebhookRuleResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/delete:
@@ -467,6 +543,10 @@ paths:
           $ref: '#/components/responses/WebhookRuleResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/rule/test:
@@ -498,6 +578,10 @@ paths:
           $ref: '#/components/responses/WebhookDeliveryResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/delivery/list:
@@ -517,6 +601,10 @@ paths:
           $ref: '#/components/responses/WebhookDeliveryListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /webhook/delivery/show:
@@ -536,6 +624,10 @@ paths:
           $ref: '#/components/responses/WebhookDeliveryResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /work/attachments/delete:
@@ -556,6 +648,10 @@ paths:
           $ref: '#/components/responses/ArtifactDeletionResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /work/attachments/undelete:
@@ -576,6 +672,10 @@ paths:
           $ref: '#/components/responses/StringResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /work/description/set:
@@ -596,6 +696,10 @@ paths:
           $ref: '#/components/responses/StringResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /work/description/clear:
@@ -616,6 +720,10 @@ paths:
           $ref: '#/components/responses/StringResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/create:
@@ -653,6 +761,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/assign:
@@ -688,6 +800,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/rebase:
@@ -726,6 +842,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/promote:
@@ -761,6 +881,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/commit:
@@ -796,6 +920,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/checkpoint:
@@ -831,6 +959,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/save:
@@ -866,6 +998,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/tag:
@@ -901,6 +1037,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/createExternal:
@@ -936,6 +1076,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/enablePromotion:
@@ -967,6 +1111,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/enableCommit:
@@ -998,6 +1146,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/enableCheckpoint:
@@ -1029,6 +1181,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/enableSave:
@@ -1060,6 +1216,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/enableTag:
@@ -1091,6 +1251,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/delete:
@@ -1126,6 +1290,10 @@ paths:
           $ref: '#/components/responses/BranchCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/annotate:
@@ -1166,6 +1334,10 @@ paths:
           $ref: '#/components/responses/BranchAnnotationResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/get:
@@ -1197,6 +1369,10 @@ paths:
           $ref: '#/components/responses/BranchResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getParentBranch:
@@ -1228,6 +1404,10 @@ paths:
           $ref: '#/components/responses/BranchResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getReference:
@@ -1260,6 +1440,10 @@ paths:
           $ref: '#/components/responses/ReferenceResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getReferenceMaterializationBoundary:
@@ -1291,6 +1475,10 @@ paths:
           $ref: '#/components/responses/ReferenceMaterializationBoundaryResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/resolveReferenceEventBoundary:
@@ -1325,6 +1513,10 @@ paths:
           $ref: '#/components/responses/ReferenceMaterializationBoundaryResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/replayReferenceEvents:
@@ -1359,6 +1551,10 @@ paths:
           $ref: '#/components/responses/ReferenceReplayResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getReferences:
@@ -1391,6 +1587,10 @@ paths:
           $ref: '#/components/responses/ReferenceListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getPromotions:
@@ -1423,6 +1623,10 @@ paths:
           $ref: '#/components/responses/ReferenceListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getCommits:
@@ -1455,6 +1659,10 @@ paths:
           $ref: '#/components/responses/ReferenceListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getCheckpoints:
@@ -1487,6 +1695,10 @@ paths:
           $ref: '#/components/responses/ReferenceListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getSaves:
@@ -1519,6 +1731,10 @@ paths:
           $ref: '#/components/responses/ReferenceListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getTags:
@@ -1551,6 +1767,10 @@ paths:
           $ref: '#/components/responses/ReferenceListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getVersion:
@@ -1612,6 +1832,10 @@ paths:
           $ref: '#/components/responses/BranchVersionResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/listContents:
@@ -1655,6 +1879,10 @@ paths:
           $ref: '#/components/responses/BranchContentsResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /branch/getRecursiveSize:
@@ -1696,6 +1924,10 @@ paths:
           $ref: '#/components/responses/BranchRecursiveSizeResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /diff/populate:
@@ -1729,6 +1961,10 @@ paths:
           $ref: '#/components/responses/DiffPopulateResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /diff/getDiff:
@@ -1760,6 +1996,10 @@ paths:
           $ref: '#/components/responses/DiffResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /diff/getDiffBySha256Hash:
@@ -1793,6 +2033,10 @@ paths:
           $ref: '#/components/responses/DiffResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /diff/getDiffByBlake3Hash:
@@ -1826,6 +2070,10 @@ paths:
           $ref: '#/components/responses/DiffResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /cache/artifact-grant-validation-key:
@@ -1861,6 +2109,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /cache/redeemDirectoryVersionZipFill:
@@ -1927,6 +2177,10 @@ paths:
           $ref: '#/components/responses/DirectoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /directory/get:
@@ -1957,6 +2211,10 @@ paths:
           $ref: '#/components/responses/DirectoryVersionResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /directory/getDirectoryVersionsRecursive:
@@ -1987,6 +2245,10 @@ paths:
           $ref: '#/components/responses/DirectoryVersionListResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /directory/getByDirectoryIds:
@@ -2019,6 +2281,10 @@ paths:
           $ref: '#/components/responses/DirectoryVersionListResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /directory/getBySha256Hash:
@@ -2050,6 +2316,10 @@ paths:
           $ref: '#/components/responses/DirectoryVersionSha256HashLookupResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /directory/getByBlake3Hash:
@@ -2081,6 +2351,10 @@ paths:
           $ref: '#/components/responses/DirectoryVersionHashLookupResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /directory/saveDirectoryVersions:
@@ -2125,6 +2399,10 @@ paths:
           $ref: '#/components/responses/DirectoryCommandResponse'
         '400':
           $ref: '#/components/responses/MissingDirectoryVersions400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/create:
@@ -2184,6 +2462,10 @@ paths:
           $ref: '#/components/responses/OrganizationCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/setType:
@@ -2214,6 +2496,10 @@ paths:
           $ref: '#/components/responses/OrganizationCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/setSearchVisibility:
@@ -2244,6 +2530,10 @@ paths:
           $ref: '#/components/responses/OrganizationCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/setDescription:
@@ -2274,6 +2564,10 @@ paths:
           $ref: '#/components/responses/OrganizationCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/listRepositories:
@@ -2303,6 +2597,10 @@ paths:
           $ref: '#/components/responses/OrganizationRepositoriesResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/delete:
@@ -2334,6 +2632,10 @@ paths:
           $ref: '#/components/responses/OrganizationCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/undelete:
@@ -2363,6 +2665,10 @@ paths:
           $ref: '#/components/responses/OrganizationCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /organization/get:
@@ -2393,6 +2699,10 @@ paths:
           $ref: '#/components/responses/OrganizationResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /owner/create:
@@ -2683,6 +2993,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setVisibility:
@@ -2715,6 +3029,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setName:
@@ -2747,6 +3065,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setSaveDays:
@@ -2779,6 +3101,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setCheckpointDays:
@@ -2811,6 +3137,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setStatus:
@@ -2843,6 +3173,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setDefaultServerApiVersion:
@@ -2875,6 +3209,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setRecordSaves:
@@ -2907,6 +3245,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/setDescription:
@@ -2939,6 +3281,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/delete:
@@ -2972,6 +3318,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/undelete:
@@ -3003,6 +3353,10 @@ paths:
           $ref: '#/components/responses/RepositoryCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/exists:
@@ -3034,6 +3388,10 @@ paths:
           $ref: '#/components/responses/RepositoryBooleanResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/isEmpty:
@@ -3065,6 +3423,10 @@ paths:
           $ref: '#/components/responses/RepositoryBooleanResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/get:
@@ -3096,6 +3458,10 @@ paths:
           $ref: '#/components/responses/RepositoryResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/getBranches:
@@ -3129,6 +3495,10 @@ paths:
           $ref: '#/components/responses/RepositoryBranchesResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/getReferencesByReferenceId:
@@ -3163,6 +3533,10 @@ paths:
           $ref: '#/components/responses/RepositoryReferencesResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /repository/getBranchesByBranchId:
@@ -3198,6 +3572,10 @@ paths:
           $ref: '#/components/responses/RepositoryBranchesResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/getUploadMetadataForFiles:
@@ -3220,6 +3598,10 @@ paths:
                 $ref: '#/components/schemas/UploadMetadataArrayReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/getUploadUri:
@@ -3242,6 +3624,10 @@ paths:
                 $ref: '#/components/schemas/UploadUriMap'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/getDownloadUri:
@@ -3268,6 +3654,10 @@ paths:
                   value: https://storage.example.net/grace/repo/file.txt?sv=2023-11-03&sig=example
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/getContentBlockUploadUri:
@@ -3294,6 +3684,10 @@ paths:
                   value: https://storage.example.net/grace/staging/repositories/ab6f35ef-6e01-440b-8f9b-c343a5272095/upload-sessions/6a67b2a9f6fb45c6a7f89ce5f39f2e14/content-blocks/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789?sv=2023-11-03&sig=example#graceStorageAccount=gracestaging001
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/getContentBlockDownloadUri:
@@ -3320,6 +3714,10 @@ paths:
                   value: https://privatelink.storage.example.net/grace/cas/content/ab/cd/ef/01/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789?sv=2023-11-03&sig=example#graceStorageAccount=casdownload001
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/discoverContentBlocks:
@@ -3342,6 +3740,10 @@ paths:
                 $ref: '#/components/schemas/DiscoverContentBlocksReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/startManifestUploadSession:
@@ -3364,6 +3766,10 @@ paths:
                 $ref: '#/components/schemas/UploadSessionDecisionReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/issueDedupeDiscovery:
@@ -3386,6 +3792,10 @@ paths:
                 $ref: '#/components/schemas/UploadSessionDecisionReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/claimReuseRanges:
@@ -3408,6 +3818,10 @@ paths:
                 $ref: '#/components/schemas/UploadSessionDecisionReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/registerContentBlockUpload:
@@ -3430,6 +3844,10 @@ paths:
                 $ref: '#/components/schemas/UploadSessionDecisionReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/confirmContentBlockUpload:
@@ -3452,6 +3870,10 @@ paths:
                 $ref: '#/components/schemas/UploadSessionDecisionReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /storage/finalizeManifestUpload:
@@ -3474,6 +3896,10 @@ paths:
                 $ref: '#/components/schemas/UploadSessionDecisionReturnValue'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /libraries/catalog/get:
@@ -3495,6 +3921,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /libraries/list:
@@ -3516,6 +3944,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /libraries/add:
@@ -3537,6 +3967,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '409':
           $ref: '#/components/responses/409'
         '500':
@@ -3560,6 +3992,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '409':
           $ref: '#/components/responses/409'
         '500':
@@ -3583,6 +4017,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /libraries/bootstrap/continue:
@@ -3605,7 +4041,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
         '404':
-          $ref: '#/components/responses/404'
+          $ref: '#/components/responses/EntityNotFound'
         '410':
           $ref: '#/components/responses/410'
         '500':
@@ -3629,6 +4065,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /libraries/changes/submit:
@@ -3650,6 +4088,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '409':
           $ref: '#/components/responses/409'
         '410':
@@ -3675,6 +4115,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '409':
           $ref: '#/components/responses/409'
         '410':
@@ -3701,7 +4143,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
         '404':
-          $ref: '#/components/responses/404'
+          $ref: '#/components/responses/LibraryContentReadNotFound'
         '500':
           $ref: '#/components/responses/500'
   /libraries/content/{readToken}:
@@ -3732,7 +4174,7 @@ paths:
         '403':
           $ref: '#/components/responses/403'
         '404':
-          $ref: '#/components/responses/404'
+          $ref: '#/components/responses/LibraryContentDownloadNotFound'
         '410':
           $ref: '#/components/responses/410'
         '500':
@@ -3756,6 +4198,8 @@ paths:
           $ref: '#/components/responses/400'
         '403':
           $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
   /usage/storage:
@@ -9635,7 +10079,7 @@ components:
                 Properties:
                   Path: /owner/get
     '403':
-      description: Forbidden
+      description: Forbidden. The caller doesn't have the permission this operation needs. When the organization, repository, or branch named in the request is missing or hidden from the caller, the shared entity check answers 404 instead.
       content:
         text/plain:
           schema:
@@ -9644,12 +10088,6 @@ components:
             forbidden:
               summary: Framework authorization failure
               value: Forbidden.
-    '404':
-      description: Not Found
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/GraceError'
     '409':
       description: Conflict
       content:
@@ -9687,6 +10125,20 @@ components:
                 properties:
                   ReturnValue:
                     $ref: '#/components/schemas/ApprovalPolicy'
+    EntityNotFound:
+      description: The organization, repository, or branch in the request doesn't exist, or the caller can't see it. Both cases get this same 404 with the same body. Owner names are public, so an owner that doesn't exist is reported precisely. A caller who can see the entity but doesn't have the permission an operation needs gets 403 instead.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization, repository, or branch
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
     ApprovalPolicyListResponse:
       description: OK
       content:
@@ -10315,6 +10767,37 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/LibraryContentReadReturnValue'
+    LibraryContentReadNotFound:
+      description: One of two answers. When the organization or repository in the request doesn't exist, or the caller can't see it, the body is the shared EntityNotFound Grace error (application/json), the same answer either way. When the caller may read the repository but the content revision isn't an accepted change for that item and content version, or the content version has no content location, the handler sets 404 with no body and ASP.NET Core's status code page writes a text/plain body.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraceError'
+          examples:
+            entityNotFound:
+              summary: Missing or hidden organization or repository
+              value:
+                Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
+                EventTime: '2026-12-07T18:15:00Z'
+                CorrelationId: cli-20261207T181500Z-0001
+                Properties: {}
+        text/plain:
+          schema:
+            type: string
+          examples:
+            contentNotFound:
+              summary: No accepted content revision or content location for the request
+              value: 'Status Code: 404; Not Found'
+    LibraryContentDownloadNotFound:
+      description: The read token is invalid or expired, the content revision no longer matches the item and content version the token was signed for, the content version has no content location, or its bytes can't be materialized. The handler sets 404 with no body and ASP.NET Core's status code page writes a text/plain body. This route takes no request body, so ValidateIds never answers it.
+      content:
+        text/plain:
+          schema:
+            type: string
+          examples:
+            contentNotFound:
+              summary: Invalid, expired or unmatched read token
+              value: 'Status Code: 404; Not Found'
     LibraryStatusResponse:
       description: Content-free Library repository status.
       content:

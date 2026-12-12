@@ -344,6 +344,7 @@ class CacheApi:
             '200': "DirectoryVersionZipPreparation",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -413,6 +414,7 @@ class CacheApi:
             '200': "DirectoryVersionZipPreparation",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -482,6 +484,7 @@ class CacheApi:
             '200': "DirectoryVersionZipPreparation",
             '400': "GraceError",
             '403': "str",
+            '404': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(

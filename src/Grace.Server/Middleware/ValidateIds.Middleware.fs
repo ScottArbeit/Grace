@@ -3,6 +3,7 @@ namespace Grace.Server.Middleware
 open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Services
 open Grace.Server
+open Grace.Server.Security
 open Grace.Server.Services
 open Grace.Server.Validations
 open Grace.Shared
@@ -32,40 +33,10 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
     let log = ApplicationContext.loggerFactory.CreateLogger($"{nameof ValidateIdsMiddleware}.Server")
 
     /// Holds the request body type for each endpoint.
-    let typeLookup = ConcurrentDictionary<String, Type>()
+    let bodyTypes = ValidateIdsDecisions.BodyTypeCache()
 
     /// Holds the property info for each request body type.
     let propertyLookup = ConcurrentDictionary<Type, EntityProperties>()
-
-    /// Gets the parameter type for the endpoint from the endpoint metadata created in Startup.Server.fs.
-    let getBodyType (context: HttpContext) =
-        let path = context.Request.Path.ToString()
-
-        if not <| ValidateIdsDecisions.isIgnoredPath path then
-            let endpoint = context.GetEndpoint()
-
-            if isNull (endpoint) then
-                log.LogDebug("{CurrentInstant}: Path: {path}; Endpoint: null.", getCurrentInstantExtended (), path)
-                None
-            elif endpoint.Metadata.Count > 0 then
-                let requestBodyType = ValidateIdsDecisions.tryGetBodyType path endpoint
-
-                if requestBodyType |> Option.isSome then
-                    log.LogDebug(
-                        "{CurrentInstant}: Path: {path}; Endpoint: {endpoint.DisplayName}; RequestBodyType: {requestBodyType.Value.Name}.",
-                        getCurrentInstantExtended (),
-                        path,
-                        endpoint.DisplayName,
-                        requestBodyType.Value.Name
-                    )
-
-                requestBodyType
-            else
-                log.LogDebug("{CurrentInstant}: Path: {path}; endpoint.Metadata.Count = 0.", getCurrentInstantExtended (), path)
-
-                None
-        else
-            None
 
     /// Reports whether a repository is deleted, from this server's cached answer when it has one; otherwise asks the
     /// Repository actor, which caches the answer for two minutes.
@@ -100,19 +71,12 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                 let correlationId = getCorrelationId context
                 let mutable requestBodyType: Type = null
                 let mutable graceIds = GraceIds.Default
-                let mutable (badRequest: GraceError option) = None
+                let mutable (refusal: ValidateIdsDecisions.ValidateIdsRefusal option) = None
 
-                // Get the parameter type for the endpoint from the cache.
-                // If we don't already have it, get it, and add it to the cache.
-                if
-                    not
-                    <| typeLookup.TryGetValue(path, &requestBodyType)
-                then
-                    match getBodyType context with
-                    | Some t ->
-                        requestBodyType <- t
-                        typeLookup.TryAdd(path, requestBodyType) |> ignore
-                    | None -> typeLookup.TryAdd(path, null) |> ignore
+                // Get the parameter type for the endpoint this request matched, from the cache.
+                match bodyTypes.Resolve(path, context.GetEndpoint()) with
+                | Some bodyType -> requestBodyType <- bodyType
+                | None -> ()
 
                 // If we have a request body type for the endpoint, parse the body of the request to get the Ids and Names.
                 // If the request body type is null, it's an endpoint (like /healthz) where we don't take these parameters.
@@ -145,100 +109,84 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                         let gatedProperties = entityProperties
                         let entityProperties = ValidateIdsDecisions.resolvablePropertiesForPath gatePath entityProperties
 
+                        // Check every Id and Name's format before resolving any of them, so a format error can't depend on
+                        // whether an earlier entity exists.
+                        match! ValidateIdsDecisions.firstFormatError path entityProperties requestBody with
+                        | Some error -> refusal <- Some(ValidateIdsDecisions.ValidateIdsRefusal.BadRequest(GraceError.Create error correlationId))
+                        | None -> ()
+
                         // Get Owner information.
-                        if ValidateIdsDecisions.shouldValidateEntity None entityProperties.OwnerId entityProperties.OwnerName then
+                        if ValidateIdsDecisions.shouldValidateEntity refusal entityProperties.OwnerId entityProperties.OwnerName then
                             // Get the values from the request body.
                             let ownerIdString = entityProperties.OwnerId.Value.GetValue(requestBody) :?> string
                             let ownerName = entityProperties.OwnerName.Value.GetValue(requestBody) :?> string
 
                             let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Owner path
 
-                            match!
-                                ValidateIdsDecisions.getEntityValidationErrorMessage
-                                    ValidateIdsDecisions.EntityKind.Owner
-                                    validationMode
-                                    ownerIdString
-                                    ownerName
-                                with
-                            | Some error -> badRequest <- Some(GraceError.Create error correlationId)
-                            | None ->
-                                if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
-                                    // If we're creating a new Owner, we don't need to resolve the Id.
-                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Owner ownerIdString graceIds
-                                else
-                                    // Resolve the OwnerId based on the provided Id and Name.
-                                    match! resolveOwnerId ownerIdString ownerName correlationId with
-                                    | Some resolvedOwnerId ->
-                                        graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Owner resolvedOwnerId graceIds
-                                    | None ->
-                                        let error = ValidateIdsDecisions.notFoundErrorMessage ValidateIdsDecisions.EntityKind.Owner ownerIdString
-
-                                        badRequest <- Some(GraceError.Create error correlationId)
+                            if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
+                                // If we're creating a new Owner, we don't need to resolve the Id.
+                                graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Owner ownerIdString graceIds
+                            else
+                                // Resolve the OwnerId based on the provided Id and Name.
+                                match! resolveOwnerId ownerIdString ownerName correlationId with
+                                | Some resolvedOwnerId ->
+                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Owner resolvedOwnerId graceIds
+                                | None ->
+                                    refusal <-
+                                        Some(ValidateIdsDecisions.unresolvedEntityRefusal ValidateIdsDecisions.EntityKind.Owner ownerIdString correlationId)
 
                         // Get Organization information.
-                        if ValidateIdsDecisions.shouldValidateEntity badRequest entityProperties.OrganizationId entityProperties.OrganizationName then
+                        if ValidateIdsDecisions.shouldValidateEntity refusal entityProperties.OrganizationId entityProperties.OrganizationName then
                             // Get the values from the request body.
                             let organizationIdString = entityProperties.OrganizationId.Value.GetValue(requestBody) :?> string
                             let organizationName = entityProperties.OrganizationName.Value.GetValue(requestBody) :?> string
 
                             let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Organization path
 
-                            match!
-                                ValidateIdsDecisions.getEntityValidationErrorMessage
-                                    ValidateIdsDecisions.EntityKind.Organization
-                                    validationMode
-                                    organizationIdString
-                                    organizationName
-                                with
-                            | Some error -> badRequest <- Some(GraceError.Create error correlationId)
-                            | None ->
-                                if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
-                                    // If we're creating a new Organization, we don't need to resolve the Id.
-                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Organization organizationIdString graceIds
-                                else
-                                    // Resolve the OrganizationId based on the provided Id and Name.
-                                    match! resolveOrganizationId graceIds.OwnerId organizationIdString organizationName correlationId with
-                                    | Some resolvedOrganizationId ->
-                                        graceIds <-
-                                            ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Organization resolvedOrganizationId graceIds
-                                    | None ->
-                                        let error = ValidateIdsDecisions.notFoundErrorMessage ValidateIdsDecisions.EntityKind.Organization organizationIdString
-
-                                        badRequest <- Some(GraceError.Create error correlationId)
+                            if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
+                                // If we're creating a new Organization, we don't need to resolve the Id.
+                                graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Organization organizationIdString graceIds
+                            else
+                                // Resolve the OrganizationId based on the provided Id and Name.
+                                match! resolveOrganizationId graceIds.OwnerId organizationIdString organizationName correlationId with
+                                | Some resolvedOrganizationId ->
+                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Organization resolvedOrganizationId graceIds
+                                | None ->
+                                    refusal <-
+                                        Some(
+                                            ValidateIdsDecisions.unresolvedEntityRefusal
+                                                ValidateIdsDecisions.EntityKind.Organization
+                                                organizationIdString
+                                                correlationId
+                                        )
 
                         // Get repository information.
-                        if ValidateIdsDecisions.shouldValidateEntity badRequest entityProperties.RepositoryId entityProperties.RepositoryName then
+                        if ValidateIdsDecisions.shouldValidateEntity refusal entityProperties.RepositoryId entityProperties.RepositoryName then
                             // Get the values from the request body.
                             let repositoryIdString = entityProperties.RepositoryId.Value.GetValue(requestBody) :?> string
                             let repositoryName = entityProperties.RepositoryName.Value.GetValue(requestBody) :?> string
 
                             let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Repository path
 
-                            match!
-                                ValidateIdsDecisions.getEntityValidationErrorMessage
-                                    ValidateIdsDecisions.EntityKind.Repository
-                                    validationMode
-                                    repositoryIdString
-                                    repositoryName
-                                with
-                            | Some error -> badRequest <- Some(GraceError.Create error correlationId)
-                            | None ->
-                                if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
-                                    // If we're creating a new Repository, we don't need to resolve the Id.
-                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Repository repositoryIdString graceIds
-                                else
-                                    // Resolve the RepositoryId based on the provided Id and Name.
-                                    match! resolveRepositoryId graceIds.OwnerId graceIds.OrganizationId repositoryIdString repositoryName correlationId with
-                                    | Some resolvedRepositoryId ->
-                                        graceIds <-
-                                            ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Repository $"{resolvedRepositoryId}" graceIds
-                                    | None ->
-                                        let error = ValidateIdsDecisions.notFoundErrorMessage ValidateIdsDecisions.EntityKind.Repository repositoryIdString
-
-                                        badRequest <- Some(GraceError.Create error correlationId)
+                            if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
+                                // If we're creating a new Repository, we don't need to resolve the Id.
+                                graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Repository repositoryIdString graceIds
+                            else
+                                // Resolve the RepositoryId based on the provided Id and Name.
+                                match! resolveRepositoryId graceIds.OwnerId graceIds.OrganizationId repositoryIdString repositoryName correlationId with
+                                | Some resolvedRepositoryId ->
+                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Repository $"{resolvedRepositoryId}" graceIds
+                                | None ->
+                                    refusal <-
+                                        Some(
+                                            ValidateIdsDecisions.unresolvedEntityRefusal
+                                                ValidateIdsDecisions.EntityKind.Repository
+                                                repositoryIdString
+                                                correlationId
+                                        )
 
                         // Block a request that names a deleted repository, before anything under it is resolved (#1220).
-                        if badRequest.IsNone
+                        if refusal.IsNone
                            && ValidateIdsDecisions.deletedRepositoryGateApplies gatePath gatedProperties then
                             let requestedRepositoryId =
                                 match gatedProperties.RepositoryId.Value.GetValue(requestBody) with
@@ -251,41 +199,30 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                                     ValidateIdsDecisions.deletedRepositoryErrorMessage context.Request.Method gatePath (fun () ->
                                         isRepositoryDeleted repositoryId correlationId)
                                     with
-                                | Some error -> badRequest <- Some(GraceError.Create error correlationId)
+                                | Some error -> refusal <- Some(ValidateIdsDecisions.ValidateIdsRefusal.BadRequest(GraceError.Create error correlationId))
                                 | None -> ()
                             | None -> ()
 
                         // Get branch information.
-                        if ValidateIdsDecisions.shouldValidateEntity badRequest entityProperties.BranchId entityProperties.BranchName then
+                        if ValidateIdsDecisions.shouldValidateEntity refusal entityProperties.BranchId entityProperties.BranchName then
                             // Get the values from the request body.
                             let branchIdString = entityProperties.BranchId.Value.GetValue(requestBody) :?> string
                             let branchName = entityProperties.BranchName.Value.GetValue(requestBody) :?> string
 
                             let validationMode = ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Branch path
 
-                            match!
-                                ValidateIdsDecisions.getEntityValidationErrorMessage
-                                    ValidateIdsDecisions.EntityKind.Branch
-                                    validationMode
-                                    branchIdString
-                                    branchName
-                                with
-                            | Some error -> badRequest <- Some(GraceError.Create error correlationId)
-                            | None ->
-                                // If we're creating a new Branch, we don't need to resolve the Id.
-                                if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
-                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Branch branchIdString graceIds
-                                else
-                                    // Resolve the BranchId based on the provided Id and Name.
-                                    match!
-                                        resolveBranchId graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId branchIdString branchName correlationId
-                                        with
-                                    | Some resolvedBranchId ->
-                                        graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Branch $"{resolvedBranchId}" graceIds
-                                    | None ->
-                                        let error = ValidateIdsDecisions.notFoundErrorMessage ValidateIdsDecisions.EntityKind.Branch branchIdString
-
-                                        badRequest <- Some(GraceError.Create error correlationId)
+                            // If we're creating a new Branch, we don't need to resolve the Id.
+                            if validationMode = ValidateIdsDecisions.EntityValidationMode.Create then
+                                graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Branch branchIdString graceIds
+                            else
+                                // Resolve the BranchId based on the provided Id and Name.
+                                match! resolveBranchId graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId branchIdString branchName correlationId
+                                    with
+                                | Some resolvedBranchId ->
+                                    graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Branch $"{resolvedBranchId}" graceIds
+                                | None ->
+                                    refusal <-
+                                        Some(ValidateIdsDecisions.unresolvedEntityRefusal ValidateIdsDecisions.EntityKind.Branch branchIdString correlationId)
 
                     // Add the parsed Id's and Names to the HttpContext.
                     context.Items.Add(nameof GraceIds, graceIds)
@@ -296,10 +233,14 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
 
                 let duration_ms = getDurationRightAligned_ms startTime
 
-                if Option.isSome badRequest then
-                    let contract = ValidateIdsDecisions.badRequestResponse badRequest.Value
-                    let error = contract.Error
-                    context.Items.Add("BadRequest", contract.Error.Error)
+                if Option.isSome refusal then
+                    let message =
+                        match refusal.Value with
+                        | ValidateIdsDecisions.ValidateIdsRefusal.BadRequest error ->
+                            let contract = ValidateIdsDecisions.badRequestResponse error
+                            context.Items.Add("BadRequest", contract.Error.Error)
+                            contract.Error.Error
+                        | ValidateIdsDecisions.ValidateIdsRefusal.NotFound -> EntityNotFound.Message
 
                     log.LogWarning(
                         "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; {currentFunction}: Path: {path}; {message}; Duration: {duration_ms}ms.",
@@ -308,11 +249,11 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                         correlationId,
                         nameof ValidateIdsMiddleware,
                         path,
-                        error.Error,
+                        message,
                         duration_ms
                     )
 
-                    let! _ = (context |> result400BadRequest contract.Error)
+                    let! _ = ValidateIdsDecisions.respondToRefusal refusal.Value context
                     ()
                 else
                     if graceIds.HasBranch then

@@ -20,6 +20,8 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum AnnotateBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -29,6 +31,8 @@ pub enum AnnotateBranchError {
 #[serde(untagged)]
 pub enum AssignBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -38,6 +42,8 @@ pub enum AssignBranchError {
 #[serde(untagged)]
 pub enum CheckpointBranchError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -47,6 +53,8 @@ pub enum CheckpointBranchError {
 #[serde(untagged)]
 pub enum CommitBranchError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -56,6 +64,8 @@ pub enum CommitBranchError {
 #[serde(untagged)]
 pub enum CreateBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -65,6 +75,8 @@ pub enum CreateBranchError {
 #[serde(untagged)]
 pub enum CreateExternalBranchReferenceError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -74,6 +86,8 @@ pub enum CreateExternalBranchReferenceError {
 #[serde(untagged)]
 pub enum DeleteBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -83,6 +97,8 @@ pub enum DeleteBranchError {
 #[serde(untagged)]
 pub enum EnableBranchCheckpointError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -92,6 +108,8 @@ pub enum EnableBranchCheckpointError {
 #[serde(untagged)]
 pub enum EnableBranchCommitError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -101,6 +119,8 @@ pub enum EnableBranchCommitError {
 #[serde(untagged)]
 pub enum EnableBranchPromotionError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -110,6 +130,8 @@ pub enum EnableBranchPromotionError {
 #[serde(untagged)]
 pub enum EnableBranchSaveError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -119,6 +141,8 @@ pub enum EnableBranchSaveError {
 #[serde(untagged)]
 pub enum EnableBranchTagError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -128,6 +152,8 @@ pub enum EnableBranchTagError {
 #[serde(untagged)]
 pub enum GetBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -137,6 +163,8 @@ pub enum GetBranchError {
 #[serde(untagged)]
 pub enum GetBranchRecursiveSizeError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -146,6 +174,8 @@ pub enum GetBranchRecursiveSizeError {
 #[serde(untagged)]
 pub enum GetBranchReferenceError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -155,6 +185,8 @@ pub enum GetBranchReferenceError {
 #[serde(untagged)]
 pub enum GetBranchVersionError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -164,6 +196,8 @@ pub enum GetBranchVersionError {
 #[serde(untagged)]
 pub enum GetParentBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -173,6 +207,8 @@ pub enum GetParentBranchError {
 #[serde(untagged)]
 pub enum GetReferenceMaterializationBoundaryError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -182,6 +218,8 @@ pub enum GetReferenceMaterializationBoundaryError {
 #[serde(untagged)]
 pub enum ListBranchCheckpointsError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -191,6 +229,8 @@ pub enum ListBranchCheckpointsError {
 #[serde(untagged)]
 pub enum ListBranchCommitsError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -200,6 +240,8 @@ pub enum ListBranchCommitsError {
 #[serde(untagged)]
 pub enum ListBranchContentsError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -209,6 +251,8 @@ pub enum ListBranchContentsError {
 #[serde(untagged)]
 pub enum ListBranchPromotionsError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -218,6 +262,8 @@ pub enum ListBranchPromotionsError {
 #[serde(untagged)]
 pub enum ListBranchReferencesError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -227,6 +273,8 @@ pub enum ListBranchReferencesError {
 #[serde(untagged)]
 pub enum ListBranchSavesError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -236,6 +284,8 @@ pub enum ListBranchSavesError {
 #[serde(untagged)]
 pub enum ListBranchTagsError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -245,6 +295,8 @@ pub enum ListBranchTagsError {
 #[serde(untagged)]
 pub enum PromoteBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -254,6 +306,8 @@ pub enum PromoteBranchError {
 #[serde(untagged)]
 pub enum RebaseBranchError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -263,6 +317,8 @@ pub enum RebaseBranchError {
 #[serde(untagged)]
 pub enum ReplayReferenceEventsError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -272,6 +328,8 @@ pub enum ReplayReferenceEventsError {
 #[serde(untagged)]
 pub enum ResolveReferenceEventBoundaryError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -281,6 +339,8 @@ pub enum ResolveReferenceEventBoundaryError {
 #[serde(untagged)]
 pub enum SaveBranchError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -290,6 +350,8 @@ pub enum SaveBranchError {
 #[serde(untagged)]
 pub enum TagBranchError {
     Status400(models::MissingDirectoryVersionsError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }

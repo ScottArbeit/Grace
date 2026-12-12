@@ -152,13 +152,14 @@ type PermissionUnavailableTests() =
         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.DebugEnvironment, originalEnvironment)
 
     /// Done-when check: a route behind any middleware helper answers a retryable 503 when the assignment loader times
-    /// out, and 403 when the loader answers with no matching role.
+    /// out. When the loader answers with no role, the caller can't see the repository, so the denial is the not-found
+    /// answer a missing repository gets (#1117).
     [<TestCase("requiresPermission")>]
     [<TestCase("requiresAnyPermission")>]
     [<TestCase("requiresPermissions")>]
     [<TestCase("requiresPermissionResolved")>]
     [<TestCase("requiresPermissionResolvedOptional")>]
-    member _.``a route answers 503 when its permission check cannot run and 403 when it is denied``(helper: string) =
+    member _.``a route answers 503 when its permission check cannot run and not-found when it is denied``(helper: string) =
         task {
             let route =
                 middleware helper (repository hiddenRepositoryId)
@@ -168,29 +169,31 @@ type PermissionUnavailableTests() =
             assertUnavailable unavailable
 
             let! deniedStatus, deniedBody = run route (createContext false None)
-            Assert.That(deniedStatus, Is.EqualTo 403, deniedBody)
+            Assert.That(deniedStatus, Is.EqualTo 404, deniedBody)
+            Assert.That(errorText deniedBody, Is.EqualTo EntityNotFound.Message)
             Assert.That(deniedBody, Does.Not.Contain "reached")
         }
 
-    /// Done-when check: with the loader throwing, a hidden repository and a missing one get the same status and body.
+    /// With the loader throwing, a route guard answers two repositories it can't check with the same status and body:
+    /// the answer doesn't depend on which repository the request names.
     [<Test>]
-    member _.``a hidden repository and a missing one get the same answer when the check cannot run``() =
+    member _.``a route guard answers every repository alike when the check cannot run``() =
         task {
-            let! hiddenStatus, hiddenBody =
+            let! firstStatus, firstBody =
                 run
                     (middleware "requiresPermission" (repository hiddenRepositoryId)
                      >=> reached)
                     (createContext true None)
 
-            let! missingStatus, missingBody =
+            let! secondStatus, secondBody =
                 run
                     (middleware "requiresPermission" (repository missingRepositoryId)
                      >=> reached)
                     (createContext true None)
 
-            assertUnavailable (hiddenStatus, hiddenBody)
-            Assert.That(missingStatus, Is.EqualTo hiddenStatus)
-            Assert.That(withoutEventTime missingBody, Is.EqualTo(withoutEventTime hiddenBody))
+            assertUnavailable (firstStatus, firstBody)
+            Assert.That(secondStatus, Is.EqualTo firstStatus)
+            Assert.That(withoutEventTime secondBody, Is.EqualTo(withoutEventTime firstBody))
         }
 
     /// Done-when check: `POST /authorize/check-permission` answers 503 when the loader throws, not 200 with a Denied

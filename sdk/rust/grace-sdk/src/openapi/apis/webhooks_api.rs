@@ -20,6 +20,8 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum CreateWebhookRuleError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -29,6 +31,8 @@ pub enum CreateWebhookRuleError {
 #[serde(untagged)]
 pub enum DeleteWebhookRuleError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -38,6 +42,8 @@ pub enum DeleteWebhookRuleError {
 #[serde(untagged)]
 pub enum DisableWebhookRuleError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -47,6 +53,8 @@ pub enum DisableWebhookRuleError {
 #[serde(untagged)]
 pub enum EnableWebhookRuleError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -56,6 +64,8 @@ pub enum EnableWebhookRuleError {
 #[serde(untagged)]
 pub enum ListWebhookDeliveriesError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -65,6 +75,8 @@ pub enum ListWebhookDeliveriesError {
 #[serde(untagged)]
 pub enum ListWebhookRulesError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -74,6 +86,8 @@ pub enum ListWebhookRulesError {
 #[serde(untagged)]
 pub enum ShowWebhookDeliveryError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -83,6 +97,8 @@ pub enum ShowWebhookDeliveryError {
 #[serde(untagged)]
 pub enum ShowWebhookRuleError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -92,6 +108,8 @@ pub enum ShowWebhookRuleError {
 #[serde(untagged)]
 pub enum TestWebhookRuleError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -101,6 +119,8 @@ pub enum TestWebhookRuleError {
 #[serde(untagged)]
 pub enum UpdateWebhookRuleError {
     Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
