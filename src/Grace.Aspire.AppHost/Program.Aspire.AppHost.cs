@@ -263,6 +263,21 @@ public partial class Program
     {
         try
         {
+            if (args is [LocalOperationsDatabase.OwnerArgument] && LocalOperationsDatabase.UseLocalDb)
+            {
+                try
+                {
+                    LocalOperationsDatabase.RunOwner();
+                    return 0;
+                }
+                catch (Exception error)
+                {
+                    // Standard output carries only the connection string.
+                    Console.Error.WriteLine($"LocalDB owner failed: {error.Message}");
+                    return 1;
+                }
+            }
+
             var environmentName = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? "Development";
 
             var configuration = new ConfigurationBuilder()

@@ -1,10 +1,18 @@
 namespace Grace.Server.Tests
 
-open NUnit.Framework
-
-/// Groups shared helpers for program.
+/// Entry point for the process used by the LocalDB lifetime test.
 module Program =
 
-    /// Defines main behavior for the surrounding tests used by the server integration program scenario.
+    /// Run the AppHost's LocalDB provider in a process the lifetime test can terminate without killing NUnit.
     [<EntryPoint>]
-    let main _ = 0
+    let main args =
+        match args with
+        | [| "--localdb-lifetime" |] when LocalOperationsDatabase.UseLocalDb ->
+            use database = new LocalOperationsDatabase()
+
+            let pending = database.GetValueAsync()
+            let connection = pending.GetAwaiter().GetResult()
+
+            System.Console.WriteLine connection
+            if System.Console.ReadLine() = "fail" then 1 else 0
+        | _ -> 0

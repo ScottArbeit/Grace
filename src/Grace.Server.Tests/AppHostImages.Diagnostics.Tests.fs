@@ -4,6 +4,7 @@ open Aspire.Hosting.ApplicationModel
 open Aspire.Hosting.Testing
 open Grace.Server
 open Grace.Server.Tests
+open Microsoft.Data.SqlClient
 open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open StackExchange.Redis
@@ -207,6 +208,112 @@ type AppHostImageTests() =
             )
 
             Assert.That(validatePrePulledImages (), Is.EquivalentTo(images |> Map.values |> Set.ofSeq))
+        }
+
+/// The isolated launcher kills the marked AppHost and gives its descendants time to finish.
+[<TestFixture; NonParallelizable>]
+type LocalDbLifetimeTests() =
+    /// The provider names its private instance and its database alike.
+    let instanceName (connection: string) =
+        SqlConnectionStringBuilder(
+            connection
+        )
+            .InitialCatalog
+
+    /// Read the private database's actual files rather than assuming where LocalDB puts them.
+    let files (connection: string) =
+        use sql = new SqlConnection(connection)
+        sql.Open()
+        use command = sql.CreateCommand()
+        command.CommandText <- "SELECT physical_name FROM sys.database_files"
+        use reader = command.ExecuteReader()
+
+        [
+            while reader.Read() do
+                yield reader.GetString 0
+        ]
+
+    /// SqlLocalDB info <name> can return success for a missing instance. Check exact membership instead.
+    let registered name =
+        let start = ProcessStartInfo("SqlLocalDB.exe", "info", UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true)
+        use tool = Process.Start start
+
+        let names =
+            tool
+                .StandardOutput
+                .ReadToEnd()
+                .Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+
+        tool.WaitForExit()
+        Assert.That(tool.ExitCode, Is.Zero)
+        Assert.That(names, Is.Not.Empty, "An empty listing cannot establish removal.")
+        names |> Array.contains name
+
+    /// Hold another live run open across abrupt termination, application failure and normal shutdown.
+    [<Test>]
+    member _.OnlyTheExitingAppHostLosesItsDatabase() =
+        task {
+            if not LocalOperationsDatabase.UseLocalDb then
+                Assert.Ignore("LocalDB is used only on Windows ARM64.")
+
+            use other = new LocalOperationsDatabase()
+            let! otherConnection = other.GetValueAsync()
+            let otherFiles = files otherConnection
+
+            let otherName = instanceName otherConnection
+
+            Assert.That(otherFiles, Is.Not.Empty)
+
+            for exit in [ "kill"; "fail"; "stop" ] do
+                let start =
+                    ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true)
+
+                start.ArgumentList.Add(typeof<LocalDbLifetimeTests>.Assembly.Location)
+                start.ArgumentList.Add("--localdb-lifetime")
+                use host = Process.Start start
+                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 60.0)
+
+                try
+                    let! connection = host.StandardOutput.ReadLineAsync(timeout.Token)
+
+                    let name = instanceName connection
+
+                    let ownedFiles = files connection
+                    TestContext.Progress.WriteLine($"LocalDB {exit} run {name}")
+                    Assert.That(name, Is.Not.EqualTo otherName)
+                    Assert.That(registered name, Is.True)
+                    Assert.That(ownedFiles, Is.Not.Empty)
+                    Assert.That(ownedFiles |> List.forall File.Exists, Is.True)
+
+                    if exit = "fail" then
+                        // Lose the owner's SQL connection before shutdown. Only this child's random instance may stop.
+                        Assert.That(name, Does.Match("^GraceOperations[0-9a-f]{32}$"))
+                        use stop = Process.Start(ProcessStartInfo("SqlLocalDB.exe", $"stop {name} -k", UseShellExecute = false, CreateNoWindow = true))
+                        do! stop.WaitForExitAsync(timeout.Token)
+                        Assert.That(stop.ExitCode, Is.Zero)
+
+                    if exit = "kill" then host.Kill() else host.StandardInput.WriteLine exit
+                    do! host.WaitForExitAsync(timeout.Token)
+
+                    if exit <> "kill" then
+                        Assert.That(host.ExitCode, Is.EqualTo(if exit = "fail" then 1 else 0))
+
+                    let removed () =
+                        not (registered name)
+                        && not (ownedFiles |> List.exists File.Exists)
+
+                    let deadline = Stopwatch.StartNew()
+
+                    while not (removed ())
+                          && deadline.Elapsed < TimeSpan.FromSeconds 20.0 do
+                        do! System.Threading.Tasks.Task.Delay(200, timeout.Token)
+
+                    Assert.That(removed (), Is.True, $"LocalDB {exit} left {name} or its files behind")
+                    Assert.That(registered otherName, Is.True)
+                    Assert.That(files otherConnection, Is.EquivalentTo otherFiles)
+                finally
+                    host.StandardInput.Close()
+                    if not host.HasExited then host.Kill()
         }
 
 /// Exercises the connection Grace.Server receives, starting only this run's private SQL database.
