@@ -2610,8 +2610,8 @@ module AspireTestHost =
                 |> Option.defaultValue "No Grace.Server log file captured."
         }
 
-    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
-    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+    /// Locate the newest server log without retaining a sorted list of files.
+    let tryGetGraceServerLogPathAsync (state: TestHostState) =
         task {
             let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
 
@@ -2619,17 +2619,27 @@ module AspireTestHost =
                   |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
                 with
             | Some directory when Directory.Exists directory ->
-                match Directory.EnumerateFiles(directory, "*.log")
-                      |> Seq.sortByDescending File.GetLastWriteTimeUtc
-                      |> Seq.tryHead
-                    with
-                | Some path ->
-                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
-                    use reader = new StreamReader(stream)
-                    let! text = reader.ReadToEndAsync()
-                    return text.Split('\n') |> Array.toList
-                | None -> return []
-            | _ -> return []
+                let files = DirectoryInfo(directory).EnumerateFiles("*.log")
+                let latest = System.Linq.Enumerable.MaxBy(files, (fun file -> file.LastWriteTimeUtc))
+
+                return
+                    Option.ofObj latest
+                    |> Option.map (fun file -> file.FullName)
+            | _ -> return None
+        }
+
+    /// Returns every line of the newest Grace.Server file log, read while the server may still be writing it.
+    let readGraceServerFileLogLinesAsync (state: TestHostState) =
+        task {
+            let! path = tryGetGraceServerLogPathAsync state
+
+            match path with
+            | Some path ->
+                use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+                use reader = new StreamReader(stream)
+                let! text = reader.ReadToEndAsync()
+                return text.Split('\n') |> Array.toList
+            | None -> return []
         }
 
     /// Peeks active and dead-letter messages on the Grace.Server subscription for subscriber diagnostics.
