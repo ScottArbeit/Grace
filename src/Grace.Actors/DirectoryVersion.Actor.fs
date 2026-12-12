@@ -754,10 +754,10 @@ module DirectoryVersion =
                 return! releaseOutgoingWith dependencies (fun _ -> Task.CompletedTask) directoryVersionDto metadata cancellationToken
         }
 
-    /// Reclaims a DirectoryVersion that no retained Reference reaches, run inside its own grain turn. An empty
-    /// incoming partition means unreachable: Grace writes `ReferenceRoot` and `ParentChild` edges only for retained
-    /// content, and only physical deletion removes them. Unreachable, it calls `condemn` (the commit point), so a retry
-    /// skips the check and pins and saves refuse it. Then it releases each manifest, removes each child edge and calls
+    /// Reclaims a DirectoryVersion with no recorded incoming relationships. Background accounting can still be
+    /// recording a new Reference or parent when this check runs. Once `condemn` commits, retries skip the check
+    /// and subsequent Reference and Save validation rejects the directory.
+    /// Reclaim then releases each manifest, removes each child edge and calls
     /// `scheduleChildReclaim` for that child, and verifies every outgoing edge is gone. Still reachable, it answers
     /// `BlockedByIncomingRelationship` and changes nothing.
     let reclaimWith
@@ -1019,7 +1019,7 @@ module DirectoryVersion =
                         { Event = DirectoryVersionEventType.LogicalDeleted "Reclaimed: no retained Reference reaches it."; Metadata = metadata }
 
                     // A failed write leaves this activation's state unresolved, so its next turn reads storage before
-                    // it releases anything, accepts a pin, or answers a save's look at this DirectoryVersion.
+                    // it releases anything or returns a snapshot for Reference or Save validation.
                     match! this.ApplyEvent condemned with
                     | Ok _ -> ()
                     | Error graceError -> invalidOp graceError.Error
@@ -1345,42 +1345,6 @@ module DirectoryVersion =
 
                 GraceResult.Error(GraceError.Create "Not implemented" correlationId)
                 |> returnTask
-
-            /// Pins this DirectoryVersion as a Reference's root before the Reference persists. The pin is safe only
-            /// because this grain is not reentrant and no method on it interleaves: the pin and a reclaim never share a
-            /// turn, so the reclaim either sees the pin's edge or has already condemned this DirectoryVersion, which the
-            /// pin refuses. Marking this grain `[<Reentrant>]` or any method `AlwaysInterleave` would break that.
-            member this.PinAsReferenceRoot (repositoryId: RepositoryId) (referenceId: ReferenceId) correlationId =
-                this.correlationId <- correlationId
-
-                task {
-                    do! this.EnsureStateResolvedAsync()
-                    let directoryVersion = directoryVersionDto.DirectoryVersion
-
-                    if directoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt
-                       || directoryVersionDto.DeletedAt.IsSome
-                       || directoryVersion.RepositoryId <> repositoryId then
-                        // The same typed missing answer as an absent or condemned root, so a save can rebuild its tree.
-                        let rootId = this.GetPrimaryKey()
-
-                        return
-                            (GraceError.Create "Reference root DirectoryVersion does not exist." correlationId)
-                                .enhance(nameof RepositoryId, repositoryId)
-                                .enhance (nameof DirectoryVersionId, rootId)
-                            |> MissingDirectoryVersions.addTo [ rootId ]
-                            |> Error
-                    else
-                        let relationship =
-                            ExactRelationship.ReferenceRoot
-                                {
-                                    RepositoryId = directoryVersion.RepositoryId
-                                    RootDirectoryVersionId = directoryVersion.DirectoryVersionId
-                                    ReferenceId = referenceId
-                                }
-
-                        let! _ = exactRelationships.EnsurePresentAsync(relationship, CancellationToken.None)
-                        return Ok(GraceReturnValue.Create directoryVersionDto correlationId)
-                }
 
             /// Returns the current DirectoryVersion actor state snapshot.
             member this.Get correlationId =

@@ -2935,16 +2935,11 @@ type ReferenceLibraryAnchorProofTests() =
             let directoryGrainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
 
             let directoryVersion =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo arguments ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
                     let rootDto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
 
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult rootDto)
-                    | "PinAsReferenceRoot" ->
-                        let pinned: GraceResult<Grace.Types.DirectoryVersion.DirectoryVersionDto> =
-                            Ok(GraceReturnValue.Create rootDto (unbox<CorrelationId> arguments[2]))
-
-                        box (Task.FromResult pinned)
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let directoryTurns = SimulatedGrainTurns("directoryversion", TimeSpan.FromSeconds 30.0)

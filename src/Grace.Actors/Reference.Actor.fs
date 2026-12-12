@@ -352,8 +352,8 @@ module Reference =
 
     /// Validates the root DirectoryVersion state a new Reference names before the operation continues.
     ///
-    /// An absent root and a condemned root (DeletedAt set) both get the typed missing answer naming the root, so a Reference
-    /// never pins a condemned root and a save can rebuild its tree with fresh ids.
+    /// Missing, condemned, and other-repository roots get the typed missing answer naming the root so
+    /// a Save can rebuild its tree with fresh ids.
     let validateReferenceRootDirectoryVersion
         correlationId
         repositoryId
@@ -362,7 +362,9 @@ module Reference =
         blake3Hash
         (directoryVersionDto: Grace.Types.DirectoryVersion.DirectoryVersionDto)
         =
-        if MissingDirectoryVersionChecks.isMissingOrCondemned directoryVersionDto then
+        if MissingDirectoryVersionChecks.isMissingOrCondemned directoryVersionDto
+           || directoryVersionDto.DirectoryVersion.RepositoryId
+              <> repositoryId then
             let missingIds = if directoryId = DirectoryVersionId.Empty then [] else [ directoryId ]
 
             (GraceError.Create "Reference root DirectoryVersion does not exist." correlationId)
@@ -1058,35 +1060,12 @@ module Reference =
                                         )
                         }
 
-                    /// Pins the root DirectoryVersion through its own grain, so a reclaim of that root either sees this
-                    /// Reference's edge or has already condemned the root and the create fails with "does not exist".
-                    /// It then validates the root's hashes and removes the pin when they don't match, since nothing
-                    /// persisted. A pin left by a persist that then fails stays: that write may have committed, and a
-                    /// stray pin only holds the tree.
-                    let pinAndValidateRootDirectoryVersion referenceId repositoryId directoryId sha256Hash blake3Hash =
+                    /// Background accounting records the relationship. Reclaim can run between this read and that write.
+                    let validateRoot repositoryId directoryId sha256Hash blake3Hash =
                         task {
-                            let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId metadata.CorrelationId
-
-                            match! directoryVersionActorProxy.PinAsReferenceRoot repositoryId referenceId metadata.CorrelationId with
-                            | Error graceError -> return Error graceError
-                            | Ok pinned ->
-                                match
-                                    validateReferenceRootDirectoryVersion
-                                        metadata.CorrelationId
-                                        repositoryId
-                                        directoryId
-                                        sha256Hash
-                                        blake3Hash
-                                        pinned.ReturnValue
-                                    with
-                                | Ok () -> return Ok()
-                                | Error graceError ->
-                                    let relationship =
-                                        ExactRelationship.ReferenceRoot
-                                            { RepositoryId = repositoryId; RootDirectoryVersionId = directoryId; ReferenceId = referenceId }
-
-                                    let! _ = exactRelationships.EnsureAbsentAsync(relationship, CancellationToken.None)
-                                    return Error graceError
+                            let root = DirectoryVersion.CreateActorProxy directoryId repositoryId metadata.CorrelationId
+                            let! snapshot = root.Get metadata.CorrelationId
+                            return validateReferenceRootDirectoryVersion metadata.CorrelationId repositoryId directoryId sha256Hash blake3Hash snapshot
                         }
 
                     task {
@@ -1096,8 +1075,8 @@ module Reference =
                             let! (referenceEventTypeResult: Result<ReferenceEventType, GraceError>) =
                                 task {
                                     match command with
-                                    | Create (referenceId, _, _, repositoryId, _, directoryId, sha256Hash, blake3Hash, _, _, _, _) ->
-                                        match! pinAndValidateRootDirectoryVersion referenceId repositoryId directoryId sha256Hash blake3Hash with
+                                    | Create (_, _, _, repositoryId, _, directoryId, sha256Hash, blake3Hash, _, _, _, _) ->
+                                        match! validateRoot repositoryId directoryId sha256Hash blake3Hash with
                                         | Ok () -> return Ok(createdEventFor command)
                                         | Error graceError -> return Error graceError
                                     | AddLink link -> return Ok(LinkAdded link)

@@ -1284,7 +1284,7 @@ type SaveBoundaryActorTests() =
             Assert.That(error.Error, Does.Contain("Reference root DirectoryVersion does not exist."))
             Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error, Is.EqualTo([| rootId |]))
 
-    /// Verifies a Reference never pins a condemned root: it gets the same typed missing answer as an absent one.
+    /// Verifies a condemned root gets the same typed missing answer as an absent one.
     [<Test>]
     member _.ReferenceRootCheckAnswersCondemnedRootAsTypedMissing() =
         let rootId = Guid.Parse("b2d6c1a0-1111-4222-8333-444455557777")

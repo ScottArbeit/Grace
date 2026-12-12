@@ -1613,27 +1613,18 @@ type ManifestContributionAccountingServerTests() =
             )
         }
 
-    /// #1158: a Reference is created to a root while that root is reclaimed, through the real Reference, DirectoryVersion
-    /// and counter grains over in-memory documents. Either the Reference keeps the whole tree, or the create fails with
-    /// "does not exist". The cases put the reclaim just after the create's look at its root, before it, and before it
-    /// with the reclaim interrupted after its condemn. The first is the race a plain `Get` of the root loses: the root
-    /// looks fine, the reclaim deletes it, and the Reference persists pointing at nothing. In the interrupted case a
-    /// save that names the condemned root as a child is refused too. In the last case the condemn's write commits but
-    /// its reply is lost, and the create reaches the same activation before any reload. In the case after it the
-    /// condemn's write never commits, the reclaim's retry on that activation is interrupted after releasing the
-    /// manifest, and the root then reloads: the create must not pin a tree whose content is already released. The
-    /// stale-read case loses the condemn's reply too, and the activation's next read reaches a replica that hasn't seen
-    /// the condemn, as a Session-consistency point read can: that read must not make the root look live.
-    [<TestCase("reclaim-after-the-root-check")>]
+    /// Reference creation leaves the root relationship to background accounting. A root already reclaimed or
+    /// marked for deletion must still fail validation, including after interrupted writes and stale reads.
+    [<TestCase("live-root")>]
     [<TestCase("reclaim-before-the-root-check")>]
     [<TestCase("reclaim-condemned-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-then-stale-read-before-the-root-check")>]
     [<TestCase("condemn-write-failed-then-release-interrupted")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ReferenceCreatedWhileItsRootIsReclaimedKeepsTheTreeOrFails(case: string) =
+    member _.ReferenceCreationDefersRootAccountingAndRefusesReclaimedRoots(case: string) =
         task {
-            let correlationId = $"pin-race-{case}"
+            let correlationId = $"root-validation-{case}"
             let metadata = EventMetadata.New correlationId "unit-test"
             let newReferenceId = Guid.Parse("cccccccc-7290-4000-8000-cccccccccccc")
             let parentDirectoryVersionId = Guid.Parse("dddddddd-7290-4000-8000-dddddddddddd")
@@ -1670,7 +1661,6 @@ type ManifestContributionAccountingServerTests() =
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
             let failNextRelease = ref (case = "reclaim-condemned-before-the-root-check")
             let failNextConfirm = ref false
-            let reclaimAfterRootCheck = ref (case = "reclaim-after-the-root-check")
             let heldRoot = ref None
             let activateCounter () = ActorTestHarness.activateCounter counterDocument emptyRecentResults counterKey factory.Value
 
@@ -1713,8 +1703,7 @@ type ManifestContributionAccountingServerTests() =
                 (activateDirectoryVersion currentDirectoryVersionId)
                     .ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId correlationId)
 
-            // Each call runs on a fresh activation. In the first case the reclaim runs right after the create's call on
-            // the root returns, whether that call is a pin or a plain read.
+            // Reuse the activation only when simulating a failed write on that activation.
             let directoryVersion (directoryVersionId: DirectoryVersionId) =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
                     let target =
@@ -1722,30 +1711,7 @@ type ManifestContributionAccountingServerTests() =
                         | Some (held: IDirectoryVersionActor) when directoryVersionId = currentDirectoryVersionId -> held
                         | _ -> activateDirectoryVersion directoryVersionId
 
-                    match methodInfo.Name with
-                    | "PinAsReferenceRoot" when reclaimAfterRootCheck.Value ->
-                        reclaimAfterRootCheck.Value <- false
-
-                        box (
-                            task {
-                                let! pinned = invokeOn target methodInfo arguments :?> Task<GraceResult<DirectoryVersionDto>>
-                                let! reclaimed = reclaimRoot ()
-                                Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
-                                return pinned
-                            }
-                        )
-                    | "Get" when reclaimAfterRootCheck.Value ->
-                        reclaimAfterRootCheck.Value <- false
-
-                        box (
-                            task {
-                                let! read = invokeOn target methodInfo arguments :?> Task<DirectoryVersionDto>
-                                let! reclaimed = reclaimRoot ()
-                                Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
-                                return read
-                            }
-                        )
-                    | _ -> invokeOn target methodInfo arguments)
+                    invokeOn target methodInfo arguments)
 
             factory.Value <-
                 ActorTestHarness.grainFactory (fun grainInterface key ->
@@ -1888,11 +1854,10 @@ type ManifestContributionAccountingServerTests() =
                         let! created = createReference ()
 
                         match case with
-                        | "reclaim-after-the-root-check" ->
+                        | "live-root" ->
                             Assert.That(Result.isOk created, Is.True, $"The create answered {created}.")
-                            let rootEvents = storedDirectoryVersionEvents directoryDocuments[currentDirectoryVersionId]
-                            Assert.That(rootEvents, Has.Length.EqualTo 1, "The reclaim found the pin and left the root as it was.")
-                            Assert.That(present.Contains rootEdge, Is.True, "The new Reference's root edge holds the tree.")
+                            Assert.That(storedReference.Document.IsSome, Is.True, "The Reference was persisted.")
+                            Assert.That(present.Contains rootEdge, Is.False, "Only background accounting should create the root relationship.")
                             Assert.That(present.Contains manifestEdge, Is.True, "The root's manifest edge is untouched.")
                             let! count = rootCount ()
                             Assert.That(count, Is.EqualTo 1L, "The root's manifest is still counted.")
