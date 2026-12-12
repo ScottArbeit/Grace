@@ -25,6 +25,7 @@ open Orleans.Clustering.AzureStorage
 open Orleans.Configuration
 open Orleans.Hosting
 open Orleans.Serialization
+open Orleans.Serialization.NodaTime
 open System
 open System.Collections.Generic
 open System.IO
@@ -216,7 +217,11 @@ module internal LibraryActorSnapshots =
                             options.TableServiceClient <- TableServiceClient(azureStorageConnectionString))
                         |> ignore
 
+                        // The same codecs the silo registers, so grain results carrying NodaTime values decode here.
                         clientBuilder.Services.AddSerializer (fun serializerBuilder ->
+                            serializerBuilder.AddNodaTimeSerializers()
+                            |> ignore
+
                             serializerBuilder.AddJsonSerializer(
                                 isSupported =
                                     (fun valueType ->
