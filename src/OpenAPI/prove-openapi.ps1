@@ -2142,7 +2142,7 @@ function Test-SdkPackageProof {
     Write-Host '== SDK package export/import proof =='
     $packageProofPath = Join-Path $RepoRoot 'sdk/package-proof.json'
     if (-not (Test-Path -LiteralPath $packageProofPath -PathType Leaf)) {
-        Add-Pending 'No stable SDK package export/import proof exists; generated raw clients remain internal metadata stubs behind handwritten facades.'
+        Add-Pending 'SDK package export and import verification is pending. Evidence is missing for package metadata, facade exports, import execution, and generator isolation.'
         return
     }
 
