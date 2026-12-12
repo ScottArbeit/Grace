@@ -26,6 +26,10 @@ module LibraryTransfer =
     /// Builds the tracked counter identity shared by retry and acknowledgement.
     let counterOperationId operationId contentVersionId = $"library:{operationId:N}:content:{contentVersionId:N}"
 
+    /// How long finished Library content stays consumable: counted from when its upload finished
+    /// (UploadSessionDto.CompletedAt), not from when it was prepared, so an upload of any length can submit (#1145).
+    let preparedContentWindow = Duration.FromMinutes 15L
+
     /// Validates the completed upload binding before a Library content change consumes it.
     let validatePreparedUpload (now: Instant) repositoryId operationId principalId (upload: UploadSessionDto) =
         let completed =
@@ -48,10 +52,15 @@ module LibraryTransfer =
            || binding.PrincipalId <> principalId
            || manifest.FileContentHash <> upload.FileContentHash then
             invalidOp "The completed upload does not match this Library operation."
-        elif binding.ExpiresAt <= now then
-            Error RejectionReason.PreparedContentExpired
         else
-            Ok(binding, manifest)
+            let completedAt =
+                upload.CompletedAt
+                |> Option.defaultWith (fun () -> invalidOp "A completed upload session has no CompletedAt.")
+
+            if completedAt + preparedContentWindow <= now then
+                Error RejectionReason.PreparedContentExpired
+            else
+                Ok(binding, manifest)
 
     /// Reads a completed upload before observing the expiry clock used by the consuming Library decision.
     let readAndValidatePreparedUpload (readUpload: unit -> Task<UploadSessionDto>) (getCurrentInstant: unit -> Instant) repositoryId operationId principalId =

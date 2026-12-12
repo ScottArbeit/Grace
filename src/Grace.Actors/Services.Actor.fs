@@ -1231,20 +1231,28 @@ module Services =
             | None -> return None
         }
 
-    /// Checks whether a repository has been deleted by querying the actor, and updates the MemoryCache with the result.
+    /// Checks whether a repository has been deleted by querying the actor, and updates the MemoryCache with the result
+    ///   unless a delete or undelete cleared it since this lookup began (#1220).
     let repositoryIsDeleted (repositoryId: string) correlationId =
         task {
             // Call the Repository actor to check if the repository is deleted.
             let repositoryGuid = Guid.Parse(repositoryId)
+
+            // Read before asking the actor, so an answer from before a committed change is never published after it.
+            let observed = deletedRepositoryGeneration.Read()
             let repositoryActorProxy = Repository.CreateActorProxy repositoryGuid correlationId
 
             let! isDeleted = repositoryActorProxy.IsDeleted correlationId
 
             if isDeleted then
-                memoryCache.CreateDeletedRepositoryIdEntry repositoryGuid MemoryCache.DoesNotExist
+                deletedRepositoryGeneration.TryPublish(memoryCache, repositoryGuid, observed, MemoryCache.DoesNotExist)
+                |> ignore
+
                 return Some repositoryId
             else
-                memoryCache.CreateDeletedRepositoryIdEntry repositoryGuid MemoryCache.Exists
+                deletedRepositoryGeneration.TryPublish(memoryCache, repositoryGuid, observed, MemoryCache.Exists)
+                |> ignore
+
                 return None
         }
 
@@ -3754,6 +3762,45 @@ module Services =
                 )
 
             return branches.Values.ToArray()
+        }
+
+    /// Reports whether a repository has a branch that isn't deleted, reading at most one document from the repository's
+    /// partition. Unlike getBranches, a failed read raises instead of answering "none", so a caller that permits something
+    /// only when there's no live branch fails closed (#1220).
+    let repositoryHasLiveBranch (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) correlationId =
+        task {
+            match actorStateStorageProvider with
+            | AzureCosmosDb ->
+                let queryDefinition =
+                    QueryDefinition(
+                        $"""
+                        SELECT TOP 1 VALUE 1
+                        FROM c
+                        WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                            AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
+                            AND LENGTH(c.State[0].Event.created.branchName) > 0
+                            {includeDeletedEntitiesClause false}
+                            AND c.GrainType = @grainType
+                            AND c.PartitionKey = @partitionKey
+                        """
+                    )
+                        .WithParameter("@ownerId", ownerId)
+                        .WithParameter("@organizationId", organizationId)
+                        .WithParameter("@grainType", StateName.Branch)
+                        .WithParameter("@partitionKey", repositoryId)
+
+                let mutable found = false
+                use iterator = cosmosContainer.GetItemQueryIterator<int>(queryDefinition, requestOptions = queryRequestOptions)
+
+                while not found && iterator.HasMoreResults do
+                    addTiming TimingFlag.BeforeStorageQuery "repositoryHasLiveBranch" correlationId
+                    let! results = iterator.ReadNextAsync()
+                    addTiming TimingFlag.AfterStorageQuery "repositoryHasLiveBranch" correlationId
+                    found <- results.Count > 0
+
+                return found
+            | storageProvider ->
+                return invalidOp $"Can't check repository {repositoryId} for live branches with actor state storage provider {storageProvider}."
         }
 
     /// Gets a list of branches for a given repository.
