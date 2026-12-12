@@ -175,6 +175,62 @@ type UploadSessionRestartActorTests() =
                 ClaimedMetadata = Array.empty
             }
 
+    /// Send a scoped upload request through a real HTTP handler and its JSON binding.
+    let invokeUpload (session: UploadSessionDto) (parameters: Parameters.Storage.UploadSessionStorageParameters) (handler: HttpHandler) =
+        task {
+            parameters.OwnerId <- string session.OwnerId
+            parameters.OrganizationId <- string session.OrganizationId
+            parameters.RepositoryId <- string repositoryId
+            parameters.CorrelationId <- "upload"
+            parameters.UploadSessionId <- session.UploadSessionId
+            parameters.AuthorizedScope <- session.AuthorizedScope
+            use activity = new Diagnostics.Activity(parameters.CorrelationId)
+            activity.Start() |> ignore
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Request.Method <- "POST"
+            context.Request.ContentType <- "application/json"
+
+            context.Request.Body <-
+                new MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, parameters.GetType(), Constants.JsonSerializerOptions))
+
+            context.Response.Body <- new MemoryStream()
+            context.Items[ Constants.CorrelationId ] <- parameters.CorrelationId
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = session.OwnerId
+                    OrganizationId = session.OrganizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                    HasRepository = true
+                    HasOrganization = true
+                    HasOwner = true
+                }
+
+            context.User <-
+                ClaimsPrincipal(
+                    ClaimsIdentity(
+                        [
+                            Claim(PrincipalMapper.GraceUserIdClaim, "tester")
+                        ],
+                        "test"
+                    )
+                )
+
+            let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+
+            let body = Text.Encoding.UTF8.GetString((context.Response.Body :?> MemoryStream).ToArray())
+            return context.Response.StatusCode, body
+        }
+
     /// Runs one command through the real Handle and returns its decision.
     let handle (actor: IUploadSessionActor) command eventMetadata =
         task {
@@ -276,15 +332,6 @@ type UploadSessionRestartActorTests() =
 
         let activate () =
             task {
-                let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate(), this.Clock)
-                ActorTestHarness.attachGrain grain (GrainId.Create("uploadsession", "upload-session-restart")) factory ignore
-                do! grain.OnActivateAsync(CancellationToken.None)
-                current <- grain
-                return current
-            }
-
-        ActorTestHarness.withActorContext factory (fun () ->
-            task {
                 let metadataGrain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(metadataEvents.Activate())
 
                 ActorTestHarness.attachGrain
@@ -297,7 +344,23 @@ type UploadSessionRestartActorTests() =
                 contentBlockMetadata <- metadataGrain :> IContentBlockMetadataActor
                 this.BlockEvents <- metadataEvents
                 this.Block <- contentBlockMetadata
-                do! body activate
+
+                let grain = Grace.Actors.UploadSession.UploadSessionActor(stored.Activate(), this.Clock)
+                ActorTestHarness.attachGrain grain (GrainId.Create("uploadsession", "upload-session-restart")) factory ignore
+                do! grain.OnActivateAsync(CancellationToken.None)
+                current <- grain
+                return current
+            }
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let previous = Grace.Server.ApplicationContext.grainFactory
+
+                try
+                    Grace.Server.ApplicationContext.grainFactory <- factory
+                    do! body activate
+                finally
+                    Grace.Server.ApplicationContext.grainFactory <- previous
             })
 
     /// Starts an upload session and stores its one block, ready to finalize.
@@ -860,61 +923,16 @@ type UploadSessionRestartActorTests() =
                 |> ignore
 
                 try
-                    use activity = new Diagnostics.Activity("confirmation")
-                    activity.Start() |> ignore
-
-                    use services =
-                        ServiceCollection()
-                            .AddGiraffe()
-                            .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                            .BuildServiceProvider()
-
                     let parameters = Parameters.Storage.ConfirmContentBlockUploadParameters()
-                    parameters.OwnerId <- string session.OwnerId
-                    parameters.OrganizationId <- string session.OrganizationId
-                    parameters.RepositoryId <- string repositoryId
-                    parameters.CorrelationId <- "confirmation"
-                    parameters.UploadSessionId <- session.UploadSessionId
-                    parameters.AuthorizedScope <- session.AuthorizedScope
                     parameters.StoragePlacement <- placement
                     parameters.ContentBlockAddress <- block.Address
                     parameters.OperationId <- "confirm"
 
                     let invoke () =
                         task {
-                            let context = DefaultHttpContext()
-                            context.RequestServices <- services
-                            context.Request.Method <- "POST"
-                            context.Request.ContentType <- "application/json"
-                            context.Request.Body <- new MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
-                            context.Response.Body <- new MemoryStream()
-                            context.Items[ Constants.CorrelationId ] <- parameters.CorrelationId
-
-                            context.Items[ nameof GraceIds ] <-
-                                { GraceIds.Default with
-                                    OwnerId = session.OwnerId
-                                    OrganizationId = session.OrganizationId
-                                    RepositoryId = repositoryId
-                                    RepositoryIdString = string repositoryId
-                                    HasRepository = true
-                                    HasOrganization = true
-                                    HasOwner = true
-                                }
-
-                            context.User <-
-                                ClaimsPrincipal(
-                                    ClaimsIdentity(
-                                        [
-                                            Claim(PrincipalMapper.GraceUserIdClaim, "tester")
-                                        ],
-                                        "test"
-                                    )
-                                )
-
-                            let! _ = Grace.Server.Storage.ConfirmContentBlockUpload (fun ctx -> Task.FromResult(Some ctx)) context
-
-                            TestContext.Out.WriteLine($"{context.Response.StatusCode} reads={reads} puts={puts}")
-                            return context.Response.StatusCode
+                            let! status, _ = invokeUpload session parameters Grace.Server.Storage.ConfirmContentBlockUpload
+                            TestContext.Out.WriteLine($"{status} reads={reads} puts={puts}")
+                            return status
                         }
 
                     now <- deadline.Minus(Duration.FromSeconds 1L)
@@ -1126,4 +1144,162 @@ type UploadSessionRestartActorTests() =
                     Assert.That(storage.Deletes.Count, Is.EqualTo(if viaReminder || expire then 1 else 0))
                 finally
                     Utilities.memoryCache.Remove containerKey
+            })
+
+    /// A claimed block can also have an unused upload intent. Cleanup must finish the contribution
+    /// after restart without a client replay, even if the original merge committed and lost its reply.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.CleanupRecoversClaimedIntentAfterRestart(lostReply: bool) =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let mutable now = SystemClock.Instance.GetCurrentInstant()
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! actor = activate ()
+                let! started = handle actor start (metadata "start" now)
+                let session = started.Session
+                let! _ = handle actor intent (metadata "intent" now)
+
+                let route =
+                    match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId storagePoolId "route" with
+                    | Ok route -> route
+                    | Error error -> failwith error.Error
+
+                let placement = StoragePoolRouting.storagePlacementForObjectKey route.Shard (StorageKeys.contentBlockObjectKey block.Address) (Some "existing")
+                let staging = Grace.Actors.Services.getContentBlockStagingPlacement route repositoryId session.UploadSessionId block.Address None
+
+                let storage =
+                    InMemoryStagingStore [ placement.ObjectKey
+                                           staging.ObjectKey ]
+
+                storage.Read <-
+                    fun key ->
+                        Assert.That(key, Is.EqualTo placement.ObjectKey)
+                        block.Payload
+
+                let seed: MergeContentBlockPhysicalRanges =
+                    {
+                        OperationId = "shared"
+                        StoragePoolId = storagePoolId
+                        ContentBlockAddress = block.Address
+                        BlockFormatVersion = 1s
+                        StoragePlacement = placement
+                        Ranges =
+                            [|
+                                { OrdinalStart = 0; OrdinalCount = 1; PhysicalOffset = 0L; PhysicalLength = int64 fileBytes.Length; ActiveManifestCount = 1 }
+                            |]
+                        ExpectedMetadataVersion = None
+                        RequireMissingMetadata = true
+                        ExpectedRanges = Array.empty
+                        IsFinalizeContribution = false
+                    }
+
+                let! seeded = this.Block.MergePhysicalRanges seed (metadata "shared" now)
+
+                let existing =
+                    match seeded with
+                    | Ok value -> value.ReturnValue.Metadata
+                    | Error error -> failwith error.Error
+
+                let sibling = Guid.NewGuid()
+                let! held = this.Block.AcquireUploadHold repositoryId sibling (metadata "sibling" now)
+                Assert.That(Result.isOk held, Is.True)
+
+                let hint: ContentBlockReuseRangeHint =
+                    {
+                        StoragePoolId = storagePoolId
+                        ContentBlockAddress = block.Address
+                        OrdinalStart = 0
+                        OrdinalCount = 1
+                        MetadataVersion = existing.MetadataVersion
+                    }
+
+                let discovery =
+                    UploadSessionCommand.IssueDedupeDiscovery
+                        { OperationId = "discovery"; ExpiresAt = now.Plus(Duration.FromMinutes 10L); MinimumReuseRunLength = 1; Hints = [| hint |] }
+
+                let! _ = handle actor discovery (metadata "discovery" now)
+                let claim = Parameters.Storage.ClaimReuseRangesParameters(OperationId = "claim", DiscoveryOperationId = "discovery", Hints = [| hint |])
+                let! claimStatus, claimBody = invokeUpload session claim Grace.Server.Storage.ClaimReuseRanges
+                Assert.That(claimStatus, Is.EqualTo 200, claimBody)
+                let key = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
+                    Utilities.memoryCache,
+                    key,
+                    InMemoryStagingContainer storage :> Azure.Storage.Blobs.BlobContainerClient
+                )
+                |> ignore
+
+                try
+                    let interrupt (events: List<ContentBlockMetadataEvent>) =
+                        match events[events.Count - 1].Event with
+                        | ContentBlockMetadataEventType.PhysicalRangesMerged _ -> failwith "interrupted claimed merge"
+                        | _ -> ()
+
+                    if lostReply then
+                        this.BlockEvents.AfterCommit <- interrupt
+                    else
+                        this.BlockEvents.BeforeCommit <- interrupt
+
+                    let request = Parameters.Storage.FinalizeManifestUploadParameters(OperationId = "finish", Manifest = manifest)
+                    let! status, body = invokeUpload session request Grace.Server.Storage.FinalizeManifestUpload
+                    Assert.That(status, Is.EqualTo 500, body)
+                    this.BlockEvents.BeforeCommit <- ignore
+                    this.BlockEvents.AfterCommit <- ignore
+                    let reminder = this.Reminders |> Seq.exactlyOne
+                    now <- reminder.ReminderTime.Plus(Duration.FromSeconds 1L)
+                    let! restarted = activate ()
+                    let! pending = restarted.Get "pending"
+                    Assert.That(pending.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
+                    Assert.That(pending.ConfirmedBlockUploads, Is.Empty)
+                    Assert.That(pending.BlockUploadIntents, Has.Length.EqualTo 1)
+                    Assert.That(pending.ClaimedReuseRanges, Has.Length.EqualTo 1)
+
+                    // Finalize contributes physical evidence. Save alone changes active manifest counts.
+                    let mergeId = $"finish:repository:{repositoryId:N}:upload-session:{session.UploadSessionId:N}:content-block-metadata:{block.Address}"
+
+                    let merges () =
+                        unbox<ContentBlockMetadataEvent array> this.BlockEvents.Document.Value
+                        |> Array.sumBy (fun recorded ->
+                            match recorded.Event with
+                            | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) when id = mergeId -> 1
+                            | _ -> 0)
+
+                    Assert.That(merges (), Is.EqualTo(if lostReply then 1 else 0))
+
+                    for attempt in 1..2 do
+                        let! current = activate ()
+
+                        let! result =
+                            (current :> IGraceReminderWithGuidKey)
+                                .ReceiveReminderAsync reminder
+
+                        match result with
+                        | Error error -> failwith error.Error
+                        | Ok () -> ()
+
+                        let! saved = current.Get "deleted"
+                        Assert.That(saved.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
+                        Assert.That(saved.FinalizedManifestAddress, Is.EqualTo pending.FinalizedManifestAddress)
+                        Assert.That(merges (), Is.EqualTo 1)
+                        let after = this.StoredBlock()
+                        Assert.That(after.Metadata.Value.Ranges, Is.EqualTo existing.Ranges)
+                        Assert.That(after.UploadHolds.Contains(repositoryId, sibling), Is.True)
+                        Assert.That(after.RetiredUploadHolds.Contains(repositoryId, session.UploadSessionId), Is.True)
+
+                    Assert.That(storage.Deletes, Is.EqualTo [| staging.ObjectKey |])
+                    Assert.That(storage.Existing.Contains placement.ObjectKey, Is.True)
+                    let! replay, replayBody = invokeUpload session request Grace.Server.Storage.FinalizeManifestUpload
+                    Assert.That(replay, Is.EqualTo 200, replayBody)
+                    Assert.That(merges (), Is.EqualTo 1)
+                finally
+                    Utilities.memoryCache.Remove key
             })

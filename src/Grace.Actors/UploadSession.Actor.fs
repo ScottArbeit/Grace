@@ -2081,24 +2081,48 @@ module UploadSession =
                             let release () = actor.ReleaseCompletedUploadHold session.RepositoryId session.UploadSessionId operationId metadata
                             let! released = release ()
 
-                            match released, uploads.TryGetValue address with
-                            | Error _, (true, merge) ->
+                            match released with
+                            | Ok () -> ()
+                            | Error missing ->
                                 let! current = actor.Get metadata.CorrelationId
 
+                                // An intent need not have been confirmed. Rebuild a claimed contribution only
+                                // from the retained claim and current authoritative evidence, as on finalize.
                                 let repair =
-                                    merge
-                                    |> rebaseUploadedMergeOnCurrentMetadata current
-                                    |> withFinalizeMergePrecondition
+                                    match uploads.TryGetValue address, current with
+                                    | (true, merge), _ -> Ok(rebaseUploadedMergeOnCurrentMetadata current merge)
+                                    | (false, _), Some evidence when evidence.ContentBlockAddress = address ->
+                                        match
+                                            createRevalidatedClaimedMetadataMergeCommand
+                                                metadata.CorrelationId
+                                                session.StoragePoolId
+                                                operationId
+                                                session
+                                                manifest
+                                                [| evidence |]
+                                                evidence
+                                            with
+                                        | Ok (Some (ContentBlockMetadataCommand.MergePhysicalRanges merge)) -> Ok merge
+                                        | Error error -> Error error
+                                        | _ -> Error missing
+                                    | _ -> Error missing
 
-                                let! merged = this.MergePrevalidatedContentBlockMetadata [| actor, repair |] metadata
-
-                                match merged with
+                                match repair with
                                 | Error error -> result <- Error error
-                                | Ok _ ->
-                                    // An idempotent answer alone does not prove the exact merge was persisted.
-                                    let! verified = release ()
-                                    result <- verified
-                            | _ -> result <- released
+                                | Ok merge ->
+                                    let! merged =
+                                        this.MergePrevalidatedContentBlockMetadata
+                                            [|
+                                                actor, withFinalizeMergePrecondition merge
+                                            |]
+                                            metadata
+
+                                    match merged with
+                                    | Error error -> result <- Error error
+                                    | Ok _ ->
+                                        // An idempotent answer alone does not prove the exact merge was persisted.
+                                        let! verified = release ()
+                                        result <- verified
 
                     return result
                 | _ -> return Error(graceError metadata.CorrelationId "Upload hold recovery requires the retained finalized manifest.")
