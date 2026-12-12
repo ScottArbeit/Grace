@@ -69,6 +69,11 @@ import {
     GraceErrorToJSON,
 } from '../models/GraceError.js';
 import {
+    type MissingDirectoryVersionsError,
+    MissingDirectoryVersionsErrorFromJSON,
+    MissingDirectoryVersionsErrorToJSON,
+} from '../models/MissingDirectoryVersionsError.js';
+import {
     type SaveDirectoryVersionsParameters,
     SaveDirectoryVersionsParametersFromJSON,
     SaveDirectoryVersionsParametersToJSON,
