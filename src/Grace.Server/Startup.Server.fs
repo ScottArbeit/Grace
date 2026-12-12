@@ -1336,34 +1336,34 @@ module Application =
                                route "/createExternal" (composeHandlers requireBranchWriteOrAdmin Branch.CreateExternal)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/delete" Branch.Delete
+                               route "/delete" (composeHandlers requireBranchAdmin Branch.Delete)
                                |> addMetadata typeof<Branch.DeleteBranchParameters>
 
-                               route "/enableAssign" Branch.EnableAssign
+                               route "/enableAssign" (composeHandlers requireBranchAdmin Branch.EnableAssign)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableAutoRebase" Branch.EnableAutoRebase
+                               route "/enableAutoRebase" (composeHandlers requireBranchAdmin Branch.EnableAutoRebase)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableCheckpoint" Branch.EnableCheckpoint
+                               route "/enableCheckpoint" (composeHandlers requireBranchAdmin Branch.EnableCheckpoint)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
                                route "/enableCommit" (composeHandlers requireBranchAdmin Branch.EnableCommit)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableExternal" Branch.EnableExternal
+                               route "/enableExternal" (composeHandlers requireBranchAdmin Branch.EnableExternal)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enablePromotion" Branch.EnablePromotion
+                               route "/enablePromotion" (composeHandlers requireBranchAdmin Branch.EnablePromotion)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableSave" Branch.EnableSave
+                               route "/enableSave" (composeHandlers requireBranchAdmin Branch.EnableSave)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableTag" Branch.EnableTag
+                               route "/enableTag" (composeHandlers requireBranchAdmin Branch.EnableTag)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/setPromotionMode" Branch.SetPromotionMode
+                               route "/setPromotionMode" (composeHandlers requireBranchAdmin Branch.SetPromotionMode)
                                |> addMetadata typeof<Branch.SetPromotionModeParameters>
 
                                route "/get" (composeHandlers requireBranchRead Branch.Get)
@@ -1423,7 +1423,7 @@ module Application =
                                route "/promote" (composeHandlers requireBranchWriteOrAdmin Branch.Promote)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/rebase" Branch.Rebase
+                               route "/rebase" (composeHandlers requireBranchWrite Branch.Rebase)
                                |> addMetadata typeof<Branch.RebaseParameters>
 
                                route "/save" (composeHandlers requireBranchWriteOrAdmin Branch.Save)
@@ -1432,7 +1432,7 @@ module Application =
                                route "/tag" (composeHandlers requireBranchWriteOrAdmin Branch.Tag)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/updateParentBranch" Branch.UpdateParentBranch
+                               route "/updateParentBranch" (composeHandlers requireBranchAdmin Branch.UpdateParentBranch)
                                |> addMetadata typeof<Branch.UpdateParentBranchParameters> ]
                     ]
                 subRoute

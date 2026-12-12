@@ -6,6 +6,7 @@ open NUnit.Framework
 open System
 open System.IO
 open System.Text.RegularExpressions
+open System.Threading.Tasks
 
 /// Contains tests covering endpoint authorization manifest behavior.
 [<Parallelizable(ParallelScope.All)>]
@@ -165,6 +166,447 @@ type EndpointAuthorizationManifestTests() =
             Assert.That(abbreviatedNames, Is.Empty, $"{method_} {path} must not use stale abbreviated operation names.")
         | [] -> Assert.Fail($"Expected EndpointAuthorizationManifest to include {method_} {path}.")
         | _ -> Assert.Fail($"Expected EndpointAuthorizationManifest to include one entry for {method_} {path}.")
+
+    /// Reads the manifest entry for one route.
+    let manifestSecurity method_ path =
+        definitions
+        |> List.find (fun definition ->
+            definition.Method = method_
+            && definition.Path = path)
+        |> fun definition -> definition.Security
+
+    /// Parses an `Operation` case name as written in Startup.Server.fs.
+    let parseOperation (name: string) =
+        let unionCase =
+            Microsoft.FSharp.Reflection.FSharpType.GetUnionCases(typeof<Operation>)
+            |> Array.find (fun case -> case.Name = name)
+
+        Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(unionCase, [||]) :?> Operation
+
+    /// Lexes F# source the way the compiler separates code, comments, and literals. Returns three things:
+    /// - the source with every comment blanked out (same length, line breaks kept), so commented-out code never reads as
+    ///   active;
+    /// - a code view of the same length that also masks every literal and double-backtick identifier, so a pattern can
+    ///   only ever match code (each string literal's first character becomes \u0002, everything else masked \u0001);
+    /// - the [start, end) span of every string literal in code.
+    /// It tracks nested `(* *)` comments; `//` comments, which end at CR, LF, or CRLF; double-backtick identifiers; the
+    /// `(*)` operator; and string and char literals: regular with escapes, verbatim `@"..."`, triple-quoted, and their
+    /// `$` interpolated forms, whose holes are lexed as code with their own comments, literals, and braces. Inside a
+    /// block comment, char and string literals and `(*)` are read as the compiler reads them. An unterminated literal,
+    /// identifier, hole, or comment fails loudly.
+    let tokenizeSource (text: string) =
+        let charLiteral = Regex("\\G'(?:\\\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-9]{3}|[^\\r\\n])|[^\\\\'\\r\\n])'")
+
+        let at (index: int) (token: string) =
+            index + token.Length <= text.Length
+            && String.CompareOrdinal(text, index, token, 0, token.Length) = 0
+
+        /// The index of the first CR or LF at or after `index`, or the end of the text.
+        let lineEnd (index: int) =
+            let found = text.IndexOfAny([| '\r'; '\n' |], index)
+            if found < 0 then text.Length else found
+
+        /// The index just past the double-backtick identifier that starts at `index`.
+        let backtickEnd (index: int) =
+            let close = text.IndexOf("``", index + 2, StringComparison.Ordinal)
+
+            if close < 0 || close + 2 > lineEnd index then
+                invalidOp $"Unterminated double-backtick identifier at offset {index}."
+
+            close + 2
+
+        /// The index just past the literal that starts at `index`, or None when none starts there. Inside a block
+        /// comment the compiler reads `$` as plain text, so `interpolation` is false there.
+        let rec literalEnd (index: int) (interpolation: bool) : int option =
+            if text[index] = '\'' then
+                let character = charLiteral.Match(text, index)
+
+                if character.Success then Some(index + character.Length) else None
+            else
+                let mutable start = index
+                let mutable dollars = 0
+                let mutable verbatim = false
+
+                while start < text.Length
+                      && (text[start] = '$' || text[start] = '@') do
+                    if text[start] = '@' then verbatim <- true else dollars <- dollars + 1
+
+                    start <- start + 1
+
+                if start >= text.Length
+                   || text[start] <> '"'
+                   || (dollars > 0 && not interpolation) then
+                    None
+                else
+                    // In a verbatim string `""` is an escaped quote, so `@"""` opens a verbatim string, not a triple one.
+                    let triple = not verbatim && at start "\"\"\""
+                    let mutable position = if triple then start + 3 else start + 1
+                    let mutable finish = None
+
+                    while finish.IsNone do
+                        if position >= text.Length then
+                            invalidOp $"Unterminated string at offset {index}."
+
+                        if triple && at position "\"\"\"" then
+                            // A triple-quoted string can end in more than three quotes; the last three close it.
+                            let mutable close = position + 3
+
+                            while close < text.Length && text[close] = '"' do
+                                close <- close + 1
+
+                            finish <- Some close
+                        elif not triple && text[position] = '"' then
+                            if verbatim
+                               && position + 1 < text.Length
+                               && text[position + 1] = '"' then
+                                position <- position + 2
+                            else
+                                finish <- Some(position + 1)
+                        elif not triple
+                             && not verbatim
+                             && text[position] = '\\' then
+                            position <- position + 2
+                        elif dollars > 0 && text[position] = '{' then
+                            let mutable run = 0
+
+                            while position + run < text.Length
+                                  && text[position + run] = '{' do
+                                run <- run + 1
+
+                            // With one `$`, `{{` is a literal brace and an odd run opens a hole after its pairs. With
+                            // more, a run of at least that many braces opens a hole; a shorter run is literal.
+                            let opensHole = if dollars = 1 then run % 2 = 1 else run >= dollars
+
+                            position <- if opensHole then holeEnd (position + run) dollars else position + run
+                        else
+                            position <- position + 1
+
+                    finish
+
+        /// The index just past the interpolation hole whose code starts at `index`, closed by `braces` braces.
+        and holeEnd (index: int) (braces: int) : int =
+            let mutable position = index
+            let mutable depth = 0
+            let mutable finish = None
+
+            while finish.IsNone do
+                if position >= text.Length then
+                    invalidOp $"Unterminated interpolation hole at offset {index}."
+
+                if at position "``" then
+                    position <- backtickEnd position
+                elif at position "(*)" then
+                    position <- position + 3
+                elif at position "(*" then
+                    position <- blockCommentEnd position
+                elif at position "//" then
+                    position <- lineEnd position
+                else
+                    match literalEnd position true with
+                    | Some literalFinish -> position <- literalFinish
+                    | None ->
+                        match text[position] with
+                        | '{' ->
+                            depth <- depth + 1
+                            position <- position + 1
+                        | '}' when depth > 0 ->
+                            depth <- depth - 1
+                            position <- position + 1
+                        | '}' -> finish <- Some(position + braces)
+                        | _ -> position <- position + 1
+
+            finish.Value
+
+        /// The index just past the block comment that opens at `index`, nested comments included.
+        and blockCommentEnd (index: int) : int =
+            let mutable position = index + 2
+            let mutable depth = 1
+
+            while depth > 0 do
+                if position >= text.Length then invalidOp "Unterminated block comment."
+
+                if at position "(*)" then
+                    position <- position + 3
+                else
+                    match literalEnd position false with
+                    | Some literalFinish -> position <- literalFinish
+                    | None when at position "(*" ->
+                        depth <- depth + 1
+                        position <- position + 2
+                    | None when at position "*)" ->
+                        depth <- depth - 1
+                        position <- position + 2
+                    | None -> position <- position + 1
+
+            position
+
+        let active = Text.StringBuilder(text.Length)
+        let code = Text.StringBuilder(text.Length)
+        let stringSpans = ResizeArray<int * int>()
+
+        /// Writes text[from..until) unchanged to both views.
+        let emitCode (from: int) (until: int) =
+            active.Append(text, from, until - from) |> ignore
+            code.Append(text, from, until - from) |> ignore
+
+        /// Writes text[from..until) as spaces to both views, keeping line breaks.
+        let emitComment (from: int) (until: int) =
+            for position in from .. until - 1 do
+                let character = text[position]
+
+                let blank = if character = '\n' || character = '\r' then character else ' '
+
+                active.Append(blank) |> ignore
+                code.Append(blank) |> ignore
+
+        /// Writes text[from..until) unchanged to the comment-blanked view and masked to the code view.
+        let emitMasked (from: int) (until: int) (isString: bool) =
+            active.Append(text, from, until - from) |> ignore
+
+            for position in from .. until - 1 do
+                code.Append(if isString && position = from then '\u0002' else '\u0001')
+                |> ignore
+
+            if isString then stringSpans.Add((from, until))
+
+        let mutable index = 0
+
+        while index < text.Length do
+            if at index "``" then
+                let finish = backtickEnd index
+                emitMasked index finish false
+                index <- finish
+            elif at index "(*)" then
+                // The multiplication operator, not a comment.
+                emitCode index (index + 3)
+                index <- index + 3
+            elif at index "(*" then
+                let finish = blockCommentEnd index
+                emitComment index finish
+                index <- finish
+            elif at index "//" then
+                let finish = lineEnd index
+                emitComment index finish
+                index <- finish
+            else
+                match literalEnd index true with
+                | Some finish ->
+                    emitMasked index finish (text[index] <> '\'')
+                    index <- finish
+                | None ->
+                    emitCode index (index + 1)
+                    index <- index + 1
+
+        active.ToString(), code.ToString(), stringSpans.ToArray()
+
+    /// F# source with its comments blanked out.
+    let blankComments (text: string) =
+        let active, _, _ = tokenizeSource text
+        active
+
+    /// The Branch guards Startup.Server.fs defines: guard name to the middleware helper it calls and the operations it
+    /// checks, in order.
+    let parseBranchGuards () =
+        let _, code, _ = tokenizeSource (File.ReadAllText(startupPath))
+
+        Regex.Matches(
+            code,
+            "\\blet\\s+(?<name>require\\w+)\\s*:\\s*HttpHandler\\s*=\\s*AuthorizationMiddleware\\.(?<helper>requiresPermission|requiresAnyPermission)\\s+(?:Operation\\.(?<op>\\w+)|\\[(?<ops>[^\\]]*)\\])\\s+branchResourceFromContext\\b"
+        )
+        |> Seq.map (fun guard ->
+            let operations =
+                if guard.Groups["op"].Success then
+                    [
+                        parseOperation guard.Groups["op"].Value
+                    ]
+                else
+                    Regex.Matches(guard.Groups["ops"].Value, "Operation\\.(\\w+)")
+                    |> Seq.map (fun operation -> parseOperation operation.Groups[1].Value)
+                    |> Seq.toList
+
+            guard.Groups["name"].Value, (guard.Groups["helper"].Value, operations))
+        |> Map.ofSeq
+
+    /// The security a Branch guard enforces, written as a manifest entry.
+    let branchGuardSecurity (helper: string, operations: Operation list) =
+        match helper, operations with
+        | "requiresPermission", [ operation ] -> Authorized(operation, ResourceKind.Branch)
+        | _ ->
+            operations
+            |> List.map (fun operation -> Authorized(operation, ResourceKind.Branch))
+            |> AnyOf
+
+    /// The value the compiler gives the content of a regular `"..."` string literal: the simple escapes, `\DDD`
+    /// trigraphs, `\xHH`, `\u` with four hex digits, `\U` with eight, and a backslash-newline continuation, which also
+    /// drops the next line's leading blanks. Any other backslash stays as written.
+    let decodeStringContent (content: string) =
+        let value = Text.StringBuilder(content.Length)
+
+        let digitsAt (start: int) (count: int) (isDigit: char -> bool) =
+            start + count <= content.Length
+            && Seq.forall isDigit (content.Substring(start, count))
+
+        let mutable index = 0
+
+        while index < content.Length do
+            if content[index] <> '\\'
+               || index + 1 >= content.Length then
+                value.Append(content[index]) |> ignore
+                index <- index + 1
+            else
+                let escaped (character: char) (length: int) =
+                    value.Append(character) |> ignore
+                    index <- index + length
+
+                match content[index + 1] with
+                | digit when
+                    Char.IsAsciiDigit digit
+                    && digitsAt (index + 1) 3 Char.IsAsciiDigit
+                    ->
+                    escaped (char (int (content.Substring(index + 1, 3)))) 4
+                | 'n' -> escaped '\n' 2
+                | 't' -> escaped '\t' 2
+                | 'b' -> escaped '\b' 2
+                | 'r' -> escaped '\r' 2
+                | 'a' -> escaped '\a' 2
+                | 'f' -> escaped '\f' 2
+                | 'v' -> escaped '\v' 2
+                | '\\' -> escaped '\\' 2
+                | '"' -> escaped '"' 2
+                | '\'' -> escaped '\'' 2
+                | '0' -> escaped (char 0) 2
+                | 'x' when digitsAt (index + 2) 2 Char.IsAsciiHexDigit -> escaped (char (Convert.ToInt32(content.Substring(index + 2, 2), 16))) 4
+                | 'u' when digitsAt (index + 2) 4 Char.IsAsciiHexDigit -> escaped (char (Convert.ToInt32(content.Substring(index + 2, 4), 16))) 6
+                | 'U' when digitsAt (index + 2) 8 Char.IsAsciiHexDigit ->
+                    value.Append(Char.ConvertFromUtf32(Convert.ToInt32(content.Substring(index + 2, 8), 16)))
+                    |> ignore
+
+                    index <- index + 10
+                | '\r'
+                | '\n' ->
+                    index <-
+                        index
+                        + (if content[index + 1] = '\r'
+                              && index + 2 < content.Length
+                              && content[index + 2] = '\n' then
+                               3
+                           else
+                               2)
+
+                    while index < content.Length
+                          && (content[index] = ' ' || content[index] = '\t') do
+                        index <- index + 1
+                | _ ->
+                    value.Append('\\') |> ignore
+                    index <- index + 1
+
+        value.ToString()
+
+    /// Every active `/branch` registration in `source`, by path. Each `route "<path>"` in code counts, whatever handler
+    /// follows it; text inside a literal or a comment never counts, and the path is the string's compiled value. Each
+    /// registration reads as Ok (Some guard) for `(composeHandlers guard Branch.X)`, Ok None for a bare `Branch.X` or
+    /// `(Branch.X)`, or Error with the handler text when it has another form. A path registered twice keeps both entries.
+    /// Limits: this reads source text, not the compiled program. `#if` branches aren't evaluated, so code in every
+    /// branch counts, and a path must be a plain `"..."` string literal; any other path expression isn't read as a
+    /// registration, so a checked route written that way fails as unregistered.
+    let parseBranchRouteGuardsIn (source: string) =
+        let active, code, stringSpans = tokenizeSource source
+
+        /// The span and content of the plain `"..."` string literal that starts at `index`, if one does.
+        let plainStringAt (index: int) =
+            stringSpans
+            |> Array.tryFind (fun (start, _) -> start = index)
+            |> Option.bind (fun (start, finish) ->
+                let literal = source.Substring(start, finish - start)
+
+                if
+                    literal.StartsWith("\"", StringComparison.Ordinal)
+                    && not (literal.StartsWith("\"\"\"", StringComparison.Ordinal))
+                then
+                    Some(finish, decodeStringContent (literal.Substring(1, literal.Length - 2)))
+                else
+                    None)
+
+        /// Code positions where `keyword` is followed by a plain string literal: the keyword's index, the literal's end,
+        /// and its content.
+        let keywordWithString (keyword: string) =
+            Regex.Matches(code, $"(?<![\\w']){keyword}\\s*(?=\u0002)")
+            |> Seq.choose (fun candidate ->
+                plainStringAt (candidate.Index + candidate.Length)
+                |> Option.map (fun (finish, content) -> candidate.Index, finish, content))
+            |> Seq.toList
+
+        let subRoutes = keywordWithString "subRoute"
+
+        let blockStart =
+            match subRoutes
+                  |> List.tryFind (fun (_, _, content) -> content = "/branch")
+                with
+            | Some (start, _, _) -> start
+            | None -> invalidOp "The source has no active /branch subRoute."
+
+        let blockEnd =
+            subRoutes
+            |> List.tryFind (fun (start, _, _) -> start > blockStart)
+            |> Option.map (fun (start, _, _) -> start)
+            |> Option.defaultValue code.Length
+
+        let guarded = Regex("\\G\\s+\\(composeHandlers\\s+(?<guard>\\w+)\\s+Branch\\.\\w+\\s*\\)")
+
+        let bare = Regex("\\G\\s+(?:Branch\\.\\w+|\\(\\s*Branch\\.\\w+\\s*\\))")
+
+        keywordWithString "route"
+        |> List.filter (fun (start, _, _) -> start > blockStart && start < blockEnd)
+        |> List.map (fun (_, handlerStart, path) ->
+            let guardedHandler = guarded.Match(code, handlerStart)
+
+            let handler =
+                if guardedHandler.Success then
+                    Ok(Some guardedHandler.Groups["guard"].Value)
+                elif bare.Match(code, handlerStart).Success then
+                    Ok None
+                else
+                    let handlerLength = min 80 (active.Length - handlerStart)
+
+                    Error(
+                        active
+                            .Substring(handlerStart, handlerLength)
+                            .Trim()
+                    )
+
+            $"/branch{path}", handler)
+        |> List.groupBy fst
+        |> List.map (fun (path, registrations) -> path, registrations |> List.map snd)
+        |> Map.ofList
+
+    /// Every active `/branch` registration in Startup.Server.fs, by path.
+    let parseBranchRouteGuards () = parseBranchRouteGuardsIn (File.ReadAllText(startupPath))
+
+    /// The guard of the one active registration of `path`, or a description of why there isn't exactly one that this
+    /// check can read.
+    let singleBranchRouteGuard (registrations: Map<string, Result<string option, string> list>) path =
+        match registrations |> Map.tryFind path with
+        | None
+        | Some [] -> Error $"Startup.Server.fs has no active registration of POST {path}."
+        | Some [ Ok guard ] -> Ok guard
+        | Some [ Error handler ] -> Error $"POST {path} is registered with a handler this check does not read: {handler}"
+        | Some handlers -> Error $"Startup.Server.fs registers POST {path} {handlers.Length} times; it must register it once."
+
+    /// The eleven Branch command routes #1242 guards.
+    let branchCommandRoutes =
+        [
+            "/branch/delete"
+            "/branch/enableAssign"
+            "/branch/enableAutoRebase"
+            "/branch/enableCheckpoint"
+            "/branch/enableExternal"
+            "/branch/enablePromotion"
+            "/branch/enableSave"
+            "/branch/enableTag"
+            "/branch/setPromotionMode"
+            "/branch/updateParentBranch"
+            "/branch/rebase"
+        ]
 
     /// Verifies that manifest covers all routes.
     [<Test>]
@@ -453,6 +895,363 @@ type EndpointAuthorizationManifestTests() =
         |> assertRoutesUseSecurity (writeOrAdmin Operation.BranchAdmin Operation.BranchWrite ResourceKind.Branch)
 
         assertRouteDoesNotRequireSecurity "POST" "/branch/save" (Authorized(Operation.RepositoryWrite, ResourceKind.Repository))
+
+    /// Verifies that deleting a branch and changing its settings or parent require BranchAdmin on that branch.
+    [<Test>]
+    member _.BranchDeleteAndSettingsRoutesRequireBranchAdmin() =
+        Assert.Multiple(
+            Action (fun () ->
+                [
+                    "POST", "/branch/delete"
+                    "POST", "/branch/enableAssign"
+                    "POST", "/branch/enableAutoRebase"
+                    "POST", "/branch/enableCheckpoint"
+                    "POST", "/branch/enableExternal"
+                    "POST", "/branch/enablePromotion"
+                    "POST", "/branch/enableSave"
+                    "POST", "/branch/enableTag"
+                    "POST", "/branch/setPromotionMode"
+                    "POST", "/branch/updateParentBranch"
+                ]
+                |> assertRoutesUseSecurity (Authorized(Operation.BranchAdmin, ResourceKind.Branch)))
+        )
+
+    /// Verifies that rebase checks BranchWrite once. Every role that grants BranchAdmin also grants BranchWrite.
+    [<Test>]
+    member _.BranchRebaseRequiresOneBranchWriteCheck() = assertRouteSecurity "POST" "/branch/rebase" (Authorized(Operation.BranchWrite, ResourceKind.Branch))
+
+    /// Verifies that each of the eleven Branch command routes registers, in Startup.Server.fs, a guard that enforces
+    /// exactly its manifest entry. Removing or swapping a guard fails here even while the manifest stays right. It reads
+    /// source text, so `#if` branches aren't evaluated and each path must be a plain `"..."` string literal.
+    [<Test>]
+    member _.BranchCommandRoutesRegisterTheGuardTheirManifestEntryNames() =
+        let guards = parseBranchGuards ()
+        let registrations = parseBranchRouteGuards ()
+
+        Assert.Multiple(
+            Action (fun () ->
+                for path in branchCommandRoutes do
+                    match singleBranchRouteGuard registrations path with
+                    | Error problem -> Assert.Fail(problem)
+                    | Ok None -> Assert.Fail($"POST {path} is registered with no permission guard.")
+                    | Ok (Some guardName) ->
+                        match guards |> Map.tryFind guardName with
+                        | None -> Assert.Fail($"POST {path} uses {guardName}, which is not a Branch permission guard.")
+                        | Some guard ->
+                            let expected = manifestSecurity "POST" path
+
+                            Assert.That(
+                                branchGuardSecurity guard,
+                                Is.EqualTo(expected),
+                                $"POST {path} registers {guardName}, which does not enforce its manifest entry {expected}."
+                            ))
+        )
+
+    /// Verifies that the comment blanking the route checks rely on handles nested block comments and F# literal forms,
+    /// and fails on an unterminated comment or string.
+    [<Test>]
+    member _.CommentBlankingKeepsLiteralsAndBlanksNestedComments() =
+        let source =
+            [
+                "let a = \"(* not a comment *)\" // line comment route \"/x\""
+                "(* outer (* inner *) still comment route \"/y\" *)"
+                "let b = @\"verbatim \"\"quoted\"\" // not a comment\""
+                "let c = \"\"\"triple \"quoted\" (* not a comment *)\"\"\""
+                "let d = '\"'"
+                "let e = $\"interp {a} // kept\""
+                "let f = (*) 2 3"
+                "(* comment with \"string *) inside\" still comment *)"
+                "let g = 'x'"
+            ]
+            |> String.concat "\n"
+
+        let active = blankComments source
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(active.Length, Is.EqualTo(source.Length))
+
+                for kept in
+                    [
+                        "let a = \"(* not a comment *)\""
+                        "let b = @\"verbatim \"\"quoted\"\" // not a comment\""
+                        "let c = \"\"\"triple \"quoted\" (* not a comment *)\"\"\""
+                        "let d = '\"'"
+                        "let e = $\"interp {a} // kept\""
+                        "let f = (*) 2 3"
+                        "let g = 'x'"
+                    ] do
+                    Assert.That(active, Does.Contain(kept))
+
+                for blanked in
+                    [
+                        "line comment"
+                        "route \"/x\""
+                        "inner"
+                        "still comment"
+                        "route \"/y\""
+                        "inside"
+                    ] do
+                    Assert.That(active, Does.Not.Contain(blanked)))
+        )
+
+        Assert.Throws<InvalidOperationException> (fun () ->
+            blankComments "let a = 1 (* open (* nested *)"
+            |> ignore)
+        |> ignore
+
+        Assert.Throws<InvalidOperationException>(fun () -> blankComments "let a = \"open" |> ignore)
+        |> ignore
+
+    /// Verifies that comment blanking reads a char literal or `(*)` inside a block comment, and a double-backtick
+    /// identifier holding `(*` or `*)`, as the compiler does. The source is valid F#.
+    [<Test>]
+    member _.CommentBlankingReadsCharLiteralsOperatorsAndBacktickIdentifiersAsTheCompilerDoes() =
+        let source =
+            [
+                "(* '\"' then \"a *) b\" still comment one *)"
+                "(* multiply with (*) inside, still comment two *)"
+                "let ``open (* paren`` = 1"
+                "let ``close *) paren`` = 2"
+                "let kept = ``open (* paren`` + ``close *) paren``"
+            ]
+            |> String.concat "\n"
+
+        let active = blankComments source
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(active.Length, Is.EqualTo(source.Length))
+
+                for kept in
+                    [
+                        "let ``open (* paren`` = 1"
+                        "let ``close *) paren`` = 2"
+                        "let kept = ``open (* paren`` + ``close *) paren``"
+                    ] do
+                    Assert.That(active, Does.Contain(kept))
+
+                for blanked in
+                    [
+                        "still comment one"
+                        "still comment two"
+                    ] do
+                    Assert.That(active, Does.Not.Contain(blanked)))
+        )
+
+    /// Verifies that route parsing counts `route` and `subRoute` only as code: text inside a string literal never
+    /// counts, and a double-backtick identifier holding `(*` or `*)` doesn't hide a registration. The source is valid F#.
+    [<Test>]
+    member _.RouteParsingCountsOnlyCodeTokens() =
+        let source =
+            [
+                "let note = \"\"\"subRoute \"/branch\" [ route \"/real\" (Branch.Real) ]\"\"\""
+                "let ``open (* paren`` = 1"
+                ""
+                "let endpoints ="
+                "    ["
+                "        subRoute"
+                "            \"/branch\""
+                "            ["
+                "                let sample = \"\"\"route \"/real\" (Branch.Real)\"\"\""
+                "                POST [ route \"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]"
+                "            ]"
+                "        subRoute \"/next\" []"
+                "    ]"
+                ""
+                "let ``close *) paren`` = 2"
+            ]
+            |> String.concat "\n"
+
+        let guard = singleBranchRouteGuard (parseBranchRouteGuardsIn source) "/branch/real"
+
+        Assert.That(guard, Is.EqualTo(Ok(Some "requireBranchAdmin"): Result<string option, string>), sprintf "POST /branch/real parsed as %A" guard)
+
+    /// Verifies that route parsing follows the compiler where a regex scan or a simple literal scan would not: a string
+    /// ending in `route ` just before a real registration, `"""` inside a `//` comment within an interpolation hole, and
+    /// a bare CR ending a `//` comment. Each source is valid F#, and each must read as one guarded registration.
+    [<Test>]
+    member _.RouteParsingFollowsCompilerLexingAtTheEdges() =
+        let branchBlock (inner: string list) =
+            [
+                "let endpoints ="
+                "    ["
+                "        subRoute"
+                "            \"/branch\""
+                "            ["
+            ]
+            @ inner
+              @ [
+                  "            ]"
+                  "        subRoute \"/next\" []"
+                  "    ]"
+              ]
+            |> String.concat "\n"
+
+        let realRoute = "                POST [ route \"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]"
+
+        let cases =
+            [
+                "a string ending in `route ` before the registration",
+                branchBlock [ "                let label = \"route \""
+                              realRoute ]
+                "a commented-out route after `\"\"\"` in a `//` comment inside an interpolation hole",
+                branchBlock [ "                let note = $\"\"\"{ 1 // \"\"\" route \"/real\" (Branch.Real) \"\"\""
+                              "                               }\"\"\""
+                              realRoute ]
+                "a registration after `\"\"\"` in a `//` comment inside an interpolation hole",
+                branchBlock [ "                let note = $\"\"\"{ 1 // \"\"\""
+                              "                               }\"\"\""
+                              realRoute ]
+                + "\n// \"\"\""
+                "a registration after a `//` comment ended by a bare CR", branchBlock [ "                // note\r" + realRoute ]
+                "a verbatim string that opens with an escaped quote, before an empty triple-quoted string",
+                branchBlock [ "                let quoted = @\"\"\"quoted\""
+                              realRoute
+                              "                let empty = \"\"\"\"\"\""
+                              "                POST [ empty ]" ]
+                "the same verbatim string inside an interpolation hole",
+                branchBlock [ "                let held = $\"\"\"{ @\"\"\"q\" }\"\"\""
+                              realRoute ]
+                "a registration with no space before its path",
+                branchBlock [ "                POST [ route\"/real\" (composeHandlers requireBranchAdmin Branch.Real) ]" ]
+                "an identifier ending in `'route` before the registration",
+                branchBlock [ "                let x'route (path: string) (handler: string) = path"
+                              "                POST [ x'route \"/real\" (Branch.Real) ]"
+                              realRoute ]
+                "a path written with escapes that compile to `/real`",
+                branchBlock [ "                POST [ route \"/r\\101\\x61l\" (composeHandlers requireBranchAdmin Branch.Real) ]" ]
+            ]
+
+        Assert.Multiple(
+            Action (fun () ->
+                for name, source in cases do
+                    let guard =
+                        try
+                            singleBranchRouteGuard (parseBranchRouteGuardsIn source) "/branch/real"
+                        with
+                        | ex -> Error $"{ex.GetType().Name}: {ex.Message}"
+
+                    Assert.That(
+                        guard,
+                        Is.EqualTo(Ok(Some "requireBranchAdmin"): Result<string option, string>),
+                        sprintf "%s: POST /branch/real parsed as %A" name guard
+                    ))
+        )
+
+    /// Verifies that the guard Startup.Server.fs registers for rebase makes one permission evaluation, and five
+    /// assignment reads, for a caller holding BranchWriter or BranchAdmin. Grants are synthetic and the evaluator's
+    /// assignment loader is injected; nothing leaves the process. An allowed caller never reaches the middleware's logging,
+    /// so this test sets no environment variable and never initializes ApplicationContext.
+    [<Test>]
+    member _.BranchRebaseGuardMakesOnePermissionEvaluation() =
+        task {
+            let guardName =
+                match singleBranchRouteGuard (parseBranchRouteGuards ()) "/branch/rebase" with
+                | Ok (Some guardName) -> guardName
+                | Ok None -> failwith "POST /branch/rebase is registered with no permission guard."
+                | Error problem -> failwith problem
+
+            let helper, operations =
+                match parseBranchGuards () |> Map.tryFind guardName with
+                | Some guard -> guard
+                | None -> failwith $"POST /branch/rebase uses {guardName}, which is not a Branch permission guard."
+
+            let principal = { PrincipalType = PrincipalType.User; PrincipalId = "rebase-evaluation-count" }
+            let branch = Resource.Branch(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid())
+
+            let branchScope =
+                match branch with
+                | Resource.Branch (ownerId, organizationId, repositoryId, branchId) -> Scope.Branch(ownerId, organizationId, repositoryId, branchId)
+                | _ -> failwith "Expected a Branch resource."
+
+            for roleId in [ "BranchWriter"; "BranchAdmin" ] do
+                let evaluations = ref 0
+                let assignmentReads = ref 0
+                let reached = ref false
+
+                let loadAssignments (scope: Scope, _correlationId: string) =
+                    System.Threading.Interlocked.Increment(&assignmentReads.contents)
+                    |> ignore
+
+                    if scope = branchScope then
+                        Task.FromResult [ {
+                                              Principal = principal
+                                              Scope = scope
+                                              RoleId = roleId
+                                              Source = "test"
+                                              SourceDetail = None
+                                              CreatedAt = Grace.Shared.Utilities.getCurrentInstant ()
+                                          } ]
+                    else
+                        Task.FromResult []
+
+                let realEvaluator =
+                    Grace.Server.Security.GracePermissionEvaluator(loadAssignments, (fun _ -> Task.FromResult []))
+                    :> Grace.Server.Security.IGracePermissionEvaluator
+
+                let countingEvaluator =
+                    { new Grace.Server.Security.IGracePermissionEvaluator with
+                        member _.CheckAsync(principals, claims, operation, resource) =
+                            System.Threading.Interlocked.Increment(&evaluations.contents)
+                            |> ignore
+
+                            realEvaluator.CheckAsync(principals, claims, operation, resource)
+                    }
+
+                let context = Microsoft.AspNetCore.Http.DefaultHttpContext()
+
+                context.User <-
+                    System.Security.Claims.ClaimsPrincipal(
+                        System.Security.Claims.ClaimsIdentity(
+                            [
+                                System.Security.Claims.Claim(Grace.Server.Security.PrincipalMapper.GraceUserIdClaim, principal.PrincipalId)
+                            ],
+                            "test"
+                        )
+                    )
+
+                let services = Microsoft.Extensions.DependencyInjection.ServiceCollection()
+
+                Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(
+                    services,
+                    countingEvaluator
+                )
+                |> ignore
+
+                context.RequestServices <- Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services)
+
+                let fromContext = fun (_: Microsoft.AspNetCore.Http.HttpContext) -> Task.FromResult branch
+
+                let guard =
+                    match helper with
+                    | "requiresPermission" -> Grace.Server.Security.AuthorizationMiddleware.requiresPermission operations.Head fromContext
+                    | _ -> Grace.Server.Security.AuthorizationMiddleware.requiresAnyPermission operations fromContext
+
+                let next =
+                    fun (context: Microsoft.AspNetCore.Http.HttpContext) ->
+                        reached.Value <- true
+                        Task.FromResult(Some context)
+
+                let! _ = guard next context
+
+                Assert.That(reached.Value, Is.True, $"A {roleId} caller must pass the rebase guard {guardName}.")
+
+                Assert.That(
+                    evaluations.Value,
+                    Is.EqualTo 1,
+                    $"The rebase guard {guardName} made {evaluations.Value} permission evaluations for a {roleId} caller."
+                )
+
+                Assert.That(
+                    assignmentReads.Value,
+                    Is.EqualTo(
+                        Grace.Shared.Authorization.scopesForResource branch
+                        |> List.length
+                    ),
+                    $"The rebase guard {guardName} made {assignmentReads.Value} assignment reads for a {roleId} caller."
+                )
+        }
 
     /// Verifies that repository contained creation routes require repository write or admin operations.
     [<Test>]
