@@ -13,6 +13,7 @@ open NUnit.Framework
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
+open System.IO
 open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
@@ -372,6 +373,103 @@ type NotificationHubTests() =
 /// Groups the admin setup and Watch wiring of the hosted Watch walkthrough.
 module private WatchWalkthroughHelpers =
 
+    /// Keep the same file open across apply. A rotated log must not supply an unrelated byte range.
+    let private openApplyLogAsync () =
+        task {
+            try
+                let! path = AspireTestHost.tryGetGraceServerLogPathAsync HostState.Value
+
+                match path with
+                | Some path ->
+                    let stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete, 1)
+
+                    try
+                        stream.Seek(0L, SeekOrigin.End) |> ignore
+                        return stream
+                    with
+                    | _ ->
+                        stream.Dispose()
+                        return null
+                | None -> return null
+            with
+            | _ -> return null
+        }
+
+    /// Read one boundary byte and at most 64 KiB of complete lines. Never infer uniqueness from a partial tail.
+    let private readApplyLinesAsync (stream: FileStream) =
+        task {
+            let start = stream.Position
+            let size = stream.Length - start
+
+            if size <= 0L || size > 65536L then
+                return [||]
+            else
+                if start > 0L then stream.Position <- start - 1L
+
+                if start > 0L && stream.ReadByte() <> 10 then
+                    return [||]
+                else
+                    let bytes = Array.zeroCreate<byte> (int size)
+                    do! stream.ReadExactlyAsync(bytes.AsMemory())
+
+                    if bytes[bytes.Length - 1] <> 10uy then
+                        return [||]
+                    else
+                        return
+                            Text
+                                .UTF8Encoding(false, true)
+                                .GetString(bytes)
+                                .Split('\n')
+        }
+
+    /// Only the exception immediately following a unique middleware error in this request's scope is relevant.
+    let private applyFailureCategoryAsync (stream: FileStream) (traceId: Diagnostics.ActivityTraceId) =
+        task {
+            try
+                let! lines = if isNull stream then Task.FromResult [||] else readApplyLinesAsync stream
+                let trace = $", TraceId:{traceId}, ParentId:"
+
+                let errors =
+                    lines
+                    |> Seq.pairwise
+                    |> Seq.filter (fun (header, _) ->
+                        header.Contains(" [Error] ValidateIdsMiddleware.Server: ")
+                        && header.Contains("An unhandled exception occurred in the ValidateIdsMiddleware middleware. [Scope: SpanId:")
+                        && header.Contains(trace))
+                    |> Seq.truncate 2
+                    |> Seq.toList
+
+                match errors with
+                | [ _, line ] when line.StartsWith("System.TimeoutException:", StringComparison.Ordinal) -> return "timeout"
+                | [ _, line ] when line.StartsWith("System.InvalidOperationException:", StringComparison.Ordinal) -> return "invalid-operation"
+                | _ -> return "unknown"
+            with
+            | _ ->
+                // A missing or unreadable log must not replace the failed HTTP assertion.
+                return "unknown"
+        }
+
+    /// Give this apply its own trace even when the test runner has already started an activity.
+    let postApplyAsync (parameters: 'T) =
+        task {
+            use! stream = openApplyLogAsync ()
+            use activity = new Diagnostics.Activity("Watch promotion apply")
+
+            activity
+                .SetParentId(Diagnostics.ActivityTraceId.CreateRandom(), Diagnostics.ActivitySpanId.CreateRandom(), Diagnostics.ActivityTraceFlags.None)
+                .Start()
+            |> ignore
+
+            let started = Diagnostics.Stopwatch.GetTimestamp()
+            use! response = Client.PostAsync("/promotion-set/apply", createJsonContent parameters)
+
+            if not response.IsSuccessStatusCode then
+                let elapsed = Diagnostics.Stopwatch.GetElapsedTime(started)
+
+                let! category = applyFailureCategoryAsync stream activity.TraceId
+                Assert.Fail($"category={category} elapsed_ms={int64 elapsed.TotalMilliseconds}")
+        }
+
     /// Posts one request as the bootstrap admin and fails the test unless the server accepts it.
     let postAdminOkAsync (route: string) (parameters: 'T) =
         task {
@@ -435,7 +533,7 @@ module private WatchWalkthroughHelpers =
             update.PromotionPointers <- [ input ]
             do! postAdminOkAsync "/promotion-set/update-input-promotions" update
 
-            do! postAdminOkAsync "/promotion-set/apply" (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
+            do! postApplyAsync (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
             return promotionSetId
         }
 
