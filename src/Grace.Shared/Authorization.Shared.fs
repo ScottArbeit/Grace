@@ -340,7 +340,7 @@ module Authorization =
             && target.Length > directory.Length
             && target.StartsWith(directory, StringComparison.Ordinal)
             && (directory.EndsWith('/')
-                || target.[directory.Length] = '/'))
+                || target[directory.Length] = '/'))
 
     /// Consider all matching ancestors together so a deeper grant cannot override NoAccess.
     let checkPathPermission (pathPermissions: PathPermission list) (effectiveClaims: Set<string>) (targetPath: RelativePath) (operation: Operation) =
