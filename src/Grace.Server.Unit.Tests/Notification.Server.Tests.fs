@@ -5,6 +5,7 @@ open Grace.Server.Branch
 open Grace.Server.Security
 open Grace.Types.Common
 open Grace.Types.Authorization
+open Grace.Types.Automation
 open Grace.Types.Reference
 open Grace.Types.Library
 open Microsoft.AspNetCore.SignalR
@@ -14,6 +15,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Security.Claims
+open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
 
@@ -148,6 +150,125 @@ type NotificationServerTests() =
                 Task.CompletedTask
         }
 
+    let subscriberOwnerId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e01")
+    let subscriberOrganizationId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e02")
+    let subscriberRepositoryId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e03")
+    let otherRepositoryId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e04")
+    let subscriberBranchId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e05")
+    let subscriberParentBranchId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e06")
+    let subscriberScope = Scope.Repository(subscriberOwnerId, subscriberOrganizationId, subscriberRepositoryId)
+    let otherRepositoryScope = Scope.Repository(subscriberOwnerId, subscriberOrganizationId, otherRepositoryId)
+
+    /// A signed-in caller, as the hub sees it.
+    let signedInSubscriber =
+        ClaimsPrincipal(
+            ClaimsIdentity(
+                [|
+                    Claim(PrincipalMapper.GraceUserIdClaim, "notification-subscriber")
+                |],
+                "test"
+            )
+        )
+
+    /// The real permission evaluator over an assignment loader that grants `RepositoryReader` at `readerScopes` and
+    /// records each scope it is asked about. With `loaderFails`, every lookup times out.
+    let subscriptionEvaluator (readerScopes: Scope list) (loaderFails: bool) (requestedScopes: ResizeArray<Scope>) =
+        let loadAssignments (scope: Scope, _correlationId: string) =
+            requestedScopes.Add scope
+
+            if loaderFails then
+                Task.FromException<RoleAssignment list>(TimeoutException "assignment lookup timed out")
+            else
+                Task.FromResult(
+                    if List.contains scope readerScopes then
+                        [
+                            {
+                                Principal = { PrincipalType = PrincipalType.User; PrincipalId = "notification-subscriber" }
+                                Scope = scope
+                                RoleId = "RepositoryReader"
+                                Source = "test"
+                                SourceDetail = None
+                                CreatedAt = NodaTime.Instant.FromUnixTimeSeconds 0L
+                            }
+                        ]
+                    else
+                        []
+                )
+
+        GracePermissionEvaluator(loadAssignments, (fun _ -> Task.FromResult [])) :> IGracePermissionEvaluator
+
+    /// A stored repository with the subscription tests' identity.
+    let storedSubscriberRepository =
+        { Grace.Types.Repository.RepositoryDto.Default with
+            OwnerId = subscriberOwnerId
+            OrganizationId = subscriberOrganizationId
+            RepositoryId = subscriberRepositoryId
+        }
+
+    /// Connection state after the hub authorized `RegisterCurrentBranch` for `branchId` in `repositoryId`.
+    let connectionWithCurrentBranch repositoryId branchId =
+        task {
+            let items = Dictionary<obj, obj>()
+            do! replaceCurrentBranchGroupMembership (recordingGroupManager (ResizeArray())) "connection-1" items repositoryId branchId CancellationToken.None
+            return items
+        }
+
+    /// Runs a hub registration and returns the message it was refused with, if any.
+    let refusalOf (registration: unit -> Task) =
+        task {
+            try
+                do! registration ()
+                return None
+            with
+            | :? HubException as ex -> return Some ex.Message
+        }
+
+    /// Creates fake hub caller clients that record the group each hub publisher sends to.
+    let groupRecordingCallerClients (observedGroups: ResizeArray<string>) =
+        let client =
+            { new IGraceClientConnection with
+                member _.RegisterRepository _ = Task.CompletedTask
+                member _.RegisterParentBranch _ _ = Task.CompletedTask
+                member _.RegisterCurrentBranch _ _ = Task.CompletedTask
+                member _.RegisterLibraryContent _ = Task.CompletedTask
+                member _.NotifyRepository(_, _) = Task.CompletedTask
+                member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
+                member _.NotifyCurrentBranchReference _ = Task.CompletedTask
+                member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
+                member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
+                member _.NotifyOnSave(_, _, _, _) = Task.CompletedTask
+                member _.NotifyAutomationEvent _ = Task.CompletedTask
+                member _.ServerToClientMessage _ = Task.CompletedTask
+            }
+
+        { new IHubCallerClients<IGraceClientConnection> with
+            member _.All = client
+            member _.AllExcept _ = client
+            member _.Caller = client
+            member _.Client _ = client
+            member _.Clients _ = client
+
+            member _.Group groupName =
+                observedGroups.Add groupName
+                client
+
+            member _.GroupExcept(groupName, _) =
+                observedGroups.Add groupName
+                client
+
+            member _.Groups _ = client
+            member _.Others = client
+            member _.OthersInGroup _ = client
+            member _.User _ = client
+            member _.Users _ = client
+        }
+
+    /// Finds SignalR group calls in F# source whose group name is written inline instead of coming from a group-key helper.
+    let inlineGroupNames (source: string) =
+        Regex.Matches(source, @"(?:\.Group|\.GroupExcept)\(\s*\$\x22|(?:AddToGroupAsync|RemoveFromGroupAsync)\([^,]*,\s*\$\x22")
+        |> Seq.map (fun matched -> matched.Value)
+        |> Seq.toList
+
     /// Verifies that branch Name Glob Matching Is Case Insensitive And Supports Wildcard.
     [<TestCase("main", "main", true)>]
     [<TestCase("MAIN", "main", true)>]
@@ -160,18 +281,33 @@ type NotificationServerTests() =
         let actual = Subscriber.matchesBranchGlob (BranchName branchName) glob
         Assert.That(actual, Is.EqualTo(expected))
 
-    /// Verifies that current branch SignalR group keys cannot collide with legacy raw GUID groups.
+    /// Verifies that every notification group name starts with its resource kind, so a repository and a branch that share
+    /// an ID never share a group.
     [<Test>]
-    member _.CurrentBranchGroupKeyIsDistinctFromRepositoryAndParentBranchGroups() =
-        let repositoryId = Guid.Parse("11111111-1111-1111-1111-111111111111")
+    member _.NotificationGroupKeysNameTheirResourceKind() =
+        let sharedId = Guid.Parse("11111111-1111-1111-1111-111111111111")
         let branchId = Guid.Parse("22222222-2222-2222-2222-222222222222")
-        let groupKey = currentBranchGroupKey repositoryId branchId
+
+        let keys =
+            [
+                repositoryGroupKey sharedId
+                parentBranchGroupKey sharedId
+                libraryGroupKey sharedId
+                currentBranchGroupKey sharedId sharedId
+            ]
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(groupKey, Is.EqualTo("current-branch:11111111111111111111111111111111:22222222222222222222222222222222"))
-                Assert.That(groupKey, Is.Not.EqualTo($"{repositoryId}"))
-                Assert.That(groupKey, Is.Not.EqualTo($"{branchId}")))
+                Assert.That(repositoryGroupKey sharedId, Is.EqualTo("repository:11111111111111111111111111111111"))
+                Assert.That(parentBranchGroupKey sharedId, Is.EqualTo("parent-branch:11111111111111111111111111111111"))
+                Assert.That(libraryGroupKey sharedId, Is.EqualTo("library:11111111111111111111111111111111"))
+
+                Assert.That(
+                    currentBranchGroupKey sharedId branchId,
+                    Is.EqualTo("current-branch:11111111111111111111111111111111:22222222222222222222222222222222")
+                )
+
+                Assert.That(keys, Is.Unique))
         )
 
     /// Verifies the coarse wake targets only the authorized library group and preserves its content-free payload.
@@ -1013,3 +1149,385 @@ type NotificationServerTests() =
                     Assert.That(subscriptionPermissionUnavailableMessage, Does.Not.Contain(failure.Message)))
             )
         }
+
+    /// #1244: a signed-in caller with no grant cannot join a stored repository's notification group.
+    [<Test>]
+    member _.RepositorySubscriptionRefusesSignedInCallerWithoutGrant() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let evaluator = subscriptionEvaluator [] false (ResizeArray())
+
+            let! refusal =
+                refusalOf (fun () ->
+                    registerRepositorySubscription
+                        evaluator
+                        signedInSubscriber
+                        (recordingGroupManager operations)
+                        "connection-1"
+                        subscriberRepositoryId
+                        storedSubscriberRepository)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(refusal, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
+                    Assert.That(operations, Is.Empty))
+            )
+        }
+
+    /// #1244: a caller with repository read joins the repository group, and the grant checked is on the stored repository.
+    [<Test>]
+    member _.RepositorySubscriptionJoinsForRepositoryReader() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let requestedScopes = ResizeArray<Scope>()
+            let evaluator = subscriptionEvaluator [ subscriberScope ] false requestedScopes
+
+            let! refusal =
+                refusalOf (fun () ->
+                    registerRepositorySubscription
+                        evaluator
+                        signedInSubscriber
+                        (recordingGroupManager operations)
+                        "connection-1"
+                        subscriberRepositoryId
+                        storedSubscriberRepository)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(refusal, Is.EqualTo(None))
+
+                    Assert.That(
+                        operations,
+                        Is.EqualTo(
+                            [
+                                ("add", $"repository:{subscriberRepositoryId:N}")
+                            ]
+                        )
+                    )
+
+                    Assert.That(requestedScopes, Does.Contain subscriberScope))
+            )
+        }
+
+    /// #1244: an ID in the call that differs from the stored repository is refused, even for a reader of every repository
+    /// involved, and a missing repository is refused with the same message as a hidden one.
+    [<Test>]
+    member _.RepositorySubscriptionRefusesIdThatDiffersFromStoredRepository() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let requestedScopes = ResizeArray<Scope>()
+
+            let evaluator =
+                subscriptionEvaluator
+                    [
+                        subscriberScope
+                        otherRepositoryScope
+                    ]
+                    false
+                    requestedScopes
+
+            let groups = recordingGroupManager operations
+
+            let! mismatched =
+                refusalOf (fun () ->
+                    registerRepositorySubscription evaluator signedInSubscriber groups "connection-1" otherRepositoryId storedSubscriberRepository)
+
+            let! missing =
+                refusalOf (fun () ->
+                    registerRepositorySubscription
+                        evaluator
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        otherRepositoryId
+                        Grace.Types.Repository.RepositoryDto.Default)
+
+            let! hidden =
+                refusalOf (fun () ->
+                    registerRepositorySubscription
+                        (subscriptionEvaluator [] false (ResizeArray()))
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        subscriberRepositoryId
+                        storedSubscriberRepository)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(mismatched, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
+                    Assert.That(missing, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
+                    Assert.That(missing, Is.EqualTo hidden)
+                    Assert.That(operations, Is.Empty)
+                    Assert.That(requestedScopes, Is.Empty))
+            )
+        }
+
+    /// #1244: a signed-in caller with no grant cannot join a stored parent branch's notification group.
+    [<Test>]
+    member _.ParentBranchSubscriptionRefusesSignedInCallerWithoutGrant() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let evaluator = subscriptionEvaluator [] false (ResizeArray())
+            let! items = connectionWithCurrentBranch subscriberRepositoryId subscriberBranchId
+
+            let storedParent = subscriptionBranch subscriberOwnerId subscriberOrganizationId subscriberRepositoryId subscriberParentBranchId
+
+            let! refusal =
+                refusalOf (fun () ->
+                    registerParentBranchSubscription
+                        evaluator
+                        signedInSubscriber
+                        (recordingGroupManager operations)
+                        "connection-1"
+                        items
+                        subscriberBranchId
+                        subscriberParentBranchId
+                        (fun _ -> Task.FromResult storedParent))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(refusal, Is.EqualTo(Some parentBranchSubscriptionRefusedMessage))
+                    Assert.That(operations, Is.Empty))
+            )
+        }
+
+    /// #1244: a caller with repository read joins the parent branch group. The parent branch is loaded from the repository
+    /// of the connection's current branch, and the grant checked is on the repository the stored parent branch names.
+    [<Test>]
+    member _.ParentBranchSubscriptionJoinsForRepositoryReader() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let requestedScopes = ResizeArray<Scope>()
+            let loadedFrom = ResizeArray<RepositoryId>()
+            let evaluator = subscriptionEvaluator [ subscriberScope ] false requestedScopes
+            let! items = connectionWithCurrentBranch subscriberRepositoryId subscriberBranchId
+
+            let storedParent = subscriptionBranch subscriberOwnerId subscriberOrganizationId subscriberRepositoryId subscriberParentBranchId
+
+            let! refusal =
+                refusalOf (fun () ->
+                    registerParentBranchSubscription
+                        evaluator
+                        signedInSubscriber
+                        (recordingGroupManager operations)
+                        "connection-1"
+                        items
+                        subscriberBranchId
+                        subscriberParentBranchId
+                        (fun repositoryId ->
+                            loadedFrom.Add repositoryId
+                            Task.FromResult storedParent))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(refusal, Is.EqualTo(None))
+
+                    Assert.That(
+                        operations,
+                        Is.EqualTo(
+                            [
+                                ("add", $"parent-branch:{subscriberParentBranchId:N}")
+                            ]
+                        )
+                    )
+
+                    Assert.That(loadedFrom, Is.EqualTo([ subscriberRepositoryId ]))
+                    Assert.That(requestedScopes, Does.Contain subscriberScope))
+            )
+        }
+
+    /// #1244: a parent branch whose stored identity differs from the call is refused, even for a reader of every
+    /// repository involved: one stored in another repository, a missing one, and a parent requested for a branch that is
+    /// not the connection's authorized current branch.
+    [<Test>]
+    member _.ParentBranchSubscriptionRefusesParentWhoseStoredIdentityDiffersFromTheCall() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let requestedScopes = ResizeArray<Scope>()
+            let loadedFrom = ResizeArray<RepositoryId>()
+
+            let evaluator =
+                subscriptionEvaluator
+                    [
+                        subscriberScope
+                        otherRepositoryScope
+                    ]
+                    false
+                    requestedScopes
+
+            let groups = recordingGroupManager operations
+            let! items = connectionWithCurrentBranch subscriberRepositoryId subscriberBranchId
+
+            let register items branchId (storedParent: Grace.Types.Branch.BranchDto) =
+                refusalOf (fun () ->
+                    registerParentBranchSubscription
+                        evaluator
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        items
+                        branchId
+                        subscriberParentBranchId
+                        (fun repositoryId ->
+                            loadedFrom.Add repositoryId
+                            Task.FromResult storedParent))
+
+            let storedParent = subscriptionBranch subscriberOwnerId subscriberOrganizationId subscriberRepositoryId subscriberParentBranchId
+            let parentInOtherRepository = subscriptionBranch subscriberOwnerId subscriberOrganizationId otherRepositoryId subscriberParentBranchId
+
+            let! otherRepository = register items subscriberBranchId parentInOtherRepository
+            let! missingParent = register items subscriberBranchId Grace.Types.Branch.BranchDto.Default
+            let! notCurrentBranch = register items (Guid.NewGuid()) storedParent
+            let! noCurrentBranch = register (Dictionary<obj, obj>()) subscriberBranchId storedParent
+
+            Assert.Multiple(
+                Action (fun () ->
+                    for refusal in
+                        [
+                            otherRepository
+                            missingParent
+                            notCurrentBranch
+                            noCurrentBranch
+                        ] do
+                        Assert.That(refusal, Is.EqualTo(Some parentBranchSubscriptionRefusedMessage))
+
+                    Assert.That(operations, Is.Empty)
+
+                    Assert.That(
+                        loadedFrom,
+                        Is.EqualTo(
+                            [
+                                subscriberRepositoryId
+                                subscriberRepositoryId
+                            ]
+                        )
+                    )
+
+                    Assert.That(requestedScopes, Is.Empty))
+            )
+        }
+
+    /// #1244: when the permission check cannot run, both registrations join nothing and answer with the same refusal a
+    /// missing repository or parent branch gets, so an evaluator outage does not tell a hidden resource from a missing one.
+    [<Test>]
+    member _.RepositoryAndParentBranchSubscriptionsGiveTheMissingResourceRefusalWhenTheCheckCannotRun() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let groups = recordingGroupManager operations
+            let evaluator = subscriptionEvaluator [ subscriberScope ] true (ResizeArray())
+            let! items = connectionWithCurrentBranch subscriberRepositoryId subscriberBranchId
+
+            let storedParent = subscriptionBranch subscriberOwnerId subscriberOrganizationId subscriberRepositoryId subscriberParentBranchId
+
+            let! repositoryPermission = canRegisterRepositorySubscription evaluator signedInSubscriber subscriberRepositoryId storedSubscriberRepository
+
+            let! parentPermission =
+                canRegisterParentBranchSubscription evaluator signedInSubscriber subscriberRepositoryId subscriberParentBranchId storedParent
+
+            let! repository =
+                refusalOf (fun () ->
+                    registerRepositorySubscription evaluator signedInSubscriber groups "connection-1" subscriberRepositoryId storedSubscriberRepository)
+
+            let! parent =
+                refusalOf (fun () ->
+                    registerParentBranchSubscription
+                        evaluator
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        items
+                        subscriberBranchId
+                        subscriberParentBranchId
+                        (fun _ -> Task.FromResult storedParent))
+
+            let! missingRepository =
+                refusalOf (fun () ->
+                    registerRepositorySubscription
+                        evaluator
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        subscriberRepositoryId
+                        Grace.Types.Repository.RepositoryDto.Default)
+
+            let! missingParent =
+                refusalOf (fun () ->
+                    registerParentBranchSubscription
+                        evaluator
+                        signedInSubscriber
+                        groups
+                        "connection-1"
+                        items
+                        subscriberBranchId
+                        subscriberParentBranchId
+                        (fun _ -> Task.FromResult Grace.Types.Branch.BranchDto.Default))
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(repositoryPermission.IsPermissionUnavailable, Is.True, $"{repositoryPermission}")
+                    Assert.That(parentPermission.IsPermissionUnavailable, Is.True, $"{parentPermission}")
+                    Assert.That(repository, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
+                    Assert.That(parent, Is.EqualTo(Some parentBranchSubscriptionRefusedMessage))
+                    Assert.That(repository, Is.EqualTo(missingRepository), "An unavailable check reads like a missing repository.")
+                    Assert.That(parent, Is.EqualTo(missingParent), "An unavailable check reads like a missing parent branch.")
+                    Assert.That(operations, Is.Empty))
+            )
+        }
+
+    /// #1244: every hub publisher sends to the kind-named group its registration joins.
+    [<Test>]
+    member _.HubPublishersSendToKindNamedGroups() =
+        task {
+            let sharedId = Guid.Parse("5b2c1d0e-1244-4a54-9f33-1a2b3c4d5e07")
+            let observedGroups = ResizeArray<string>()
+            use hub = new NotificationHub()
+            hub.Clients <- groupRecordingCallerClients observedGroups
+
+            let envelope =
+                AutomationEventEnvelope.Create
+                    AutomationEventType.PromotionSetCreated
+                    (NodaTime.Instant.FromUnixTimeSeconds 0L)
+                    "correlation"
+                    subscriberOwnerId
+                    subscriberOrganizationId
+                    sharedId
+                    "actor"
+                    "{}"
+
+            do! hub.NotifyRepository(sharedId, Guid.NewGuid())
+            do! hub.NotifyOnSave(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
+            do! hub.NotifyOnCheckpoint(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
+            do! hub.NotifyOnCommit(BranchName "child", BranchName "parent", sharedId, Guid.NewGuid())
+            do! hub.NotifyAutomationEvent envelope
+
+            let repositoryGroup = $"repository:{sharedId:N}"
+            let parentBranchGroup = $"parent-branch:{sharedId:N}"
+
+            Assert.That(
+                observedGroups,
+                Is.EqualTo(
+                    [
+                        repositoryGroup
+                        parentBranchGroup
+                        parentBranchGroup
+                        parentBranchGroup
+                        repositoryGroup
+                    ]
+                )
+            )
+        }
+
+    /// #1244: no SignalR group name in the notification server is written inline; each comes from a group-key helper,
+    /// including the event publishers that run outside the hub.
+    [<Test>]
+    member _.NotificationGroupNamesComeFromGroupKeyHelpers() =
+        let notificationServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Notification.Server.fs"))
+        let notificationSource = File.ReadAllText notificationServerPath
+
+        Assert.Multiple(
+            Action (fun () ->
+                Assert.That(inlineGroupNames """hubContext.Clients.Group($"{repositoryId}")""", Has.Length.EqualTo(1))
+                Assert.That(inlineGroupNames """groups.AddToGroupAsync(connectionId, $"{parentBranchId}")""", Has.Length.EqualTo(1))
+                Assert.That(inlineGroupNames "hubContext.Clients.Group(repositoryGroupKey repositoryId)", Is.Empty)
+                Assert.That(inlineGroupNames notificationSource, Is.Empty))
+        )

@@ -103,6 +103,7 @@ pub enum PrepareLibraryContentError {
     Status403(String),
     Status404(models::GraceError),
     Status409(models::GraceError),
+    Status410(models::GraceError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }

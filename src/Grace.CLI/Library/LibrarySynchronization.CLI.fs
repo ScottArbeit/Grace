@@ -1408,19 +1408,27 @@ module internal LibrarySynchronization =
     /// a conflict copy included, without waiting for the predecessor to apply. A save chained on a create still waits
     /// until the create is terminal.
     let internal editBase (operations: PendingOperation array) (operation: PendingOperation) =
+        // #1145: an expired predecessor that was replaced hands its place in the chain to its replacement, so the save
+        // waits on, and edits what's produced by, the operation that now carries the predecessor's intent.
         let predecessor id =
-            operations
-            |> Array.tryFind (fun value -> value.OperationId = id)
+            let carrier = LibraryOperation.carrying operations id
+
+            carrier
+            |> Option.map (fun value -> value.OperationId)
+            |> Option.defaultValue id,
+            carrier
 
         match operation.Work with
         | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) ->
-            match predecessor id
-                  |> Option.bind LibraryOperation.acceptance
-                with
+            let id, carrier = predecessor id
+
+            match carrier |> Option.bind LibraryOperation.acceptance with
             | Some receipt when receipt.Change.OperationId = id -> Ok(Some receipt.Change.Item)
             | _ -> Error id
         | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _) ->
-            match predecessor id
+            let id, carrier = predecessor id
+
+            match carrier
                   |> Option.filter (fun value -> value.Terminal)
                   |> Option.bind (fun value -> value.Accepted)
                 with
@@ -1472,8 +1480,84 @@ module internal LibrarySynchronization =
 
         request
 
+    /// Stores the receipt Grace returned for a local operation's frozen request and returns the operation as stored: an
+    /// acceptance as is. A save rejected as preparedContentExpired is retired and replaced by the same save under a new
+    /// operation, in one transaction (#1145), and the retired save is returned; `afterRetire` and `afterInsert` run
+    /// inside that transaction, and tests stop there. A rejected explicit rename retires and raises. Any other rejection
+    /// raises and stays pending.
+    /// `uploadExpired` is true only for a save whose frozen request went in without an upload because Prepare answered
+    /// that its upload expired (LibraryOperation.receiveWith).
+    let private recordReceiptOf
+        uploadExpired
+        afterRetire
+        afterInsert
+        (configuration: GraceConfiguration)
+        (operation: PendingOperation)
+        (receipt: LibraryOperationReceiptDto)
+        =
+        let received = LibraryOperation.receiveWith uploadExpired receipt operation
+
+        updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
+
+        match receipt.Change with
+        | Some _ -> received
+        | None when
+            operation.SourceObject.IsSome
+            && receipt.Outcome = OutcomeKind.Rejected
+            && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
+            ->
+            replaceExpiredSaveWith afterRetire afterInsert configuration.GraceStatusFile configuration.RepositoryId received (Guid.NewGuid())
+        | None when
+            operation.Rename
+            && receipt.Outcome = OutcomeKind.Rejected
+            ->
+            retireRejectedRename configuration.GraceStatusFile configuration.RepositoryId received
+
+            raise (
+                LibrarySyncFailureException(
+                    "Library rename was rejected; its receipt is retained and no local change was applied.",
+                    Some operation.SourcePath,
+                    Some operation.OperationId,
+                    "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
+                )
+            )
+        | None ->
+            raise (
+                LibrarySyncFailureException(
+                    $"Library submission returned {receipt.Outcome}: {receipt.ReasonCode}. Saved input remains pending.",
+                    Some operation.SourcePath,
+                    Some operation.OperationId,
+                    "The server rejected this change. Your saved file is kept. Library sync on this copy can't continue past it yet. Version-control work isn't affected."
+                )
+            )
+
+    /// Stores a local operation's receipt (recordReceiptOf); `afterRetire` and `afterInsert` are test stops.
+    let internal recordReceiptWith afterRetire afterInsert configuration operation receipt =
+        recordReceiptOf false afterRetire afterInsert configuration operation receipt
+
+    /// Stores a local operation's receipt without injected interruption (recordReceiptWith).
+    let internal recordReceipt configuration operation receipt = recordReceiptWith (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
+
+    /// #1145: stores the receipt for a save whose frozen request went in without an upload, because Prepare answered
+    /// that its upload expired. Grace's rejection is kept as it is: preparedContentExpired replaces the save, and any
+    /// other rejection, such as pathTooLong found before the upload is read, raises and stays pending.
+    let internal recordReceiptAfterExpiredPrepare configuration operation receipt =
+        recordReceiptOf true (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
+
+    /// #1145: whether Grace answered a prepare with 410 Gone because the operation's upload expired: its window passed
+    /// or cleanup deleted it. Properties.ReasonCode is the reason code a submit's receipt carries.
+    let private preparedContentExpired (error: GraceError) =
+        let property name =
+            match error.Properties.TryGetValue name with
+            | true, value -> string value
+            | _ -> String.Empty
+
+        property "StatusCode" = "Gone"
+        && property "ReasonCode" = RejectionReason.PreparedContentExpired
+
     /// Freezes saved content or an explicit namespace intent; a chained save resolves only from its predecessor's
-    /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance.
+    /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance, or, for a save that
+    /// expired, as stored after its replacement.
     let private submitLocal (configuration: GraceConfiguration) correlationId (operation: PendingOperation) =
         task {
             let mutable operation = operation
@@ -1492,6 +1576,7 @@ module internal LibrarySynchronization =
                 do! checkCatalog configuration correlationId current
 
                 let mutable prepared = None
+                let mutable uploadExpired = false
 
                 if operation.SourceObject.IsSome
                    && not operation.Uploaded then
@@ -1502,7 +1587,17 @@ module internal LibrarySynchronization =
                     parameters.Sha256Hash <- content.Sha256Hash
                     parameters.Size <- content.Size
                     let! result = Libraries.PrepareContent parameters
-                    prepared <- Some(value result)
+
+                    match result with
+                    // #1145: the upload finished, and its window passed or cleanup deleted it, before this copy recorded
+                    // the upload. Nothing is left to upload, so the frozen request goes in as it is, and Grace answers it
+                    // with its permanent preparedContentExpired receipt, which replaces the save (recordReceipt).
+                    | Error error when
+                        operation.RequestJson.IsSome
+                        && preparedContentExpired error
+                        ->
+                        uploadExpired <- true
+                    | _ -> prepared <- Some(value result)
 
                 let! request =
                     task {
@@ -1557,33 +1652,10 @@ module internal LibrarySynchronization =
                    || receipt.RequestHash <> expectedHash then
                     invalidOp "Library receipt does not match the frozen request."
 
-                let received = LibraryOperation.receive receipt operation
-                updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
-
-                match receipt.Change with
-                | Some _ -> return received
-                | None when operation.Rename && receipt.Outcome = "rejected" ->
-                    retireRejectedRename configuration.GraceStatusFile configuration.RepositoryId received
-
-                    return
-                        raise (
-                            LibrarySyncFailureException(
-                                "Library rename was rejected; its receipt is retained and no local change was applied.",
-                                Some operation.SourcePath,
-                                Some operation.OperationId,
-                                "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
-                            )
-                        )
-                | None ->
-                    return
-                        raise (
-                            LibrarySyncFailureException(
-                                $"Library submission returned {receipt.Outcome}: {receipt.ReasonCode}. Saved input remains pending.",
-                                Some operation.SourcePath,
-                                Some operation.OperationId,
-                                "The server rejected this change. Your saved file is kept. Library sync on this copy can't continue past it yet. Version-control work isn't affected."
-                            )
-                        )
+                if uploadExpired then
+                    return recordReceiptAfterExpiredPrepare configuration operation receipt
+                else
+                    return recordReceipt configuration operation receipt
             else
                 return operation
         }
@@ -1591,7 +1663,9 @@ module internal LibrarySynchronization =
     /// Submits, in capture order, each unsubmitted local operation whose edit base is ready, and returns whether it
     /// submitted any. Readiness is decided from the operations already read plus each acceptance a submit in this pass
     /// returned, so a save chained on a save submitted earlier in the pass goes in the same pass, with no extra read of
-    /// local or server state.
+    /// local or server state. A save whose submit expired is replaced (recordReceipt), and its replacement is submitted
+    /// right after it, once, so the save is accepted before this run pulls a later change to its file (#1145). If the
+    /// replacement expires too, its own replacement waits for the run's next pass.
     let internal submitReady
         (cancellationToken: CancellationToken)
         (submit: PendingOperation -> Tasks.Task<PendingOperation>)
@@ -1601,22 +1675,38 @@ module internal LibrarySynchronization =
             let mutable known = pending
             let mutable submitted = false
 
+            let record (received: PendingOperation) =
+                known <-
+                    if known
+                       |> Array.exists (fun value -> value.OperationId = received.OperationId) then
+                        known
+                        |> Array.map (fun value -> if value.OperationId = received.OperationId then received else value)
+                    else
+                        Array.append known [| received |]
+
+            let ready (operation: PendingOperation) =
+                operation.Direction = "local"
+                && not operation.Terminal
+                && operation.Accepted.IsNone
+                && Result.isOk (editBase known operation)
+
             for operation in pending do
                 cancellationToken.ThrowIfCancellationRequested()
 
-                if
-                    operation.Direction = "local"
-                    && not operation.Terminal
-                    && operation.Accepted.IsNone
-                    && Result.isOk (editBase known operation)
-                then
+                if ready operation then
                     let! received = submit operation
-
-                    known <-
-                        known
-                        |> Array.map (fun value -> if value.OperationId = received.OperationId then received else value)
-
+                    record received
                     submitted <- true
+
+                    match LibraryOperation.replacementFrom received with
+                    | Some replacement ->
+                        record replacement
+
+                        if ready replacement then
+                            cancellationToken.ThrowIfCancellationRequested()
+                            let! replaced = submit replacement
+                            record replaced
+                    | None -> ()
 
             return submitted
         }

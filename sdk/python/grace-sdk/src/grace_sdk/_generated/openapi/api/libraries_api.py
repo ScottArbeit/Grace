@@ -2099,6 +2099,7 @@ class LibrariesApi:
             '403': "str",
             '404': "GraceError",
             '409': "GraceError",
+            '410': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2170,6 +2171,7 @@ class LibrariesApi:
             '403': "str",
             '404': "GraceError",
             '409': "GraceError",
+            '410': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -2241,6 +2243,7 @@ class LibrariesApi:
             '403': "str",
             '404': "GraceError",
             '409': "GraceError",
+            '410': "GraceError",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(

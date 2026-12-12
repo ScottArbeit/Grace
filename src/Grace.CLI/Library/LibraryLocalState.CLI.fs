@@ -649,6 +649,73 @@ module internal LibraryLocalState =
         if changed <> 1 then
             invalidOp "Library rejected rename changed before retirement."
 
+    /// #1145: retires a save rejected as preparedContentExpired and inserts its replacement (LibraryOperation.replaceExpired)
+    /// in one transaction, so a crash leaves either the rejected save or its replacement live, never both or neither.
+    /// `afterRetire` and `afterInsert` run inside the transaction after each write; tests stop there. Returns the retired
+    /// save.
+    let replaceExpiredSaveWith afterRetire afterInsert dbPath (repositoryId: Guid) (operation: PendingOperation) replacementId =
+        if
+            operation.Direction <> "local"
+            || operation.Terminal
+            || operation.Prepared
+            || operation.Accepted.IsSome
+            || operation.SourceObject.IsNone
+            || not
+                (
+                    operation.Receipt
+                    |> Option.exists (fun receipt ->
+                        receipt.OperationId = operation.OperationId
+                        && receipt.Outcome = OutcomeKind.Rejected
+                        && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
+                        && receipt.Change.IsNone)
+                )
+        then
+            invalidOp "Only a saved file rejected as preparedContentExpired is replaced."
+
+        let retired, replacement = LibraryOperation.replaceExpired replacementId operation
+        use connection = openConnection dbPath
+        use transaction = connection.BeginTransaction()
+
+        let changed =
+            execute
+                connection
+                (Some transaction)
+                "UPDATE library_operations SET direction=$direction,terminal=$terminal,echo_pending=$echo,created_at_ticks=$created,operation_json=$json WHERE repository_id=$repository AND operation_id=$operation AND terminal=0 AND operation_json=$expected;"
+                (operationColumns retired
+                 @ [
+                     "$repository", box (repositoryId.ToString("D"))
+                     "$operation", box (operation.OperationId.ToString("D"))
+                     "$expected", box (serialize operation)
+                 ])
+
+        if changed <> 1 then
+            invalidOp "Library expired save changed before its replacement."
+
+        afterRetire connection transaction
+
+        execute
+            connection
+            (Some transaction)
+            "INSERT INTO library_operations(repository_id,operation_id,direction,terminal,echo_pending,created_at_ticks,operation_json) VALUES($repository,$operation,$direction,$terminal,$echo,$created,$json);"
+            [
+                "$repository", box (repositoryId.ToString("D"))
+                "$operation", box (replacement.OperationId.ToString("D"))
+                "$direction", box replacement.Direction
+                "$terminal", box (if replacement.Terminal then 1 else 0)
+                "$echo", box (if replacement.EchoPending then 1 else 0)
+                "$created", box replacement.CreatedAtTicks
+                "$json", box (serialize replacement)
+            ]
+        |> ignore
+
+        afterInsert connection transaction
+        transaction.Commit()
+        retired
+
+    /// Replaces a save rejected as preparedContentExpired without injected interruption.
+    let replaceExpiredSave dbPath repositoryId operation replacementId =
+        replaceExpiredSaveWith (fun _ _ -> ()) (fun _ _ -> ()) dbPath repositoryId operation replacementId
+
     /// Sets a derived synchronization status without advancing applied progress.
     let setState dbPath (expected: RepositoryState) state =
         use connection = openConnection dbPath
@@ -857,10 +924,15 @@ module internal LibraryLocalState =
         let current = readRepository dbPath repositoryId |> Option.get
         let operations = readOperations dbPath repositoryId
 
+        // A pending save chained on an expired save that was replaced finds its predecessor through that save, so the
+        // whole replacement chain stays (#1145).
         let origins =
             operations
             |> Array.filter (fun operation -> not operation.Terminal)
             |> Array.choose (fun operation -> operation.PredecessorId)
+            |> Array.collect (fun id ->
+                LibraryOperation.replacementChain operations id
+                |> List.toArray)
             |> Set.ofArray
 
         let terminal =
