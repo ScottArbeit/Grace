@@ -525,16 +525,16 @@ type TestRunIsolationTests() =
             return settings
         }
 
-    /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values. Callbacks
+    /// Runs a resource's environment callbacks for its first launch and returns the named variables' values. Callbacks
     /// that wait for endpoint allocation never finish in a model that hasn't started, so this reads what the others set
     /// and then cancels the waiting ones.
-    let graceServerLaunchEnvironmentWithArgsAsync (args: string array) (environment: (string * string) list) (names: string list) =
+    let resourceLaunchEnvironmentWithArgsAsync (resourceName: string) (args: string array) (environment: (string * string) list) (names: string list) =
         task {
             let! callbacks =
                 readAppHostModelWithArgsAsync args environment (fun builder ->
                     let resource =
                         builder.Resources
-                        |> Seq.find (fun resource -> resource.Name = "grace-server")
+                        |> Seq.find (fun resource -> resource.Name = resourceName)
 
                     builder.ExecutionContext,
                     resource,
@@ -561,6 +561,14 @@ type TestRunIsolationTests() =
             cancellation.Cancel()
             return values
         }
+
+    /// Runs a resource's environment callbacks for its first launch, with no AppHost arguments.
+    let resourceLaunchEnvironmentAsync (resourceName: string) (environment: (string * string) list) (names: string list) =
+        resourceLaunchEnvironmentWithArgsAsync resourceName [||] environment names
+
+    /// Runs Grace.Server's environment callbacks for its first launch, with the given AppHost arguments.
+    let graceServerLaunchEnvironmentWithArgsAsync (args: string array) (environment: (string * string) list) (names: string list) =
+        resourceLaunchEnvironmentWithArgsAsync "grace-server" args environment names
 
     /// Runs Grace.Server's environment callbacks for its first launch and returns the named variables' values.
     let graceServerLaunchEnvironmentAsync (environment: (string * string) list) (names: string list) =
@@ -1175,6 +1183,187 @@ type TestRunIsolationTests() =
                     ))
             )
         }
+
+    /// A DebugLocal run with no Cache settings gives Grace.Cache its two required paths in DebugLocal's own folder under
+    /// the user's local application data, so it starts instead of exiting; two configured paths are used as given.
+    [<Test>]
+    member _.DebugLocalGivesGraceCacheItsRequiredPaths() =
+        task {
+            let names =
+                [
+                    "Cache__DatabasePath"
+                    "Cache__ManagedRoot"
+                ]
+
+            if names
+               |> List.exists (fun name ->
+                   not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User)))
+                   || not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine)))) then
+                Assert.Ignore("This machine sets a Cache path outside the process, so the default can't be observed.")
+
+            let localCacheRoot =
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
+                    "Grace",
+                    "Cache",
+                    "DebugLocal"
+                )
+
+            // The AppHost also reads its user secrets, which may set the Cache paths on a developer's machine. An empty
+            // APPDATA hides them from this model read on Windows, so the default is what's observed.
+            let emptyAppData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-appdata-{Guid.NewGuid():N}")
+
+            System.IO.Directory.CreateDirectory(emptyAppData)
+            |> ignore
+
+            try
+                let! defaults =
+                    resourceLaunchEnvironmentAsync
+                        "grace-cache"
+                        (debugLocalProfile
+                         @ [
+                             "APPDATA", emptyAppData
+                             "Cache__DatabasePath", null
+                             "Cache__ManagedRoot", null
+                         ])
+                        names
+
+                let configuredRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured")
+                let configuredDatabase = System.IO.Path.Combine(configuredRoot, "cache.db")
+                let configuredManagedRoot = System.IO.Path.Combine(configuredRoot, "managed")
+
+                let! configured =
+                    resourceLaunchEnvironmentAsync
+                        "grace-cache"
+                        (debugLocalProfile
+                         @ [
+                             "APPDATA", emptyAppData
+                             "Cache__DatabasePath", configuredDatabase
+                             "Cache__ManagedRoot", configuredManagedRoot
+                         ])
+                        names
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(
+                            defaults,
+                            Is.EqualTo(
+                                Map.ofList [ "Cache__DatabasePath", Some(System.IO.Path.Combine(localCacheRoot, "cache.db"))
+                                             "Cache__ManagedRoot", Some(System.IO.Path.Combine(localCacheRoot, "managed")) ]
+                            ),
+                            "With no Cache settings, DebugLocal gives grace-cache both paths under local application data."
+                        )
+
+                        Assert.That(
+                            configured,
+                            Is.EqualTo(
+                                Map.ofList [ "Cache__DatabasePath", Some configuredDatabase
+                                             "Cache__ManagedRoot", Some configuredManagedRoot ]
+                            ),
+                            "Both configured Cache paths are used as given."
+                        ))
+                )
+            finally
+                System.IO.Directory.Delete(emptyAppData, true)
+        }
+
+    /// A GRACE_TEST_FIXED_PORTS run hosts Grace.Cache with its storage in the run's own state folder, so it never uses
+    /// DebugLocal's cache or another run's, even when Cache paths are configured.
+    [<Test>]
+    member _.FixedTestPortsKeepGraceCacheStorageInTheRunFolder() =
+        task {
+            let names =
+                [
+                    "Cache__DatabasePath"
+                    "Cache__ManagedRoot"
+                ]
+
+            let configuredDatabase = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "grace-cache-configured", "cache.db")
+
+            let! launch =
+                resourceLaunchEnvironmentAsync
+                    "grace-cache"
+                    [
+                        "GRACE_TESTING", "1"
+                        "GRACE_TEST_RUN_ID", liveRunId
+                        "GRACE_TEST_FIXED_PORTS", "1"
+                        "ASPIRE_RESOURCE_MODE", "Local"
+                        "Cache__DatabasePath", configuredDatabase
+                        "Cache__ManagedRoot", null
+                    ]
+                    names
+
+            let runCacheRoot = System.IO.Path.Combine(Program.GetTestRunStateRoot liveRunId, "cache")
+
+            Assert.That(
+                launch,
+                Is.EqualTo(
+                    Map.ofList [ "Cache__DatabasePath", Some(System.IO.Path.Combine(runCacheRoot, "cache.db"))
+                                 "Cache__ManagedRoot", Some(System.IO.Path.Combine(runCacheRoot, "managed")) ]
+                ),
+                "A fixed-port test run keeps grace-cache's storage in its own run folder."
+            )
+        }
+
+    /// DebugLocal's default Cache paths are absolute: with no usable local application data folder, the AppHost stops
+    /// with a clear reason instead of handing Grace.Cache a path relative to wherever it starts.
+    [<TestCase("")>]
+    [<TestCase("relative-folder")>]
+    member _.DebugLocalCacheDefaultNeedsAnAbsoluteLocalApplicationDataFolder(localApplicationData: string) =
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                Program.GetGraceCacheStoragePaths(null, null, null, localApplicationData)
+                |> ignore)
+
+        Assert.That(failure.Message, Does.Contain("local application data folder is unavailable"))
+
+    /// DebugLocal's default Cache folder is its own, apart from the one a standalone `dotnet run` of Grace.Cache uses, so
+    /// both can run as one user at once without one owning the other's database.
+    [<Test>]
+    member _.DebugLocalAndStandaloneCacheDefaultsDiffer() =
+        let localApplicationData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-lad-{Guid.NewGuid():N}")
+        let debugLocal = Program.GetGraceCacheStoragePaths(null, null, null, localApplicationData)
+        let debugLocalDatabase, debugLocalManagedRoot = debugLocal.ToTuple()
+
+        match Grace.Cache.Host.resolveStoragePaths (fun _ -> null) Grace.Cache.Host.LocalLaunchProfile localApplicationData with
+        | Ok (standaloneDatabase, standaloneManagedRoot) ->
+            let debugLocalRoot = System.IO.Path.Combine(localApplicationData, "Grace", "Cache", "DebugLocal")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        debugLocal.ToTuple(),
+                        Is.EqualTo((System.IO.Path.Combine(debugLocalRoot, "cache.db"), System.IO.Path.Combine(debugLocalRoot, "managed")))
+                    )
+
+                    Assert.That(standaloneDatabase, Is.Not.EqualTo(debugLocalDatabase), "The two defaults use different databases.")
+
+                    Assert.That(standaloneManagedRoot, Is.Not.EqualTo(debugLocalManagedRoot), "The two defaults use different managed roots."))
+            )
+        | Error message -> Assert.Fail(message)
+
+    /// DebugLocal refuses one Cache path without the other, because the database records which ZIPs its managed root
+    /// holds; a new database beside an old managed root would see files it has no record of.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.DebugLocalRefusesHalfAConfiguredCachePair(databasePathOnly: bool) =
+        let localApplicationData = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-cache-lad-{Guid.NewGuid():N}")
+
+        let failure =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                (if databasePathOnly then
+                     Program.GetGraceCacheStoragePaths(null, "db-path", null, localApplicationData)
+                 else
+                     Program.GetGraceCacheStoragePaths(null, null, "managed-path", localApplicationData))
+                |> ignore)
+
+        Assert.That(failure.Message, Does.Contain("Set both Cache__DatabasePath and Cache__ManagedRoot, or neither"))
+
+    /// Configured DebugLocal Cache paths are used as given, without needing local application data.
+    [<Test>]
+    member _.DebugLocalConfiguredCachePathsNeedNoDefault() =
+        let configured = Program.GetGraceCacheStoragePaths(null, "db-path", "managed-path", "")
+        Assert.That(configured.ToTuple(), Is.EqualTo(("db-path", "managed-path")))
 
     /// A test run's Grace.Server asks for port 0 until it records the port it bound, and then asks for that port again,
     /// so a restart keeps the address the test host uses.
