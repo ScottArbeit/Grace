@@ -642,6 +642,24 @@ module Interfaces =
         abstract member AdjustActiveManifestCount:
             adjust: AdjustContentBlockActiveManifestCount -> eventMetadata: EventMetadata -> Task<GraceResult<ContentBlockMetadataDecision>>
 
+        /// Records that an upload session holds this block's bytes for its unfinished upload. Holding again is a no-op; a
+        /// session that released its hold cannot hold again. Publishes nothing to DedupeIndex.
+        abstract member AcquireUploadHold:
+            repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
+
+        /// Releases an unfinished session's hold or a block omitted from the completed manifest. Retires the session
+        /// even when no hold arrived first. Releasing again is a no-op. Publishes nothing to DedupeIndex.
+        abstract member ReleaseUploadHold:
+            repositoryId: RepositoryId -> uploadSessionId: UploadSessionId -> eventMetadata: EventMetadata -> Task<Result<unit, GraceError>>
+
+        /// Releases an included block only after this session's finalize merge has committed on this block.
+        abstract member ReleaseCompletedUploadHold:
+            repositoryId: RepositoryId ->
+            uploadSessionId: UploadSessionId ->
+            finalizeOperationId: UploadSessionOperationId ->
+            eventMetadata: EventMetadata ->
+                Task<Result<unit, GraceError>>
+
     /// Defines the operations for the cluster-scoped dedupe discovery index actor.
     [<Interface>]
     type IDedupeIndexActor =
@@ -760,8 +778,10 @@ module Interfaces =
     type IRepositoryLibraryActor =
         inherit IGrainWithGuidKey
 
-        /// Starts or replays the repository-bound upload session used by one Library content operation.
-        abstract member PrepareContent: start: StartUploadSession -> correlationId: CorrelationId -> Task<UploadSessionDto>
+        /// Starts or replays the repository-bound upload session used by one Library content operation. A replay whose
+        /// session can no longer be consumed, because its window passed or cleanup deleted it, is
+        /// Error preparedContentExpired: the operation's content must be prepared again under a new operation (#1145).
+        abstract member PrepareContent: start: StartUploadSession -> correlationId: CorrelationId -> Task<Result<UploadSessionDto, string>>
 
         /// Creates the initial empty catalog from immutable repository creation facts when control state is absent.
         abstract member InitializeCatalog: libraryCatalog: LibraryCatalogDto -> correlationId: CorrelationId -> Task

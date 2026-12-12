@@ -26,9 +26,12 @@ type UsageTypesTests() =
 
     let removed operationId = { Event = RepositoryContentCounterEventType.ReferenceRemoved operationId; Metadata = metadata }
 
+    /// The counter's clock reading for each event, deliberately not the metadata time.
+    let recordedAt = Instant.FromUnixTimeSeconds 86_400L
+
     let apply events =
         events
-        |> List.fold (fun counter event -> RepositoryContentCounterDto.UpdateDto event counter) RepositoryContentCounterDto.Default
+        |> List.fold (fun counter event -> RepositoryContentCounterDto.UpdateDto recordedAt event counter) RepositoryContentCounterDto.Default
 
     /// Keeps record the meter change with the count, and a second reference to the same content adds nothing.
     [<Test>]
@@ -44,9 +47,9 @@ type UsageTypesTests() =
             counter.PendingMeterChanges,
             Is.EqualTo(
                 [
-                    { Revision = 1L; LogicalBytesDelta = 2765L }
-                    { Revision = 4L; LogicalBytesDelta = -2765L }
-                    { Revision = 5L; LogicalBytesDelta = 2765L }
+                    { Revision = 1L; LogicalBytesDelta = 2765L; RecordedAt = recordedAt }
+                    { Revision = 4L; LogicalBytesDelta = -2765L; RecordedAt = recordedAt }
+                    { Revision = 5L; LogicalBytesDelta = 2765L; RecordedAt = recordedAt }
                 ]
             )
         )

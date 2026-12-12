@@ -452,6 +452,43 @@ module ActorTestHarness =
             | "NotifyPendingChange" -> box Task.CompletedTask
             | name -> failwith $"Unexpected storage meter call {name}.")
 
+/// Round-trips counter values through the Orleans serializer registration Grace.Server uses: generated record codecs,
+/// NodaTime codecs, and the production Grace JSON fallback.
+module CounterOrleansSerialization =
+    open Microsoft.Extensions.DependencyInjection
+    open Orleans.Serialization
+    open Orleans.Serialization.NodaTime
+
+    /// Builds the serializer services Grace.Server registers for its silo.
+    let productionServices () =
+        let services = ServiceCollection()
+
+        services.AddSerializer (fun builder ->
+            builder.AddAssembly(typeof<RepositoryContentCounterDto>.Assembly)
+            |> ignore
+
+            builder.AddAssembly(Reflection.Assembly.Load("Grace.Orleans.CodeGen"))
+            |> ignore
+
+            builder.AddNodaTimeSerializers() |> ignore
+
+            builder.AddJsonSerializer(
+                isSupported =
+                    (fun candidateType ->
+                        not (String.IsNullOrEmpty(candidateType.Namespace))
+                        && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
+                jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
+            )
+            |> ignore)
+        |> ignore
+
+        services.BuildServiceProvider()
+
+    /// Serializes `value` and reads it back.
+    let roundTrip (serviceProvider: ServiceProvider) (value: 'T) : 'T =
+        let serializer = serviceProvider.GetRequiredService<Serializer<'T>>()
+        serializer.Deserialize(serializer.SerializeToArray(value))
+
 /// Covers repository Content Counter Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
 type RepositoryContentCounterActorTests() =
@@ -500,7 +537,7 @@ type RepositoryContentCounterActorTests() =
     /// Applies all inputs to drive the server unit repository Content Counter Actor state transition under test.
     let applyAll events dto =
         events
-        |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto event current) dto
+        |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto timestamp event current) dto
 
     /// Stands in for Redis after it lost every recent result and refuses new ones.
     let unavailableRedis =
@@ -1188,7 +1225,8 @@ type RepositoryContentCounterActorTests() =
             Assert.That(writes, Has.Length.EqualTo(1))
             let written = writes[0]
             Assert.That(written.Count, Is.EqualTo(0L))
-            Assert.That(written.PendingMeterChanges |> List.last, Is.EqualTo(({ Revision = 2L; LogicalBytesDelta = -2765L }: RepositoryStorageMeterChange)))
+            let change = written.PendingMeterChanges |> List.last
+            Assert.That((change.Revision, change.LogicalBytesDelta), Is.EqualTo((2L, -2765L)))
 
             Assert.That(
                 written.PendingRemovals,
@@ -1198,6 +1236,36 @@ type RepositoryContentCounterActorTests() =
                     ]
                 )
             )
+        }
+
+    /// #1129: a repair that brings a counter back from zero records its storage meter change with the counter's own
+    /// clock in the repair's one snapshot write, never the caller's metadata time.
+    [<Test>]
+    member _.RepairFromZeroRecordsItsChangeWithTheCounterClock() =
+        task {
+            let atZero = decideOn (decideOn RepositoryContentCounterDto.Default (add "op-add")) (remove "op-remove")
+            Assert.That((atZero.Count, atZero.Revision), Is.EqualTo((0L, 2L)))
+            let mutable writes = Array.empty<RepositoryContentCounterDto>
+            let callerMetadata = { metadata "corr-repair" with Timestamp = Instant.FromUtc(2001, 1, 1, 0, 0) }
+            let before = SystemClock.Instance.GetCurrentInstant()
+
+            let! result =
+                RepositoryContentCounterActor.handlePositiveCountRepair
+                    (fun snapshot ->
+                        writes <- Array.append writes [| snapshot |]
+                        Task.CompletedTask)
+                    None
+                    atZero
+                    (repairCommand 2L 1L)
+                    callerMetadata
+
+            let after = SystemClock.Instance.GetCurrentInstant()
+            Assert.That((expectDecision result).WasIdempotentReplay, Is.False)
+            Assert.That(writes, Has.Length.EqualTo(1))
+            let change = writes[0].PendingMeterChanges |> List.last
+            Assert.That((change.Revision, change.LogicalBytesDelta), Is.EqualTo((3L, 2765L)))
+            Assert.That(change.RecordedAt, Is.GreaterThanOrEqualTo(before))
+            Assert.That(change.RecordedAt, Is.LessThanOrEqualTo(after))
         }
 
     /// #1157: a remove whose counter write fails leaves neither the decrement nor a pending entry, and its retry
@@ -1954,6 +2022,190 @@ type RepositoryContentCounterActorTests() =
                     }
                     :> Task)
         }
+
+    /// #1129: through the real grain and its Cosmos grain document, each pending storage meter change carries the time
+    /// the counter's own clock read when it recorded the byte change, never the caller's metadata time. A Reference
+    /// add from zero and a DirectoryVersion release to zero each stamp their change in the one snapshot write that
+    /// records it; a replay keeps the original change and time without a duplicate or a write; a fresh activation reads
+    /// the same times back; and a release drops only the released change, keeping the other's time.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PendingMeterChangeRecordsTheCounterClockInItsOwnSnapshotWrite() =
+        task {
+            let storedDocument = ActorTestHarness.counterDocument ()
+            let mutable reloads = 0
+            storedDocument.BeforeRead <- fun () -> reloads <- reloads + 1
+            let mutable meterCalls = 0
+
+            let meter =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> (fun methodInfo _ ->
+                    meterCalls <- meterCalls + 1
+
+                    match methodInfo.Name with
+                    | "NotifyPendingChange" -> box Task.CompletedTask
+                    | name -> failwith $"Unexpected storage meter call {name}.")
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryStorageMeterActor> then
+                        box meter
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
+            let activate () = ActorTestHarness.activateCounter storedDocument unavailableRedis key factory
+            let now () = SystemClock.Instance.GetCurrentInstant()
+
+            // Callers stamp their metadata long before, or long after, the counter records anything.
+            let callerMetadata correlationId (callerTime: Instant) = { metadata correlationId with Timestamp = callerTime }
+            let earlyCaller = Instant.FromUtc(2001, 1, 1, 0, 0)
+            let lateCaller = Instant.FromUtc(2099, 1, 1, 0, 0)
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let counter = activate ()
+
+                        /// Runs one step and returns its (writes, reloads, meter calls).
+                        let measure (call: unit -> Task) =
+                            task {
+                                let writes, reads, meterBefore = storedDocument.Writes, reloads, meterCalls
+                                do! call ()
+                                return storedDocument.Writes - writes, reloads - reads, meterCalls - meterBefore
+                            }
+
+                        let referenceAdd correlationId callerTime () =
+                            task {
+                                match! counter.Handle (add "op-add") (callerMetadata correlationId callerTime) with
+                                | Ok _ -> ()
+                                | Error error -> Assert.Fail($"The add failed: {error.Error}")
+                            }
+                            :> Task
+
+                        let release correlationId callerTime () =
+                            task {
+                                match!
+                                    counter.RemoveTrackedReference
+                                        "op-remove"
+                                        repositoryId
+                                        storagePoolId
+                                        manifestAddress
+                                        (callerMetadata correlationId callerTime)
+                                    with
+                                | Ok returnValue ->
+                                    match returnValue.ReturnValue with
+                                    | RepositoryContentCounterRemoval.Removed _ -> ()
+                                    | other -> Assert.Fail($"Expected the removal to apply, got {other}.")
+                                | Error error -> Assert.Fail($"The removal failed: {error.Error}")
+                            }
+                            :> Task
+
+                        let assertRecordedBetween (change: RepositoryStorageMeterChange) (before: Instant) (after: Instant) =
+                            Assert.That(change.RecordedAt, Is.GreaterThanOrEqualTo(before), "Recorded no earlier than the counter's call began.")
+                            Assert.That(change.RecordedAt, Is.LessThanOrEqualTo(after), "Recorded no later than the counter's call ended.")
+
+                        // Add from zero: one write carries the count, the change, and its recorded time.
+                        let beforeAdd = now ()
+                        let! addIo = measure (referenceAdd "corr-add" earlyCaller)
+                        let afterAdd = now ()
+                        Assert.That(addIo, Is.EqualTo((1, 0, 1)), "The add writes once and hints the meter once.")
+                        let! afterAddChanges = counter.GetPendingMeterChanges "corr-read-add"
+                        Assert.That(afterAddChanges, Has.Length.EqualTo(1))
+                        let added = afterAddChanges.Head
+                        Assert.That((added.Revision, added.LogicalBytesDelta), Is.EqualTo((1L, 2765L)))
+                        assertRecordedBetween added beforeAdd afterAdd
+
+                        // A replay, stamped by its caller much later, keeps the original change and writes nothing.
+                        let! replayIo = measure (referenceAdd "corr-add-replay" lateCaller)
+                        Assert.That(replayIo, Is.EqualTo((0, 0, 0)), "A replay neither writes nor hints.")
+                        let! afterReplay = counter.GetPendingMeterChanges "corr-read-replay"
+                        Assert.That(afterReplay, Is.EqualTo([ added ]), "No duplicate, and the original time.")
+
+                        // Release to zero: one write carries the decrement, the change, and its own recorded time.
+                        let beforeRemove = now ()
+                        let! removeIo = measure (release "corr-remove" earlyCaller)
+                        let afterRemove = now ()
+                        Assert.That(removeIo, Is.EqualTo((1, 0, 1)), "The removal writes once and hints the meter once.")
+                        let! afterRemoveChanges = counter.GetPendingMeterChanges "corr-read-remove"
+                        Assert.That(afterRemoveChanges, Has.Length.EqualTo(2))
+                        Assert.That(afterRemoveChanges.Head, Is.EqualTo(added), "The earlier change keeps its time.")
+                        let removed = afterRemoveChanges[1]
+                        Assert.That((removed.Revision, removed.LogicalBytesDelta), Is.EqualTo((2L, -2765L)))
+                        assertRecordedBetween removed beforeRemove afterRemove
+
+                        let! removeReplayIo = measure (release "corr-remove-replay" lateCaller)
+                        Assert.That(removeReplayIo, Is.EqualTo((0, 0, 0)), "A replayed removal neither writes nor hints.")
+                        let! afterRemoveReplay = counter.GetPendingMeterChanges "corr-read-remove-replay"
+                        Assert.That(afterRemoveReplay, Is.EqualTo([ added; removed ]))
+
+                        // A fresh activation reads both times back from the stored document.
+                        let! reloaded = (activate ()).GetPendingMeterChanges "corr-reload"
+                        Assert.That(reloaded, Is.EqualTo([ added; removed ]))
+
+                        // Releasing the first change drops only it; the second keeps its recorded time.
+                        let! releaseIo = measure (fun () -> counter.ReleaseMeterChanges [ added.Revision ] "corr-release")
+                        Assert.That(releaseIo, Is.EqualTo((1, 0, 0)), "A release writes once and never hints.")
+
+                        let! afterRelease =
+                            (activate ())
+                                .GetPendingMeterChanges "corr-after-release"
+
+                        Assert.That(afterRelease, Is.EqualTo([ removed ]))
+
+                        let! releaseAgainIo = measure (fun () -> counter.ReleaseMeterChanges [ added.Revision ] "corr-release-again")
+                        Assert.That(releaseAgainIo, Is.EqualTo((0, 0, 0)), "Releasing a released change changes nothing.")
+                    }
+                    :> Task)
+        }
+
+    /// #1129: the recorded time is a required part of each stored pending change. It is written into the counter's
+    /// Cosmos grain document, and a stored change without it is rejected rather than given an invented time.
+    [<Test>]
+    member this.PendingMeterChangeRecordedTimeIsRequiredInTheStoredDocument() =
+        let stored = this.StoredCounter()
+        Assert.That(stored.PendingMeterChanges, Is.Not.Empty)
+
+        let document =
+            JsonNode
+                .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
+                .AsObject()
+
+        let state = document[ "State" ].AsObject()
+        let pendingChanges = state[ "PendingMeterChanges" ].AsArray()
+        let pendingChange = pendingChanges[ 0 ].AsObject()
+
+        Assert.That(pendingChange.ContainsKey "RecordedAt", Is.True, "The stored change carries its recorded time.")
+
+        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
+        Assert.That(loaded.Counter, Is.EqualTo(stored), "The recorded time reads back unchanged.")
+
+        Assert.That(pendingChange.Remove "RecordedAt", Is.True)
+
+        Assert.Throws<System.Text.Json.JsonException> (fun () ->
+            ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString())
+            |> ignore)
+        |> ignore
+
+    /// #1129: through the Orleans serializer registration Grace.Server uses, a counter snapshot and its pending storage
+    /// meter changes, as `Get` and `GetPendingMeterChanges` return them, keep each recorded time to the tick.
+    [<Test>]
+    member this.PendingMeterChangeRecordedTimeRoundTripsThroughProductionOrleansSerialization() =
+        use serviceProvider = CounterOrleansSerialization.productionServices ()
+        let roundTrip value = CounterOrleansSerialization.roundTrip serviceProvider value
+
+        // A time with sub-millisecond ticks, the precision the counter's clock reads.
+        let recordedAt =
+            Instant
+                .FromUtc(2026, 12, 11, 23, 0, 0)
+                .PlusTicks(1_234_567L)
+
+        let counter =
+            this.StoredCounter()
+            |> RepositoryContentCounterDto.WithPendingMeterChanges [ { Revision = 1L; LogicalBytesDelta = 2765L; RecordedAt = recordedAt }
+                                                                     { Revision = 2L; LogicalBytesDelta = -2765L; RecordedAt = recordedAt.PlusTicks(1L) } ]
+
+        Assert.That(roundTrip counter.PendingMeterChanges, Is.EqualTo(counter.PendingMeterChanges))
+        Assert.That(roundTrip counter, Is.EqualTo(counter))
 
     /// Review P1: a counter document stored before `PendingRemovals` existed, read through the Cosmos grain document,
     /// replays its last change in the real grain, then keeps a new pending removal across fresh activations until the

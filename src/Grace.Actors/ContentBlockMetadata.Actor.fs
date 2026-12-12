@@ -13,6 +13,7 @@ open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
 open System.Threading.Tasks
 
 /// Groups Orleans actor helpers for content block metadata actor key keys, proxies, state, or workflow transitions.
@@ -53,13 +54,16 @@ module ContentBlockMetadata =
         | ContentBlockMetadataEventType.PhysicalRangesCompacted (operationId, _) -> operationId
         | ContentBlockMetadataEventType.CompactionChurnStateSet (operationId, _) -> operationId
         | ContentBlockMetadataEventType.ActiveManifestCountAdjusted (adjust, _) -> adjust.OperationId
+        // Holds are idempotent by holder, not operation ID; every command requires a non-empty operation ID.
+        | ContentBlockMetadataEventType.UploadHoldAcquired _
+        | ContentBlockMetadataEventType.UploadHoldReleased _ -> String.Empty
 
     /// Checks whether the operation id has already produced a persisted event.
     let private hasAppliedOperationId (events: seq<ContentBlockMetadataEvent>) operationId =
         events
         |> Seq.exists (fun metadataEvent -> eventOperationId metadataEvent = operationId)
 
-    /// Finds the persisted event for an operation so delta retries can verify their exact payload.
+    /// Finds the persisted event so delta retries and completion releases can check what actually committed.
     let private tryFindAppliedOperation (events: seq<ContentBlockMetadataEvent>) operationId =
         events
         |> Seq.tryFind (fun metadataEvent -> eventOperationId metadataEvent = operationId)
@@ -763,6 +767,58 @@ module ContentBlockMetadata =
 
                     okDecision metadata operationId events false "ContentBlockMetadata active manifest count adjusted."
 
+    /// Decides an upload session's hold on this block (#1276): the events to record, none when the hold already stands,
+    /// or an error when the session already released its hold. Holds are keyed by repository and session, because a
+    /// session's GUID is unique only within its repository. Reads no clock and does no I/O.
+    let internal decideAcquireUploadHold (current: ContentBlockMetadataDto) repositoryId uploadSessionId (eventMetadata: EventMetadata) =
+        let holder = (repositoryId, uploadSessionId)
+
+        if repositoryId = RepositoryId.Empty
+           || uploadSessionId = UploadSessionId.Empty then
+            Error(graceError eventMetadata.CorrelationId "An upload hold requires a RepositoryId and an UploadSessionId.")
+        elif current.RetiredUploadHolds.Contains holder then
+            Error(graceError eventMetadata.CorrelationId "This upload session already released its hold on the ContentBlock; it cannot hold it again.")
+        elif current.UploadHolds.Contains holder then
+            Ok []
+        else
+            Ok [ { Event = ContentBlockMetadataEventType.UploadHoldAcquired(repositoryId, uploadSessionId); Metadata = eventMetadata } ]
+
+    /// Decides an upload session's release of its hold (#1276): it retires the session even when no hold arrived first, and
+    /// records nothing when the session already released. Reads no clock and does no I/O.
+    let internal decideReleaseUploadHold (current: ContentBlockMetadataDto) repositoryId uploadSessionId (eventMetadata: EventMetadata) =
+        if repositoryId = RepositoryId.Empty
+           || uploadSessionId = UploadSessionId.Empty then
+            Error(graceError eventMetadata.CorrelationId "An upload hold requires a RepositoryId and an UploadSessionId.")
+        elif current.RetiredUploadHolds.Contains((repositoryId, uploadSessionId)) then
+            Ok []
+        else
+            Ok [ { Event = ContentBlockMetadataEventType.UploadHoldReleased(repositoryId, uploadSessionId); Metadata = eventMetadata } ]
+
+    /// Match the UploadSession finalize operation on this grain, even if later merges have changed the metadata.
+    /// A replayed operation ID alone does not prove that a physical range merge committed.
+    let private hasCompletionMerge
+        actorKey
+        events
+        (current: ContentBlockMetadataDto)
+        (repositoryId: RepositoryId)
+        (uploadSessionId: UploadSessionId)
+        finalizeOperationId
+        =
+        match current.Metadata with
+        | Some block when
+            not (String.IsNullOrWhiteSpace finalizeOperationId)
+            && ContentBlockMetadataActorKey.Create block.StoragePoolId block.ContentBlockAddress = actorKey
+            ->
+            let operationId =
+                $"{finalizeOperationId}:repository:{repositoryId:N}:upload-session:{uploadSessionId:N}:content-block-metadata:{block.ContentBlockAddress}"
+
+            match tryFindAppliedOperation events operationId with
+            | Some { Event = ContentBlockMetadataEventType.PhysicalRangesMerged (_, merged) } ->
+                merged.StoragePoolId = block.StoragePoolId
+                && merged.ContentBlockAddress = block.ContentBlockAddress
+            | _ -> false
+        | _ -> false
+
     /// Implements the Orleans grain for content block metadata actor.
     /// Keyed by the StoragePoolId and ContentBlockAddress composite key. Preserve whole-record MetadataVersion concurrency
     /// and exact range presence semantics; do not introduce per-chunk actor or grain state.
@@ -774,8 +830,49 @@ module ContentBlockMetadata =
 
         let log = loggerFactory.CreateLogger("ContentBlockMetadata.Actor")
         let mutable metadataDto = ContentBlockMetadataDto.Empty
+
+        /// True after an event write whose outcome is unknown, until a reload of the persisted events succeeds. The failed
+        /// write's events stay in this activation's list, and storage may or may not hold them.
+        let mutable persistedStateIsUncertain = false
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
+
+        /// Reloads the persisted events and rebuilds the metadata from them when an event write's outcome is unknown, so
+        /// no command or read treats an unwritten event as applied or misses a committed one. A failed reload is logged,
+        /// keeps the state uncertain, and propagates, so a command decides, writes and publishes nothing and a read
+        /// answers nothing; the next command or read tries again.
+        member private this.EnsurePersistedStateIsCurrentAsync() =
+            task {
+                if persistedStateIsUncertain then
+                    let! reloadFailure =
+                        task {
+                            try
+                                do! state.ReadStateAsync()
+                                return None
+                            with
+                            | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                        }
+
+                    match reloadFailure with
+                    | None ->
+                        metadataDto <-
+                            state.State
+                            |> Seq.fold (fun dto event -> ContentBlockMetadataDto.UpdateDto event dto) ContentBlockMetadataDto.Empty
+
+                        persistedStateIsUncertain <- false
+                    | Some reloadFailure ->
+                        log.LogWarning(
+                            reloadFailure.SourceException,
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Could not reload ContentBlockMetadata events after an event write's outcome was lost. It decides no command and answers no read until a reload succeeds. Actor {ActorId}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            this.correlationId,
+                            this.IdentityString
+                        )
+
+                        reloadFailure.Throw()
+            }
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -794,9 +891,32 @@ module ContentBlockMetadata =
                 for metadataEvent in events do
                     state.State.Add(metadataEvent)
 
-                do! state.WriteStateAsync()
+                let! writeFailure =
+                    task {
+                        try
+                            do! state.WriteStateAsync()
+                            return None
+                        with
+                        | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                    }
 
-                metadataDto <- applyEvents events metadataDto
+                match writeFailure with
+                | None -> metadataDto <- applyEvents events metadataDto
+                | Some writeFailure ->
+                    persistedStateIsUncertain <- true
+
+                    // A failed reload is logged there and leaves the state uncertain; the write's own failure is what this
+                    // command reports.
+                    let! _ =
+                        task {
+                            try
+                                do! this.EnsurePersistedStateIsCurrentAsync()
+                                return true
+                            with
+                            | _ -> return false
+                        }
+
+                    writeFailure.Throw()
             }
 
         /// Runs ContentBlockMetadata command decisions, applies emitted events, and persists the result.
@@ -804,6 +924,7 @@ module ContentBlockMetadata =
             task {
                 this.correlationId <- eventMetadata.CorrelationId
                 RequestContext.Set(Constants.CurrentCommandProperty, commandName command)
+                do! this.EnsurePersistedStateIsCurrentAsync()
 
                 match decideCommand state.State metadataDto command eventMetadata with
                 | Ok decision ->
@@ -833,34 +954,71 @@ module ContentBlockMetadata =
                     return Error error
             }
 
+        /// Decides and persists an upload hold or release from the current persisted events. Unlike HandleCommand it
+        /// publishes nothing to DedupeIndex: a hold is not metadata and may name a block that has none.
+        member private this.RecordUploadHold
+            (operation: string)
+            (decide: ContentBlockMetadataDto -> Result<ContentBlockMetadataEvent list, GraceError>)
+            (eventMetadata: EventMetadata)
+            =
+            task {
+                this.correlationId <- eventMetadata.CorrelationId
+                RequestContext.Set(Constants.CurrentCommandProperty, operation)
+                do! this.EnsurePersistedStateIsCurrentAsync()
+
+                match decide metadataDto with
+                | Ok events ->
+                    if not events.IsEmpty then do! this.ApplyEvents events
+                    return Ok()
+                | Error error ->
+                    log.LogWarning(
+                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Refused ContentBlockMetadata {Operation}. Error: {Error}",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        eventMetadata.CorrelationId,
+                        operation,
+                        error.Error
+                    )
+
+                    return Error error
+            }
+
         interface IContentBlockMetadataActor with
             /// Reports whether this ContentBlockMetadata actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
-                metadataDto.Metadata.IsSome |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
+                    return metadataDto.Metadata.IsSome
+                }
 
             /// Returns the current ContentBlockMetadata actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
-                metadataDto.Metadata |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
+                    return metadataDto.Metadata
+                }
 
             /// Returns the persisted ContentBlockMetadata event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
-                (state.State :> IReadOnlyList<ContentBlockMetadataEvent>)
-                |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
+                    return state.State :> IReadOnlyList<ContentBlockMetadataEvent>
+                }
 
             /// Reports whether requested logical ranges are present in content-block metadata.
             member this.GetRangePresence query correlationId =
-                this.correlationId <- correlationId
+                task {
+                    this.correlationId <- correlationId
+                    do! this.EnsurePersistedStateIsCurrentAsync()
 
-                match metadataDto.Metadata with
-                | Some metadata -> Grace.Types.ContentBlockMetadata.rangePresence metadata query
-                | None -> ContentBlockRangePresence.Absent
-                |> returnTask
+                    return
+                        match metadataDto.Metadata with
+                        | Some metadata -> Grace.Types.ContentBlockMetadata.rangePresence metadata query
+                        | None -> ContentBlockRangePresence.Absent
+                }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command eventMetadata = this.HandleCommand command eventMetadata
@@ -871,3 +1029,26 @@ module ContentBlockMetadata =
             /// Applies a manifest-retention delta through a stable actor method payload.
             member this.AdjustActiveManifestCount adjust eventMetadata =
                 this.HandleCommand (ContentBlockMetadataCommand.AdjustActiveManifestCount adjust) eventMetadata
+
+            member this.AcquireUploadHold repositoryId uploadSessionId eventMetadata =
+                this.RecordUploadHold
+                    "AcquireUploadHold"
+                    (fun current -> decideAcquireUploadHold current repositoryId uploadSessionId eventMetadata)
+                    eventMetadata
+
+            member this.ReleaseUploadHold repositoryId uploadSessionId eventMetadata =
+                this.RecordUploadHold
+                    "ReleaseUploadHold"
+                    (fun current -> decideReleaseUploadHold current repositoryId uploadSessionId eventMetadata)
+                    eventMetadata
+
+            member this.ReleaseCompletedUploadHold repositoryId uploadSessionId finalizeOperationId eventMetadata =
+                // Read the event list inside the decision, after any reload required by an uncertain write.
+                this.RecordUploadHold
+                    "ReleaseCompletedUploadHold"
+                    (fun current ->
+                        if hasCompletionMerge (this.GetPrimaryKeyString()) state.State current repositoryId uploadSessionId finalizeOperationId then
+                            decideReleaseUploadHold current repositoryId uploadSessionId eventMetadata
+                        else
+                            Error(graceError eventMetadata.CorrelationId "The finalized upload's metadata merge has not been recorded for this block."))
+                    eventMetadata
