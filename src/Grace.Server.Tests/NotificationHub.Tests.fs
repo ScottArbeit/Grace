@@ -372,6 +372,53 @@ type NotificationHubTests() =
 /// Groups the admin setup and Watch wiring of the hosted Watch walkthrough.
 module private WatchWalkthroughHelpers =
 
+    /// Only the exception immediately following a unique middleware error in this request's scope is relevant.
+    let private applyFailureCategoryAsync (traceId: Diagnostics.ActivityTraceId) =
+        task {
+            try
+                let! lines = AspireTestHost.readGraceServerFileLogLinesAsync HostState.Value
+                let trace = $", TraceId:{traceId}, ParentId:"
+
+                let errors =
+                    lines
+                    |> Seq.pairwise
+                    |> Seq.filter (fun (header, _) ->
+                        header.Contains(" [Error] ValidateIdsMiddleware.Server: ")
+                        && header.Contains("An unhandled exception occurred in the ValidateIdsMiddleware middleware. [Scope: SpanId:")
+                        && header.Contains(trace))
+                    |> Seq.truncate 2
+                    |> Seq.toList
+
+                match errors with
+                | [ _, line ] when line.StartsWith("System.TimeoutException:", StringComparison.Ordinal) -> return "timeout"
+                | [ _, line ] when line.StartsWith("System.InvalidOperationException:", StringComparison.Ordinal) -> return "invalid-operation"
+                | _ -> return "unknown"
+            with
+            | _ ->
+                // A missing or unreadable log must not replace the failed HTTP assertion.
+                return "unknown"
+        }
+
+    /// Give this apply its own trace even when the test runner has already started an activity.
+    let postApplyAsync (parameters: 'T) =
+        task {
+            use activity = new Diagnostics.Activity("Watch promotion apply")
+
+            activity
+                .SetParentId(Diagnostics.ActivityTraceId.CreateRandom(), Diagnostics.ActivitySpanId.CreateRandom(), Diagnostics.ActivityTraceFlags.None)
+                .Start()
+            |> ignore
+
+            let started = Diagnostics.Stopwatch.GetTimestamp()
+            use! response = Client.PostAsync("/promotion-set/apply", createJsonContent parameters)
+
+            if not response.IsSuccessStatusCode then
+                let elapsed = Diagnostics.Stopwatch.GetElapsedTime(started)
+
+                let! category = applyFailureCategoryAsync activity.TraceId
+                Assert.Fail($"category={category} elapsed_ms={int64 elapsed.TotalMilliseconds}")
+        }
+
     /// Posts one request as the bootstrap admin and fails the test unless the server accepts it.
     let postAdminOkAsync (route: string) (parameters: 'T) =
         task {
@@ -435,7 +482,7 @@ module private WatchWalkthroughHelpers =
             update.PromotionPointers <- [ input ]
             do! postAdminOkAsync "/promotion-set/update-input-promotions" update
 
-            do! postAdminOkAsync "/promotion-set/apply" (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
+            do! postApplyAsync (scopedPromotionSet (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId)
             return promotionSetId
         }
 
