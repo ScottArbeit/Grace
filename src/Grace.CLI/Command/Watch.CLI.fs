@@ -8169,13 +8169,37 @@ module Watch =
     /// Update the Grace Object Cache file with the new DirectoryVersions.
     let updateObjectCacheFile (newDirectoryVersions: List<LocalDirectoryVersion>) = task { do! upsertObjectCache newDirectoryVersions }
 
-    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
-    let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =
+    /// The calls one of Watch's automatic saves makes outside Watch's own state: building the new status, the server
+    /// calls, and the local writes. Injected so tests can drive the background save path.
+    type internal WatchSaveClients =
+        {
+            BuildUpdatedGraceStatus: GraceStatus -> List<FileSystemDifference> -> Task<GraceStatus * List<LocalDirectoryVersion>>
+            Recovery: MissingDirectoryVersionRecoveryOperations
+            ReadSavedTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>
+            CreateSaveReference: LocalDirectoryVersion -> string -> Task<GraceResult<string>>
+            UpdateObjectCache: List<LocalDirectoryVersion> -> Task<unit>
+            ApplyGraceStatusIncremental: GraceStatus -> List<LocalDirectoryVersion> -> List<FileSystemDifference> -> Task<unit>
+        }
+
+    /// The production calls for one of Watch's automatic saves.
+    let private defaultWatchSaveClients correlationId =
+        {
+            BuildUpdatedGraceStatus = fun graceStatus differences -> getNewGraceStatusAndDirectoryVersions graceStatus differences
+            Recovery = defaultMissingDirectoryVersionRecoveryOperations (fun () -> statusSideEffectStillAllowed "file-content upload") correlationId
+            ReadSavedTree = fun rootDirectoryId -> getSavedDirectoryVersionsForRootDirectory rootDirectoryId correlationId
+            CreateSaveReference = fun rootDirectoryVersion message -> createSaveReference rootDirectoryVersion message correlationId
+            UpdateObjectCache = updateObjectCacheFile
+            ApplyGraceStatusIncremental =
+                fun graceStatus directoryVersions differences -> applyGraceStatusIncrementalAndRecordRevision graceStatus directoryVersions differences
+        }
+
+    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history through `clients`.
+    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
         task {
             printDifferences differences
 
             // Get an updated Grace Index, and any new DirectoryVersions that were needed to build it.
-            let! (newGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions graceStatus differences
+            let! (newGraceStatus, newDirectoryVersions) = clients.BuildUpdatedGraceStatus graceStatus differences
 
             // Log the changes.
             for dv in newDirectoryVersions do
@@ -8234,144 +8258,143 @@ module Watch =
 
                 return None
             else
-                let! savedDirectoryVersionsResult = getSavedDirectoryVersionsForRootDirectory graceStatus.RootDirectoryId correlationId
+                let fileDifferences =
+                    differences
+                        .Where(fun diff -> diff.FileSystemEntryType = FileSystemEntryType.File)
+                        .ToList()
 
-                match savedDirectoryVersionsResult with
+                let message =
+                    if fileDifferences |> Seq.isEmpty then
+                        String.Empty
+                    else
+                        let sb = stringBuilderPool.Get()
+
+                        try
+                            for fileDifference in fileDifferences do
+                                match fileDifference.DifferenceType with
+                                | Change ->
+                                    sb.AppendLine($"{fileDifference.RelativePath}")
+                                    |> ignore
+                                | Add ->
+                                    sb.AppendLine($"Add {fileDifference.RelativePath}")
+                                    |> ignore
+                                | Delete ->
+                                    sb.AppendLine($"Delete {fileDifference.RelativePath}")
+                                    |> ignore
+
+                            let saveMessage = sb.ToString()
+                            saveMessage.Remove(saveMessage.LastIndexOf(Environment.NewLine), Environment.NewLine.Length)
+                        finally
+                            stringBuilderPool.Return(sb)
+
+                // The echo intent for the root this save's Reference names. Recovery can rebuild the root, so each
+                // attempt records its own root and fails the previous attempt's intent.
+                let localReferenceIntent = ref None
+
+                let failLocalReferenceIntent () =
+                    localReferenceIntent.Value
+                    |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
+
+                    localReferenceIntent.Value <- None
+
+                let createReferenceForRoot (rootDirectoryVersion: LocalDirectoryVersion) =
+                    failLocalReferenceIntent ()
+                    localReferenceIntent.Value <- Some(beginLocalCurrentBranchReferenceIntent rootDirectoryVersion correlationId)
+                    clients.CreateSaveReference rootDirectoryVersion message
+
+                // The DirectoryVersions written to the object cache after the upload, so only a Reference-step
+                // recovery that rebuilt them writes the cache again.
+                let cachedDirectoryVersions = ref None
+
+                let updateObjectCacheAfterUpload (outcome: DirectoryVersionUploadOutcome) =
+                    task {
+                        if not (statusSideEffectStillAllowed "object-cache update") then
+                            return false
+                        else
+                            do! clients.UpdateObjectCache outcome.NewDirectoryVersions
+                            cachedDirectoryVersions.Value <- Some outcome.NewDirectoryVersions
+                            return true
+                    }
+
+                // If there are changes either to files or just to directories, create a save reference.
+                let! saveResult =
+                    task {
+                        try
+                            return!
+                                saveWatchChangesWithRecovery
+                                    clients.Recovery
+                                    clients.ReadSavedTree
+                                    statusSideEffectStillAllowed
+                                    updateObjectCacheAfterUpload
+                                    (if differences.Count > 0 then Some createReferenceForRoot else None)
+                                    graceStatus
+                                    newGraceStatus
+                                    newDirectoryVersions
+                                    directoryUploadedFileVersions
+                                    correlationId
+                        with
+                        | ex ->
+                            failLocalReferenceIntent ()
+                            return raise ex
+                    }
+
+                match saveResult with
                 | Error error ->
+                    failLocalReferenceIntent ()
                     logToAnsiConsole Colors.Error $"{Markup.Escape(error.Error)}"
                     return None
-                | Ok savedDirectoryVersions ->
-                    // Upload the new directory versions.
-                    let directoryVersionsToSave =
-                        applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
-                            directoryUploadedFileVersions
-                            savedDirectoryVersions
-                            newDirectoryVersions
+                | Ok None -> return None
+                | Ok (Some (_, None)) ->
+                    // There were no changes to process, so just return the existing GraceStatus.
+                    return Some graceStatus
+                | Ok (Some (finalOutcome, Some returnValue)) ->
+                    let completedLocalReferenceId =
+                        match parseCreatedReferenceId correlationId returnValue with
+                        | Ok referenceId -> Some referenceId
+                        | Error _ -> None
 
-                    let! result =
-                        if statusSideEffectStillAllowed "directory-version upload" then
-                            saveDirectoryVersions directoryVersionsToSave correlationId
-                        else
-                            Task.FromResult(Error(GraceError.Create "Watch confidence lost before directory-version upload." correlationId))
+                    let newGraceStatusWithUpdatedTime = { finalOutcome.GraceStatus with LastSuccessfulDirectoryVersionUpload = getCurrentInstant () }
 
-                    match result with
-                    | Ok returnValue ->
-                        let newGraceStatus = syncGraceStatusRootDirectoryHash newGraceStatus
+                    if statusSideEffectStillAllowed "local status application" then
+                        try
+                            // A Reference-step recovery rebuilt DirectoryVersions after the object cache was updated.
+                            match cachedDirectoryVersions.Value with
+                            | Some cached when Object.ReferenceEquals(cached, finalOutcome.NewDirectoryVersions) -> ()
+                            | _ -> do! clients.UpdateObjectCache finalOutcome.NewDirectoryVersions
 
-                        if not (statusSideEffectStillAllowed "object-cache update") then
-                            return None
-                        else
-                            do! updateObjectCacheFile newDirectoryVersions
+                            // Apply incremental changes to the Grace Status DB.
+                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions differences
 
-                            let fileDifferences =
-                                differences
-                                    .Where(fun diff -> diff.FileSystemEntryType = FileSystemEntryType.File)
-                                    .ToList()
+                            match localReferenceIntent.Value, completedLocalReferenceId with
+                            | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)
+                            | Some intent, None -> localCurrentBranchReferenceEchoLedger.Fail(intent)
+                            | _ -> ()
 
-                            let message =
-                                if fileDifferences |> Seq.isEmpty then
-                                    String.Empty
-                                else
-                                    let sb = stringBuilderPool.Get()
+                            for fileVersion in directoryUploadedFileVersions do
+                                let mutable removedFileVersion = Unchecked.defaultof<FileVersion>
 
-                                    try
-                                        for fileDifference in fileDifferences do
-                                            //sb.AppendLine($"{(getDiscriminatedUnionCaseNameToString fileDifference.DifferenceType)}: {fileDifference.RelativePath}") |> ignore
-                                            match fileDifference.DifferenceType with
-                                            | Change ->
-                                                sb.AppendLine($"{fileDifference.RelativePath}")
-                                                |> ignore
-                                            | Add ->
-                                                sb.AppendLine($"Add {fileDifference.RelativePath}")
-                                                |> ignore
-                                            | Delete ->
-                                                sb.AppendLine($"Delete {fileDifference.RelativePath}")
-                                                |> ignore
+                                uploadedFileVersions.TryRemove(uploadedFileVersionIdentity fileVersion, &removedFileVersion)
+                                |> ignore
 
-                                        let saveMessage = sb.ToString()
-                                        saveMessage.Remove(saveMessage.LastIndexOf(Environment.NewLine), Environment.NewLine.Length)
-                                    finally
-                                        stringBuilderPool.Return(sb)
-
-                            // If there are changes either to files or just to directories, create a save reference.
-                            if (differences.Count > 0) then
-                                let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
-                                let saveReferenceCreationAllowed = statusSideEffectStillAllowed "save reference creation"
-
-                                let localReferenceIntent =
-                                    if saveReferenceCreationAllowed then
-                                        Some(beginLocalCurrentBranchReferenceIntent rootDirectoryVersion correlationId)
-                                    else
-                                        None
-
-                                let! saveReferenceResult =
-                                    task {
-                                        try
-                                            if saveReferenceCreationAllowed then
-                                                return! createSaveReference rootDirectoryVersion message correlationId
-                                            else
-                                                return Error(GraceError.Create "Watch confidence lost before save reference creation." correlationId)
-                                        with
-                                        | ex ->
-                                            localReferenceIntent
-                                            |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                            return raise ex
-                                    }
-
-                                match saveReferenceResult with
-                                | Ok returnValue ->
-                                    let completedLocalReferenceId =
-                                        match parseCreatedReferenceId correlationId returnValue with
-                                        | Ok referenceId -> Some referenceId
-                                        | Error _ -> None
-
-                                    let newGraceStatusWithUpdatedTime = { newGraceStatus with LastSuccessfulDirectoryVersionUpload = getCurrentInstant () }
-
-                                    if statusSideEffectStillAllowed "local status application" then
-                                        try
-                                            // Apply incremental changes to the Grace Status DB.
-                                            do! applyGraceStatusIncrementalAndRecordRevision newGraceStatusWithUpdatedTime newDirectoryVersions differences
-
-                                            match localReferenceIntent, completedLocalReferenceId with
-                                            | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)
-                                            | Some intent, None -> localCurrentBranchReferenceEchoLedger.Fail(intent)
-                                            | _ -> ()
-
-                                            for fileVersion in directoryUploadedFileVersions do
-                                                let mutable removedFileVersion = Unchecked.defaultof<FileVersion>
-
-                                                uploadedFileVersions.TryRemove(uploadedFileVersionIdentity fileVersion, &removedFileVersion)
-                                                |> ignore
-
-                                            //logToAnsiConsole Colors.Important $"Setting graceStatusHasChanged to false in updateGraceStatus(). Current value: {graceStatusHasChanged}."
-                                            graceStatusHasChanged <- currentGraceStatusRefreshGeneration () <> 0L // We *just* changed it ourselves, but a newer observed refresh must still be processed.
-                                            return Some newGraceStatusWithUpdatedTime
-                                        with
-                                        | ex ->
-                                            localReferenceIntent
-                                            |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                            return raise ex
-                                    else
-                                        localReferenceIntent
-                                        |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                        return None
-                                | Error error ->
-                                    localReferenceIntent
-                                    |> Option.iter localCurrentBranchReferenceEchoLedger.Fail
-
-                                    logToAnsiConsole Colors.Error $"{Markup.Escape(error.Error)}"
-                                    return None
-                            else
-                                // There were no changes to process, so just return the existing GraceStatus.
-                                //logToAnsiConsole Colors.Verbose "No fileDifferences or newDirectoryVersions to process; not updating GraceStatus."
-                                return Some graceStatus
-                    | Error error ->
-                        logToAnsiConsole Colors.Error $"{Markup.Escape(error.Error)}"
+                            graceStatusHasChanged <- currentGraceStatusRefreshGeneration () <> 0L // We *just* changed it ourselves, but a newer observed refresh must still be processed.
+                            return Some newGraceStatusWithUpdatedTime
+                        with
+                        | ex ->
+                            failLocalReferenceIntent ()
+                            return raise ex
+                    else
+                        failLocalReferenceIntent ()
                         return None
         }
+
+    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
+    let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =
+        updateGraceStatusFromDifferencesWith (defaultWatchSaveClients correlationId) graceStatus differences correlationId
+
+    /// Runs one automatic save through Watch's background status update with injected clients, while Watch's confidence
+    /// in the update follows `trustPredicate`.
+    let internal updateGraceStatusFromDifferencesWithClientsForWatchTests trustPredicate clients graceStatus differences correlationId =
+        runWithStatusSideEffectTrustPredicate trustPredicate (fun () -> updateGraceStatusFromDifferencesWith clients graceStatus differences correlationId)
 
     /// Updates the Grace Status file's Index with updates detected from the file system.
     let updateGraceStatus graceStatus correlationId =
@@ -8454,14 +8477,22 @@ module Watch =
             | None -> raise (InvalidOperationException($"Failed to copy {fullPath} to the object cache before upload."))
         }
 
-    /// Copies a file from the working directory to the object directory, with its SHA-256 hash, and then uploads it to storage.
-    let copyFileToObjectDirectoryAndUploadToStorage (getUploadMetadataForFilesParameters: GetUploadMetadataForFilesParameters) fullPath =
+    /// Copies a file from the working directory to the object directory, with its SHA-256 hash, and then uploads it to
+    /// storage, asking `stillAllowed` in the CLI before each SDK call that uploads a file or writes a blob or manifest
+    /// step. An SDK call may await authentication, a signed URL or a blob existence check before it writes, and does
+    /// not ask again.
+    let copyFileToObjectDirectoryAndUploadToStorageWhile
+        (stillAllowed: unit -> bool)
+        (getUploadMetadataForFilesParameters: GetUploadMetadataForFilesParameters)
+        fullPath
+        =
         copyFileToObjectDirectoryAndUploadToStorageWithClients
             copyToObjectDirectory
             getCachedFileVersionForUploadSkip
-            uploadFilesToObjectStorage
+            (uploadFilesToObjectStorageWhile stillAllowed)
             getUploadMetadataForFilesParameters
             fullPath
+
 
     /// Decompresses the GraceStatus information from the memory stream.
     let retrieveGraceStatusFromMemoryStream () =
@@ -8663,9 +8694,25 @@ module Watch =
                     then
                         retryPendingFileStabilization pendingFile now "the final path was absent"
                     else
+                        // The upload awaits the copy and earlier uploads, so the uploader asks this again in the CLI
+                        // before each SDK call that writes.
+                        let pendingUploadStillAllowed () =
+                            pendingFileWorkMatchesCurrentScope pendingFile
+                            && (match resyncAttempt with
+                                | Some attempt -> isGraceWatchResyncAttemptActive attempt
+                                | None ->
+                                    not (isGraceWatchResyncPending ())
+                                    && currentGraceWatchRuntimeMode ()
+                                       <> GraceWatchRuntimeMode.Suspended)
+
                         try
                             logToAnsiConsole Colors.Verbose $"Stabilizing {pendingFile.FullPath}. filesToProcess.Count: {filesToProcess.Count}."
-                            do! copyFileToObjectDirectoryAndUploadToStorageClient getUploadMetadataForFilesParameters (FilePath pendingFile.FullPath)
+
+                            do!
+                                copyFileToObjectDirectoryAndUploadToStorageClient
+                                    pendingUploadStillAllowed
+                                    getUploadMetadataForFilesParameters
+                                    (FilePath pendingFile.FullPath)
 
                             let scopeStillCurrent = pendingFileWorkMatchesCurrentScope pendingFile
                             let currentMode = currentGraceWatchRuntimeMode ()
@@ -8838,8 +8885,9 @@ module Watch =
                     return false
         }
 
-    /// Processes any changed files since the last timer tick.
-    let internal processChangedFilesWithClients
+    /// Processes any changed files since the last timer tick. `copyFileToObjectDirectoryAndUploadToStorageClient`
+    /// receives the pending file's check, which it asks before each write it starts.
+    let internal processChangedFilesWithGuardedClients
         readGraceStatusMetaClient
         readGraceStatusFileClient
         copyFileToObjectDirectoryAndUploadToStorageClient
@@ -9449,12 +9497,34 @@ module Watch =
                 GC.Collect(2, GCCollectionMode.Forced, blocking = true, compacting = true)
         }
 
+    /// Processes any changed files since the last timer tick, with a copy-and-upload client that ignores the pending
+    /// file's check.
+    let internal processChangedFilesWithClients
+        readGraceStatusMetaClient
+        readGraceStatusFileClient
+        (copyFileToObjectDirectoryAndUploadToStorageClient: GetUploadMetadataForFilesParameters -> FilePath -> Task<unit>)
+        updateGraceStatusClient
+        scanForDifferencesClient
+        updateGraceStatusFromDifferencesClient
+        applyGraceStatusIncrementalClient
+        updateGraceWatchInterprocessFileClient
+        =
+        processChangedFilesWithGuardedClients
+            readGraceStatusMetaClient
+            readGraceStatusFileClient
+            (fun (_: unit -> bool) parameters fullPath -> copyFileToObjectDirectoryAndUploadToStorageClient parameters fullPath)
+            updateGraceStatusClient
+            scanForDifferencesClient
+            updateGraceStatusFromDifferencesClient
+            applyGraceStatusIncrementalClient
+            updateGraceWatchInterprocessFileClient
+
     /// Coordinates process changed files behavior for this CLI command path.
     let processChangedFiles () =
-        processChangedFilesWithClients
+        processChangedFilesWithGuardedClients
             readGraceStatusMeta
             readGraceStatusFile
-            copyFileToObjectDirectoryAndUploadToStorage
+            copyFileToObjectDirectoryAndUploadToStorageWhile
             updateGraceStatus
             scanForDifferencesWithWatchIgnoreSnapshot
             updateGraceStatusFromDifferences

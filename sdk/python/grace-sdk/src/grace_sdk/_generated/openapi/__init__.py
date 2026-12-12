@@ -236,6 +236,9 @@ __all__ = [
     "ListRepositoriesParameters",
     "ListWebhookDeliveriesParameters",
     "ListWebhookRulesParameters",
+    "MissingDirectoryVersionsError",
+    "MissingDirectoryVersionsErrorException",
+    "MissingDirectoryVersionsErrorProperties",
     "ObjectStorageProvider",
     "OrganizationCommandReturnValue",
     "OrganizationDto",
@@ -578,6 +581,9 @@ from grace_sdk._generated.openapi.models.list_organizations_parameters import Li
 from grace_sdk._generated.openapi.models.list_repositories_parameters import ListRepositoriesParameters as ListRepositoriesParameters
 from grace_sdk._generated.openapi.models.list_webhook_deliveries_parameters import ListWebhookDeliveriesParameters as ListWebhookDeliveriesParameters
 from grace_sdk._generated.openapi.models.list_webhook_rules_parameters import ListWebhookRulesParameters as ListWebhookRulesParameters
+from grace_sdk._generated.openapi.models.missing_directory_versions_error import MissingDirectoryVersionsError as MissingDirectoryVersionsError
+from grace_sdk._generated.openapi.models.missing_directory_versions_error_exception import MissingDirectoryVersionsErrorException as MissingDirectoryVersionsErrorException
+from grace_sdk._generated.openapi.models.missing_directory_versions_error_properties import MissingDirectoryVersionsErrorProperties as MissingDirectoryVersionsErrorProperties
 from grace_sdk._generated.openapi.models.object_storage_provider import ObjectStorageProvider as ObjectStorageProvider
 from grace_sdk._generated.openapi.models.organization_command_return_value import OrganizationCommandReturnValue as OrganizationCommandReturnValue
 from grace_sdk._generated.openapi.models.organization_dto import OrganizationDto as OrganizationDto

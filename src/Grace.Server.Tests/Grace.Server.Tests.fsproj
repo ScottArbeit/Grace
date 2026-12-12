@@ -42,6 +42,7 @@
     <Compile Include="LibraryAdmission.Server.Tests.fs" />
     <Compile Include="LibrarySynchronization.Windows.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.Server.Tests.fs" />
+    <Compile Include="MissingDirectoryVersionRecovery.Server.Tests.fs" />
     <Compile Include="Cache.Server.Tests.fs" />
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />

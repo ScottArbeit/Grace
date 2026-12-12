@@ -28,7 +28,7 @@ pub enum CreateDirectoryVersionError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum GetDirectoryVersionError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -64,7 +64,7 @@ pub enum ListDirectoryVersionsByIdError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ListDirectoryVersionsRecursiveError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -73,7 +73,7 @@ pub enum ListDirectoryVersionsRecursiveError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SaveDirectoryVersionsError {
-    Status400(models::GraceError),
+    Status400(models::MissingDirectoryVersionsError),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
