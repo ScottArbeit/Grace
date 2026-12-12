@@ -304,10 +304,9 @@ module LibrarySynchronizationWindowsServerTests =
                     .ReturnValue
         }
 
-    /// Creates an isolated repository and grants the shared Aspire principal repository administration.
-    let private createRepositoryAsync () =
+    /// Creates an isolated repository with the given id and grants the shared Aspire principal repository administration.
+    let private createRepositoryWithIdAsync (repositoryId: Guid) =
         task {
-            let repositoryId = Guid.NewGuid()
             let create = Parameters.Repository.CreateRepositoryParameters()
             create.OwnerId <- ownerId
             create.OrganizationId <- organizationId
@@ -332,6 +331,9 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(grantResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), grantBody)
             return repositoryId
         }
+
+    /// Creates an isolated repository and grants the shared Aspire principal repository administration.
+    let private createRepositoryAsync () = createRepositoryWithIdAsync (Guid.NewGuid())
 
     /// Reads the repository's current Library catalog through the public route.
     let private catalogAsync (repositoryId: Guid) =
@@ -613,15 +615,16 @@ module LibrarySynchronizationWindowsServerTests =
             return receipt.Change.Value
         }
 
-    /// Creates two enabled empty copies before any positive or excluded file is observed.
-    let private enableCopiesAsync label =
+    /// Creates two enabled empty copies of a new repository with the given id before any positive or excluded file is
+    /// observed.
+    let private enableCopiesWithRepositoryAsync label (repositoryId: Guid) =
         task {
             let root = Path.Combine(Path.GetTempPath(), $"grace-library-{label}-{Guid.NewGuid():N}")
             Console.WriteLine($"Library working copies: {root}")
             let copyA, copyB = Path.Combine(root, "A"), Path.Combine(root, "B")
             Directory.CreateDirectory(copyA) |> ignore
             Directory.CreateDirectory(copyB) |> ignore
-            let! repositoryId = createRepositoryAsync ()
+            let! repositoryId = createRepositoryWithIdAsync repositoryId
             do! addLibraryAsync repositoryId
             let proxy = new AuthenticatedProxy(graceServerBaseAddress, testUserId)
             configureWorkingCopy copyA repositoryId proxy.BaseAddress
@@ -630,6 +633,9 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "enable")
             return copyA, copyB, repositoryId, proxy
         }
+
+    /// Creates two enabled empty copies before any positive or excluded file is observed.
+    let private enableCopiesAsync label = enableCopiesWithRepositoryAsync label (Guid.NewGuid())
 
     /// Retains exact local state when resume meets a changed remote catalog or a cursor the server didn't issue.
     [<TestCase("removedLibrary"); TestCase("unrecognizedCursor")>]
@@ -5671,4 +5677,63 @@ module LibrarySynchronizationWindowsServerTests =
                         composedCafe + "/cover.txt", "edited on B"
                     |]
                     [| composedCafe |]
+        }
+
+    /// #1145 "Expired, then prepared again": a save is uploaded, and its submit reaches the server after its window. The
+    /// hosted server's test-only clock offset (AspireTestHost.libraryUploadExpiredRepositoryId) makes the first upload it
+    /// checks in this repository past its window, without waiting. The run exits 0. The expired operation is retired and
+    /// keeps its preparedContentExpired receipt, and a new operation carries the same saved object and base and is
+    /// accepted. The other copy gets the bytes. On main, every run fails with preparedContentExpired.
+    [<Test>]
+    let ``a save whose upload expired before its submit is prepared again and syncs`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesWithRepositoryAsync "expired-upload" AspireTestHost.libraryUploadExpiredRepositoryId
+
+            use proxy = createdProxy
+            let bytes = Array.init 70000 (fun index -> byte (index % 251))
+            File.WriteAllBytes(Path.Combine(copyA, "Library", "expired.bin"), bytes)
+
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let saves =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
+                |> Array.filter (fun operation ->
+                    operation.SourcePath = "Library/expired.bin"
+                    && operation.SourceObject.IsSome)
+
+            let retired =
+                saves
+                |> Array.filter (fun operation ->
+                    (Grace.CLI.LibraryOperation.replacementOf operation)
+                        .IsSome)
+                |> Array.exactlyOne
+
+            let replacement =
+                Grace.CLI.LibraryOperation.carrying saves retired.OperationId
+                |> Option.get
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(saves.Length, Is.EqualTo 2, "The save is carried by its expired operation and one replacement.")
+                    Assert.That(retired.Terminal, Is.True, "The expired operation is retired.")
+                    Assert.That(retired.Receipt.Value.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+                    Assert.That(replacement.OperationId, Is.Not.EqualTo retired.OperationId)
+                    Assert.That(replacement.SourceObject, Is.EqualTo retired.SourceObject, "The replacement carries the same saved object.")
+
+                    match replacement.Work, retired.Work with
+                    | Grace.CLI.LibraryOperation.OperationWork.SavedFile (replaced, _), Grace.CLI.LibraryOperation.OperationWork.SavedFile (expired, _) ->
+                        Assert.That(replaced, Is.EqualTo expired, "The replacement carries the same source, saved object and base.")
+                    | _ -> Assert.Fail("The save isn't a saved file.")
+
+                    Assert.That(replacement.Accepted.IsSome, Is.True, "The replacement is accepted.")
+                    Assert.That(replacement.Terminal, Is.True, "The replacement applied."))
+            )
+
+            let! status = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "status")
+            Assert.That(status, Does.Contain("\"State\": \"current\""))
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(File.ReadAllBytes(Path.Combine(copyB, "Library", "expired.bin")), Is.EqualTo bytes, "The other copy got the bytes.")
         }

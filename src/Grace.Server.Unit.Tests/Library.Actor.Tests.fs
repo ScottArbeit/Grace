@@ -340,6 +340,23 @@ type LibraryActorTests() =
             LibraryPreparation = Some { OperationId = operationId; PrincipalId = "user:test"; ExpectedSha256 = String.replicate 64 "a" }
         }
 
+    /// `operation`'s upload, finished at `completedAt`, in the session Library.Server.fs PrepareContent derives for it.
+    /// The session id is derived the way PrepareContent issues it, not through the validator's own helper, so the two
+    /// can't drift apart unnoticed.
+    let operationUpload operation completedAt =
+        { preparedUpload completedAt with
+            UploadSessionId = LibraryDecision.deterministicGuid repositoryId operation "upload-session"
+            LibraryPreparation = Some { OperationId = operation; PrincipalId = "user:test"; ExpectedSha256 = String.replicate 64 "a" }
+        }
+
+    /// #1145: `operation`'s upload, finished just now, after cleanup deleted its physical state. The real reducer applies
+    /// PhysicalStateDeleted, so the session keeps its identity and loses its Library binding and manifest. Its window
+    /// hasn't passed, so only the cleanup can make it unusable.
+    let cleanedUpUpload operation =
+        UploadSessionDto.UpdateDto
+            { Event = UploadSessionEventType.PhysicalStateDeleted "cleanup"; Metadata = EventMetadata.New "corr-cleanup" "system" }
+            (operationUpload operation (SystemClock.Instance.GetCurrentInstant()))
+
     /// Builds a real RepositoryLibraryActor with exact keyed records and a controllable current permission result.
     let replayActor permission (receipt: LibraryReceiptDocument) =
         let catalog = LibraryCatalogDto.CreateInitial(repositoryId, timestamp, "user:test")
@@ -2839,6 +2856,37 @@ type LibraryActorTests() =
             |> ignore)
         |> ignore
 
+    /// #1145 "Cleaned-up session": a submit whose upload session cleanup already deleted is preparedContentExpired, even
+    /// inside its window. On main, it throws "The upload session has no Library binding."
+    [<Test>]
+    member _.ACleanedUpUploadSessionIsPreparedContentExpired() =
+        let upload = cleanedUpUpload operationId
+        Assert.That(upload.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted)
+        Assert.That(upload.LibraryPreparation, Is.EqualTo None)
+        Assert.That(upload.FinalizedManifest, Is.EqualTo None)
+
+        match LibraryTransfer.validatePreparedUpload upload.CompletedAt.Value repositoryId operationId "user:test" upload with
+        | Error reason -> Assert.That(reason, Is.EqualTo RejectionReason.PreparedContentExpired)
+        | Ok _ -> Assert.Fail("Expected a cleaned-up upload session to be unusable.")
+
+    /// #1145: a cleaned-up session that isn't this operation's, or isn't in this repository, is still a mismatch, so it
+    /// can't leave an expiry receipt under another operation. A session that never started is a mismatch too: cleanup
+    /// keeps a session's identity, so it can't produce one.
+    [<Test>]
+    member _.ACleanedUpUploadSessionOfAnotherOperationIsStillAMismatch() =
+        let validate (upload: UploadSessionDto) =
+            Assert.Throws<InvalidOperationException> (fun () ->
+                LibraryTransfer.validatePreparedUpload timestamp repositoryId operationId "user:test" upload
+                |> ignore)
+            |> ignore
+
+        Assert.Multiple(
+            Action (fun () ->
+                validate (cleanedUpUpload (Guid.NewGuid()))
+                validate { cleanedUpUpload operationId with RepositoryId = Guid.NewGuid() }
+                validate UploadSessionDto.Default)
+        )
+
     /// An upload that expires during its awaited actor read is validated against the later observation time.
     [<Test>]
     member _.PreparedUploadExpiryIsObservedAfterAwaitedRead() =
@@ -4124,6 +4172,62 @@ type LibraryActorTests() =
             )
         }
 
+    /// #1145 "Cleaned-up session": an edit of a live file, submitted through the real actor after cleanup deleted its
+    /// upload session's state, is rejected with preparedContentExpired and keeps that receipt; the file is unchanged. On
+    /// main, Submit throws "The upload session has no Library binding", which the submit route answers with a 500.
+    member private this.CleanedUpSessionIsRejected() =
+        task {
+            let catalog = { longRootCatalog with Libraries = [| "Shared" |] }
+            let storage = LibraryMemoryTestStorage()
+            let fileId = LibraryDecision.deterministicGuid repositoryId itemId "live-file"
+
+            let file =
+                { liveItem fileId ItemKind.File this.SharedRoot "notes.txt" (Guid.NewGuid()) with
+                    LastChangeCursor = LibraryTokens.cursor tokenKey repositoryId 2L
+                    Content =
+                        Some
+                            {
+                                ContentVersionId = contentVersionId
+                                Blake3Hash = String.replicate 64 "b"
+                                Sha256Hash = String.replicate 64 "a"
+                                Size = 5L
+                                CreatedAt = timestamp
+                            }
+                    ContentRevision = Some "before-edit"
+                }
+
+            seedOccupant storage file
+            storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), controlWith catalog 10L 1 1)
+
+            let operation = Guid.NewGuid()
+            let upload = cleanedUpUpload operation
+            LibraryTestGrainFactory.Register(repositoryId, upload)
+
+            let edit =
+                LibraryChangeCommand.UpdateContent(
+                    operation,
+                    $"edit-{operation:N}",
+                    fileId,
+                    None,
+                    { ItemId = fileId; ExpectedContentVersionId = contentVersionId; ExpectedContentRevision = "before-edit" },
+                    upload.UploadSessionId
+                )
+
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! submitted = actor.Submit edit "user:test" authorization "corr-cleaned-up"
+            let receipt = receiptOf submitted
+            let! replayed = actor.Submit edit "user:test" authorization "corr-cleaned-up-replay"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Rejected, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+                    Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+                    Assert.That(this.HasReceipt storage operation, Is.True, "The rejection keeps its receipt.")
+                    Assert.That(receiptOf replayed, Is.EqualTo receipt, "A resubmit replays the same receipt.")
+                    Assert.That((this.ItemIn storage fileId).ContentRevision, Is.EqualTo(Some "before-edit"), "The file is unchanged."))
+            )
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -4143,6 +4247,7 @@ type LibraryActorTests() =
         | "live-folder-too-long" -> this.RestoreIntoALiveFolderChecksItsName("Ƛ") :> Task
         | "window-passed" -> this.WindowPassedIsRejected() :> Task
         | "long-upload-accepted" -> this.LongUploadIsAccepted() :> Task
+        | "cleaned-up-session" -> this.CleanedUpSessionIsRejected() :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
@@ -4218,3 +4323,8 @@ type LibraryActorTests() =
     /// finished, is accepted through the actor. Counted from preparation, it was expired.
     [<Test>]
     member _.ALongUploadSubmittedFiveMinutesAfterItFinishesIsAcceptedThroughTheActor() = folderRestoreInChild "long-upload-accepted"
+
+    /// #1145 "Cleaned-up session": a submit after cleanup deleted its upload session is a permanent preparedContentExpired
+    /// receipt, not an exception.
+    [<Test>]
+    member _.ASubmitAfterItsUploadSessionWasCleanedUpIsRejectedAsExpired() = folderRestoreInChild "cleaned-up-session"

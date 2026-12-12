@@ -1408,19 +1408,27 @@ module internal LibrarySynchronization =
     /// a conflict copy included, without waiting for the predecessor to apply. A save chained on a create still waits
     /// until the create is terminal.
     let internal editBase (operations: PendingOperation array) (operation: PendingOperation) =
+        // #1145: an expired predecessor that was replaced hands its place in the chain to its replacement, so the save
+        // waits on, and edits what's produced by, the operation that now carries the predecessor's intent.
         let predecessor id =
-            operations
-            |> Array.tryFind (fun value -> value.OperationId = id)
+            let carrier = LibraryOperation.carrying operations id
+
+            carrier
+            |> Option.map (fun value -> value.OperationId)
+            |> Option.defaultValue id,
+            carrier
 
         match operation.Work with
         | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) ->
-            match predecessor id
-                  |> Option.bind LibraryOperation.acceptance
-                with
+            let id, carrier = predecessor id
+
+            match carrier |> Option.bind LibraryOperation.acceptance with
             | Some receipt when receipt.Change.OperationId = id -> Ok(Some receipt.Change.Item)
             | _ -> Error id
         | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _) ->
-            match predecessor id
+            let id, carrier = predecessor id
+
+            match carrier
                   |> Option.filter (fun value -> value.Terminal)
                   |> Option.bind (fun value -> value.Accepted)
                 with
@@ -1472,8 +1480,60 @@ module internal LibrarySynchronization =
 
         request
 
+    /// Stores the receipt Grace returned for a local operation's frozen request and returns the operation as stored: an
+    /// acceptance as is. A save rejected as preparedContentExpired is retired and replaced by the same save under a new
+    /// operation, in one transaction (#1145), and the retired save is returned; `afterRetire` and `afterInsert` run
+    /// inside that transaction, and tests stop there. A rejected explicit rename retires and raises. Any other rejection
+    /// raises and stays pending.
+    let internal recordReceiptWith
+        afterRetire
+        afterInsert
+        (configuration: GraceConfiguration)
+        (operation: PendingOperation)
+        (receipt: LibraryOperationReceiptDto)
+        =
+        let received = LibraryOperation.receive receipt operation
+
+        updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
+
+        match receipt.Change with
+        | Some _ -> received
+        | None when
+            operation.SourceObject.IsSome
+            && receipt.Outcome = OutcomeKind.Rejected
+            && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
+            ->
+            replaceExpiredSaveWith afterRetire afterInsert configuration.GraceStatusFile configuration.RepositoryId received (Guid.NewGuid())
+        | None when
+            operation.Rename
+            && receipt.Outcome = OutcomeKind.Rejected
+            ->
+            retireRejectedRename configuration.GraceStatusFile configuration.RepositoryId received
+
+            raise (
+                LibrarySyncFailureException(
+                    "Library rename was rejected; its receipt is retained and no local change was applied.",
+                    Some operation.SourcePath,
+                    Some operation.OperationId,
+                    "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
+                )
+            )
+        | None ->
+            raise (
+                LibrarySyncFailureException(
+                    $"Library submission returned {receipt.Outcome}: {receipt.ReasonCode}. Saved input remains pending.",
+                    Some operation.SourcePath,
+                    Some operation.OperationId,
+                    "The server rejected this change. Your saved file is kept. Library sync on this copy can't continue past it yet. Version-control work isn't affected."
+                )
+            )
+
+    /// Stores a local operation's receipt without injected interruption (recordReceiptWith).
+    let internal recordReceipt configuration operation receipt = recordReceiptWith (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
+
     /// Freezes saved content or an explicit namespace intent; a chained save resolves only from its predecessor's
-    /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance.
+    /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance, or, for a save that
+    /// expired, as stored after its replacement.
     let private submitLocal (configuration: GraceConfiguration) correlationId (operation: PendingOperation) =
         task {
             let mutable operation = operation
@@ -1557,33 +1617,7 @@ module internal LibrarySynchronization =
                    || receipt.RequestHash <> expectedHash then
                     invalidOp "Library receipt does not match the frozen request."
 
-                let received = LibraryOperation.receive receipt operation
-                updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
-
-                match receipt.Change with
-                | Some _ -> return received
-                | None when operation.Rename && receipt.Outcome = "rejected" ->
-                    retireRejectedRename configuration.GraceStatusFile configuration.RepositoryId received
-
-                    return
-                        raise (
-                            LibrarySyncFailureException(
-                                "Library rename was rejected; its receipt is retained and no local change was applied.",
-                                Some operation.SourcePath,
-                                Some operation.OperationId,
-                                "The rename was withdrawn and no filenames changed. Run 'grace library rename' again if you still want it."
-                            )
-                        )
-                | None ->
-                    return
-                        raise (
-                            LibrarySyncFailureException(
-                                $"Library submission returned {receipt.Outcome}: {receipt.ReasonCode}. Saved input remains pending.",
-                                Some operation.SourcePath,
-                                Some operation.OperationId,
-                                "The server rejected this change. Your saved file is kept. Library sync on this copy can't continue past it yet. Version-control work isn't affected."
-                            )
-                        )
+                return recordReceipt configuration operation receipt
             else
                 return operation
         }

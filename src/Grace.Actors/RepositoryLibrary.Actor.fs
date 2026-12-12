@@ -272,7 +272,7 @@ type RepositoryLibraryActor
             let! now, upload, validation =
                 LibraryTransfer.readAndValidatePreparedUpload
                     (fun () -> actor.Get correlationId)
-                    (fun () -> SystemClock.Instance.GetCurrentInstant())
+                    (fun () -> LibraryTransfer.uploadCheckInstant repositoryId)
                     repositoryId
                     operationId
                     principalId

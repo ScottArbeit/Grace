@@ -86,6 +86,10 @@ module AspireTestHost =
     /// test can prove a lost acknowledgement is retried and the bytes are counted once (#1181).
     let lostStorageAcknowledgementRepositoryId = Guid.Parse("0e6c2b7a-4f1d-4c39-8a5e-2d7b9f3c1a84")
 
+    /// The one repository where the hosted server finds the first finished Library upload it checks past its window, so
+    /// a test can prove an expired save is prepared again and syncs without waiting 15 minutes (#1145).
+    let libraryUploadExpiredRepositoryId = Guid.Parse("7d3a9e21-5c4b-4f86-b0d2-9e1f6a3c8b57")
+
     let private sharedStateLock = new SemaphoreSlim(1, 1)
     let mutable private sharedState: TestHostState option = None
     let mutable private sharedDescriptionClearPreAppendTestGate: (int * TcpListener) option = None
@@ -1597,6 +1601,7 @@ module AspireTestHost =
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
                 .WithEnvironment(Grace.Actors.LibraryWake.FaultRepositoryIdVariable, libraryWakeFaultRepositoryId.ToString("D"))
                 .WithEnvironment(Grace.Actors.LostStorageAcknowledgement.RepositoryIdVariable, lostStorageAcknowledgementRepositoryId.ToString("D"))
+                .WithEnvironment(Grace.Actors.LibraryTransfer.ExpiredWindowRepositoryIdVariable, libraryUploadExpiredRepositoryId.ToString("D"))
             |> ignore
 
             let! app = builder.BuildAsync()
