@@ -58,6 +58,7 @@ type DedupeWritesCluster(storagePoolId: StoragePoolId) =
         )
 
     let metadataGrains = Dictionary<string, IContentBlockMetadataActor>()
+    let documents = Dictionary<string, StoredGrainDocument<List<ContentBlockMetadataEvent>>>()
     let metadataProxies = Dictionary<string, IContentBlockMetadataActor>()
     let mutable dedupeGrain = Unchecked.defaultof<IDedupeIndexActor>
     let mutable factory = Unchecked.defaultof<IGrainFactory>
@@ -100,17 +101,35 @@ type DedupeWritesCluster(storagePoolId: StoragePoolId) =
 
         metadataGrains[ContentBlockMetadataActorKey.Create storagePoolId contentBlockAddress]
 
+    /// Keep committed JSON documents across activations, including when a merge fails before or after commit.
+    member private _.Document(key) =
+        match documents.TryGetValue key with
+        | true, document -> document
+        | _ ->
+            let document =
+                StoredGrainDocument<List<ContentBlockMetadataEvent>>(
+                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                    (fun stored -> ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> stored)),
+                    (fun () -> List<ContentBlockMetadataEvent>())
+                )
+
+            documents.Add(key, document)
+            document
+
+    /// The stored block document, independent of the current grain's event list.
+    member this.BlockDocument address = this.Document(ContentBlockMetadataActorKey.Create storagePoolId address)
+
+    /// Discard both the grain instances and the proxies that routed calls to them.
+    member _.RestartBlocks() =
+        metadataGrains.Clear()
+        metadataProxies.Clear()
+
     /// The counted reference to the ContentBlockMetadata grain for `key`, activating the grain on first use.
     member private this.MetadataProxy(key: string) =
         match metadataProxies.TryGetValue key with
         | true, proxy -> proxy
         | false, _ ->
-            let events =
-                StoredGrainDocument<List<ContentBlockMetadataEvent>>(
-                    (fun events -> box (events.ToArray())),
-                    (fun stored -> List<ContentBlockMetadataEvent>(unbox<ContentBlockMetadataEvent array> stored)),
-                    (fun () -> List<ContentBlockMetadataEvent>())
-                )
+            let events = this.Document key
 
             let grain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(events.Activate())
             ActorTestHarness.attachGrain grain (GrainId.Create("contentblockmetadata", key)) factory ignore
@@ -315,16 +334,17 @@ type UploadSessionDedupeWritesActorTests() =
             | ex -> return Some ex.Message
         }
 
-    /// Starts an upload session for `file` and stores each of its blocks, ready to finalize.
-    let upload (cluster: DedupeWritesCluster) (file: DedupeWritesFile) =
-        task {
-            let stored =
-                StoredGrainDocument<List<UploadSessionEvent>>(
-                    (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
-                    (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> document)),
-                    (fun () -> List<UploadSessionEvent>())
-                )
+    /// Persist the upload events independently of any activation.
+    let sessionDocument () =
+        StoredGrainDocument<List<UploadSessionEvent>>(
+            (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> document)),
+            (fun () -> List<UploadSessionEvent>())
+        )
 
+    /// Register and confirm the supplied blocks, optionally acquiring each hold between intent and confirmation.
+    let uploadInto (cluster: DedupeWritesCluster) (file: DedupeWritesFile) stored (uploads: DedupeWritesFile) acquire =
+        task {
             let! actor = cluster.ActivateSession file.SessionId stored
 
             let start =
@@ -346,9 +366,9 @@ type UploadSessionDedupeWritesActorTests() =
 
             let! _ = handle actor start "start"
 
-            for index in 0 .. file.Blocks.Length - 1 do
-                let block = file.Blocks[index]
-                let manifestBlock = file.Manifest.Blocks[index]
+            for index in 0 .. uploads.Blocks.Length - 1 do
+                let block = uploads.Blocks[index]
+                let manifestBlock = uploads.Manifest.Blocks[index]
 
                 let intent =
                     UploadSessionCommand.RegisterBlockUploadIntent
@@ -376,11 +396,25 @@ type UploadSessionDedupeWritesActorTests() =
                         }
 
                 let! _ = handle actor intent $"intent-{index}"
+
+                if acquire then
+                    let! held =
+                        (cluster.MetadataGrain block.Address)
+                            .AcquireUploadHold
+                            repositoryId
+                            file.SessionId
+                            (metadata "acquire")
+
+                    Assert.That(Result.isOk held, Is.True)
+
                 let! _ = handle actor confirm $"confirm-{index}"
                 ()
 
             return actor
         }
+
+    /// Existing finalize scenarios upload exactly the manifest's blocks without hold acquisition.
+    let upload cluster file = uploadInto cluster file (sessionDocument ()) file false
 
     /// Counts each block of `file` into one more saved manifest, as post-Save accounting does, so its windows are
     /// active in DedupeIndex.
@@ -472,6 +506,126 @@ type UploadSessionDedupeWritesActorTests() =
             |> Array.sort
 
         sorted state.Records, sorted state.FinalizedManifests, sorted state.MetadataRecords
+
+    /// A and X were confirmed, but only A completed. Lose the client after the first authoritative merge fails.
+    /// Rebuild the grains from storage at each boundary and recover using only the session's own records.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CompletionRecoversAfterRestartWithoutClientReplay(loseMergeReply: bool) =
+        let cluster = DedupeWritesCluster(storagePoolId)
+        let stored = sessionDocument ()
+        let bytes = segment "included" 0
+        let file = fileOf [| bytes |]
+        let uploads = fileOf [| bytes; segment "excluded" 1 |]
+        let a = file.Blocks[0].Address
+        let x = uploads.Blocks[1].Address
+        let included = cluster.BlockDocument a
+        let excluded = cluster.BlockDocument x
+        let owner = repositoryId, file.SessionId
+        let mergeId = $"finalize:repository:{repositoryId:N}:upload-session:{file.SessionId:N}:content-block-metadata:{a}"
+
+        /// Interrupt only the expected merge. A premature release must reach storage and fail the hold assertion.
+        let interruptMerge message (pending: List<ContentBlockMetadataEvent>) =
+            match pending[pending.Count - 1].Event with
+            | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) when id = mergeId -> raise (InvalidOperationException message)
+            | _ -> ()
+
+        /// Read the committed events, never the activation's working copy.
+        let events (doc: StoredGrainDocument<List<ContentBlockMetadataEvent>>) =
+            ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> doc.Document.Value)
+
+        /// Inspect both protection and retirement after a failed or completed turn.
+        let block doc =
+            events doc
+            |> Seq.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty
+
+        /// No request body, finalize operation ID, manifest or original activation is handed to recovery.
+        let restart () =
+            cluster.RestartBlocks()
+            cluster.ActivateSession file.SessionId stored
+
+        /// Invoke the internal operation directly without introducing a production cleanup entry point.
+        let recover (actor: IUploadSessionActor) =
+            (actor :?> Grace.Actors.UploadSession.UploadSessionActor)
+                .RecoverFinalizedUploadHolds(metadata "restart")
+
+        cluster.Run (fun () ->
+            task {
+                let! first = uploadInto cluster file stored uploads true
+                Assert.That((block included).UploadHolds.Contains owner, Is.True)
+                Assert.That((block excluded).UploadHolds.Contains owner, Is.True)
+                included.BeforeCommit <- interruptMerge "merge rejected"
+                let! failure = handleExpectingFailure first (finalizeCommand file) "first-finalize"
+                Assert.That(failure, Is.EqualTo(Some "merge rejected"))
+                let saved = stored.Document.Value
+                let sessionWrites = stored.Writes
+                let! second = restart ()
+                let! pending = second.Get "pending"
+                Assert.That(pending.FinalizedManifestAddress, Is.EqualTo(Some file.Manifest.ManifestAddress))
+                Assert.That(pending.ConfirmedBlockUploads, Has.Length.EqualTo(2))
+                Assert.That(pending.BlockUploadIntents, Has.Length.EqualTo(2))
+                Assert.That(pending.LastOperationId, Is.Not.EqualTo(Some "finalize"))
+
+                if loseMergeReply then
+                    included.BeforeCommit <- ignore
+                    included.AfterCommit <- interruptMerge "merge reply lost"
+
+                let! interruption =
+                    task {
+                        try
+                            let! answer = recover second
+
+                            return
+                                match answer with
+                                | Ok () -> None
+                                | Error error -> Some error.Error
+                        with
+                        | ex -> return Some ex.Message
+                    }
+
+                Assert.That(stored.Document.Value, Is.EqualTo(saved))
+                Assert.That((block included).UploadHolds.Contains owner, Is.True, "A must remain held across the interrupted merge")
+                Assert.That((block included).Metadata.IsSome, Is.EqualTo(loseMergeReply))
+                Assert.That((block excluded).RetiredUploadHolds.Contains owner, Is.True, "X can retire while A is pending")
+                Assert.That((block excluded).UploadHolds, Is.Empty)
+                Assert.That((block excluded).Metadata.IsNone, Is.True)
+                Assert.That(excluded.Writes, Is.EqualTo(2))
+                Assert.That(interruption, Is.EqualTo(Some(if loseMergeReply then "merge reply lost" else "merge rejected")))
+
+                included.BeforeCommit <- ignore
+                included.AfterCommit <- ignore
+                let mark = cluster.Mark()
+
+                for _ in 1..2 do
+                    let! restored = restart ()
+                    let! result = recover restored
+                    Assert.That(Result.isOk result, Is.True)
+                    let durable = block included
+                    Assert.That(durable.Metadata.IsSome, Is.True, "A must have durable metadata before retirement")
+                    Assert.That(durable.Metadata.Value.StoragePlacement.ETag, Is.EqualTo(Some "etag-confirmed"))
+                    Assert.That(durable.UploadHolds, Is.Empty)
+                    Assert.That(durable.RetiredUploadHolds.Contains owner, Is.True)
+
+                    let merges =
+                        events included
+                        |> Seq.choose (fun e ->
+                            match e.Event with
+                            | ContentBlockMetadataEventType.PhysicalRangesMerged (id, _) -> Some id
+                            | _ -> None)
+                        |> Seq.toList
+
+                    Assert.That(merges, Is.EqualTo([ mergeId ]))
+                    Assert.That(included.Writes, Is.EqualTo(3), "Acquire, merge and release once each")
+                    Assert.That(excluded.Writes, Is.EqualTo(2))
+                    Assert.That(stored.Writes, Is.EqualTo(sessionWrites))
+                    Assert.That(stored.Document.Value, Is.EqualTo(saved))
+
+                let tally = cluster.Tally mark
+                Assert.That(tally.MetadataMerges, Is.EqualTo(if loseMergeReply then 0 else 1))
+                Assert.That(tally.MetadataWriteCalls, Is.EqualTo(if loseMergeReply then 0 else 1))
+                Assert.That(tally.RegisterCalls, Is.Zero)
+            })
 
     /// A Finalize of N blocks writes DedupeIndex N+1 times: one metadata write per merged block, from the
     /// ContentBlockMetadata grain's turn, and one registration. It reads DedupeIndex not at all and each block's
