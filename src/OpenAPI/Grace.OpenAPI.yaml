@@ -10229,7 +10229,7 @@ components:
           schema:
             $ref: '#/components/schemas/LibraryContentPreparationReturnValue'
     PreparedContentExpired410:
-      description: 'Gone. The operation''s prepared content can''t be used any more: its upload finished more than 15 minutes ago, or cleanup deleted it. Properties.ReasonCode is preparedContentExpired, the reason code a submit''s receipt carries for the same expiry. Prepare the content again under a new OperationId.'
+      description: 'Gone. The operation''s prepared content can''t be used any more: its upload finished at least 15 minutes ago, or cleanup deleted it. Properties.ReasonCode is preparedContentExpired, the reason code a submit''s receipt carries for the same expiry. Prepare the content again under a new OperationId.'
       content:
         application/json:
           schema:

@@ -1485,14 +1485,17 @@ module internal LibrarySynchronization =
     /// operation, in one transaction (#1145), and the retired save is returned; `afterRetire` and `afterInsert` run
     /// inside that transaction, and tests stop there. A rejected explicit rename retires and raises. Any other rejection
     /// raises and stays pending.
-    let internal recordReceiptWith
+    /// `uploadExpired` is true only for a save whose frozen request went in without an upload because Prepare answered
+    /// that its upload expired (LibraryOperation.receiveWith).
+    let private recordReceiptOf
+        uploadExpired
         afterRetire
         afterInsert
         (configuration: GraceConfiguration)
         (operation: PendingOperation)
         (receipt: LibraryOperationReceiptDto)
         =
-        let received = LibraryOperation.receive receipt operation
+        let received = LibraryOperation.receiveWith uploadExpired receipt operation
 
         updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
 
@@ -1528,8 +1531,18 @@ module internal LibrarySynchronization =
                 )
             )
 
+    /// Stores a local operation's receipt (recordReceiptOf); `afterRetire` and `afterInsert` are test stops.
+    let internal recordReceiptWith afterRetire afterInsert configuration operation receipt =
+        recordReceiptOf false afterRetire afterInsert configuration operation receipt
+
     /// Stores a local operation's receipt without injected interruption (recordReceiptWith).
     let internal recordReceipt configuration operation receipt = recordReceiptWith (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
+
+    /// #1145: stores the receipt for a save whose frozen request went in without an upload, because Prepare answered
+    /// that its upload expired. Grace's rejection is kept as it is: preparedContentExpired replaces the save, and any
+    /// other rejection, such as pathTooLong found before the upload is read, raises and stays pending.
+    let internal recordReceiptAfterExpiredPrepare configuration operation receipt =
+        recordReceiptOf true (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
 
     /// #1145: whether Grace answered a prepare with 410 Gone because the operation's upload expired: its window passed
     /// or cleanup deleted it. Properties.ReasonCode is the reason code a submit's receipt carries.
@@ -1563,6 +1576,7 @@ module internal LibrarySynchronization =
                 do! checkCatalog configuration correlationId current
 
                 let mutable prepared = None
+                let mutable uploadExpired = false
 
                 if operation.SourceObject.IsSome
                    && not operation.Uploaded then
@@ -1582,7 +1596,7 @@ module internal LibrarySynchronization =
                         operation.RequestJson.IsSome
                         && preparedContentExpired error
                         ->
-                        ()
+                        uploadExpired <- true
                     | _ -> prepared <- Some(value result)
 
                 let! request =
@@ -1638,7 +1652,10 @@ module internal LibrarySynchronization =
                    || receipt.RequestHash <> expectedHash then
                     invalidOp "Library receipt does not match the frozen request."
 
-                return recordReceipt configuration operation receipt
+                if uploadExpired then
+                    return recordReceiptAfterExpiredPrepare configuration operation receipt
+                else
+                    return recordReceipt configuration operation receipt
             else
                 return operation
         }

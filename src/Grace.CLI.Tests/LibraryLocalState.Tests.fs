@@ -4229,7 +4229,7 @@ module LibraryLocalStateTests =
             updateOperation db initial.RepositoryId save frozen
             Assert.That(frozen.Uploaded, Is.False)
 
-            let retired = LibrarySynchronization.recordReceipt configuration frozen (expiredReceipt frozen)
+            let retired = LibrarySynchronization.recordReceiptAfterExpiredPrepare configuration frozen (expiredReceipt frozen)
 
             let live =
                 readOperations db initial.RepositoryId

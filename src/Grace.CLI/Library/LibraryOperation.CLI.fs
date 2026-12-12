@@ -505,8 +505,11 @@ module internal LibraryOperation =
             { operation with Work = OperationWork.SavedFile(intent, SavedFileProgress.Uploaded request) }
         | _ -> invalidOp "Library file upload has no frozen request."
 
-    /// Validates genuine receipt metadata and stores exactly one acceptance or rejection fact.
-    let receive (receipt: LibraryOperationReceiptDto) operation =
+    /// Validates genuine receipt metadata and stores exactly one acceptance or rejection fact. `uploadExpired` is true
+    /// only when this copy submitted a save's frozen request without uploading, because Prepare answered that the
+    /// save's upload expired (#1145). Grace can then reject the save without this copy having recorded the upload, for
+    /// that expiry or for whatever else it finds first, and that rejection is kept as it is.
+    let receiveWith (uploadExpired: bool) (receipt: LibraryOperationReceiptDto) operation =
         if receipt.OperationId <> operation.OperationId then
             invalidOp "Library receipt identity changed."
 
@@ -533,12 +536,7 @@ module internal LibraryOperation =
             match operation.Work, accepted, rejected with
             | OperationWork.SavedFile (intent, _), Some value, _ when operation.Uploaded ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
-            // #1145: an expired upload can be rejected before this copy recorded it as uploaded: its prepare answered
-            // that it expired, so the frozen request went in without uploading again.
-            | OperationWork.SavedFile (intent, _), _, Some value when
-                operation.Uploaded
-                || value.ReasonCode = RejectionCode.PreparedContentExpired
-                ->
+            | OperationWork.SavedFile (intent, _), _, Some value when operation.Uploaded || uploadExpired ->
                 OperationWork.SavedFile(intent, SavedFileProgress.Rejected(request, value))
             | OperationWork.DirectoryCreate (intent, _), Some value, _ ->
                 OperationWork.DirectoryCreate(intent, DirectoryProgress.Accepted(request, value, ApplicationProgress.AwaitingPreparation))
@@ -552,6 +550,9 @@ module internal LibraryOperation =
         | Some retained when retained = receipt -> operation
         | Some _ -> invalidOp "Library receipt cannot replace retained acceptance or rejection."
         | None -> { operation with Work = work }
+
+    /// Validates genuine receipt metadata and stores exactly one acceptance or rejection fact (receiveWith).
+    let receive receipt operation = receiveWith false receipt operation
 
     /// Replaces only the application stage of already accepted or incoming work.
     let private mapApplication transform operation =
